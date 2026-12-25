@@ -489,3 +489,71 @@ fn a_session_that_asks_is_told_which_one_it_is() {
     drop(client);
     server.join().unwrap();
 }
+
+#[test]
+fn a_deleted_fork_pull_request_does_not_match_a_local_branch_of_the_same_name() {
+    let mut daemon = Daemon::new();
+    let deleted_fork = pull_request(
+        8,
+        "them",
+        "fix-tests",
+        json!({
+            "state": "OPEN",
+            "headRepository": null,
+        }),
+    );
+    assert_eq!(deleted_fork.head_repository_key(), None);
+    list(&daemon.work, &daemon.repository(), vec![deleted_fork]);
+    listed(&daemon, 0);
+
+    let local = daemon.open(Provider::Claude, FIRST);
+    let app = daemon.root.join("app");
+    append(
+        &daemon.claude(FIRST),
+        &(ran(1, &app, "git push -q origin fix-tests", "")
+            + &ran(1, &app, "git push", &sent("me", "fix-tests"))),
+    );
+    daemon.turn(local);
+
+    let github = GitHub::with(Vec::new());
+    let shown = show(&daemon, &github, "#8").unwrap();
+    assert_eq!(shown.pull_request.as_ref().map(|pr| pr.number), Some(8));
+    assert_eq!(shown.holder, None);
+    assert!(shown.others.is_empty());
+    assert!(
+        daemon
+            .work
+            .held(&daemon.host, &Scope::All)
+            .unwrap()
+            .cards
+            .is_empty()
+    );
+
+    let explicit = daemon.open(Provider::Claude, SECOND);
+    append(
+        &daemon.claude(SECOND),
+        &ran(
+            2,
+            &app,
+            "gh pr create --fill",
+            "https://github.com/me/repo/pull/8\n",
+        ),
+    );
+    daemon.turn(explicit);
+
+    let shown = show(&daemon, &github, "#8").unwrap();
+    assert_eq!(
+        shown.holder.as_ref().map(|holder| holder.session),
+        Some(explicit)
+    );
+    assert!(shown.others.is_empty());
+    let held = daemon.work.held(&daemon.host, &Scope::All).unwrap();
+    assert_eq!(
+        held.of(
+            &daemon.repository(),
+            &ItemKey::Branch("fix-tests".to_owned()),
+        )
+        .map(|holder| holder.session),
+        Some(explicit)
+    );
+}

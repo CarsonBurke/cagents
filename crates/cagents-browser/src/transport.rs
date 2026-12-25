@@ -150,6 +150,9 @@ impl Channel {
         let mut bytes = vec![0; MAX_MESSAGE];
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
+        // A peer that closed with messages of ours unread is reported once,
+        // ahead of the messages it sent before that: read on for them.
+        let mut reset = false;
         let received = loop {
             match rustix::net::recvmsg(
                 &self.socket,
@@ -157,7 +160,8 @@ impl Channel {
                 &mut control,
                 flags,
             ) {
-                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::INTR) => {}
+                Err(rustix::io::Errno::CONNRESET) if !reset => reset = true,
                 result => break result?,
             }
         };
@@ -369,6 +373,20 @@ mod tests {
         // SAFETY: a number above any descriptor limit is never open, so it
         // is refused before anything is owned.
         assert!(unsafe { Channel::inherited(i32::MAX) }.is_err());
+    }
+
+    #[test]
+    fn what_a_peer_sent_before_closing_on_unread_messages_is_received() {
+        let (ui, host) = Channel::pair().unwrap();
+        ui.send(&Request::Ping { serial: 1 }, &[]).unwrap();
+        let last = Event::Failed {
+            pane: None,
+            message: "the profile is in use".into(),
+        };
+        host.send(&last, &[]).unwrap();
+        drop(host);
+        assert_eq!(ui.recv::<Event>().unwrap().unwrap().message, last);
+        assert!(ui.recv::<Event>().unwrap().is_none());
     }
 
     #[test]

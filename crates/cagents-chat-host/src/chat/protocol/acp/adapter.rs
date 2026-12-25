@@ -134,20 +134,22 @@ impl Acp {
             )),
             Command::Interrupt => {
                 let mut step = Step::default();
-                let Some(turn) = self
-                    .turn
-                    .as_mut()
-                    .filter(|turn| turn.phase != TurnPhase::Cancelling)
-                else {
-                    // Stopped again, what was written since waits too.
-                    self.send_after_stop(false, &mut step);
+                let Some(turn) = &mut self.turn else {
                     return Ok(step);
                 };
-                turn.phase = TurnPhase::Cancelling;
+                let again = std::mem::replace(&mut turn.phase, TurnPhase::Cancelling)
+                    == TurnPhase::Cancelling;
+                // A cancel has no reply, so one the agent let pass shows only
+                // in the turn going on: each Stop sends its own.
                 step.writes.push(rpc::notification(
                     "session/cancel",
                     json!({"sessionId": self.session.as_deref().unwrap_or_default()}),
                 ));
+                if again {
+                    // What was written since waits too.
+                    self.send_after_stop(false, &mut step);
+                    return Ok(step);
+                }
                 self.cancel_requests(
                     "Stopped before it was answered",
                     self.profile.cancel_stops_background,
@@ -229,7 +231,7 @@ impl Acp {
                     return Err(format!("{label} is still starting its conversation."));
                 }
                 if !self.config.offers_model(&model) {
-                    return Err(format!("{label} does not offer the model {model:?}."));
+                    return Err(setting::not_offered(label, "model", &model));
                 }
                 if self.first_model_pending() {
                     return Err(format!("{label} is still applying the first model choice."));
@@ -262,7 +264,7 @@ impl Acp {
                                 "{label} was started to approve every action itself and can't be put back to asking. Start a new conversation to change that."
                             )
                         } else {
-                            format!("{label} does not offer the mode {mode:?}.")
+                            setting::not_offered(label, setting::MODE, &mode)
                         });
                     }
                     if mode != BYPASS
@@ -272,12 +274,15 @@ impl Acp {
                             .iter()
                             .any(|(_, meaning)| *meaning == mode)
                     {
-                        return Err(format!("{label} does not offer the mode {mode:?}."));
+                        return Err(setting::not_offered(label, setting::MODE, &mode));
                     }
-                    // The new process records the choice once it confirms it.
+                    if mode != BYPASS {
+                        self.save_awaited_mode(&mode)?;
+                    }
+                    // The new process records Always proceed once it runs so.
                     self.restart_to = Some(mode);
                     if self.restart_waits() {
-                        step.events.extend(self.restart_status());
+                        step.events.push(self.standing_status());
                     }
                     return Ok(step);
                 }
@@ -285,20 +290,23 @@ impl Acp {
                 // still waiting for the turn to end.
                 let withdrawn = self.restart_to.take().is_some();
                 if withdrawn {
-                    step.events
-                        .push(self.activity.status(if self.activity.is_busy() {
-                            "Working"
-                        } else {
-                            "Ready"
-                        }));
+                    step.events.push(self.standing_status());
                 }
                 self.chosen_mode = Some(mode.clone());
                 if self.bypass {
+                    self.save_antigravity_mode(BYPASS, &mut step);
+                    // The conversation can have left the mode that goes with
+                    // the switch, as `/plan` does; choosing again returns.
+                    let own = crate::agent::antigravity::BYPASS_SESSION_MODE;
+                    if self.config.offers_mode(own) && self.config.current_mode() != Some(own) {
+                        self.settings.push_back(Setting::Mode(own.into()));
+                        self.advance_settings(&mut step);
+                    }
                     return Ok(step);
                 }
                 let own = self.profile.own_mode(&mode).to_owned();
                 if !self.config.offers_mode(&own) {
-                    return Err(format!("{label} does not offer the mode {mode:?}."));
+                    return Err(setting::not_offered(label, setting::MODE, &mode));
                 }
                 self.settings.push_back(Setting::Mode(own));
                 self.advance_settings(&mut step);
@@ -516,6 +524,11 @@ impl Adapter for Acp {
                 .map(|records| records.pinned_home()),
             startup_policy: self.antigravity_startup_policy.clone(),
             login_version: self.login_version().map(str::to_owned),
+            prepared: self.startup.clone().map(|startup| Prepared {
+                startup,
+                policy: self.antigravity_startup_policy.clone(),
+                prefer_loaded_model: self.prefer_loaded_model,
+            }),
         }
     }
 
@@ -526,12 +539,25 @@ impl Adapter for Acp {
         )
     }
 
+    fn permission_mode_settled(&self) -> bool {
+        self.was_ready && !self.mode_pending()
+    }
+
     fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
         self.permission_settings
             .as_ref()
             .map(|settings| settings.delegation_restrictions.clone())
             .filter(|restrictions| !restrictions.is_empty())
             .unwrap_or_else(|| self.bypass_restrictions.clone())
+    }
+
+    fn place_private_files(&mut self, arguments: &mut Vec<String>) -> Result<(), String> {
+        if let Some(settings) = &mut self.permission_settings {
+            let placed = settings.place()?;
+            arguments.extend(placed.iter().cloned());
+            self.permission_arguments = placed;
+        }
+        Ok(())
     }
 
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
@@ -572,6 +598,11 @@ impl Adapter for Acp {
                 steered.written = true;
             }
         }
+    }
+
+    fn unread_prompts(&self) -> chat::UnreadPrompts {
+        // Its queue lists those too.
+        chat::UnreadPrompts::Known(Vec::new())
     }
 
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
@@ -723,16 +754,39 @@ impl Adapter for Acp {
             })
     }
 
-    fn answer_lasts(&self, request_id: &str, action: &str) -> bool {
-        // An option remembered from now on, either way, by its kind.
-        self.permissions
-            .get(request_id)
-            .is_some_and(|permission| match &permission.asks {
-                Asks::Approval(options) => options
-                    .iter()
-                    .any(|(option, kind)| option == action && kind.ends_with("_always")),
-                Asks::Form { .. } => false,
-            })
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+        match &self.permissions.get(request_id)?.asks {
+            // Remembered from now on or not, by the option's kind; one of a
+            // kind the protocol doesn't have says neither.
+            Asks::Approval(options) => {
+                let (_, kind) = options.iter().find(|(option, _)| option == action)?;
+                match kind.as_str() {
+                    "allow_once" | "reject_once" => Some(false),
+                    "allow_always" | "reject_always" => Some(true),
+                    _ => None,
+                }
+            }
+            // One that can't be shown can only be skipped.
+            Asks::Form { form, .. } => {
+                (action == "decline" || (action == "accept" && form.is_some())).then_some(false)
+            }
+        }
+    }
+
+    fn only_a_person_answers(&self, request: &crate::chat::Request) -> Option<bool> {
+        for choice in &request.actions {
+            match &self.permissions.get(&request.id)?.asks {
+                // An option of a kind that isn't known takes nothing from
+                // one beside it that is.
+                Asks::Approval(options) => {
+                    options.iter().find(|(option, _)| *option == choice.id)?;
+                }
+                Asks::Form { .. } => {
+                    self.answer_lasts(&request.id, &choice.id)?;
+                }
+            }
+        }
+        Some(false)
     }
 
     fn plain_answer(
@@ -825,19 +879,23 @@ impl Adapter for Acp {
     }
 
     /// A steer starts a `session/prompt` the agent answers in the running
-    /// turn, once the agent has taken that turn up. A turn answering a
-    /// correlated run, being stopped, or running a slash command such as
-    /// `/compact` takes none.
+    /// turn, once the agent has taken that turn up. A turn being stopped, or
+    /// running a slash command such as `/compact`, takes none.
     /// It waits for the agent to read it, or to let it go, before the
     /// courier counts it delivered, and the turn takes one at a time.
     fn courier_steers(&self) -> bool {
         self.profile.steers
             && self.activity.turn_started()
-            && self.turn.as_ref().is_some_and(|turn| {
-                turn.run.is_none() && turn.phase != TurnPhase::Cancelling && !turn.command
-            })
+            && self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.phase != TurnPhase::Cancelling && !turn.command)
             && self.courier_steer.is_none()
             && !self.courier_steer_pending()
+    }
+
+    fn takes_courier_steers(&self) -> bool {
+        self.profile.steers
     }
 
     fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
@@ -949,7 +1007,14 @@ impl Adapter for Acp {
             return None;
         }
         let target = self.restart_to.take()?;
-        let restarted = self.restarted(&target);
+        // The process goes on in its mode, whichever step of this failed.
+        let restarted = self.restarted(&target).map_err(|why| {
+            if permission::is_reported(&why) {
+                why
+            } else {
+                permission::mode_not_changed(&why)
+            }
+        });
         if restarted.is_err() && !self.queued.is_empty() && !self.queue_held {
             // The turn this change waited on held the queue back for it.
             self.activity.set_reserved(true);

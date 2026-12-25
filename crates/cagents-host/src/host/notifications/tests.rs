@@ -1213,6 +1213,63 @@ fn an_automation_toast_is_withdrawn_again_after_acknowledgement_survives_restart
     assert!(withdrawals.is_empty());
 }
 
+/// The news that the run failed stays unread; only what it said of its
+/// automation goes, with the toast that said it.
+#[test]
+fn a_run_notice_drops_a_pause_that_is_over_and_stays_unread() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let run = RunId::new();
+    let event = Event {
+        target: Target::AgentRun(run),
+        source_session: None,
+        provider: None,
+        directory: None,
+        destination: None,
+        evidence: crate::notifications::Evidence {
+            key: run.to_string(),
+            kind: Kind::Failed,
+        },
+        content: Some(crate::notifications::Content {
+            conversation: "Nightly".into(),
+            preview: format!(
+                "{} Check its folder.",
+                crate::host::model::ITS_AUTOMATION_IS_PAUSED
+            ),
+            request: None,
+        }),
+    };
+    let notice = journal.record(event, false).unwrap().unwrap();
+    journal.delivered(notice.id).unwrap();
+    let mut snapshot = Snapshot {
+        notices: journal.list().unwrap(),
+        ..Snapshot::default()
+    };
+    let before = snapshot.clone();
+    let mut withdrawals = Withdrawals::default();
+    drop_past_pauses(&mut journal, &mut snapshot, &mut withdrawals, |_| Ok(false)).unwrap();
+    assert_eq!(snapshot, before);
+    assert!(withdrawals.is_empty());
+
+    drop_past_pauses(&mut journal, &mut snapshot, &mut withdrawals, |asked| {
+        Ok(asked == run)
+    })
+    .unwrap();
+    assert!(withdrawals.contains(&batching::desktop_id(&notice.event.target)));
+    drop(journal);
+    let mut journal = Journal::open(&path).unwrap();
+    let kept = journal.list().unwrap();
+    assert_eq!(kept, snapshot.notices);
+    assert_eq!(kept.len(), 1);
+    assert!(!kept[0].acknowledged);
+    assert_eq!(kept[0].event.evidence.kind, Kind::Failed);
+    let content = kept[0].event.content.as_ref().unwrap();
+    assert_eq!(content.conversation, "Nightly");
+    assert_eq!(content.preview, "");
+    assert!(!journal.group_withdrawals().unwrap().is_empty());
+}
+
 #[test]
 fn failed_automation_acknowledgement_retries_even_with_no_portal_work() {
     let root = tempfile::tempdir().unwrap();
@@ -3525,4 +3582,431 @@ fn no_run_commit_privacy_and_exact_group_activation_survive_reopen() {
             "old exact ACK does not consume successor attention"
         );
     }
+}
+
+#[test]
+fn a_new_daemon_tells_once_of_what_the_last_one_put_on_no_desktop() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let mut record = |key: &str| {
+        journal
+            .record(attention_event(TerminalId::new(), key), false)
+            .unwrap()
+            .unwrap()
+    };
+    let untold = record("untold");
+    let read_meanwhile = record("read meanwhile");
+    let shown = record("shown");
+    let read = record("read");
+    journal.delivered(shown.id).unwrap();
+    journal.acknowledge(read.id).unwrap();
+    // The daemon is killed here.
+    drop(journal);
+
+    let mut journal = Journal::open(&path).unwrap();
+    let mut snapshot = Snapshot {
+        notices: journal.list().unwrap(),
+        ..Snapshot::default()
+    };
+    let (shared, _receiver) = shared();
+    let shared = Arc::downgrade(&shared);
+    let now = Instant::now();
+    let due = now + presenters::RETURN;
+    let mut catch_up = CatchUp::default();
+    assert_eq!(catch_up.deadline(), None);
+    catch_up.read(&journal, &shared, &mut snapshot, due);
+    assert_eq!(catch_up.deadline(), Some(due));
+    assert_eq!(catch_up.take_due(now), None, "its windows are coming back");
+
+    // One of them showed the person this one, and one is news of this daemon.
+    journal.acknowledge(read_meanwhile.id).unwrap();
+    journal
+        .record(attention_event(TerminalId::new(), "new"), false)
+        .unwrap();
+    snapshot.notices = journal.list().unwrap();
+    let found = catch_up.take_due(due).unwrap();
+    let mut delivery = BTreeMap::new();
+    let mut schedule = batching::Schedule::default();
+    queue_untold(&found, &snapshot, &mut delivery, &mut schedule, due);
+    assert_eq!(
+        delivery
+            .values()
+            .map(|notice| notice.id)
+            .collect::<Vec<_>>(),
+        [untold.id]
+    );
+    assert!(schedule.due(&untold.event.target).is_some());
+
+    // The journal opening again later finds nothing more.
+    catch_up.read(&journal, &shared, &mut snapshot, due);
+    assert_eq!(catch_up.deadline(), None);
+    assert_eq!(catch_up.take_due(due), None);
+}
+
+/// Otherwise the next daemon would tell of it.
+#[tokio::test]
+async fn a_notice_nobody_wants_on_the_desktop_any_more_counts_as_told() {
+    with_deaf_desktop(async |handle, _| {
+        handle.record(attention_event(TerminalId::new(), "finished"));
+        let delivered = || Some(handle.snapshot().notices.first()?.delivered);
+        assert!(!until(delivered).await, "the desktop doesn't answer");
+        handle.reload(Some(Preferences {
+            enabled: false,
+            ..Default::default()
+        }));
+        until(|| delivered().filter(|delivered| *delivered)).await;
+        assert!(!handle.snapshot().notices[0].acknowledged);
+    })
+    .await;
+}
+
+#[test]
+fn a_notice_that_unreadable_settings_held_back_is_left_to_the_next_daemon() {
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&root.path().join("attention.sqlite3")).unwrap();
+    let event = attention_event(TerminalId::new(), "finished");
+    let notice = journal.record(event, false).unwrap().unwrap();
+    for settings_known in [false, true] {
+        let mut delivery = BTreeMap::from([(notice.event.target(), notice.clone())]);
+        drop_unwanted(&mut journal, &mut delivery, settings_known, |_| false).unwrap();
+        assert!(delivery.is_empty());
+        assert_eq!(journal.list().unwrap()[0].delivered, settings_known);
+    }
+}
+
+#[test]
+fn what_the_settings_no_longer_allow_leaves_the_desktop_and_stays_unread() {
+    let event = attention_event(TerminalId::new(), "finished");
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&root.path().join("attention.sqlite3")).unwrap();
+    let notice = journal.record(event, false).unwrap().unwrap();
+    journal.delivered(notice.id).unwrap();
+    let snapshot = Snapshot {
+        notices: journal.list().unwrap(),
+        ..Snapshot::default()
+    };
+    let mut policy = Preferences::default();
+    let mut withdrawals = Withdrawals::default();
+    retract_refused(&policy, &snapshot, &mut withdrawals, |_| false);
+    assert!(withdrawals.is_empty());
+    policy.success = false;
+    retract_refused(&policy, &snapshot, &mut withdrawals, |_| false);
+    assert!(withdrawals.contains(&batching::desktop_id(&notice.event.target)));
+    assert!(!journal.list().unwrap()[0].acknowledged);
+}
+
+/// The last daemon ended between the decision and the notice's settlement.
+#[test]
+fn a_request_decided_before_a_restart_leaves_no_unread_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let mut ask = || {
+        let request = Uuid::new_v4();
+        let mut event = attention_event(TerminalId::new(), "");
+        event.evidence = saved_request_evidence(request);
+        (request, journal.record(event, false).unwrap().unwrap())
+    };
+    let (_, decided) = ask();
+    let (waiting, undecided) = ask();
+    drop(journal);
+
+    let mut journal = Journal::open(&path).unwrap();
+    let mut snapshot = Snapshot {
+        notices: journal.list().unwrap(),
+        ..Snapshot::default()
+    };
+    let mut withdrawals = Withdrawals::default();
+    settle_decided_requests(&mut journal, &mut snapshot, &mut withdrawals, |request| {
+        Ok(request == waiting)
+    })
+    .unwrap();
+    assert!(withdrawals.contains(&batching::desktop_id(&decided.event.target)));
+    assert!(!withdrawals.contains(&batching::desktop_id(&undecided.event.target)));
+    let unread = |notices: &[Notice]| {
+        let unread = notices.iter().filter(|notice| !notice.acknowledged);
+        unread.map(|notice| notice.id).collect::<Vec<_>>()
+    };
+    assert_eq!(unread(&snapshot.notices), [undecided.id]);
+    assert_eq!(unread(&journal.list().unwrap()), [undecided.id]);
+
+    // The conversation has gone on in another session since it was told of.
+    let sessions = [TerminalId::new(), undecided.event.source_session.unwrap()];
+    let told = |request| journal.has_told(&sessions, &saved_request_evidence(request));
+    assert_eq!(told(waiting), Ok(true));
+    assert_eq!(told(Uuid::new_v4()), Ok(false));
+}
+
+#[tokio::test]
+async fn broker_clears_stale_sandbox_waiting_once_at_first_open_and_preserves_live_ones() {
+    use std::{
+        future::{Future, poll_fn},
+        pin::pin,
+        task::Poll,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("attention.sqlite3");
+    let waiting = |session, key: &str| {
+        let mut event = attention_event(session, key);
+        event.evidence.kind = Kind::Waiting;
+        event
+    };
+    let (stale_first, stale_second, provider, saved, finished) = {
+        let mut journal = Journal::open(&path).unwrap();
+        let stale_first = journal
+            .record(
+                waiting(TerminalId::new(), "sandbox:cagents:sandbox:stale-1"),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let stale_second = journal
+            .record(
+                waiting(
+                    TerminalId::new(),
+                    "sandbox:cagents:sandbox:stale-2:reannounced",
+                ),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let provider = journal
+            .record(waiting(TerminalId::new(), "turn-1:waiting:4"), false)
+            .unwrap()
+            .unwrap();
+        let saved = journal
+            .record(
+                waiting(TerminalId::new(), &saved_request_key(Uuid::new_v4())),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let finished = journal
+            .record(attention_event(TerminalId::new(), "turn-2:done"), false)
+            .unwrap()
+            .unwrap();
+        (stale_first, stale_second, provider, saved, finished)
+    };
+
+    let (shared, receiver) = shared();
+    let handle = Handle(shared.clone());
+    let mut broker = pin!(run(
+        Arc::downgrade(&shared),
+        Weak::new(),
+        receiver,
+        Default::default(),
+        Some(path.clone()),
+        || Ok(Preferences {
+            enabled: false,
+            ..Default::default()
+        }),
+        async |_, _, _| Err("Fixture desktop does not answer".into()),
+    ));
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+
+    let snapshot = handle.snapshot();
+    let notice = |id: Uuid| {
+        snapshot
+            .notices
+            .iter()
+            .find(|notice| notice.id == id)
+            .expect("restored notice must remain listed")
+    };
+    assert!(notice(stale_first.id).acknowledged);
+    assert!(notice(stale_first.id).delivered);
+    assert!(notice(stale_second.id).acknowledged);
+    assert!(notice(stale_second.id).delivered);
+    assert!(!notice(provider.id).acknowledged);
+    assert!(!notice(saved.id).acknowledged);
+    assert!(!notice(finished.id).acknowledged);
+
+    let withdrawals = Journal::open_reader(&path)
+        .unwrap()
+        .group_withdrawals_for(&[])
+        .unwrap();
+    for stale in [&stale_first, &stale_second] {
+        assert!(withdrawals.contains(&stale.id));
+        assert!(withdrawals.contains(&batching::desktop_id(&stale.event.target)));
+    }
+    assert!(!withdrawals.contains(&provider.id));
+    assert!(!withdrawals.contains(&saved.id));
+
+    // A new live sandbox approval created after startup records normally.
+    let live_sandbox_session = TerminalId::new();
+    handle.record(waiting(
+        live_sandbox_session,
+        "sandbox:cagents:sandbox:live-after-start",
+    ));
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+    assert!(handle.snapshot().notices.iter().any(|notice| {
+        notice.event.target == Target::Session(live_sandbox_session) && !notice.acknowledged
+    }));
+
+    // Trigger a mid-run transient journal write failure so the broker closes
+    // and later reopens via `reopen_if_due`. Live sandbox waits from this
+    // daemon's lifetime must survive that reopen.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_new_notice BEFORE INSERT ON seen
+             BEGIN SELECT raise(ABORT, 'temporarily cannot write'); END;",
+    )
+    .unwrap();
+    let reopened_session = TerminalId::new();
+    handle.record(attention_event(reopened_session, "after-reopen"));
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+    assert!(
+        handle
+            .snapshot()
+            .diagnostic
+            .as_deref()
+            .is_some_and(|message| message.contains("temporarily cannot write"))
+    );
+    db.execute_batch("DROP TRIGGER refuse_new_notice").unwrap();
+    drop(db);
+
+    let snapshot = tokio::time::timeout(
+        Duration::from_secs(10),
+        poll_fn(|context| {
+            assert!(broker.as_mut().poll(context).is_pending());
+            let snapshot = handle.snapshot();
+            if snapshot
+                .notices
+                .iter()
+                .any(|notice| notice.event.target == Target::Session(reopened_session))
+            {
+                Poll::Ready(snapshot)
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("mid-run journal reopen must recover and record deferred work");
+    assert!(snapshot.notices.iter().any(|notice| {
+        notice.event.target == Target::Session(live_sandbox_session) && !notice.acknowledged
+    }));
+    let committed = Journal::committed_notices(&path).unwrap();
+    assert!(committed.iter().any(|notice| {
+        notice.event.target == Target::Session(live_sandbox_session) && !notice.acknowledged
+    }));
+
+    handle.change(|pending| pending.stopped = true);
+    assert!(futures_util::poll!(broker.as_mut()).is_ready());
+}
+
+#[tokio::test]
+async fn broker_clears_stale_sandbox_waiting_on_first_delayed_reopen_without_dropping_new_ones() {
+    use std::{
+        future::{Future, poll_fn},
+        pin::pin,
+        task::Poll,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let recovered = root.path().join("recovered");
+    let data = root.path().join("data");
+    let path = data.join("attention.sqlite3");
+    let waiting = |session, key: &str| {
+        let mut event = attention_event(session, key);
+        event.evidence.kind = Kind::Waiting;
+        event
+    };
+    let (stale_sandbox, provider_waiting) = {
+        let mut journal = Journal::open(&recovered.join("attention.sqlite3")).unwrap();
+        let stale = journal
+            .record(
+                waiting(TerminalId::new(), "sandbox:cagents:sandbox:pre-crash"),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let provider = journal
+            .record(waiting(TerminalId::new(), "turn:waiting:1"), false)
+            .unwrap()
+            .unwrap();
+        (stale, provider)
+    };
+    // Block initial open with a regular file where the data directory belongs.
+    std::fs::write(&data, b"").unwrap();
+
+    let (shared, receiver) = shared();
+    let handle = Handle(shared.clone());
+    let mut broker = pin!(run(
+        Arc::downgrade(&shared),
+        Weak::new(),
+        receiver,
+        Default::default(),
+        Some(path.clone()),
+        || Ok(Preferences {
+            enabled: false,
+            ..Default::default()
+        }),
+        async |_, _, _| Err("Fixture desktop does not answer".into()),
+    ));
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+    assert!(handle.snapshot().diagnostic.is_some());
+    assert!(handle.snapshot().notices.is_empty());
+
+    // Queue a live sandbox approval while the journal is still unavailable.
+    let live_sandbox_session = TerminalId::new();
+    handle.record(waiting(
+        live_sandbox_session,
+        "sandbox:cagents:sandbox:live-while-reopening",
+    ));
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+
+    std::fs::remove_file(&data).unwrap();
+    std::fs::rename(recovered, data).unwrap();
+    let snapshot = tokio::time::timeout(
+        Duration::from_secs(10),
+        poll_fn(|context| {
+            assert!(broker.as_mut().poll(context).is_pending());
+            let snapshot = handle.snapshot();
+            if snapshot
+                .notices
+                .iter()
+                .any(|notice| notice.event.target == Target::Session(live_sandbox_session))
+            {
+                Poll::Ready(snapshot)
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("delayed first journal reopen must settle stale sandbox waits and record live work");
+
+    fn find(notices: &[Notice], id: Uuid) -> &Notice {
+        notices
+            .iter()
+            .find(|notice| notice.id == id)
+            .expect("pre-existing notice must remain listed")
+    }
+    assert!(find(&snapshot.notices, stale_sandbox.id).acknowledged);
+    assert!(find(&snapshot.notices, stale_sandbox.id).delivered);
+    assert!(!find(&snapshot.notices, provider_waiting.id).acknowledged);
+    assert!(snapshot.notices.iter().any(|notice| {
+        notice.event.target == Target::Session(live_sandbox_session)
+            && notice.event.evidence.key == "sandbox:cagents:sandbox:live-while-reopening"
+            && !notice.acknowledged
+    }));
+
+    let committed = Journal::committed_notices(&path).unwrap();
+    assert!(find(&committed, stale_sandbox.id).acknowledged);
+    assert!(!find(&committed, provider_waiting.id).acknowledged);
+    assert!(committed.iter().any(|notice| {
+        notice.event.target == Target::Session(live_sandbox_session) && !notice.acknowledged
+    }));
+    let withdrawals = Journal::open_reader(&path)
+        .unwrap()
+        .group_withdrawals_for(&[])
+        .unwrap();
+    assert!(withdrawals.contains(&stale_sandbox.id));
+    assert!(withdrawals.contains(&batching::desktop_id(&stale_sandbox.event.target)));
+    assert!(!withdrawals.contains(&provider_waiting.id));
+
+    handle.change(|pending| pending.stopped = true);
+    assert!(futures_util::poll!(broker.as_mut()).is_ready());
 }

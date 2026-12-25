@@ -23,6 +23,7 @@ use crate::{
     host::{
         delivery::{DeliveryQueue, Outbound, publish},
         lock::{LeafMutex, LeafWatchSet, rank},
+        model::MailPosted,
     },
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{
@@ -58,15 +59,20 @@ struct WatchersInner {
 pub(in crate::host) struct SharedWatchers {
     proof: Arc<HostSessionProof>,
     inner: Arc<LeafMutex<WatchersInner>>,
+    /// Told of changes to the sessions too, for the linked computers this
+    /// one lists them to.
+    posted: Arc<MailPosted>,
 }
 
 impl SharedWatchers {
     pub(in crate::host) fn new(
         proof: Arc<HostSessionProof>,
         leaf_watch: Arc<LeafWatchSet>,
+        posted: Arc<MailPosted>,
     ) -> Self {
         Self {
             proof,
+            posted,
             inner: Arc::new(LeafMutex::watched(
                 "watchers",
                 rank::WATCHERS,
@@ -171,19 +177,6 @@ impl SharedWatchers {
     /// Subscribes `client_id` to workspace-model edit broadcasts.
     pub(in crate::host) fn subscribe_model(&self, client_id: ClientId) {
         self.inner.lock().model_watchers.insert(client_id);
-    }
-
-    /// Tests whether any current workspace-model watcher matches `predicate`.
-    pub(in crate::host) fn any_model_watcher(
-        &self,
-        mut predicate: impl FnMut(ClientId) -> bool,
-    ) -> bool {
-        self.inner
-            .lock()
-            .model_watchers
-            .iter()
-            .copied()
-            .any(&mut predicate)
     }
 
     /// Broadcasts a committed workspace-model edit to every model watcher
@@ -397,6 +390,7 @@ impl SharedWatchers {
 
     pub(in crate::host) fn mobile_sessions_changed(&self) {
         self.mobile_changed(MobileWatch::Sessions);
+        self.posted.notify_sessions();
     }
 
     pub(in crate::host) fn mobile_chat_ended(&self, id: TerminalId) {
@@ -407,6 +401,8 @@ impl SharedWatchers {
         inner
             .mobile_watchers
             .retain(|_, watch| watch.topic != topic);
+        drop(inner);
+        self.posted.notify_sessions();
     }
 
     pub(in crate::host) fn notifications_changed(&self) {

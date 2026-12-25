@@ -23,7 +23,7 @@ use crate::{
     chat,
     host::{
         agent_execution,
-        model::automation_prompts::{Legacy, Settled},
+        model::automation_prompts::{Legacy, Settled, SettledRequest},
         state::{DeliberateClose, SharedHost},
     },
     model::{AgentId, TerminalId},
@@ -251,9 +251,11 @@ fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<Kept, String> {
         .map_err(sql)?
         .into_iter()
         .filter_map(|(session, at_ms, record)| {
+            let request = serde_json::from_str::<chat::Request>(&record).ok()?;
             Some(Settled {
                 session: session.parse().ok()?,
-                request: serde_json::from_str::<chat::Request>(&record).ok()?,
+                request_id: request.id.clone(),
+                request: SettledRequest::Whole(Box::new(request)),
                 at_ms: u64::try_from(at_ms).ok().filter(|at| *at > oldest)?,
             })
         })

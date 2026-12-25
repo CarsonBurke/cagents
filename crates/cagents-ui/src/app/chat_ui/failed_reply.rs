@@ -38,13 +38,20 @@ pub(super) enum Request {
 impl Runtime {
     /// The reader's last message, when its reply is what failed last.
     pub(super) fn failed_reply(&self) -> Option<FailedReply> {
+        self.settled()
+            .then(|| self.failed_reply_at_rest())
+            .flatten()
+    }
+
+    /// [`Self::failed_reply`], also where another message is about to follow.
+    fn failed_reply_at_rest(&self) -> Option<FailedReply> {
         if self.is_draft()
             || self.selected_subagent.is_some()
-            || !self.settled()
+            || !self.rested()
             || !self.composer_available(false)
             || self.snapshot.read_only_reason.is_some()
             || self.auth_error().is_some()
-            || self.unanswered().is_some()
+            || self.unanswered_at_rest().is_some()
             // A later message may have arrived; its own row asks about it.
             // One marked lost has its own row too, and holds nothing back.
             || !self.commands.unconfirmed().iter().all(|message| message.outgoing.lost)
@@ -117,9 +124,14 @@ impl Runtime {
                 };
                 return Some(FailedReply { worked, request });
             }
+            // Codex compacts in a turn of its own, or before it records the
+            // message, so the message here may be one it has answered.
+            if chat::is_unfinished_compaction(item) {
+                return None;
+            }
             if chat::failure::provider_error_text(provider, item).is_some() {
                 reported = true;
-            } else if turn::renders(&item.content) {
+            } else if turn::renders(&item.content) && !chat::is_retry_notice(item) {
                 worked = true;
             }
         }
@@ -142,7 +154,9 @@ impl Runtime {
                 ) {
                     return None;
                 }
-                closing = Some(&reported.key);
+                // What the conversation says ended the turn comes before an
+                // error reported beside it.
+                closing.get_or_insert(&reported.key);
             }
         }
         // One of them holds the control; the others say what they are.
@@ -153,7 +167,7 @@ impl Runtime {
 
     /// Whether `incident`'s notice is how the transcript ends, so that a
     /// caption saying the turn finished with an error would say it twice.
-    fn ends_with(&self, incident: &failure::Incident) -> bool {
+    pub(super) fn ends_with(&self, incident: &failure::Incident) -> bool {
         incident.child_scope.is_none()
             // The line above the composer says the limit, at the same end.
             && (!incident.active_recovery || incident.limits())
@@ -242,21 +256,31 @@ impl Runtime {
     /// The card for a reply that failed without saying why, which no notice
     /// in the transcript stands for.
     pub(super) fn unexplained_failure(&self) -> Option<FailedReply> {
+        self.settled()
+            .then(|| self.unexplained_failure_at_rest())
+            .flatten()
+    }
+
+    /// [`Self::unexplained_failure`], also where another message is about to
+    /// follow.
+    pub(super) fn unexplained_failure_at_rest(&self) -> Option<FailedReply> {
         // Nor is it one while the chat goes on by itself after a usage limit.
         if self.failure_closes() || self.goes_on_after_limit() {
             return None;
         }
-        self.failed_reply()
+        self.failed_reply_at_rest()
+    }
+
+    pub(super) fn unexplained_heading(&self) -> String {
+        let provider = self.session.launch.provider.label();
+        format!("{provider} stopped without saying why")
     }
 
     pub(super) fn unexplained_failure_card(&self) -> Option<Element<'static, Message>> {
         let failed = self.unexplained_failure()?;
         Some(self.failure_card(
             crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
-            format!(
-                "{} stopped without saying why",
-                self.session.launch.provider.label()
-            ),
+            self.unexplained_heading(),
             vec![failure::card_text(self.failed_reply_text(failed, ""))],
             self.try_again_button(failed).into_iter().collect(),
             None,
@@ -363,6 +387,8 @@ mod tests {
     use super::*;
 
     const OVERLOADED: &str = "API Error: 529 overloaded_error";
+    /// What Codex says of the same.
+    const AT_CAPACITY: &str = "Selected model is at capacity. Please try a different model.";
 
     fn asked(id: &str, body: &str) -> Arc<chat::Item> {
         item(format!("{id}:0"), chat::Role::User, text(body))
@@ -372,6 +398,21 @@ mod tests {
         let mut said = (*item(id, chat::Role::Assistant, text(body))).clone();
         assert!(chat::failure::mark_provider_error(provider, &mut said));
         Arc::new(said)
+    }
+
+    /// The row about reaching the model again, under a provider's `prefix`.
+    fn retry(prefix: &str, summary: &str) -> Arc<chat::Item> {
+        item(
+            format!("{prefix}1"),
+            chat::Role::System,
+            ItemContent::Delivery {
+                kind: chat::DeliveryKind::Notice,
+                from: String::new(),
+                sender: String::new(),
+                summary: summary.into(),
+                body: String::new(),
+            },
+        )
     }
 
     fn work() -> Arc<chat::Item> {
@@ -680,6 +721,167 @@ mod tests {
             );
             assert!(!offers(&app, card));
         }
+    }
+
+    /// A Codex chat whose turn failed with `reported`, as the daemon publishes
+    /// it: at rest on Codex's error first, then with how the turn ended.
+    /// `standing` is the conversation's error by now.
+    fn failed_codex(
+        mut items: Vec<Arc<chat::Item>>,
+        reported: &str,
+        standing: &str,
+    ) -> (Cagents, CardId, Target) {
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = false;
+            snapshot.turn_generation = 1;
+            snapshot.items = items.clone();
+            snapshot.detail = "Codex reported a system error".into();
+            snapshot.finished_at = chat::now_ms();
+        });
+        assert!(!offers(&app, card));
+        items.push(error(Provider::Codex, "codex-error:turn", reported));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = items;
+            snapshot.detail = chat::TURN_FAILED.into();
+            snapshot.error = Some(standing.into());
+        });
+        (app, card, target)
+    }
+
+    #[test]
+    fn a_failed_codex_reply_can_be_tried_again() {
+        let lost = || retry(chat::CODEX_RETRY_PREFIX, "Lost the connection");
+        for (done, kept, asks) in [
+            (vec![], "Your message is saved.", "Tidy the notes"),
+            (vec![lost()], "Your message is saved.", "Tidy the notes"),
+            (
+                vec![work(), lost()],
+                "Your message and the work so far are saved.",
+                CONTINUE,
+            ),
+        ] {
+            let mut items = vec![asked("ask", "Tidy the notes")];
+            items.extend(done);
+            let (mut app, card, target) = failed_codex(items, AT_CAPACITY, AT_CAPACITY);
+            assert!(offers(&app, card));
+            let said = visible_text(&app, card).join("\n");
+            assert_eq!(
+                said.matches("Codex is temporarily at capacity").count(),
+                1,
+                "{said}"
+            );
+            assert!(said.contains(kept), "{said}");
+            drop(app.handle_chat_ui(Action::TryAgain(target)));
+            drop(app.handle_chat_ui(Action::TryAgain(target)));
+            assert_eq!(sent(&app, card), [asks]);
+        }
+    }
+
+    /// Errors about something else, which replace the one that ended the turn.
+    const UNRELATED: [&str; 2] = [
+        "Turn off fast mode before selecting a Codex model that does not support it",
+        "Codex could not stop the subagent: it is gone",
+    ];
+
+    #[test]
+    fn an_unrelated_codex_error_does_not_take_over_a_failed_reply() {
+        for standing in UNRELATED {
+            let items = vec![asked("ask", "Tidy the notes")];
+            let (app, card, _) = failed_codex(items, AT_CAPACITY, standing);
+            assert!(offers(&app, card), "{standing}");
+            let runtime = chat_runtime(&app, card);
+            let holder = runtime
+                .failure_ui
+                .incidents
+                .iter()
+                .find(|incident| runtime.failed_reply_of(incident).is_some())
+                .unwrap();
+            assert!(holder.reported_in("codex-error:turn"), "{standing}");
+        }
+    }
+
+    #[test]
+    fn a_codex_limit_or_sign_in_keeps_its_own_way_on() {
+        let limit = chat::failure::codex_error_report(
+            chat::failure::CodexErrorCode::UsageLimit,
+            "You've hit your usage limit. Try again later.".into(),
+        );
+        let sign_in = chat::failure::codex_error_report(
+            chat::failure::CodexErrorCode::Unauthorized,
+            "Your session has ended.".into(),
+        );
+        for reported in [limit.as_str(), sign_in.as_str()] {
+            for standing in [reported, UNRELATED[0], UNRELATED[1]] {
+                let items = vec![asked("ask", "Tidy the notes")];
+                let (app, card, _) = failed_codex(items, reported, standing);
+                assert!(!offers(&app, card), "{reported} {standing}");
+            }
+        }
+    }
+
+    /// The conversation holds no report of a failure, so whatever stands as
+    /// its error, the message in it was answered or stopped.
+    #[test]
+    fn a_codex_error_that_did_not_end_the_reply_offers_nothing() {
+        let refused = format!("{}{AT_CAPACITY}", chat::CODEX_REFUSED_PREFIX);
+        for detail in ["", chat::TURN_INTERRUPTED, chat::TURN_FAILED] {
+            for error in [refused.as_str(), AT_CAPACITY, UNRELATED[0], UNRELATED[1]] {
+                let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+                publish(&mut app, target, &handle, |snapshot| {
+                    snapshot.has_earlier = false;
+                    snapshot.turn_generation = 1;
+                    snapshot.items = vec![asked("ask", "Tidy the notes"), work()];
+                    snapshot.detail = detail.into();
+                    snapshot.error = Some(error.into());
+                    snapshot.finished_at = chat::now_ms();
+                });
+                assert!(!offers(&app, card), "{detail:?} {error}");
+            }
+        }
+    }
+
+    /// Codex compacts before it records the reader's message, so what is here
+    /// may have been answered.
+    #[test]
+    fn a_codex_compaction_that_failed_is_not_a_failed_reply() {
+        for (status, offered) in [
+            (chat::ToolStatus::Stopped, false),
+            (chat::ToolStatus::Succeeded, true),
+        ] {
+            let compaction = item(
+                "compaction",
+                chat::Role::Assistant,
+                ItemContent::Tool {
+                    name: chat::COMPACT_CONTEXT.into(),
+                    input: String::new(),
+                    output: String::new(),
+                    status,
+                },
+            );
+            let lost = retry(chat::CODEX_RETRY_PREFIX, "Lost the connection");
+            let items = vec![asked("ask", "Tidy the notes"), work(), compaction, lost];
+            let (app, card, _) = failed_codex(items, AT_CAPACITY, AT_CAPACITY);
+            assert_eq!(offers(&app, card), offered, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_retry_oh_my_pi_reports_is_not_work() {
+        let (mut app, card, target, _) = failed(
+            Provider::Omp,
+            vec![
+                asked("ask", "Tidy the notes"),
+                retry(
+                    chat::OMP_RETRY_PREFIX,
+                    "The model didn't answer · retry 2 of 5",
+                ),
+                error(Provider::Omp, "error", OVERLOADED),
+            ],
+            None,
+        );
+        drop(app.handle_chat_ui(Action::TryAgain(target)));
+        assert_eq!(sent(&app, card), ["Tidy the notes"]);
     }
 
     #[test]

@@ -1,0 +1,64 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::PresentNotices"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::PresentNoticesReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::CarriedNotice": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "event",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::PresentNotices": {
+      "Struct": [
+        [
+          "window",
+          "Bytes"
+        ],
+        [
+          "idle_ms",
+          "U64"
+        ],
+        [
+          "preferences",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "posted",
+          {
+            "Seq": "Bytes"
+          }
+        ],
+        [
+          "declined",
+          {
+            "Seq": "Bytes"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::PresentNoticesReply": {
+      "Struct": [
+        [
+          "notices",
+          {
+            "Seq": {
+              "Container": "cagents::terminal::ipc::named::CarriedNotice"
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

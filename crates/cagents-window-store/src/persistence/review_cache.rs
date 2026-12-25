@@ -197,9 +197,10 @@ impl Store for StateStore {
         if count > cache::MAX_CACHED_REVIEWS || bytes > cache::MAX_CACHE_BYTES {
             return Err("Local review storage is full of saved drafts. Saved text was kept; finish or cancel a saved draft before saving another.".into());
         }
-        tx.commit()
-            .map(|()| kept)
-            .map_err(|error| error.to_string())
+        tx.commit().map_err(|error| error.to_string())?;
+        drop(inner);
+        self.sync_log().map_err(|error| error.to_string())?;
+        Ok(kept)
     }
 }
 
@@ -468,5 +469,24 @@ mod tests {
             .save(&snapshot, &cache::WriteOrder::fixture(1))
             .unwrap();
         assert_eq!(store.load(&snapshot.key).unwrap(), Some(snapshot));
+    }
+
+    #[test]
+    fn sqlite_cache_save_syncs_the_wal_log() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.sqlite3");
+        let store = StateStore::open(&path, crate::model::BootId::new("boot")).unwrap();
+        assert!(store.synced_wal_inode.lock().unwrap().is_none());
+        store
+            .save(&cache::fixture(), &cache::WriteOrder::fixture(1))
+            .unwrap();
+        let metadata =
+            std::fs::symlink_metadata(super::super::sqlite_sidecar_path(&path, "-wal")).unwrap();
+        assert_eq!(
+            *store.synced_wal_inode.lock().unwrap(),
+            Some((metadata.dev(), metadata.ino()))
+        );
     }
 }

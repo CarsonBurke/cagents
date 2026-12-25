@@ -354,6 +354,17 @@ impl ResumePoint {
         })
     }
 
+    /// The turn `turn` of `launch`'s conversation, by the ID a message of it was
+    /// sent with.
+    #[cfg(feature = "host")]
+    pub fn of_turn(launch: &crate::chat::Launch, turn: &str) -> Option<Self> {
+        Some(Self {
+            provider: launch.provider,
+            session: launch.session_id.clone()?,
+            turn: Self::provider_id(turn)?.to_owned(),
+        })
+    }
+
     /// Whether the provider's own file has this turn, also as a message that
     /// was sent into one already under way. None where the file doesn't tell:
     /// it can't be read, or is too large to look through.

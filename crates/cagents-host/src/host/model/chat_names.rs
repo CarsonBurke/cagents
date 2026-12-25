@@ -4,11 +4,13 @@
 //! `workspace_model::ChatNames` for the order.
 use super::Registry;
 use crate::{
-    agent_execution::agent_label,
-    model::TerminalId,
-    workspace_model::{ChatNames, UNNAMED_CONVERSATION},
+    agent_execution::{agent_label, console_agent},
+    model::{TerminalId, TerminalSession},
+    workspace_model::{
+        ChatNames, UNNAMED_CONVERSATION, channel_title, image_placeholder_prompt, request_title,
+    },
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// The names saved around one session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,7 +65,10 @@ impl Registry {
                             p.provider_session IS NOT NULL AND NOT EXISTS (
                                 SELECT 1 FROM panes earlier
                                  WHERE earlier.scope = p.scope AND earlier.kind = 'terminal'
-                                   AND json_extract(earlier.descriptor, '$.resume_hint') IS NOT NULL
+                                   AND (json_extract(earlier.descriptor, '$.resume_hint') IS NOT NULL
+                                        OR (json_array_length(earlier.descriptor, '$.launch.arguments') = 3
+                                            AND json_extract(earlier.descriptor, '$.launch.arguments[0]') = 'agent'
+                                            AND json_extract(earlier.descriptor, '$.launch.arguments[1]') = 'console'))
                                    AND (earlier.position, earlier.id) < (p.position, p.id))
                        FROM panes p
                        JOIN view_scopes s ON s.id = p.scope
@@ -122,4 +127,58 @@ impl Registry {
             .map(|(name, task)| agent_label(name.as_deref().unwrap_or_default(), task.as_deref()));
         Ok(names)
     }
+
+    /// The channel name of an open console agent from its accepted record and
+    /// first task, used before its paired conversation reports one of its own.
+    pub(in crate::host) fn console_agent_title(
+        &self,
+        session: &TerminalSession,
+    ) -> Result<Option<String>, String> {
+        console_agent_title(&self.db, session)
+    }
+}
+
+/// The channel name of an open console agent from its accepted record and
+/// first task, used before its paired conversation reports one of its own.
+pub(in crate::host) fn console_agent_title(
+    db: &Connection,
+    session: &TerminalSession,
+) -> Result<Option<String>, String> {
+    let Some(agent_id) = console_agent(&session.launch) else {
+        return Ok(None);
+    };
+    let row = db
+        .prepare_cached(
+            "SELECT json_extract(a.record, '$.name'),
+                    (SELECT substr(coalesce(
+                                nullif(trim(json_extract(
+                                    r.request, '$.destination.Saved[1].title')), ''),
+                                json_extract(r.request, '$.prompt')), 1, ?3)
+                       FROM agent_runs r WHERE r.agent = a.id ORDER BY r.rowid LIMIT 1)
+               FROM live_agents a WHERE a.id = ?1 AND a.session_id = ?2",
+        )
+        .map_err(|error| error.to_string())?
+        .query_row(
+            params![
+                agent_id.to_string(),
+                session.id.to_string(),
+                TASK_CHARS as i64
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some((name, task)) = row else {
+        return Ok(None);
+    };
+    Ok(task
+        .as_deref()
+        .and_then(request_title)
+        .filter(|title| !image_placeholder_prompt(title))
+        .or_else(|| name.as_deref().and_then(channel_title)))
 }

@@ -18,6 +18,9 @@ const WINDOW_SETTINGS: [&str; 8] = [
     "editor_replace_preserve_case",
 ];
 
+/// The settings that say which projects chats trust.
+const TRUST_SETTINGS: [&str; 2] = ["trust_projects_in_chats", "project_trust"];
+
 /// What reading the settings file again found.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileRead {
@@ -55,6 +58,11 @@ impl FileProblem {
                 .any(|path| matches!(path.first(), Some(Segment::Key(key)) if key == name))
         })
     }
+
+    /// Whether it is unknown which projects chats trust.
+    pub fn hides_trust(&self) -> bool {
+        TRUST_SETTINGS.iter().any(|name| self.hides(name))
+    }
 }
 
 /// Where in the settings file values stand that this build can't use.
@@ -78,7 +86,12 @@ impl FileRead {
 /// neither creates one nor stands for the defaults; one that an older version
 /// left its settings to under another name is read from there.
 pub fn read_file(path: &Path) -> FileRead {
-    let bytes = match read_existing(path) {
+    file_read(path, read_existing(path))
+}
+
+/// What the file at `path` holds, once read as `read`.
+fn file_read(path: &Path, read: Result<Option<Vec<u8>>, SettingsError>) -> FileRead {
+    let bytes = match read {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
             return match read_legacy(path) {
@@ -136,6 +149,11 @@ fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, SettingsError> {
         return Ok(None);
     }
     let _lock = settings_lock(path)?;
+    read_present(path)
+}
+
+/// [`read_existing`], under the lock its caller holds.
+fn read_present(path: &Path) -> Result<Option<Vec<u8>>, SettingsError> {
     match read_private_file(path) {
         Err(SettingsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         read => read.map(Some),
@@ -225,6 +243,29 @@ pub fn save_if_missing(path: &Path, settings: &AppSettings) -> Result<(), Settin
         save_unlocked(path, settings)?;
     }
     Ok(())
+}
+
+/// Changes the settings in the file at `path` and returns them. The rest of
+/// the file stays, including what a newer build wrote. `None`, with the file as
+/// it was, where `usable` refuses what reading it found.
+pub fn change_file(
+    path: &Path,
+    usable: impl FnOnce(FileRead) -> Option<AppSettings>,
+    change: impl FnOnce(&mut AppSettings),
+) -> Result<Option<AppSettings>, SettingsError> {
+    let _lock = settings_lock(path)?;
+    if missing(path)
+        && let Err(error) = migrate_legacy(path)
+    {
+        // Reading finds the same fault, for `usable` to judge.
+        tracing::warn!(%error, "Cannot take over the older settings file");
+    }
+    let Some(mut settings) = usable(file_read(path, read_present(path))) else {
+        return Ok(None);
+    };
+    change(&mut settings);
+    save_unlocked(path, &settings)?;
+    Ok(Some(settings))
 }
 
 /// Gives the value at `path` in `adopted` back what it is in `base`. Values
@@ -319,26 +360,70 @@ pub fn keep_copy(path: impl AsRef<Path>) -> Result<Option<PathBuf>, SettingsErro
 /// Replaces the settings file with `settings`, of which `kept` is the copy
 /// [`keep_copy`] made. A file changed since then is copied again first, so
 /// nothing is replaced that no copy holds. Returns the copy that holds what
-/// was replaced.
+/// was replaced. With `keeps_trust`, the file goes on saying which projects
+/// chats trust as it did.
 #[cfg(feature = "ui")]
 pub fn reset(
     path: impl AsRef<Path>,
     settings: &AppSettings,
     kept: Option<&Path>,
+    keeps_trust: bool,
 ) -> Result<Option<PathBuf>, SettingsError> {
     let path = path.as_ref();
     let _lock = settings_lock(path)?;
     let mut copy = kept.map(Path::to_path_buf);
-    if let Some(bytes) = read_to_copy(path)? {
+    let replaced = read_to_copy(path)?;
+    if let Some(bytes) = &replaced {
         let held = kept
             .and_then(|kept| fs::read(kept).ok())
-            .is_some_and(|held| held == bytes);
+            .is_some_and(|held| held == *bytes);
         if !held {
-            copy = Some(write_copy(path, &bytes)?);
+            copy = Some(write_copy(path, bytes)?);
         }
     }
-    save_unlocked(path, settings)?;
+    let mut settings = settings.clone();
+    if keeps_trust {
+        let off = replaced.as_deref().map(turned_off).unwrap_or_default();
+        keep_trust(file_read(path, Ok(replaced)), off, &mut settings);
+    }
+    // A value there that can't be used would leave every project untrusted.
+    save_replacing(path, &settings, &TRUST_SETTINGS, &|_: &[Segment]| false)?;
     Ok(copy)
+}
+
+/// Gives `settings` what the file read says of trusted projects. Where that
+/// can't be used chats trust no project, so none becomes trusted by the
+/// default taking its place, and every project known to be turned off, in
+/// `settings` or in the file, where they are `off`, stays off even where the
+/// provider trusts it.
+#[cfg(feature = "ui")]
+fn keep_trust(read: FileRead, off: BTreeMap<String, bool>, settings: &mut AppSettings) {
+    if read.problem.as_ref().is_some_and(FileProblem::hides_trust) {
+        settings.trust_projects_in_chats = false;
+        settings.project_trust.retain(|_, trusted| !*trusted);
+        settings.project_trust.extend(off);
+    } else if let Some(file) = read.settings {
+        settings.trust_projects_in_chats = file.trust_projects_in_chats;
+        settings.project_trust = file.project_trust;
+    }
+}
+
+/// The projects `document` has a no for, or an answer that can't be read and
+/// so may be one, also where it can't be used as settings but is TOML still.
+#[cfg(feature = "ui")]
+fn turned_off(document: &[u8]) -> BTreeMap<String, bool> {
+    let answers = std::str::from_utf8(document)
+        .ok()
+        .and_then(|document| toml::from_str::<toml::Table>(document).ok())
+        .and_then(|mut document| document.remove("project_trust"));
+    let Some(toml::Value::Table(answers)) = answers else {
+        return BTreeMap::new();
+    };
+    answers
+        .into_iter()
+        .filter(|(_, answer)| answer.as_bool() != Some(true))
+        .map(|(project, _)| (project, false))
+        .collect()
 }
 
 /// The settings file's bytes. A file its owner locked themselves out of is
@@ -673,7 +758,7 @@ mod tests {
             let copy = keep_copy(&path).unwrap().unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), written);
             assert_eq!(
-                super::super::reset(&path, &AppSettings::default(), Some(&copy)).unwrap(),
+                super::super::reset(&path, &AppSettings::default(), Some(&copy), false).unwrap(),
                 Some(copy.clone())
             );
             assert_eq!(load(&path).unwrap(), AppSettings::default());
@@ -708,11 +793,158 @@ mod tests {
             fs::write(&path, "schema_version = 3\n").unwrap();
             let copy = keep_copy(&path).unwrap().unwrap();
             fs::write(&path, "schema_version = 3\nui_scale = 1.25\n").unwrap();
-            let holding = super::super::reset(&path, &AppSettings::default(), Some(&copy))
+            let holding = super::super::reset(&path, &AppSettings::default(), Some(&copy), false)
                 .unwrap()
                 .unwrap();
             assert_eq!(copies(directory.path()).len(), 2);
             assert!(fs::read_to_string(holding).unwrap().contains("1.25"));
+        }
+
+        #[test]
+        fn a_reset_that_keeps_trust_goes_by_the_file() {
+            let answers = "[project_trust]\n\"/a\" = true\n\"/b\" = false\n";
+            let (yes, no) = (("/a".to_owned(), true), ("/b".to_owned(), false));
+            for (written, automatic, projects) in [
+                (
+                    format!(
+                        "schema_version = 3\nui_scale = 1.25\ntrust_projects_in_chats = false\n{answers}"
+                    ),
+                    false,
+                    vec![yes, no.clone()],
+                ),
+                (
+                    format!("schema_version = 3\ntrust_projects_in_chats = \"no\"\n{answers}"),
+                    false,
+                    vec![no],
+                ),
+                ("not valid toml".to_owned(), false, vec![]),
+                ("schema_version = 3\n".to_owned(), true, vec![]),
+            ] {
+                let (_directory, path) = settings_file();
+                fs::write(&path, &written).unwrap();
+                super::super::reset(&path, &AppSettings::default(), None, true).unwrap();
+                let expected = AppSettings {
+                    trust_projects_in_chats: automatic,
+                    project_trust: projects.into_iter().collect(),
+                    ..AppSettings::default()
+                };
+                assert_eq!(load(&path).unwrap(), expected, "{written}");
+            }
+        }
+
+        #[test]
+        fn a_reset_keeps_known_projects_off_when_the_file_cannot_say() {
+            let known = AppSettings {
+                project_trust: [("/yes".to_owned(), true), ("/no".to_owned(), false)].into(),
+                ..AppSettings::default()
+            };
+            for (written, off) in [
+                ("not valid toml", vec!["/no"]),
+                // TOML, but no settings: it doesn't say which version it is.
+                (
+                    "[project_trust]\n\"/no\" = true\n\"/file\" = false\n\"/other\" = true\n",
+                    vec!["/no", "/file"],
+                ),
+                (
+                    "schema_version = 3\ntrust_projects_in_chats = \"no\"\n\
+                     [project_trust]\n\"/no\" = true\n\"/file\" = false\n\"/other\" = true\n",
+                    vec!["/no", "/file"],
+                ),
+            ] {
+                let (_directory, path) = settings_file();
+                fs::write(&path, written).unwrap();
+                super::super::reset(&path, &known, None, true).unwrap();
+                let saved = load(&path).unwrap();
+                assert!(!saved.trust_projects_in_chats, "{written}");
+                let off: std::collections::BTreeMap<_, _> = off
+                    .into_iter()
+                    .map(|project| (project.to_owned(), false))
+                    .collect();
+                assert_eq!(saved.project_trust, off, "{written}");
+            }
+        }
+
+        /// Whatever the file holds, and though the window has a yes for the
+        /// project itself.
+        #[test]
+        fn a_reset_that_keeps_trust_never_trusts_what_was_not_trusted() {
+            const PROJECT: &str = "/a";
+            let window = AppSettings {
+                project_trust: [(PROJECT.to_owned(), true)].into(),
+                ..AppSettings::default()
+            };
+            let versions = [
+                "",
+                "schema_version = 3",
+                "schema_version = 2",
+                "schema_version = \"3\"",
+            ];
+            let automatics = ["", "= true", "= false", "= \"no\"", "= 0"];
+            let answers = [
+                "",
+                "= true",
+                "= false",
+                "= \"no\"",
+                "= 0",
+                "= { chats = false }",
+            ];
+            let others = ["", "\"/b\" = true", "\"/b\" = \"yes\"", "broken"];
+            for version in versions {
+                for automatic in automatics {
+                    for answer in answers {
+                        for other in others {
+                            let line = |name: &str, value: &str| match value {
+                                "" => String::new(),
+                                value => format!("{name} {value}"),
+                            };
+                            let written = format!(
+                                "{version}\n{}\n[project_trust]\n{}\n{other}\n",
+                                line("trust_projects_in_chats", automatic),
+                                line("\"/a\"", answer),
+                            );
+                            let (_directory, path) = settings_file();
+                            fs::write(&path, &written).unwrap();
+                            let before = read_file(&path);
+                            let trusted = !before
+                                .problem
+                                .as_ref()
+                                .is_some_and(FileProblem::hides_trust)
+                                && before.settings.is_some_and(|settings| {
+                                    settings.trusts_project(Path::new(PROJECT)) == Some(true)
+                                });
+
+                            super::super::reset(&path, &window, None, true).unwrap();
+                            let after = load(&path).unwrap().trusts_project(Path::new(PROJECT));
+                            assert!(trusted || after != Some(true), "{written}");
+                            if !["", "= true"].contains(&answer) && other != "broken" {
+                                assert_eq!(after, Some(false), "{written}");
+                            }
+                            assert_eq!(read_file(&path).problem, None, "{written}");
+                        }
+                    }
+                }
+            }
+        }
+
+        /// A value that can't be used would go on hiding every other answer.
+        #[test]
+        fn a_reset_leaves_no_answer_about_trust_that_cannot_be_read() {
+            for unreadable in [
+                "trust_projects_in_chats = \"no\"\n",
+                "project_trust = false\n",
+                "[project_trust]\n\"/a\" = \"no\"\n",
+            ] {
+                let (_directory, path) = settings_file();
+                let written = format!("schema_version = 3\n{unreadable}");
+                fs::write(&path, &written).unwrap();
+                let copy = super::super::reset(&path, &AppSettings::default(), None, false)
+                    .unwrap()
+                    .unwrap();
+                let after = read_file(&path);
+                assert_eq!(after.problem, None, "{unreadable}");
+                assert_eq!(after.settings, Some(AppSettings::default()), "{unreadable}");
+                assert_eq!(fs::read_to_string(copy).unwrap(), written);
+            }
         }
 
         #[test]
@@ -723,7 +955,7 @@ mod tests {
             fs::write(&target, "schema_version = 3\n").unwrap();
             symlink(&target, &path).unwrap();
             assert!(keep_copy(&path).is_err());
-            assert!(super::super::reset(&path, &AppSettings::default(), None).is_err());
+            assert!(super::super::reset(&path, &AppSettings::default(), None, false).is_err());
             assert!(copies(directory.path()).is_empty());
             assert_eq!(fs::read_to_string(&target).unwrap(), "schema_version = 3\n");
         }

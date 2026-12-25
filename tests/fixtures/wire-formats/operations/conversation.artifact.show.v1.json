@@ -1,0 +1,54 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ArtifactShow"
+  },
+  "server": {
+    "Container": "cagents::artifact::Shown"
+  },
+  "containers": {
+    "cagents::artifact::Shown": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "title",
+          "Str"
+        ],
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "bytes",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ArtifactShow": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "title",
+          "Str"
+        ],
+        [
+          "source",
+          "Str"
+        ],
+        [
+          "page",
+          {
+            "Seq": "U8"
+          }
+        ]
+      ]
+    }
+  }
+}

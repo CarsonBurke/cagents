@@ -10,6 +10,33 @@ use super::{ChangeKind, Choice, FileChange, Request, RequestKind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
+/// What a card notes on a request Codex marks as one a person has to decide.
+pub const PERSON_DECIDES: &str = "Managed checkpoint: a person has to decide each time.";
+/// What a card says of a request of a kind this version doesn't know.
+pub const UNKNOWN_KIND: &str = "This version of cagents doesn\u{2019}t know this kind of request.";
+/// What a card says of a request that another version of cagents holds and
+/// that says more than this one can read.
+pub const UNREAD_PART: &str = "Another version of cagents runs this chat, and this one can\u{2019}t read everything this request says.";
+/// What stands for a message that another version of cagents holds and that
+/// says nothing this one can read.
+pub const UNREAD_ITEM: &str =
+    "Another version of cagents runs this chat, and this one can\u{2019}t show this part of it.";
+/// What an answer says of itself when this version doesn't know what it does.
+pub const UNKNOWN_ANSWER: &str = "This version of cagents doesn\u{2019}t know this answer.";
+/// What the answers to a Codex command that allow or refuse it alone are
+/// called: their IDs are their places in Codex's list.
+pub const ALLOW_ONCE: &str = "Allow once";
+pub const DENY: &str = "Deny";
+pub const DENY_AND_STOP: &str = "Deny and stop the turn";
+/// What a card says when Codex would change a file in a way this version
+/// doesn't know.
+pub const UNKNOWN_CHANGE: &str =
+    "This version of cagents doesn\u{2019}t know what Codex would do to a file here.";
+/// What accepting a file change does when Codex asks for a folder with it.
+/// Its protocol leaves open which answers grant the folder, so any that
+/// accepts is taken to, for as long as the chat is open.
+pub const ACCEPTS_FOLDER: &str = "Codex may keep writing in that folder until this chat closes.";
+
 /// The parts of what an approval asks. The request's description still says
 /// all of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +96,10 @@ pub const FOLDER_OF_SUBAGENT: &str = "A subagent can run this in a folder of its
 /// nobody reads this much in a card.
 pub const MAX_CARRIED_PATCH: usize = 256 * 1024;
 
+/// Said, on the card and at both ends of the description, of a request that
+/// was cut to what the conversation's state can hold.
+pub const TOO_LONG: &str = "This is too long to show in full here.";
+
 /// Why a card can't draw a file's change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Undrawn {
@@ -103,17 +134,72 @@ fn has_changed_line(diff: &str) -> bool {
     })
 }
 
+/// How [`sent_unknown`] ends, after the agent's name.
+const SENT_UNKNOWN: &str = " also sent something this version of cagents doesn\u{2019}t know.";
+/// The detail that holds what [`sent_unknown`] speaks of.
+const ALSO_SENT: &str = "Also sent";
+
 /// Says that `agent` sent something with a request that this version doesn't
 /// know, on the card and in the text of those without one.
 pub fn sent_unknown(agent: &str) -> String {
-    format!("{agent} also sent something this version of cagents doesn\u{2019}t know.")
+    format!("{agent}{SENT_UNKNOWN}")
 }
 
 impl Subject {
+    /// Stands for a subject in words this version can't read: the request's
+    /// own text, as less than all it asks for.
+    pub fn unread(title: &str, description: &str) -> Self {
+        Self {
+            heading: title.into(),
+            literal: description.into(),
+            unshown: UNREAD_PART.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the request says more than this version can read.
+    pub fn is_unread(&self) -> bool {
+        self.unshown.ends_with(UNREAD_PART)
+    }
+
     /// Whether the parts show the whole request. Only then may a card make
     /// allowing it the main answer.
     pub fn is_whole(&self) -> bool {
         self.unshown.is_empty() && self.changes.iter().all(|change| change.undrawn().is_none())
+    }
+
+    /// Whether `description` says all the request asks for: nothing is left
+    /// out but fields this version doesn't know, and those are in it as they
+    /// were sent.
+    pub fn is_whole_in(&self, description: &str) -> bool {
+        let unshown = match self.unshown.strip_suffix(SENT_UNKNOWN) {
+            // Any other sentence comes before the agent's name.
+            Some(before) => before.contains(". "),
+            None => !self.unshown.is_empty(),
+        };
+        !unshown
+            && self.changes.iter().all(|change| change.undrawn().is_none())
+            && self
+                .details
+                .iter()
+                .filter(|detail| detail.label == ALSO_SENT)
+                .flat_map(|detail| detail.value.lines())
+                .all(|line| description.contains(line.trim()))
+    }
+
+    /// Whether the agent itself marks the request as one a person has to
+    /// decide, as Codex does, or may do so in a part this version can't read.
+    pub fn is_marked_for_a_person(&self) -> bool {
+        self.is_unread() || self.notes.iter().any(|note| note == PERSON_DECIDES)
+    }
+
+    /// Whether the request says that a person has to answer it: Codex marks it
+    /// so, or this version doesn't know what kind of thing Codex asks for.
+    pub fn is_for_a_person(&self) -> bool {
+        self.is_marked_for_a_person()
+            || [UNKNOWN_KIND, UNKNOWN_CHANGE]
+                .iter()
+                .any(|said| self.unshown.contains(said))
     }
 
     /// Whether what the parts leave out can be read in [`whole`](Self::whole):
@@ -145,7 +231,7 @@ impl Subject {
         if unknown.trim().is_empty() {
             return;
         }
-        self.detail("Also sent", unknown);
+        self.detail(ALSO_SENT, unknown);
         if !self.unshown.is_empty() {
             self.unshown.push(' ');
         }
@@ -189,6 +275,34 @@ pub fn bound(changes: &mut [FileChange]) -> bool {
 }
 
 impl Request {
+    /// Says that this version can't read everything this request says. What
+    /// it can't read may widen what allowing it does.
+    pub fn leave_part_unread(&mut self) {
+        match &mut self.subject {
+            Some(subject) if subject.unshown.is_empty() => subject.unshown = UNREAD_PART.into(),
+            Some(subject) => {
+                subject.unshown.push(' ');
+                subject.unshown.push_str(UNREAD_PART);
+            }
+            None => {
+                self.subject = Some(Box::new(Subject::unread(&self.title, &self.description)));
+            }
+        }
+    }
+
+    /// Whether this request says more than this version can read.
+    pub fn is_unread(&self) -> bool {
+        self.subject
+            .as_ref()
+            .is_some_and(|subject| subject.is_unread())
+    }
+
+    /// Takes out a subject that wasn't read whole, so that whoever asked this
+    /// request knows it for theirs by what it says otherwise.
+    pub fn forget_unread_subject(&mut self) {
+        self.subject.take_if(|subject| subject.is_unread());
+    }
+
     /// Whether everything this request asks for is in what its card shows.
     /// An approval whose adapter doesn't say is taken as not known.
     pub fn shows_whole(&self) -> bool {
@@ -196,6 +310,76 @@ impl Request {
             (Some(subject), _) => subject.is_whole(),
             (None, kind) => kind != RequestKind::Approval,
         }
+    }
+
+    /// Whether the whole request is the person's to answer, so no automation
+    /// may, and another agent only to refuse it: one that
+    /// [says so](Subject::is_for_a_person). Read from what the request says,
+    /// since a chat's helper can be older than this daemon; the conversation
+    /// also checks its provider's own reading.
+    pub fn only_a_person_answers(&self) -> bool {
+        self.subject
+            .as_ref()
+            .is_some_and(|subject| subject.is_for_a_person())
+    }
+
+    /// Whether the agent marks this request as one a person has to decide, so
+    /// that no other agent allows it. See [`Subject::is_marked_for_a_person`].
+    pub fn is_marked_for_a_person(&self) -> bool {
+        self.subject
+            .as_ref()
+            .is_some_and(|subject| subject.is_marked_for_a_person())
+    }
+
+    /// Whether `choice`, one of this request's actions, turns it down, as its
+    /// provider reads that action. `None` when the request doesn't say: it is
+    /// then neither a refusal nor a yes, and the person's to choose.
+    pub fn declined_by(&self, choice: &Choice) -> Option<bool> {
+        let id = choice.id.as_str();
+        match self.kind {
+            RequestKind::Plan => return Some(super::plan_approval_mode(id).is_none()),
+            RequestKind::Question | RequestKind::Consent => return Some(super::declines(id)),
+            RequestKind::Approval => {}
+        }
+        // An ACP agent's option IDs are opaque, even when they collide with a
+        // known ID, so what the adapter said of the option comes first.
+        match choice.description.as_str() {
+            super::ACP_REJECT_ONCE_DESCRIPTION => return Some(true),
+            super::ACP_ALLOW_ONCE_DESCRIPTION => return Some(false),
+            UNKNOWN_ANSWER => return None,
+            _ => {}
+        }
+        if let Some(subject) = &self.subject {
+            if subject.refuses.as_deref() == Some(id) {
+                return Some(true);
+            }
+            if subject.allows.as_deref() == Some(id) {
+                return Some(false);
+            }
+        }
+        // Codex's own decisions are known by their places in its list, so
+        // what the adapter called them says what they are.
+        if id.starts_with("decision-") {
+            return match choice.label.as_str() {
+                DENY | DENY_AND_STOP => Some(true),
+                ALLOW_ONCE => Some(false),
+                _ => None,
+            };
+        }
+        if super::declines(id) {
+            return Some(true);
+        }
+        matches!(id, "allow" | "accept" | "grant-turn").then_some(false)
+    }
+
+    /// Whether the description, which is all that some read, is only part of
+    /// the request.
+    pub fn is_cut(&self) -> bool {
+        self.description.starts_with(TOO_LONG)
+            || self
+                .subject
+                .as_ref()
+                .is_some_and(|subject| subject.changes.iter().any(|change| change.patch_too_large))
     }
 
     /// The answers in the order a card gives them: the narrowest yes, then

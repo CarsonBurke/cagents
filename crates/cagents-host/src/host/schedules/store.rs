@@ -50,6 +50,7 @@ impl Store {
             .map_err(|error| error.to_string())?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
              CREATE TABLE IF NOT EXISTS schedules(
                  lineage TEXT PRIMARY KEY,
                  record TEXT NOT NULL
@@ -73,9 +74,11 @@ impl Store {
             .map_err(|error| error.to_string())?;
         let mut schedules = BTreeMap::new();
         for row in rows {
-            let (lineage, record) = row.map_err(|error| error.to_string())?;
-            let lineage = serde_json::from_value(serde_json::Value::String(lineage));
+            let (key, record) = row.map_err(|error| error.to_string())?;
+            let lineage = serde_json::from_value(serde_json::Value::String(key.clone()));
             let schedule = serde_json::from_str::<Schedule>(&record);
+            let read = lineage.is_ok() && schedule.is_ok();
+            crate::host::try_out::saw("schedules", &key, read);
             match (lineage, schedule) {
                 (Ok(lineage), Ok(schedule)) if !schedule.is_empty() => {
                     // Kept here, whatever a version before `kept` wrote.

@@ -116,6 +116,8 @@
   "Codex busy buttons": 2,
   "local install head check": 3,
   "release metadata": 11,
+  "release files": 4,
+  "older releases for patches": 2,
   "release signatures": [
     63,
     67
@@ -128,6 +130,7 @@
     45
   ],
   "release signing in Actions": 18,
+  "update status": 60,
   "GitHub status bootstrap": 11,
   "GitHub request telemetry": 7,
   "GitHub request coordination": 13,
