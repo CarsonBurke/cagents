@@ -397,6 +397,23 @@ impl Tracked {
         }
     }
 
+    /// Whether edits to `worktree`'s files go unseen though Git's bookkeeping
+    /// is watched. While a checkout can't be planned the project keeps its
+    /// last plan, and nothing watches a worktree that came or moved since.
+    fn files_unwatched(&self, worktree: &scan::Worktree) -> bool {
+        self.unwatched
+            .as_ref()
+            .is_some_and(|unwatched| unwatched.contains(&worktree.id))
+            || self.local.as_ref().is_some_and(|local| {
+                local.plan_error.is_some()
+                    && !local
+                        .plan
+                        .iter()
+                        .flat_map(|plan| &plan.worktrees)
+                        .any(|planned| planned.id == worktree.id && planned.root == worktree.path)
+            })
+    }
+
     /// Whether this project polls at the watched cadence: a window watches
     /// the whole board, or a request or conversation read it lately.
     fn being_read(&self, watching: bool) -> bool {
@@ -734,8 +751,10 @@ impl Shared {
         let last = tracked.last_scan?;
         let worktrees = tracked.local.iter().flat_map(|local| &local.worktrees);
         match &tracked.unwatched {
-            Some(unwatched) => worktrees
-                .filter(|worktree| unwatched.contains(&worktree.id) && self.worktree_live(worktree))
+            Some(_) => worktrees
+                .filter(|worktree| {
+                    tracked.files_unwatched(worktree) && self.worktree_live(worktree)
+                })
                 .map(|worktree| worktree.status_read_at.unwrap_or(last) + ACTIVE_POLL)
                 .min(),
             None => std::iter::once(Self::list_due(tracked, last))
@@ -766,10 +785,10 @@ impl Shared {
         let worktrees = tracked.local.iter().flat_map(|local| &local.worktrees);
         Some(match &tracked.unwatched {
             // Every live worktree is due within one active poll.
-            Some(unwatched) => git_watch::Change {
+            Some(_) => git_watch::Change {
                 worktrees: worktrees
                     .filter(|worktree| {
-                        unwatched.contains(&worktree.id) && self.worktree_live(worktree)
+                        tracked.files_unwatched(worktree) && self.worktree_live(worktree)
                     })
                     .map(|worktree| worktree.id)
                     .collect(),
@@ -816,7 +835,7 @@ impl Shared {
     fn read_stale(&mut self, now: Instant) -> bool {
         let mut asked = false;
         for tracked in self.projects.values_mut() {
-            let (Some(unwatched), Some(local), Some(last)) =
+            let (Some(_), Some(local), Some(last)) =
                 (&tracked.unwatched, &tracked.local, tracked.last_scan)
             else {
                 continue;
@@ -825,7 +844,7 @@ impl Shared {
                 .worktrees
                 .iter()
                 .filter(|worktree| {
-                    unwatched.contains(&worktree.id)
+                    tracked.files_unwatched(worktree)
                         && now.saturating_duration_since(worktree.status_read_at.unwrap_or(last))
                             >= SHOWN_STALE
                 })
@@ -2192,6 +2211,15 @@ impl Handle {
                 let changed =
                     conversations::checkout_facts_changed(tracked.local.as_deref(), &local);
                 tracked.scan_error = None;
+                // Each scan tries again, and mostly fails the same way.
+                if let Some(error) = &local.plan_error
+                    && tracked
+                        .local
+                        .as_ref()
+                        .is_none_or(|before| before.plan_error.as_ref() != Some(error))
+                {
+                    tracing::warn!(%error, project = %tracked.name, "the Work board could not plan which files to watch");
+                }
                 tracked.local = Some(Arc::new(local));
                 if job.change.directories {
                     tracked.directories_scan = job.sequence;
