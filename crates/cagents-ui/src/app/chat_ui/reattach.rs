@@ -47,7 +47,7 @@
 //! ran looks as it did, takes what the reader types, and sends what they send
 //! once it is back ([`Rejoin::Quiet`]).
 use super::*;
-use crate::control::TAKEOVER;
+use crate::daemon_health::UNMENTIONED;
 
 /// How long an attempt waits: the first after the connection is lost, each
 /// later one after the attempt before it failed. A daemon that was killed is
@@ -359,7 +359,7 @@ impl Cagents {
             Step::Held(since) => {
                 lost.returning = false;
                 lost.coming_up = coming_up;
-                lost.quiet_until = quiet.then(|| now + TAKEOVER);
+                lost.quiet_until = quiet.then(|| now + UNMENTIONED);
                 if now.saturating_duration_since(since) >= SETTLED_AFTER {
                     lost.attempts = 0;
                 }
@@ -1289,7 +1289,7 @@ mod tests {
         refuse(&mut app, card, chat::Recovery::Unreached);
         assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Quiet);
         assert_eq!(activity(&app, card), Some(ActivityState::Working));
-        drop(app.pump_reattach(lost + TAKEOVER));
+        drop(app.pump_reattach(lost + UNMENTIONED));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.rejoin, Rejoin::Following);
         assert_eq!(runtime.conversation_status_base(true).1, "Reconnecting");
@@ -1318,7 +1318,7 @@ mod tests {
         let lost = Instant::now();
         let card = working_chat_quietly_lost(&mut app, lost);
         make_attempt(&mut app, card);
-        assert_eq!(app.chat_ui.reattach.wake, Some(lost + TAKEOVER));
+        assert_eq!(app.chat_ui.reattach.wake, Some(lost + UNMENTIONED));
     }
 
     /// Between attempts and during one, nobody can say what the agent does, so

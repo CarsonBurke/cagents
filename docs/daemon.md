@@ -612,7 +612,7 @@ has begun, so a change it hasn't answered may still be made. While a supervisor
 is about to start a daemon that ended unasked, `cagents daemon status` says so
 instead of waiting for an answer, and has `restarting` in its JSON.
 
-A window says nothing of it for those 10 seconds. Its chats and terminals show
+A window says nothing of it for 10 seconds. Its chats and terminals show
 what they last knew while it attaches them again, and a message written in the
 meantime goes once its chat is back. Keys typed into a terminal arrive in order
 once it is back, unless some typed just before were lost with the connection:

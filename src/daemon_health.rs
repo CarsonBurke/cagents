@@ -316,7 +316,7 @@ impl Observation {
                 (*state).clone()
             }
             Outcome::WentAway if observation.replied != 0 => {
-                observation.away_until = Some(Instant::now() + crate::control::TAKEOVER);
+                observation.away_until = Some(Instant::now() + UNMENTIONED);
                 State::Away { since: now }
             }
             Outcome::WentAway | Outcome::Unreachable => State::Unreachable {
@@ -446,12 +446,14 @@ fn observe(target: Target, outcome: Outcome, request: Request) {
 fn follows_absences() -> bool {
     monitor().sender.receiver_count() > 0 && !crate::device::is_remote()
 }
+/// How long a window says nothing of a daemon that went away, though it may
+/// look longer.
+pub const UNMENTIONED: Duration = Duration::from_secs(10);
 /// The pause between two looks for a daemon that went away. A look costs one
 /// refused connection, and one thread looks for the whole window.
 const ABSENCE_POLL: Duration = Duration::from_millis(40);
 /// Looks for the daemon that takes the place of the one that went away, and
-/// says that there is none after [`TAKEOVER`](crate::control::TAKEOVER). It
-/// starts none.
+/// says that there is none after [`UNMENTIONED`]. It starts none.
 fn follow_absence() {
     if !monitor().claim_absence() {
         return;

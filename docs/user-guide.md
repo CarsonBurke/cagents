@@ -2994,8 +2994,10 @@ runs an agent follows the same rule while the agent is known to be working or
 waiting for you.
 
 A chat that loses its connection, as when the background service restarts, keeps its draft and
-reconnects by itself, starting its agent again if that went down too. Its pane shows
-**Reconnecting** meanwhile, and **Reconnect now** skips the wait. A chat that still
+reconnects by itself, starting its agent again if that went down too. When it is back within
+ten seconds, as after an update, you see nothing of it, and a message sent meanwhile goes once
+the chat is back. After that its pane shows
+**Reconnecting**, and **Reconnect now** skips the wait. A chat that still
 cannot reconnect keeps **Reconnect** and the reason, and one notice says how many
 chats came back and how many did not. No message is sent again. One that was queued
 behind the interrupted turn returns to the composer for you to send; where the agent
