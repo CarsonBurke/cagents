@@ -60,6 +60,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         ChatUnfinished,
         ChatWaitingWork,
         CheckoutChannel,
+        EndCodexForChat,
         HostedChat,
         InterruptAgent,
         LimitWaits,
