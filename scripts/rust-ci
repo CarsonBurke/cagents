@@ -68,7 +68,7 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  `compile` when the lane was not tested as `Rust compile` failed it
   diagnostics    [{level, message, path, line}] from the compiler
   failed_tests   [{target, test}]; `target` is Cargo's selection of the
-                 harness, or null when the log does not settle which it was
+                 harness, or null when that was stopped before its end
   failed_targets Cargo's selection of each harness that failed, including one
                  that crashed without naming a test
   skipped_tests  [{test, says}]: each test that passed without checking what it is
@@ -492,12 +492,12 @@ def worst(statuses):
 
 
 DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(\d+)", re.MULTILINE)
-# A harness ends with its failed tests' names, then its result.
-FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED", re.MULTILINE)
-# Cargo ends with every harness that failed, in the order they ran.
+# A harness ends with its failed tests' names and its result, and Cargo then names it. A test
+# that runs a harness of its own prints such names too, but another result follows those.
+FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED.*\n(?:(?!test result: ).*\n)*?"
+                      r"error: test failed, to rerun pass `(.+)`$", re.MULTILINE)
+# Cargo ends with every harness that failed, also one that crashed.
 TARGETS = re.compile(r"^error: \d+ targets? failed:\n((?:    `.+`\n?)+)", re.MULTILINE)
-# Cargo says this of a harness that ended other than by reporting failed tests.
-CRASHED = "process didn't exit successfully"
 # How Cargo ends when a compile or a test failed.
 CARGO_FAILED = 101
 # How cargo-lane ends when only the workspace's own warnings failed the lane.
@@ -542,13 +542,7 @@ def failures(log):
     """The failed tests, each with its harness, and the failed harnesses."""
     listed = TARGETS.findall(log)
     targets = [line.strip().strip("`") for line in listed[-1].splitlines()] if listed else []
-    blocks = [[name.strip() for name in block.splitlines()] for block in FAILURES.findall(log)]
-    # Cargo and the harnesses write to different streams, so only their order
-    # pairs them; a harness that crashed, or one whose test printed another
-    # harness's result, leaves the pairing unknown.
-    paired = len(targets) == len(blocks) and CRASHED not in log
-    owners = targets if paired else [None] * len(blocks)
-    return [{"target": owner, "test": test} for owner, block in zip(owners, blocks) for test in block], targets
+    return [{"target": target, "test": name.strip()} for names, target in FAILURES.findall(log) for name in names.splitlines()], targets
 
 
 def skips(log):
@@ -623,7 +617,7 @@ def verdict(sha, lane, out):
     test_log = "\n".join(test_logs)
     build, statuses = ended(out, "build"), [ended(out, part) for part in parts]
     result, step = judge(build, worst(statuses), build_log, test_log)
-    # Cargo's closing list pairs only with the results in its own log.
+    # Each log ends with a closing list of its own.
     tests, targets = (sum(found, []) for found in zip(*map(failures, test_logs)))
     judged = [judge(build, status, build_log, log) for status, log in zip(statuses, test_logs)]
     unanswered = [(part, status, log) for part, status, log, found in zip(parts, statuses, test_logs, judged)
@@ -748,7 +742,7 @@ def main(arguments=None):
                 if not os.access(helper, os.X_OK):
                     raise Refused(f"no daemon for the tests to start: {helper!r}")
             # A passing test that skipped what it is for says so only in its own output.
-            command = [*USER_SCOPE, *lane_command(ROOT, options.lane), "--", "--show-output"]
+            command = [*USER_SCOPE, *lane_command(ROOT, options.lane, "--in-order"), "--", "--show-output"]
             if options.lane in LONGEST:
                 return run_in_two(command, out, environment, LONGEST[options.lane])
             return run(command, out / "test.log", environment)
