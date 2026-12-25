@@ -1442,8 +1442,9 @@ stopped continues in the same chat with a short prompt saying what happened; its
 prompt is never sent twice.
 
 Pausing or resuming an automation, or closing its project, ends a run of it that is
-waiting. A run you start with **Run now…** while the automation is paused still goes
-on after its wait.
+waiting, and the run says so. One that is working goes on, but if something stops it
+before it is done, it ends there instead of waiting. A run you start with
+**Run now…** while the automation is paused still goes on after its wait.
 
 ### Keep one chat across runs
 
