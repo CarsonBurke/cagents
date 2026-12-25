@@ -548,6 +548,40 @@ fn a_repository_beside_tracked_files_is_never_lost_with_their_folder() {
 }
 
 #[test]
+fn a_repository_beside_files_in_a_tracked_files_place_is_never_stashed_away() {
+    for repository in ["tracked", "tracked/nested"] {
+        let fixture = Fixture::new();
+        let before = fixture.read("tracked");
+        let nested = fixture.work.join(repository);
+        let file = format!("{repository}/file");
+        fs::remove_file(fixture.work.join("tracked")).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        fixture.write(&file, "staged\n");
+        git(&fixture.work, &["add", "--all", "tracked"]);
+        git(&nested, &["init"]);
+        git(&nested, &["commit", "--allow-empty", "-m", "only here"]);
+
+        let reason = refused(fixture.push("file"));
+        assert!(
+            reason.contains(&format!("Stashing could delete {repository}/.git,")),
+            "{reason}"
+        );
+        assert!(nested.join(".git").is_dir());
+        assert!(fixture.list().is_empty());
+
+        // Doing as it says is enough.
+        let aside = fixture.work.with_file_name("aside");
+        fs::rename(nested.join(".git"), &aside).unwrap();
+        assert!(applied(&fixture.push("file")));
+        assert_eq!(fixture.read("tracked"), before);
+        assert!(aside.join("HEAD").is_file());
+        let stash = fixture.list().remove(0);
+        assert!(applied(&fixture.restore(&stash)));
+        assert_eq!(fixture.read(&file).as_deref(), Some("staged\n"));
+    }
+}
+
+#[test]
 fn a_repository_above_or_below_a_stashed_file_is_never_touched() {
     for (stashed, repository) in [("folder/file", "folder"), ("tracked", "tracked/nested")] {
         let fixture = Fixture::new();

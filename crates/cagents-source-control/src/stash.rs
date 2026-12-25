@@ -402,15 +402,34 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                     files.insert(file);
                 }
                 Some(Obstacle::Folder) => {
-                    // Git lists nothing of another repository, and deletes it.
-                    let git = self.worktree.join(path.as_path()).join(".git");
-                    if git.symlink_metadata().is_ok() {
-                        return Ok(Some(repository_in_the_way("Stashing", &path)));
-                    }
                     folders.insert(path);
                 }
                 Some(Obstacle::File(_)) | None => {}
             }
+        }
+        // Git lists nothing of a repository in the file's own place, nor of one
+        // beside files it tracks, and deletes both.
+        let tracked = self.listed(&["ls-files", "-z"], &folders, cancellation)?;
+        let above = tracked
+            .iter()
+            .flat_map(|path| path.as_path().ancestors().skip(1))
+            .filter(|at| {
+                folders
+                    .iter()
+                    .any(|folder| at.starts_with(folder.as_path()))
+            })
+            .collect::<BTreeSet<_>>();
+        let git = |at: &Path| {
+            let git = at.join(".git");
+            let found = self.worktree.join(&git).symlink_metadata();
+            found.is_ok().then_some(git)
+        };
+        // Without the tracked files, which Git can bring back.
+        if let Some(git) = above.into_iter().find_map(git) {
+            return Ok(Some(repository_in_the_way("Stashing", git.display())));
+        }
+        if let Some(path) = folders.iter().find(|path| git(path.as_path()).is_some()) {
+            return Ok(Some(repository_in_the_way("Stashing", path)));
         }
         // With `--directory`, Git leaves out a folder whose name it tracks.
         if let Some(path) = self
