@@ -752,10 +752,20 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
         assert!(runtime.is_dirty() && runtime.has_save_conflict(), "{case}");
         assert!(runtime.auto_save_revision().is_none(), "{case}");
         assert_eq!(left().as_deref(), Some("my text"), "{case}");
-        if on_disk == Some("newer") {
+        // Closing it says that the file is newer only where it is.
+        let newer = on_disk == Some("newer");
+        let closing = if newer {
+            ClosingSave::Overwrite
+        } else {
+            ClosingSave::Save
+        };
+        assert_eq!(runtime.closing_save(), closing, "{case}");
+        assert_eq!(runtime.newer_on_disk().is_some(), newer, "{case}");
+        if newer {
             // A plain save is no answer to which text to keep.
             let task = runtime.request_save(card, false);
             settle(&mut runtime, task).await;
+            assert_eq!(runtime.closing_save(), ClosingSave::Overwrite, "{case}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer", "{case}");
             assert!(runtime.is_dirty() && runtime.has_save_conflict(), "{case}");
             assert_eq!(left().as_deref(), Some("my text"), "{case}");
@@ -1677,6 +1687,73 @@ async fn dirty_buffer_survives_change_deletion_and_explicit_reload() {
     assert!(!runtime.has_save_conflict());
     std::fs::write(&path, "live after recovery").unwrap();
     text(card, &mut runtime, "live after recovery").await;
+}
+/// The read let through after others were dropped must not be one that began
+/// before the reader's own save.
+#[tokio::test]
+async fn a_read_from_before_a_save_never_replaces_what_was_saved() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), "before").unwrap();
+    let (card, mut runtime) = opened(root.path(), "a.txt").await;
+    assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
+    let identity = runtime.current_identity(card, "a.txt".into());
+    let read = crate::editor::read_file_at(
+        root.path(),
+        Path::new("a.txt"),
+        crate::editor::PdfTone::Original,
+        runtime.original_editor_root.clone(),
+    )
+    .unwrap();
+    let stale = |runtime: &mut RepositoryRuntime| {
+        let mut read = read.clone();
+        let watch = runtime.document_watch.as_ref().unwrap();
+        read.watch_revision = Some(watch.revision().wrapping_sub(1));
+        drop(runtime.update(RepositoryAction::FileLoadedAt {
+            identity: identity.clone(),
+            result: Ok(Box::new(read)),
+        }));
+    };
+    for _ in 0..3 {
+        stale(&mut runtime);
+    }
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.replace_text("mine");
+    }
+    drop(runtime.update(RepositoryAction::Save {
+        card,
+        overwrite: false,
+    }));
+    let saved = runtime.durable_active_save_completion();
+    drop(runtime.update(saved));
+    assert!(!runtime.is_dirty());
+    stale(&mut runtime);
+    assert_eq!(runtime.editor_text().as_deref(), Some("mine"));
+}
+/// A file written faster than it is read is still shown, a little behind.
+#[tokio::test]
+async fn a_file_that_never_stops_changing_is_read_all_the_same() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), "first").unwrap();
+    let (card, mut runtime) = opened(root.path(), "a.txt").await;
+    std::fs::write(root.path().join("a.txt"), "later").unwrap();
+    let identity = runtime.current_identity(card, "a.txt".into());
+    let read = crate::editor::read_file_at(
+        root.path(),
+        Path::new("a.txt"),
+        crate::editor::PdfTone::Original,
+        runtime.original_editor_root.clone(),
+    )
+    .unwrap();
+    for shown in ["first", "first", "first", "later"] {
+        let mut read = read.clone();
+        let watch = runtime.document_watch.as_ref().unwrap();
+        read.watch_revision = Some(watch.revision().wrapping_sub(1));
+        drop(runtime.update(RepositoryAction::FileLoadedAt {
+            identity: identity.clone(),
+            result: Ok(Box::new(read)),
+        }));
+        assert_eq!(runtime.editor_text().as_deref(), Some(shown));
+    }
 }
 #[tokio::test]
 async fn background_read_cannot_overwrite_edits_or_newer_selection() {

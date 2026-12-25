@@ -2265,10 +2265,10 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   logical reading position and review comments.
 - **Ignore whitespace** above a diff hides lines whose only change is in spaces,
   tabs or line endings, such as re-indented code, and says how many it hides.
-  Press that count to show them again. The choice holds for every diff until you
-  change it. While it hides changes or matches moved lines differently, you
-  can't stage, revert or copy one change as a patch; staging the whole file
-  always includes everything.
+  Press that count to show them again. The choice holds for every diff in the
+  editor and the pull request pane until you change it. While it hides changes
+  or matches moved lines differently, you can't stage, revert or copy one change
+  as a patch; staging the whole file always includes everything.
 
 ## Browser panes
 

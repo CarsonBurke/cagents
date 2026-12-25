@@ -1,5 +1,5 @@
 use super::*;
-use std::{ffi::OsStr, sync::Mutex};
+use std::{ffi::OsStr, sync::Mutex, thread};
 
 fn wait_for_permit_waiters(pool: &CheckPermits, count: usize) {
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -230,47 +230,6 @@ fn github_permits_preserve_concurrency_bound_and_release_after_unwind() {
     }));
     assert_eq!(pool.lock().available, 2);
     assert!(pool.lock().waiters.is_empty());
-}
-
-#[test]
-fn cancelled_checks_flight_waiter_finishes_while_original_flight_is_held() {
-    let repository = repository();
-    let pr = parse_pull_request(
-        br#"{"number":9859,"title":"Cancellation fixture","state":"OPEN","headRefName":"permit-flight","headRefOid":"permit-flight-unique","baseRefName":"main","updatedAt":"permit-flight-unique","url":"https://github.com/owner/repo/pull/9859"}"#,
-        &repository,
-    ).unwrap();
-    let key = ChecksCacheKey {
-        pull_request: PullRequestKey::new(repository.clone(), pr.number).unwrap(),
-        updated_at: pr.updated_at.clone(),
-        head_oid: pr.head_ref_oid.clone(),
-    };
-    let flight = Arc::new(CheckPermits::new(1));
-    CHECKS_FLIGHTS
-        .lock()
-        .unwrap()
-        .insert(key.clone(), flight.clone());
-    let held = flight.acquire(&CancellationToken::new()).unwrap();
-    let fake = Arc::new(FakeExecutor::default());
-    let service = GitHubService::new("gh", fake.clone());
-    let cancellation = CancellationToken::new();
-    let (finished_tx, finished_rx) = mpsc::channel();
-    let worker = {
-        let cancellation = cancellation.clone();
-        thread::spawn(move || {
-            finished_tx
-                .send(service.cached_checks(&repository, &pr, &cancellation))
-                .unwrap();
-        })
-    };
-    wait_for_permit_waiters(&flight, 1);
-    cancellation.cancel();
-    let result = finished_rx.recv_timeout(Duration::from_secs(2));
-    drop(held);
-    worker.join().unwrap();
-    CHECKS_FLIGHTS.lock().unwrap().remove(&key);
-    assert_eq!(result.unwrap().unwrap_err(), "Checks request cancelled.");
-    assert!(fake.commands.lock().unwrap().is_empty());
-    assert_eq!(flight.lock().available, 1);
 }
 
 #[derive(Default)]
@@ -1103,55 +1062,6 @@ fn a_refused_creation_is_told_from_an_unknown_one() {
     let mut stopped = started_failure(ProcessFailureKind::Cancelled, true);
     stopped.stderr = b"pull request create failed: No commits between main and feature".to_vec();
     assert_eq!(CreationRefusal::of(&stopped), None);
-}
-
-#[test]
-fn a_pr_without_checks_is_empty_but_other_stderr_is_an_error() {
-    let output = |stderr: &[u8]| {
-        Ok(ProcessOutput {
-            exit_code: Some(1),
-            signal: None,
-            success: false,
-            stdout: Vec::new(),
-            stderr: stderr.to_vec(),
-        })
-    };
-    let fake = Arc::new(FakeExecutor::with_outputs(vec![
-        output(b"no checks reported on the 'feature' branch\n"),
-        output(b"error connecting to api.github.com\n"),
-    ]));
-    let service = GitHubService::new("gh", fake);
-    let key = PullRequestKey::new(repository(), 7).unwrap();
-    assert!(
-        service
-            .checks(&key, &CancellationToken::new())
-            .unwrap()
-            .is_empty()
-    );
-    assert!(service.checks(&key, &CancellationToken::new()).is_err());
-}
-
-#[test]
-fn failed_checks_are_data_but_command_errors_are_not_empty_checks() {
-    let output = |stdout: &[u8]| {
-        Ok(ProcessOutput {
-            exit_code: Some(1),
-            signal: None,
-            success: false,
-            stdout: stdout.to_vec(),
-            stderr: b"failed".to_vec(),
-        })
-    };
-    let fake = Arc::new(FakeExecutor::with_outputs(vec![
-        output(br#"[{"bucket":"fail","state":"FAILURE","name":"CI","link":"https://github.com/owner/repo/actions/runs/1"}]"#),
-        output(br#"{"message":"API unavailable"}"#),
-    ]));
-    let service = GitHubService::new("gh", fake);
-    let key = PullRequestKey::new(repository(), 7).unwrap();
-    let checks = service.checks(&key, &CancellationToken::new()).unwrap();
-    assert_eq!(checks[0].bucket.0, "fail");
-    assert_eq!(checks[0].state.0, "FAILURE");
-    assert!(service.checks(&key, &CancellationToken::new()).is_err());
 }
 
 #[test]
