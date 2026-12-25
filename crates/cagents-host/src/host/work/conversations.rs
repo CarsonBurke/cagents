@@ -28,6 +28,7 @@ use crate::{
     github::{GitHubError, GitHubService, polling},
     github_identity::{GitHubRepoKey, PullRequestKey},
     model::{HostSessionProof, ProjectId, ProjectKind, TerminalId},
+    project_location::{git_directories, lexically_normal},
     pull_request_signals::{PullRequestKeyOrd, Reference, Relation, RepoKeyOrd},
     terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerMessage},
     work::{
@@ -40,7 +41,7 @@ use std::{
     fs::File,
     io,
     os::unix::fs::{FileExt as _, MetadataExt as _},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -830,7 +831,8 @@ impl Watched {
 
     /// Records what a read found. A command run on "the current branch" is
     /// pinned to the branch checked out now, so a later switch does not move
-    /// it to another branch's pull request.
+    /// it to another branch's pull request, and a number or branch that names
+    /// no repository to the one it was used in.
     ///
     /// Work read only later is left out where `places` can't say that this is
     /// the branch it was done on.
@@ -840,12 +842,15 @@ impl Watched {
                 self.record(found);
                 continue;
             };
+            if !places.name_repository(&mut found, facts) {
+                continue;
+            }
             let Reference::CurrentBranch { directory } = &found.signal.reference else {
                 self.record(found);
                 continue;
             };
             let directory = facts.directory_of(directory.as_deref());
-            let place = places.0.get(&directory);
+            let place = places.current.get(&directory);
             if matches!(place, Some(Place::Gone)) {
                 continue;
             }
@@ -985,15 +990,96 @@ impl Facts {
     fn directory_of(&self, directory: Option<&str>) -> PathBuf {
         directory.map_or_else(
             || self.directory.clone(),
-            |directory| normalize(&self.directory.join(directory)),
+            |directory| lexically_normal(&self.directory.join(directory)),
         )
+    }
+
+    /// Where the command that `found` was read from ran.
+    fn used_in(&self, found: &transcript::Found) -> PathBuf {
+        found
+            .origin
+            .place(&self.directory, found.signal.directory.as_deref())
     }
 }
 
-/// How the directories stand that newly read work on "the current branch" was
-/// done in. Read before any lock is taken.
+/// How the directories stand that newly read work was done in. Read before
+/// any lock is taken.
 #[derive(Default)]
-struct Places(HashMap<PathBuf, Place>);
+struct Places {
+    /// Those of work on "the current branch".
+    current: HashMap<PathBuf, Place>,
+    /// Those where a number or branch was used without its repository.
+    repositories: HashMap<PathBuf, Whose>,
+}
+
+/// Whose repository a directory is in.
+enum Whose {
+    /// The conversation's own, in any of its worktrees.
+    Own,
+    Other(RepoKeyOrd),
+    /// No checkout, or one of a repository that no open project's GitHub
+    /// listing names.
+    Unknown,
+}
+
+impl Whose {
+    /// `github` names the GitHub repository of an open project, by its
+    /// common Git directory.
+    fn at(
+        directory: &Path,
+        facts: &Facts,
+        github: impl FnOnce(&Path) -> Option<RepoKeyOrd>,
+    ) -> Self {
+        // A worktree removed since was, as far as can be told, of the
+        // checkout around it.
+        let repository = |directory: &Path| {
+            directory
+                .ancestors()
+                .find(|directory| directory.is_dir())?
+                .ancestors()
+                .find_map(git_directories)
+                .map(|git| git.common)
+        };
+        if directory == facts.directory {
+            return Self::Own;
+        }
+        let Some(found) = repository(directory) else {
+            return Self::Unknown;
+        };
+        let project = facts.project.as_ref();
+        let own = project.map_or_else(
+            || repository(&facts.directory),
+            |project| Some(project.git_directory.clone()),
+        );
+        if own.as_ref() == Some(&found) {
+            return Self::Own;
+        }
+        match github(&found) {
+            // Another clone of the same repository.
+            Some(named)
+                if project
+                    .and_then(ProjectFacts::repository)
+                    .is_some_and(|own| RepoKeyOrd::from(own) == named) =>
+            {
+                Self::Own
+            }
+            Some(named) => Self::Other(named),
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// Whether `reference` leaves its repository to the directory it was used in.
+fn names_no_repository(reference: &Reference) -> bool {
+    matches!(
+        reference,
+        Reference::Number(_)
+            | Reference::Branch {
+                repository: None,
+                ..
+            }
+    )
+}
 
 enum Place {
     /// Removed since. What held it, such as the checkout around a worktree,
@@ -1004,16 +1090,52 @@ enum Place {
 }
 
 impl Places {
-    fn of(found: &[transcript::Found], facts: &Facts) -> Self {
-        let mut places = HashMap::new();
+    fn of(
+        found: &[transcript::Found],
+        facts: &Facts,
+        github: impl Fn(&Path) -> Option<RepoKeyOrd>,
+    ) -> Self {
+        let mut places = Self::default();
         for found in found {
             if let Reference::CurrentBranch { directory } = &found.signal.reference {
                 places
+                    .current
                     .entry(facts.directory_of(directory.as_deref()))
                     .or_insert_with_key(|directory| Place::at(directory));
+            } else if names_no_repository(&found.signal.reference) {
+                places
+                    .repositories
+                    .entry(facts.used_in(found))
+                    .or_insert_with_key(|directory| Whose::at(directory, facts, &github));
             }
         }
-        Self(places)
+        places
+    }
+
+    /// Names the repository of a number or branch that was used in another
+    /// than the conversation's own, which it would otherwise be read in.
+    /// False when nothing says which repository that is.
+    fn name_repository(&self, found: &mut transcript::Found, facts: &Facts) -> bool {
+        if !names_no_repository(&found.signal.reference) {
+            return true;
+        }
+        let other = match self.repositories.get(&facts.used_in(found)) {
+            None | Some(Whose::Own) => return true,
+            Some(Whose::Unknown) => return false,
+            Some(Whose::Other(other)) => other.clone(),
+        };
+        match &mut found.signal.reference {
+            Reference::Branch { repository, .. } => *repository = Some(other),
+            reference => {
+                if let Reference::Number(number) = *reference {
+                    *reference = Reference::PullRequest(PullRequestKeyOrd {
+                        repository: other,
+                        number,
+                    });
+                }
+            }
+        }
+        true
     }
 }
 
@@ -1025,7 +1147,7 @@ impl Place {
         Self::On {
             since_unix_ms: directory
                 .ancestors()
-                .find_map(crate::project_location::git_directories)
+                .find_map(git_directories)
                 .and_then(|git| std::fs::metadata(git.private.join("HEAD")).ok())
                 .as_ref()
                 .and_then(crate::host::file_revision::modified_unix_ms),
@@ -1726,12 +1848,14 @@ impl Handle {
                 }
             };
             // Work on "the current branch" is pinned to the branch checked
-            // out as it is read.
+            // out as it is read, and a number to the repository it was used
+            // in.
             if !watched
-                && scanned
-                    .found
-                    .iter()
-                    .any(|found| matches!(found.signal.reference, Reference::CurrentBranch { .. }))
+                && scanned.found.iter().any(|found| {
+                    let reference = &found.signal.reference;
+                    matches!(reference, Reference::CurrentBranch { .. })
+                        || names_no_repository(reference)
+                })
             {
                 facts.insert(
                     *conversation,
@@ -1739,8 +1863,9 @@ impl Handle {
                 );
             }
             let facts = facts.get(conversation).and_then(Option::as_deref);
-            let places =
-                facts.map_or_else(Places::default, |facts| Places::of(&scanned.found, facts));
+            let places = facts.map_or_else(Places::default, |facts| {
+                Places::of(&scanned.found, facts, |git| self.github_repository(git))
+            });
             let mut state = self.conversations();
             if let Some(watched) = state.watched.get_mut(conversation)
                 && watched.source == source
@@ -1978,6 +2103,14 @@ impl Handle {
             project,
             project_known,
         })
+    }
+
+    /// The GitHub repository of the open project whose common Git directory
+    /// is `git_directory`, once its pull requests were listed.
+    fn github_repository(&self, git_directory: &Path) -> Option<RepoKeyOrd> {
+        let shared = self.shared();
+        let snapshot = shared.projects.get(git_directory)?.snapshot.as_deref()?;
+        Some((&snapshot.repository).into())
     }
 
     /// The worktrees a watched conversation edited whose status changed since
@@ -2897,21 +3030,6 @@ fn github_host(repository: &RepoKeyOrd, own: Option<&GitHubRepoKey>) -> bool {
 /// the host is not compared.
 fn same_repository(named: &RepoKeyOrd, own: &GitHubRepoKey) -> bool {
     named.owner.eq_ignore_ascii_case(&own.owner) && named.name.eq_ignore_ascii_case(&own.name)
-}
-
-/// `..` and `.` removed lexically: the directory may no longer exist.
-pub(super) fn normalize(path: &Path) -> PathBuf {
-    let mut normal = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                normal.pop();
-            }
-            Component::CurDir => {}
-            component => normal.push(component),
-        }
-    }
-    normal
 }
 
 fn assemble(

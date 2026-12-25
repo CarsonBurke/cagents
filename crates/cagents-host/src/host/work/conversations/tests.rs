@@ -1777,7 +1777,7 @@ fn work_read_later_is_not_credited_to_what_is_checked_out_since() {
     };
     let read = |found: Vec<transcript::Found>| {
         let mut watched = Watched::new();
-        let places = Places::of(&found, &facts);
+        let places = Places::of(&found, &facts, |_| None);
         watched.apply(
             Scanned {
                 found,
@@ -1821,6 +1821,92 @@ fn work_read_later_is_not_credited_to_what_is_checked_out_since() {
         ]),
         (Vec::new(), 0)
     );
+}
+
+/// A command names a pull request by number, or a branch, in the repository
+/// it runs in, which needn't be the conversation's.
+#[test]
+fn a_number_or_branch_used_in_another_checkout_is_not_the_conversation_s_own() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    // `app`, a worktree of it outside its folder, another open project, and
+    // a clone of nothing cagents knows.
+    let sibling = root.join("app/.git/worktrees/sibling");
+    for directory in ["stats/.git", "stats/src", "clone/.git", "sibling"] {
+        std::fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(sibling.join("commondir"), "../..\n").unwrap();
+    std::fs::write(
+        root.join("sibling/.git"),
+        format!("gitdir: {}\n", sibling.display()),
+    )
+    .unwrap();
+    let mut facts = facts(root.join("app").to_str().unwrap());
+    facts.project.as_mut().unwrap().git_directory = root.join("app/.git");
+    let stats = root.join("stats/.git");
+    // What `command`, run in `directory`, is recorded as.
+    let recorded = |command: &str, directory: Option<PathBuf>| {
+        let found = crate::pull_request_signals::command(command, "", Some(true))
+            .into_iter()
+            .map(|signal| transcript::Found {
+                signal,
+                by_subagent: false,
+                origin: transcript::Origin {
+                    directory: directory
+                        .as_ref()
+                        .map(|directory| directory.to_str().unwrap().to_owned()),
+                    ..Default::default()
+                },
+            })
+            .collect::<Vec<_>>();
+        let places = Places::of(&found, &facts, |git| {
+            (git == stats).then(|| (&repo("octo")).into())
+        });
+        let mut watched = Watched::new();
+        watched.apply(
+            Scanned {
+                found,
+                coverage: TranscriptCoverage::Complete,
+                caught_up: false,
+            },
+            Some(&facts),
+            &places,
+        );
+        watched.references.into_keys().collect::<Vec<_>>()
+    };
+    let merge = "gh pr merge 120 --squash";
+    let own = vec![Reference::Number(120)];
+    let there = vec![Reference::PullRequest(key("octo", 120))];
+    assert_eq!(recorded(merge, None), own);
+    assert_eq!(
+        recorded(&format!("cd ../stats/src && {merge}"), None),
+        there
+    );
+    // The transcript may say where the command ran instead.
+    assert_eq!(recorded(merge, Some(root.join("stats"))), there);
+    // Another worktree of the conversation's repository is its own, and so
+    // is one inside its folder that is gone.
+    assert_eq!(recorded(&format!("cd ../sibling && {merge}"), None), own);
+    assert_eq!(
+        recorded(&format!("cd .worktrees/gone && {merge}"), None),
+        own
+    );
+    // Whose number it is in a checkout nobody knows, or that is gone, can't
+    // be told.
+    for unknown in ["clone", "gone"] {
+        assert_eq!(
+            recorded(&format!("cd ../{unknown} && {merge}"), None),
+            Vec::<Reference>::new(),
+            "{unknown}"
+        );
+    }
+    // `feat` heads #1 here, but not there.
+    let checkout = "gh pr checkout feat";
+    assert_eq!(recorded(checkout, None), vec![branch(None, "feat")]);
+    let elsewhere = recorded(&format!("cd ../stats && {checkout}"), None);
+    assert_eq!(elsewhere, vec![branch(Some("octo"), "feat")]);
+    assert_eq!(resolved(&elsewhere[0], &facts), None);
 }
 
 #[test]
