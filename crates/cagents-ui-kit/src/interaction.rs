@@ -30,7 +30,7 @@ pub use composer_popover::composer_popover;
 mod pair;
 pub use pair::{footed, with_inspector};
 mod hover_card;
-pub use hover_card::{HoverCard, place_for_anchor};
+pub use hover_card::{HoverCard, OPEN_DELAY as HOVER_CARD_DELAY, place_for_anchor};
 pub mod hover_hold;
 pub use hover_hold::hover_region;
 mod context_menu;
@@ -282,6 +282,25 @@ pub fn control_unclaimed_key<'a, Message: 'a>(
         kind: Kind::UnclaimedKey(Focus::Control),
         tip: None,
         on_focused_key: Some(Box::new(on_key)),
+    }
+    .into()
+}
+
+/// `content`, each of whose controls a screen reader describes as `words`: what
+/// a key does from there besides pressing it, which a sighted reader finds
+/// elsewhere. A field and a text to select in are controls too. One that is
+/// off, or whose description names that key, keeps what it says, and any other
+/// description comes before `words`.
+/// Pass `None` rather than leave it out, which would start `content` afresh.
+pub fn describe_controls<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    words: Option<String>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::DescribeControls(words),
+        tip: None,
+        on_focused_key: None,
     }
     .into()
 }
@@ -3548,6 +3567,9 @@ enum Kind {
         pressed: bool,
         radio: bool,
     },
+    /// What a screen reader is told of the controls: see
+    /// [`describe_controls`].
+    DescribeControls(Option<String>),
     KeyboardModal,
     /// A dialog to a screen reader: see [`dialog`].
     Dialog,
@@ -3889,6 +3911,7 @@ pub(crate) fn open_tooltips(tree: &tree::Tree) -> usize {
 struct AnimationDriverTag;
 struct OpaqueTag;
 struct PressedTag;
+struct DescribeControlsTag;
 struct DialogTag;
 
 /// A dialog's node, the same for as long as one is shown, and the title it
@@ -4401,6 +4424,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::DriveAnimation(_) => tree::Tag::of::<AnimationDriverTag>(),
             Kind::Opaque => tree::Tag::of::<OpaqueTag>(),
             Kind::Pressed { .. } => tree::Tag::of::<PressedTag>(),
+            Kind::DescribeControls(_) => tree::Tag::of::<DescribeControlsTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
             Kind::Dialog => tree::Tag::of::<DialogTag>(),
             Kind::FocusScope { .. } => tree::Tag::of::<FocusScopeTag>(),
@@ -5517,6 +5541,32 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     Toggled::False
                 });
             }
+        }
+        if let Kind::DescribeControls(Some(words)) = &self.kind {
+            use iced_accessibility::accesskit::Action;
+            let key = words
+                .split_once(": ")
+                .map_or(words.as_str(), |(key, _)| key);
+            let describe = |node: &mut iced_accessibility::A11yNode| {
+                let control = node.node();
+                let takes_keys = [Action::Click, Action::Focus]
+                    .into_iter()
+                    .any(|action| control.supports_action(action));
+                if !takes_keys || control.is_disabled() {
+                    return;
+                }
+                // What it says of itself comes first. A description that names
+                // the key says what that does from there, and libcosmic gives
+                // its buttons an empty one.
+                let described = match control.description() {
+                    None | Some("") => words.clone(),
+                    Some(said) if said.lines().any(|line| line.starts_with(key)) => return,
+                    Some(said) => format!("{said}\n{words}"),
+                };
+                node.node_mut().set_description(described);
+            };
+            accessible.root_mut().iter_mut().for_each(describe);
+            accessible.children_mut().iter_mut().for_each(describe);
         }
         if matches!(self.kind, Kind::Dialog) {
             use iced_accessibility::accesskit::{Live, Node, Rect, Role};
