@@ -13,7 +13,7 @@ const ASKS_0_2_20: [&str; 6] = [
     r#"{"ask":"status"}"#,
     r#"{"ask":"prepare"}"#,
     r#"{"ask":"prepare","version":"0.2.21"}"#,
-    r#"{"ask":"go","version":"0.2.21","press":"5e1f","by":"laptop"}"#,
+    r#"{"ask":"go","version":"0.2.21","press":"5e1f","by":"laptop","ago":5}"#,
     r#"{"ask":"watch"}"#,
 ];
 const ANSWERS_0_2_20: [&str; 11] = [
@@ -118,18 +118,18 @@ impl Service for Told {
     }
 }
 
-struct Asked {
-    fixture: Fixture,
-    trees: Vec<Tree>,
+pub(super) struct Asked {
+    pub(super) fixture: Fixture,
+    pub(super) trees: Vec<Tree>,
 }
 
 impl Asked {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21", "0.2.22"]);
         Self { fixture, trees }
     }
 
-    fn install(&self) -> &Install {
+    pub(super) fn install(&self) -> &Install {
         &self.fixture.install
     }
 
@@ -138,7 +138,7 @@ impl Asked {
         self.install().update_state(&lock, change).unwrap();
     }
 
-    fn wants(&self, version: &str) {
+    pub(super) fn wants(&self, version: &str) {
         let wanted = Wanted {
             version: version.into(),
             ..Wanted::default()
@@ -148,7 +148,7 @@ impl Asked {
         });
     }
 
-    fn is_ready(&self, tree: usize) {
+    pub(super) fn is_ready(&self, tree: usize) {
         let next = Some(&self.trees[tree]);
         self.install().set_next(&self.fixture.lock(), next).unwrap();
     }
@@ -253,6 +253,40 @@ fn a_press_for_what_is_there_already_counts_too() {
     let again = asked.answer(&go("0.2.21", "one"));
     assert_eq!(outcome(&again), Refused::FAILED);
     assert_eq!(asked.status().wanted, None);
+}
+
+/// The same if the press never arrived before: the other computer was off, or
+/// this one, while somebody here got that version by themselves and went back.
+#[test]
+fn a_press_from_before_somebody_went_back_changes_nothing() {
+    let asked = Asked::new();
+    let went_back = |ago: u64| {
+        let lock = asked.fixture.lock();
+        let (install, tree) = (asked.install(), &asked.trees[1]);
+        install
+            .refuse(&lock, tree, "somebody went back", None)
+            .unwrap();
+        let change = |state: &mut State| state.failed[0].at -= ago;
+        install.update_state(&lock, change).unwrap();
+    };
+    let pressed = |press: &str, ago| Ask {
+        ago: Some(ago),
+        ..go("0.2.21", press)
+    };
+    went_back(60);
+    let earlier = asked.answer(&pressed("one", 3600));
+    assert_eq!(outcome(&earlier), Refused::FAILED);
+    let status = asked.status();
+    assert_eq!(status.wanted, None);
+    // Whoever asks reads there that this press is over.
+    assert_eq!(status.presses, ["one"]);
+    assert_eq!(outcome(&asked.answer(&pressed("two", 5))), "accepted");
+    assert_eq!(asked.status().wanted.as_deref(), Some("0.2.21"));
+
+    // The clock was wrong, so nobody knows when that was.
+    went_back(0);
+    asked.change(|state| state.failed[0].at += 1_000_000);
+    assert_eq!(outcome(&asked.answer(&pressed("three", 3600))), "accepted");
 }
 
 #[test]
