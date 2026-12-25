@@ -1057,6 +1057,11 @@ pub enum RepositoryAction {
     SaveAs {
         card: CardId,
     },
+    /// Shows the selected file in this computer's file manager. The
+    /// application answers it, and offers it only for files that are here.
+    ShowInFileManager {
+        card: CardId,
+    },
     /// Puts the whole of the image the pane shows on the clipboard. The
     /// application answers it, from the pixels already decoded for display.
     CopyImage {
@@ -1402,6 +1407,7 @@ impl RepositoryAction {
             | Self::Redo { card }
             | Self::BackToFiles { card }
             | Self::OpenExternal { card, .. }
+            | Self::ShowInFileManager { card }
             | Self::CopyImage { card }
             | Self::SaveAs { card }
             | Self::StageSelected { card, .. }

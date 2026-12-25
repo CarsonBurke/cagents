@@ -1585,7 +1585,7 @@ pub(super) fn editor_surface<'a>(
             ),
         )
         .into(),
-        DocumentState::ReadOnly { path, reason } => read_only_state(path, reason),
+        DocumentState::ReadOnly { path, reason } => read_only_state(card, runtime, path, reason),
         DocumentState::Editable(document) => editable_document_view(card, runtime, document, tab),
         DocumentState::Image {
             image,
@@ -5758,8 +5758,9 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffHorizonta
     }
 }
 
-/// The sentence under the read-only title, about the file that was classified.
+/// Why the file at `path` isn't shown, in one sentence or two.
 pub(super) fn read_only_detail(path: &Path, reason: &ReadOnlyReason) -> String {
+    let name = super::file_name(path);
     match reason {
         // A link is followed when it can be, so the sentence has to say why
         // this one was not: the reader's next move differs for each.
@@ -5774,45 +5775,103 @@ pub(super) fn read_only_detail(path: &Path, reason: &ReadOnlyReason) -> String {
                 LinkRefusal::TooManyLinks => "which leads through too many links to follow.",
             }
         ),
-        ReadOnlyReason::Binary => format!("{} contains binary data.", path.display()),
-        ReadOnlyReason::InvalidUtf8 => format!("{} is not valid UTF-8.", path.display()),
+        ReadOnlyReason::Binary => format!("{name} isn't a text file."),
+        ReadOnlyReason::InvalidUtf8 => {
+            format!("{name} isn't UTF-8 text. Convert it to UTF-8 to edit it here.")
+        }
         ReadOnlyReason::Image(message) | ReadOnlyReason::Document(message) => {
-            format!("{}: {message}", path.display())
+            format!("{name}: {message}")
         }
         // The limit that refused the file is not the same limit for a
         // document as for a text buffer, so the sentence names what was
         // actually applied rather than claiming the editable one for both.
-        ReadOnlyReason::Oversize { bytes, limit, kind } => format!(
-            "{} is {bytes} bytes; {} are limited to {limit} bytes.",
-            path.display(),
-            match kind {
-                OversizeKind::Editable => "editable files",
-                OversizeKind::Image => "images",
-                OversizeKind::Document => "documents",
-            }
-        ),
-        ReadOnlyReason::NotRegularFile => format!("{} is not a regular file.", path.display()),
+        ReadOnlyReason::Oversize { bytes, limit, kind } => {
+            let size = crate::image_surface::format_byte_size(*bytes);
+            let most = crate::image_surface::format_byte_size(*limit);
+            // A file barely over the limit rounds to the limit itself, and
+            // would read as one that fits.
+            let over = if size == most { "just over " } else { "" };
+            let whole = |size: &str| size.replace(".0 ", " ");
+            format!(
+                "{name} is {over}{}. {} up to {}.",
+                whole(&size),
+                match kind {
+                    OversizeKind::Editable => "The editor opens text files",
+                    OversizeKind::Image => "Images are shown",
+                    OversizeKind::Document => "Documents are shown",
+                },
+                whole(&most),
+            )
+        }
+        ReadOnlyReason::NotRegularFile => {
+            format!("{name} isn't a regular file. It may be a folder, a pipe or a device.")
+        }
     }
 }
 
-fn read_only_state(path: &Path, reason: &ReadOnlyReason) -> Element<'static, RepositoryAction> {
-    let detail = read_only_detail(path, reason);
-    information_state(
-        match reason {
-            ReadOnlyReason::Image(_)
-            | ReadOnlyReason::Oversize {
-                kind: OversizeKind::Image,
+/// A file that has no view here: why, and the one way on that reaches it.
+fn read_only_state(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+    path: &Path,
+    reason: &ReadOnlyReason,
+) -> Element<'static, RepositoryAction> {
+    let state = crate::ui_controls::placeholder(match reason {
+        ReadOnlyReason::Image(_)
+        | ReadOnlyReason::Oversize {
+            kind: OversizeKind::Image,
+            ..
+        } => "Image preview unavailable",
+        ReadOnlyReason::Document(_)
+        | ReadOnlyReason::Oversize {
+            kind: OversizeKind::Document,
+            ..
+        } => "Document preview unavailable",
+        ReadOnlyReason::Symlink { .. } => "Can't open this link",
+        ReadOnlyReason::Binary
+        | ReadOnlyReason::InvalidUtf8
+        | ReadOnlyReason::Oversize {
+            kind: OversizeKind::Editable,
+            ..
+        }
+        | ReadOnlyReason::NotRegularFile => "Can't show this file",
+    })
+    .icon(Icon::Info)
+    .detail(read_only_detail(path, reason));
+    // A link that leads nowhere, a folder or a pipe has no contents for an
+    // editor to open.
+    let has_contents = !matches!(
+        reason,
+        ReadOnlyReason::NotRegularFile
+            | ReadOnlyReason::Symlink {
+                refusal: LinkRefusal::Dangling | LinkRefusal::TooManyLinks,
                 ..
-            } => "Image preview unavailable",
-            ReadOnlyReason::Document(_)
-            | ReadOnlyReason::Oversize {
-                kind: OversizeKind::Document,
-                ..
-            } => "Document preview unavailable",
-            _ => "Read-only file",
-        },
-        &detail,
-    )
+            }
+    );
+    let editor = runtime
+        .external_editors
+        .first()
+        .filter(|_| has_contents && runtime.can_open_external());
+    let (label, action) = if let Some(editor) = editor {
+        (
+            format!("Open in {}", editor.name),
+            RepositoryAction::OpenExternal {
+                card,
+                editor_id: editor.id.clone(),
+            },
+        )
+    } else if !runtime.files_on_device() && runtime.selected.is_some() {
+        (
+            "Show in file manager".to_owned(),
+            RepositoryAction::ShowInFileManager { card },
+        )
+    } else {
+        // This computer's file manager can't show a device's files.
+        return state.into();
+    };
+    state
+        .action(crate::ui_controls::button::secondary(label).on_press(action))
+        .into()
 }
 
 /// The card while its file list is still on its way: one spinner, and no

@@ -7281,6 +7281,34 @@ fn a_success_replaces_the_failure_of_the_same_action() {
     );
 }
 
+/// The button on a file that can't be shown is something just asked for, so
+/// a file manager that didn't open is said in the open list. One that did
+/// says so by itself.
+#[test]
+fn a_file_manager_that_does_not_open_is_an_answer() {
+    use cagents_ui_kit::file_manager::RevealOutcome;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    drop(app.update(Message::NewTab));
+    let id = app.active.unwrap();
+    load_selected(&mut app, id);
+    app.typed_since_asking = true;
+    drop(
+        app.update(Message::Repository(RepositoryAction::ShowInFileManager {
+            card: id,
+        })),
+    );
+    assert!(
+        !app.typed_since_asking,
+        "the button was the last thing done"
+    );
+    drop(app.update(Message::FileRevealed(Ok(RevealOutcome::Selected))));
+    assert!(!app.notices_open);
+    drop(app.update(Message::FileRevealed(Err("no file manager".into()))));
+    assert!(app.notices_open);
+    assert_eq!(app.notices_text().as_deref(), Some("no file manager"));
+}
+
 #[test]
 fn a_shortcut_error_goes_once_the_shortcut_is_valid() {
     let mut app = editor();

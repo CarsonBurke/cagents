@@ -220,6 +220,7 @@ impl RepositoryRuntime {
             RepositoryAction::NewTerminal { .. }
             | RepositoryAction::AskAboutLines { .. }
             | RepositoryAction::OpenInDeviceFiles { .. }
+            | RepositoryAction::ShowInFileManager { .. }
             | RepositoryAction::CopyImage { .. }
             | RepositoryAction::SaveAs { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),

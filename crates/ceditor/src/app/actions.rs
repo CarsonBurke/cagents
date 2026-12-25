@@ -728,6 +728,25 @@ impl Editor {
         })
     }
 
+    /// Shows the file of tab `id` in the file manager, for one that has no
+    /// view here.
+    pub(super) fn show_in_file_manager(&mut self, id: CardId) -> Task<Message> {
+        let Some(path) = self
+            .tab(id)
+            .filter(|tab| !tab.runtime.files_on_device())
+            .and_then(|tab| {
+                let path = tab.runtime.selected_path()?;
+                Some(tab.runtime.descriptor.worktree.join(path))
+            })
+        else {
+            return Task::none();
+        };
+        self.typed_since_asking = false;
+        cosmic::task::future(async move {
+            Message::FileRevealed(cagents_ui_kit::file_manager::reveal(&path).await)
+        })
+    }
+
     /// Whether tab `id` still shows `original`, a file being saved as
     /// another, so that its live text stands for what was saved.
     fn still_shows(&self, id: CardId, original: &Path) -> bool {
@@ -1017,9 +1036,8 @@ impl Editor {
     /// The original keeps its edits until the copy on disk is seen to hold
     /// them. Only then does it go back to its saved text, as one step that
     /// undo takes back, and its recovery copy goes with the edits. When
-    /// anything stands in the way it keeps them, whatever that costs in
-    /// tidiness: a copy that can't be opened, a save still running, or
-    /// another program writing the copy.
+    /// anything stands in the way it keeps them: a copy that can't be opened,
+    /// a save still running, or another program writing the copy.
     fn open_saved_copy(
         &mut self,
         note: SavedNote,

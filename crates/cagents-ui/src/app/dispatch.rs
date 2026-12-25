@@ -893,6 +893,24 @@ impl Cagents {
                     )
                 })
             }
+            Message::Repository(RepositoryAction::ShowInFileManager { card }) => {
+                if self.refuse_card_elsewhere(card) {
+                    return Task::none();
+                }
+                let path = match self.cards.get(&card) {
+                    // This computer's file manager can't show a device's
+                    // files.
+                    Some(CardRuntime::Repository(runtime)) if !runtime.files_on_device() => runtime
+                        .selected_path()
+                        .map(|path| runtime.descriptor.worktree.join(path)),
+                    _ => None,
+                };
+                path.map_or_else(Task::none, |path| {
+                    cosmic::task::future(async move {
+                        Message::FileRevealed(file_manager::reveal(&path).await)
+                    })
+                })
+            }
             Message::Repository(RepositoryAction::StageSelected { card, stage }) => {
                 if self.modal_is_open() {
                     return Task::none();

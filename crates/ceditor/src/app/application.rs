@@ -1026,6 +1026,9 @@ impl Application for Editor {
                     if let RepositoryAction::SaveAs { card } = action {
                         return self.save_as(card);
                     }
+                    if let RepositoryAction::ShowInFileManager { card } = action {
+                        return self.show_in_file_manager(card);
+                    }
                     if let RepositoryAction::Language { card, action } = action {
                         return self.editor_language(card, action);
                     }
@@ -1824,6 +1827,7 @@ impl Application for Editor {
                                     return Task::none();
                                 }
                                 let path = tab.runtime.descriptor.worktree.join(path.as_path());
+                                self.typed_since_asking = false;
                                 cosmic::task::future(async move {
                                     Message::FileRevealed(
                                         cagents_ui_kit::file_manager::reveal(&path).await,
@@ -2345,12 +2349,17 @@ impl Application for Editor {
                     Task::none()
                 }
                 Message::FileRevealed(result) => {
+                    let failed = result.is_err();
                     let notice = match result {
                         Ok(outcome) => outcome.notice().to_owned(),
                         Err(error) => error,
                     };
                     self.set_notice(NoticeSource::FileReveal, Some(notice));
-                    Task::none()
+                    if failed {
+                        self.show_answer()
+                    } else {
+                        Task::none()
+                    }
                 }
                 Message::SettingsSaved(result) => {
                     if let Err(error) = result {

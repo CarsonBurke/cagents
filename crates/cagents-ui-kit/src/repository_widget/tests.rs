@@ -3565,9 +3565,9 @@ fn failed_or_noneditable_reload_keeps_unsaved_text_selection_and_history() {
                 assert_eq!(*problem, DiskProblem::Deleted);
                 ""
             }
-            "binary" => "binary data",
-            "invalid utf8" => "not valid UTF-8",
-            "oversize" => "editable files are limited",
+            "binary" => "isn't a text file",
+            "invalid utf8" => "isn't UTF-8 text",
+            "oversize" => "The editor opens text files up to 8 MiB.",
             _ => unreachable!(),
         };
         let cause = problem.cause().unwrap_or_default();
@@ -8389,6 +8389,106 @@ fn a_refused_link_is_described_by_the_link_that_failed() {
         ),
         "loop-a is a symbolic link to loop-b, which leads through too many links to follow."
     );
+}
+
+#[test]
+fn a_file_that_cannot_be_shown_says_why_in_the_readers_terms() {
+    let path = Path::new("logs/app.log");
+    let sized = |bytes, limit, kind| {
+        read_only_detail(path, &ReadOnlyReason::Oversize { bytes, limit, kind })
+    };
+    let mib = 1024 * 1024;
+    assert_eq!(
+        sized(12_373_197, 8 * mib, OversizeKind::Editable),
+        "app.log is 11.8 MiB. The editor opens text files up to 8 MiB."
+    );
+    assert_eq!(
+        sized(8 * mib + 1, 8 * mib, OversizeKind::Editable),
+        "app.log is just over 8 MiB. The editor opens text files up to 8 MiB."
+    );
+    assert_eq!(
+        sized(200 * mib, 192 * mib, OversizeKind::Document),
+        "app.log is 200 MiB. Documents are shown up to 192 MiB."
+    );
+    for (reason, expected) in [
+        (ReadOnlyReason::Binary, "app.log isn't a text file."),
+        (
+            ReadOnlyReason::InvalidUtf8,
+            "app.log isn't UTF-8 text. Convert it to UTF-8 to edit it here.",
+        ),
+        (
+            ReadOnlyReason::NotRegularFile,
+            "app.log isn't a regular file. It may be a folder, a pipe or a device.",
+        ),
+    ] {
+        assert_eq!(read_only_detail(path, &reason), expected);
+    }
+}
+
+/// The one button is the way on that reaches the file: an editor that is
+/// set, or this computer's file manager for a file that is on it.
+#[test]
+fn a_file_that_cannot_be_shown_offers_the_way_on_that_reaches_it() {
+    let card = CardId::new();
+    let link = |refusal| ReadOnlyReason::Symlink {
+        target: "elsewhere".into(),
+        refusal,
+    };
+    // Whether another editor can do anything with it.
+    let cases = [
+        (ReadOnlyReason::Binary, true),
+        (ReadOnlyReason::InvalidUtf8, true),
+        (link(LinkRefusal::LeavesWorktree), true),
+        (link(LinkRefusal::Dangling), false),
+        (link(LinkRefusal::TooManyLinks), false),
+        (ReadOnlyReason::NotRegularFile, false),
+    ];
+    for (reason, opens_elsewhere) in cases {
+        let ways = |standalone: bool, editor: bool, on_device: bool| {
+            let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "tool.bin");
+            runtime.set_standalone(standalone);
+            if editor {
+                runtime.set_external_editors(vec![crate::sidebar::SidebarEditor {
+                    id: "zed".into(),
+                    name: "Zed".into(),
+                    icon: "zed".into(),
+                }]);
+            }
+            drop(runtime.update(RepositoryAction::FileLoaded {
+                identity,
+                result: Ok(LoadedFile {
+                    source: "tool.bin".into(),
+                    content: FileContent::ReadOnly(reason.clone()),
+                }),
+            }));
+            if on_device {
+                runtime.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+            }
+            let labels = element_labels(view(card, &runtime));
+            (
+                labels.iter().any(|label| label == "Open in Zed"),
+                labels.iter().any(|label| label == "Show in file manager"),
+            )
+        };
+        assert_eq!(ways(true, false, false), (false, true), "{reason:?}");
+        assert_eq!(
+            ways(true, true, false),
+            (false, true),
+            "ceditor opens no other editor: {reason:?}"
+        );
+        assert_eq!(ways(false, false, false), (false, true), "{reason:?}");
+        assert_eq!(
+            ways(false, true, false),
+            (opens_elsewhere, !opens_elsewhere),
+            "{reason:?}"
+        );
+        assert_eq!(ways(false, false, true), (false, false), "{reason:?}");
+        assert_eq!(
+            ways(false, true, true),
+            (opens_elsewhere, false),
+            "{reason:?}"
+        );
+    }
 }
 
 #[test]
@@ -18458,9 +18558,9 @@ fn tall_screenshot_defaults_to_fit_width_and_supports_zoom_controls() {
             kind: OversizeKind::Image,
         },
     );
-    assert!(
-        detail.contains("images are limited to"),
-        "unexpected oversize image detail: {detail}"
+    assert_eq!(
+        detail,
+        "huge.png is just over 64 MiB. Images are shown up to 64 MiB."
     );
 }
 

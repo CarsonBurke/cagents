@@ -1865,6 +1865,9 @@ the moment an alert is sent can lose or repeat it.
   file on disk, and **Compare** shows how they differ. Copies are deleted
   after 30 days.
 - A read-only file is never written over by autosave. Saving it asks first.
+- The editor opens UTF-8 text files up to 8 MiB. For a larger file, one in
+  another encoding or one that isn't text, it says why and offers **Open in** your
+  external editor, or **Show in file manager** when none is set or in ceditor.
 - **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.

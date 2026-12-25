@@ -687,6 +687,13 @@ mod tests {
             })),
         );
         assert!(refused(&app), "an editor would open this window's own copy");
+        quiet(&mut app);
+        drop(
+            app.update(Message::Repository(RepositoryAction::ShowInFileManager {
+                card: there,
+            })),
+        );
+        assert!(refused(&app), "as would the file manager");
         assert!(!app.resume_ui.open);
     }
 

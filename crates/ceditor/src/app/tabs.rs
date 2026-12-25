@@ -484,6 +484,12 @@ impl Editor {
     /// gone on typing, it waits under that icon like any other notice.
     pub(super) fn push_answer(&mut self, answer: String) -> Task<Message> {
         self.push_notice(answer);
+        self.show_answer()
+    }
+
+    /// Opens the notices on an answer that was just put there, unless the
+    /// person went on typing meanwhile.
+    pub(super) fn show_answer(&mut self) -> Task<Message> {
         if self.typed_since_asking || self.exiting {
             return Task::none();
         }
