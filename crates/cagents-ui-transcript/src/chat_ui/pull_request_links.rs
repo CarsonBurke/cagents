@@ -81,7 +81,7 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Weak},
 };
 
@@ -318,11 +318,12 @@ pub struct Tooled {
     /// What of `numbered` the calls worked on rather than only mentioned.
     worked: Numbered,
     /// Numbers the calls used without naming a repository, as `gh pr merge
-    /// 20` does, the directory each did so in, where it is known, and whether
-    /// it worked on what it named rather than only mentioned it.
-    used_in: HashSet<(u64, Option<PathBuf>, bool)>,
+    /// 20` does, the directory each did so in, as the call gives it, where it
+    /// is known, and whether it worked on what it named rather than only
+    /// mentioned it.
+    used_in: HashSet<(u64, Option<String>, bool)>,
     /// The projects those directories are in, as last [located](Self::locate).
-    projects: HashMap<PathBuf, ProjectId>,
+    projects: HashMap<String, ProjectId>,
     /// Counts the changes to what the calls name.
     revision: u64,
 }
@@ -417,10 +418,7 @@ impl Tooled {
                         key.number,
                     ),
                     Reference::Number(number) => {
-                        let directory = signal
-                            .directory
-                            .map(|directory| lexically_normal(&from_home(&directory)));
-                        changed |= self.used_in.insert((number, directory, worked));
+                        changed |= self.used_in.insert((number, signal.directory, worked));
                         continue;
                     }
                     Reference::Branch { .. }
@@ -459,13 +457,18 @@ impl Tooled {
     }
 
     /// Finds which project each directory the calls used a number in is in,
-    /// by `project_of`.
-    pub fn locate(&mut self, project_of: impl Fn(&Path) -> Option<ProjectId>) {
+    /// by `project_of`. `home` is the one their `~` names, on the device the
+    /// chat runs on: while it is unknown, a directory given from it is in
+    /// none.
+    pub fn locate(&mut self, home: Option<&Path>, project_of: impl Fn(&Path) -> Option<ProjectId>) {
         self.projects = self
             .used_in
             .iter()
             .filter_map(|(_, directory, _)| directory.as_ref())
-            .filter_map(|directory| Some((directory.clone(), project_of(directory)?)))
+            .filter_map(|directory| {
+                let project = project_of(&lexically_normal(&from_home(directory, home)))?;
+                Some((directory.clone(), project))
+            })
             .collect();
     }
 

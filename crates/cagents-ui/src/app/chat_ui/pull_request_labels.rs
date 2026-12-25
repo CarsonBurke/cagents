@@ -286,7 +286,9 @@ impl Cagents {
         let worktree_paths = &self.worktree_paths;
         runtime
             .pull_request_tooled
-            .locate(|directory| worktree_paths.project_of(directory));
+            .locate(crate::ui_controls::home_folder(), |directory| {
+                worktree_paths.project_of(directory)
+            });
         let labels = self
             .pull_request_board
             .labels(

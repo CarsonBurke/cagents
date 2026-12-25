@@ -1695,50 +1695,55 @@ fn a_number_a_tool_call_used_in_another_checkout_is_not_the_chats_own() {
             .map(|(_, key)| key)
     };
     assert!(board.refresh(&projects, key_of, just_polled, 0));
-    let home = std::env::home_dir().unwrap();
     // The repository `#20` is in, in a chat of widgets that ran `commands`,
-    // each in its directory.
-    let meant = |commands: &[(&str, &str)], inspected: &Inspected, watched: bool| {
-        let items = commands
-            .iter()
-            .enumerate()
-            .map(|(index, &(directory, command))| {
-                let mut item = succeeded(&index.to_string(), command);
-                if let crate::chat::ItemContent::Command {
-                    working_directory, ..
-                } = &mut Arc::make_mut(&mut item).content
-                {
-                    *working_directory = directory.into();
-                }
-                item
-            })
-            .collect::<Vec<_>>();
-        let mut tooled = Tooled::default();
-        assert!(tooled.observe(conversation(1), &snapshot(&[]), &snapshot(&items)));
-        tooled.locate(|directory| {
-            [
-                ("/w/widgets".into(), widgets),
-                ("/w/stats".into(), stats),
-                (home.join("stats"), stats),
-            ]
-            .into_iter()
-            .find(|(root, _)| directory.starts_with(root))
-            .map(|(_, project)| project)
-        });
-        let reference = Reference {
-            repository: None,
-            number: 20,
+    // each in its directory, on a device whose home is `home`.
+    let meant_from =
+        |home: Option<&Path>, commands: &[(&str, &str)], inspected: &Inspected, watched: bool| {
+            let items = commands
+                .iter()
+                .enumerate()
+                .map(|(index, &(directory, command))| {
+                    let mut item = succeeded(&index.to_string(), command);
+                    if let crate::chat::ItemContent::Command {
+                        working_directory, ..
+                    } = &mut Arc::make_mut(&mut item).content
+                    {
+                        *working_directory = directory.into();
+                    }
+                    item
+                })
+                .collect::<Vec<_>>();
+            let mut tooled = Tooled::default();
+            assert!(tooled.observe(conversation(1), &snapshot(&[]), &snapshot(&items)));
+            tooled.locate(home, |directory| {
+                [
+                    ("/w/widgets", widgets),
+                    ("/w/stats", stats),
+                    ("/home/device/stats", stats),
+                ]
+                .into_iter()
+                .find(|(root, _)| directory.starts_with(root))
+                .map(|(_, project)| project)
+            });
+            let reference = Reference {
+                repository: None,
+                number: 20,
+            };
+            board
+                .labels(Some(widgets), inspected, &tooled, watched)
+                .resolve(&reference, &Scope::default())
+                .map(|(key, _)| key.repository.name)
         };
-        board
-            .labels(Some(widgets), inspected, &tooled, watched)
-            .resolve(&reference, &Scope::default())
-            .map(|(key, _)| key.repository.name)
+    let device = Some(Path::new("/home/device"));
+    let meant = |commands: &[(&str, &str)], inspected: &Inspected, watched: bool| {
+        meant_from(device, commands, inspected, watched)
     };
     let unlisted = Inspected::default();
     let named = ("/w/widgets", "gh pr view 20 -R acme/stats");
     let merge = "gh pr merge 20 --squash";
     let went = ("/w/widgets", "cd ../stats && gh pr merge 20 --squash");
     let looked = ("/w/widgets", "cd ../stats && gh pr view 20");
+    let from_home = ("/w/widgets", "cd ~/stats && gh pr view 20");
     let stats_20 = Some("stats".to_owned());
     // It ran there, wherever the call says so, and whether or not another
     // call named that repository.
@@ -1747,12 +1752,17 @@ fn a_number_a_tool_call_used_in_another_checkout_is_not_the_chats_own() {
         &[named, ("/w/stats", merge)],
         &[went],
         &[looked],
-        &[("/w/widgets", "cd ~/stats && gh pr view 20")],
+        &[from_home],
         // Only looking at the chat's own says nothing.
         &[looked, ("/w/widgets", "gh pr view 20")],
     ] {
         assert_eq!(meant(calls, &unlisted, false), stats_20, "{calls:?}");
     }
+    // Until the device says where its home is, that says nothing either.
+    assert_eq!(
+        meant_from(None, &[from_home], &unlisted, false),
+        Some("widgets".to_owned())
+    );
     // In a checkout of no project it says nothing.
     let unknown = [named, ("/w/clone", merge)];
     assert_eq!(meant(&unknown, &unlisted, false), stats_20);

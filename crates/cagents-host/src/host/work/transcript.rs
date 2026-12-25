@@ -5,6 +5,7 @@
 //! or its Store taking part. Only the fields that name commands, tool calls
 //! and prose are read; everything else in a line is ignored.
 
+use crate::chat::step_title::local_home;
 use crate::process::shell_quote;
 use crate::project_location::{from_home, lexically_normal};
 use crate::pull_request_signals::{self, Reference, Relation, Signal};
@@ -61,7 +62,7 @@ impl Origin {
             .into_iter()
             .flatten()
             .fold(conversation.to_owned(), |place, next| {
-                place.join(from_home(next))
+                place.join(from_home(next, local_home()))
             });
         lexically_normal(&place)
     }
