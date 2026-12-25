@@ -1372,10 +1372,7 @@ impl History {
                 .and_then(|dir| {
                     self.agent_ids
                         .get(tool)
-                        .filter(|agent| {
-                            !agent.is_empty()
-                                && agent.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                        })
+                        .filter(|agent| names_a_sidecar(agent))
                         .and_then(|agent| {
                             sidecar_meta(&dir.join(format!("agent-{agent}.meta.json")))
                         })
@@ -1447,7 +1444,7 @@ impl History {
                 continue;
             };
             let agent_id = stem.strip_prefix("agent-").unwrap_or("");
-            if agent_id.is_empty() || !agent_id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            if !names_a_sidecar(agent_id) {
                 continue;
             }
             let Some(meta) = sidecar_meta(&meta_path) else {

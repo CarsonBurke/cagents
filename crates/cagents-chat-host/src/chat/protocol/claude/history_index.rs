@@ -20,6 +20,15 @@ pub(super) fn sidecar_meta(path: &Path) -> Option<Value> {
     serde_json::from_slice(&metadata).ok()
 }
 
+/// Whether an agent's ID can be part of a file's name. One made for an agent
+/// with a name has that name in it, as `acritic-oracle-ea02dd179a17ceeb`.
+pub(super) fn names_a_sidecar(agent: &str) -> bool {
+    !agent.is_empty()
+        && agent
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 /// What the indexed end of a transcript has whole.
 pub(super) struct Ending {
     /// The tool calls made in it.
