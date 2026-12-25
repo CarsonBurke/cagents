@@ -2880,6 +2880,41 @@ esac
     assert_eq!(resolve("#!/bin/sh\nexit 1\n"), passing);
 }
 
+/// GitHub confirming its list doesn't make the list's checks newer than those
+/// the branch's own lookup read.
+#[test]
+fn an_unanswered_branch_keeps_checks_read_after_the_listings() {
+    use crate::work::{CheckOutcome, Read};
+    let directory = tempfile::tempdir().unwrap();
+    let (_, key, mut own) = archived_fixture(directory.path());
+    let checks = |state: &str| {
+        serde_json::from_value(serde_json::json!([
+            {"__typename": "StatusContext", "context": "All checks", "state": state},
+        ]))
+        .unwrap()
+    };
+    own.pull_request.state.0 = "OPEN".into();
+    let mut listed = own.pull_request.clone();
+    listed.status_check_rollup = Some(checks("SUCCESS"));
+    own.pull_request.status_check_rollup = Some(checks("FAILURE"));
+    own.read = Some(Read::new("me", 1_000));
+    let lookup = ArchivedPrLookup {
+        source: key.clone(),
+        branch: "feature".into(),
+        head: own.validated_head.clone(),
+    };
+    let shown = |checks_at_unix_ms| {
+        let confirmed = Read {
+            checks_at_unix_ms,
+            ..Read::new("me", 2_000)
+        };
+        retain_archived_pr(&own, &key, &lookup, Some((&listed, Some(confirmed))))
+            .and_then(|kept| kept.pull_request.check_outcome())
+    };
+    assert_eq!(shown(500), Some(CheckOutcome::Failing));
+    assert_eq!(shown(1_500), Some(CheckOutcome::Passing));
+}
+
 #[test]
 fn periodic_archive_refresh_keeps_only_unanswered_proofs() {
     let directory = tempfile::tempdir().unwrap();
