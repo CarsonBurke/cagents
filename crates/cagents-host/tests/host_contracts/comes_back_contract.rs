@@ -226,7 +226,7 @@ fn a_killed_daemon_comes_back_on_the_same_socket() {
 fn a_daemon_that_was_told_to_stop_stays_away() {
     let mut service = Service::start();
     let told = service.fixture.cli(&["daemon", "stop"]);
-    assert_eq!(told["running"], false, "{told}");
+    assert_eq!(told["stopped"], true, "{told}");
     service.assert_stays_away();
 
     // And its place is free for the next one.
@@ -265,10 +265,12 @@ fn a_daemon_that_is_killed_right_after_it_was_asked_to_stop_stays_away() {
     let mut service = Service::start();
     let first = service.first.id();
     let mut connection = connect_control_socket(&service.socket(), SOON).unwrap();
-    send(first, libc::SIGTERM);
-    kill_and_see_it_gone(first);
     connection.set_read_timeout(Some(SOON)).unwrap();
+    send(first, libc::SIGTERM);
+    // A kill can overtake the signal before it. Once the daemon speaks or
+    // hangs up, it is leaving.
     let _ = connection.read(&mut [0]);
+    kill_and_see_it_gone(first);
 
     let deadline = Instant::now() + SOON;
     while HostLease::is_held_at(&service.socket()).unwrap() {
