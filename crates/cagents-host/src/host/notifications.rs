@@ -154,8 +154,6 @@ struct QueuedReviewUpdate {
 
 const TERMINAL_WAIT_PREFIX: &str = "terminal-wait:";
 
-/// A request an agent saved for the person to decide, as to schedule work. It
-/// waits whatever its conversation does meanwhile, until it is decided.
 /// Whether the unread notice of `unread` stays when `later` arrives for the same
 /// conversation: a failure does as [`Kind::outlasts`] says, and so does a saved
 /// request, which its agent finishing leaves undecided. The person was told of

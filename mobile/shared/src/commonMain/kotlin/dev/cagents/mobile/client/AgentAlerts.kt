@@ -78,7 +78,7 @@ object AgentAlerts {
     fun seenKey(session: Session): String? {
         if (session.activity != Activity.Waiting || session.exited) return null
         val request = session.request
-            ?: return session.savedRequest?.let { "saved-request/${session.id.length}/${session.id}/$it" }
+            ?: return session.savedRequest?.let { savedRequests(session.id) + it }
         val identity = request.token?.takeIf { it.isNotBlank() }?.let { "token/$it" }
             ?: request.id?.takeIf { it.isNotBlank() }?.let { "id/$it" }
             ?: return null
@@ -114,7 +114,19 @@ object AgentAlerts {
 
     /** Keep the shade's history for pending alerts, upgrading their keys. */
     fun retainShown(alerts: List<AgentAlert>, shown: Set<String>): Set<String> =
-        alerts.mapNotNullTo(HashSet()) { alert -> alert.key.takeIf { alert.wasShown(shown) } }
+        alerts.mapNotNullTo(savedOf(alerts, shown)) { alert -> alert.key.takeIf { alert.wasShown(shown) } }
+
+    /** What the keys of the saved requests of [session] start with. */
+    private fun savedRequests(session: String): String = "saved-request/${session.length}/$session/"
+
+    /**
+     * Of [shown], the saved requests of sessions that still wait: what a
+     * provider asks goes before one, which is back once that is answered.
+     */
+    private fun savedOf(alerts: List<AgentAlert>, shown: Set<String>): HashSet<String> {
+        val waiting = alerts.filter { it.kind == AlertKind.NeedsYou }.map { savedRequests(it.session) }
+        return shown.filterTo(HashSet()) { key -> waiting.any { key.startsWith(it) } }
+    }
 
     /**
      * The sessions of [showing], each with the key of its notification, that
@@ -152,19 +164,20 @@ object AgentAlerts {
         seenInApp: Set<String> = emptySet(),
     ): AlertPlan {
         val showing = posted.associate { it.session to it.key }
+        val saved = savedOf(alerts, shown)
         val post = alerts.mapNotNull { alert ->
             val previous = showing[alert.session]
             if (previous == null && alert.wasShown(shown)) return@mapNotNull null
             val seen = seenKey(alert.entry)?.let { seenInApp.covers(it) } == true
             val same = previous != null && (coveredBy(alert.key, previous) || previous == alert.legacyKey)
-            AlertPost(alert, alerting = !same && !seen)
+            AlertPost(alert, alerting = !same && !seen && alert.key !in saved)
         }
         val wanted = alerts.mapTo(HashSet()) { it.session }
         return AlertPlan(
             post = post,
             cancel = posted.map { it.session }.filter { it !in wanted }.distinct(),
             // Only what is still pending, so the set doesn't grow.
-            shown = alerts.mapTo(HashSet()) { it.key },
+            shown = alerts.mapTo(saved.toHashSet()) { it.key },
         )
     }
 }

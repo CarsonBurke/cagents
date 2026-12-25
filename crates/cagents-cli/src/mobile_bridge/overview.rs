@@ -213,10 +213,7 @@ fn sessions(
             let asks = doing
                 .get(&member.session.id)
                 .and_then(|agent| agent.saved_request.as_deref());
-            api::Session {
-                saved_request: translate::saved_request(member, asks),
-                ..translate::session(member, &mut name)
-            }
+            translate::session(member, asks, &mut name)
         })
         .collect();
     let projects = model.map(|model| translate::projects(model, &mut name));

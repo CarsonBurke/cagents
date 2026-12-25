@@ -87,6 +87,31 @@ class AgentAlertsTest {
         assertEquals(listOf(true), plan.post.map { it.alerting })
     }
 
+    @Test
+    fun aSavedRequestAlertsOnceThoughItsProviderAsksMeanwhile() {
+        val saved = session("s", Activity.Waiting, 1).copy(waitingFor = WaitingFor.Approval, savedRequest = "Decide on your computer: Save the command “Deploy”")
+        val asks = { request: String -> session("s", Activity.Waiting, 1, approval(request)) }
+        var posted = emptyList<PostedAlert>()
+        var shown = emptySet<String>()
+        fun alerts(session: Session): List<Boolean> {
+            val plan = AgentAlerts.plan(AgentAlerts.of(listOf(session), emptyList()), posted, shown)
+            posted = plan.post.map { PostedAlert(it.alert.session, it.alert.key) }
+            shown = plan.shown
+            return plan.post.map { it.alerting }
+        }
+        assertEquals(listOf(true), alerts(saved))
+        assertEquals(listOf(true), alerts(asks("r1")))
+        assertEquals(listOf(false), alerts(saved))
+        assertEquals(listOf(true), alerts(asks("r2")))
+        // Swiped away, it stays away.
+        posted = emptyList()
+        assertEquals(emptyList(), alerts(saved))
+        // Once nothing waits, the same asked again is new.
+        assertEquals(emptyList(), alerts(session("s", Activity.Idle, 1)))
+        assertEquals(emptySet(), shown)
+        assertEquals(listOf(true), alerts(saved))
+    }
+
     private fun alertFor(session: String, request: String) =
         AgentAlerts.of(listOf(session(session, Activity.Waiting, 1, approval(request))), emptyList()).single()
 

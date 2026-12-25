@@ -98,9 +98,18 @@ pub fn projects(model: &WorkspaceModel, name: &mut NameWorktree<'_>) -> Vec<api:
         .collect()
 }
 
-pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::Session {
+/// `asks` is what the daemon says it asked to save or schedule that waits for
+/// the person.
+pub fn session(
+    member: &directory::Member,
+    asks: Option<&str>,
+    name: &mut NameWorktree<'_>,
+) -> api::Session {
     let entry = &member.session;
-    let asks_to_save = waits_for_saved_request(member);
+    let saved_request = asks
+        .filter(|_| waits_for_saved_request(member))
+        .map(decided_on_the_computer);
+    let asks_to_save = saved_request.is_some();
     api::Session {
         id: entry.id.to_string(),
         lineage: entry.lineage.to_string(),
@@ -137,7 +146,7 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
             .as_ref()
             .filter(|_| entry.state.waits_on_user() && !member.exited)
             .map(request_summary),
-        saved_request: None,
+        saved_request,
         exited: member.exited,
         failure: member.failure.clone().filter(|_| !failure_over(member)),
         limit: member.limit.as_ref().map(|limit| api::SessionLimit {
@@ -166,18 +175,12 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
     }
 }
 
-/// Whether it waits for the person though its provider says nothing of it: it
-/// asked to save or schedule something. What its provider asks comes first.
+/// Whether what it asked to save or schedule is what it waits for. What its
+/// provider asks comes first.
 fn waits_for_saved_request(member: &directory::Member) -> bool {
     !member.exited
         && !member.session.state.waits_on_user()
         && member.standing == Some(Standing::Approval)
-}
-
-/// A [`session`]'s `saved_request`, given what the daemon says it `asks`.
-pub fn saved_request(member: &directory::Member, asks: Option<&str>) -> Option<String> {
-    asks.filter(|_| waits_for_saved_request(member))
-        .map(decided_on_the_computer)
 }
 
 /// Leads with where to decide it, which a phone that cuts the line then still
