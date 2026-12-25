@@ -449,7 +449,10 @@ fn host_ended(
     readers: BTreeMap<ClientId, bool>,
 ) -> (SharedHost, Session, uuid::Uuid) {
     let host = host();
-    let source = session();
+    let source = Session {
+        id: handle.fixture_chat(),
+        ..session()
+    };
     let instance = uuid::Uuid::new_v4();
     let stream = crate::host::chat::presentation::ChatStream::shared(
         handle.clone(),
