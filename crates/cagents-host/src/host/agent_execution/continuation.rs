@@ -5972,16 +5972,22 @@ fn see_picked_modes(host: &SharedHost) {
         if !handle.is_completed()
             && modes.get(&conversation).is_none()
             && modes.let_go(&conversation).is_none()
+            // Before the mode is read: the chat can get another one while its
+            // process is asked below.
+            && let Some(pick) = chats.pick_of(&session)
             && let Some(mode) = mode_had(&handle, &mut None)
         {
             // Some modes come only once the conversation is at rest, so until
-            // then their provider hasn't refused them.
+            // then their provider hasn't refused them. Nor has it where the
+            // mode came just now.
             if chats.awaits_pick(&session, &mode)
-                && (handle.turn_state().running || handle.mode_wait().is_some())
+                && (handle.turn_state().running
+                    || handle.mode_wait().is_some()
+                    || mode_had(&handle, &mut None).as_ref() != Some(&mode))
             {
                 continue;
             }
-            chats.mode_seen(&session, instance, &mode);
+            chats.mode_read(&session, instance, &mode, &pick);
         }
     }
 }
@@ -5997,7 +6003,7 @@ fn see_picked_mode(host: &SharedHost, chat: TerminalId, mode: &str) {
         record.map(|record| (record.current_session(), record.execution_instance()))
     };
     if let Some((session, instance)) = process {
-        chats.mode_seen(&session, instance, mode);
+        chats.picked_mode_came(&session, instance, mode);
     }
 }
 
