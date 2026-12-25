@@ -473,12 +473,192 @@ fn only_live_sessions_are_held_up_and_neighbours_come_first() {
         state: ActivityState::Idle,
         ..entry()
     });
-    assert_eq!(urgency(&peer, &|_| false), 5);
-    assert_eq!(urgency(&peer, &|_| true), 4);
+    assert_eq!(urgency(&peer, &|_| false), 8);
+    assert_eq!(urgency(&peer, &|_| true), 7);
     peer.failure = Some("provider exited with status 1".into());
-    assert_eq!(urgency(&peer, &|_| false), 2);
-    peer.exited = true;
     assert_eq!(urgency(&peer, &|_| false), 5);
+    peer.exited = true;
+    assert_eq!(urgency(&peer, &|_| false), 8);
+}
+
+#[test]
+fn held_and_working_children_rank_ahead_of_idle_children_under_default_limit() {
+    const MINUTE: u64 = 60_000;
+    let now = 1_800_000_000_000;
+    let mut me = live(entry());
+    me.session.id = "00000000-0000-4000-8000-000000000000".parse().unwrap();
+    me.session.lineage = Lineage(me.session.id);
+    me.session.relation = Relation::Myself;
+    me.session.delegation = None;
+    me.session.state = ActivityState::Working;
+
+    let child = |index: u64, state: ActivityState, run_state: State, active_at: Option<u64>| {
+        let mut session = entry();
+        session.id = format!("{index:08x}-0000-4000-8000-000000000001")
+            .parse()
+            .unwrap();
+        session.lineage = Lineage(session.id);
+        session.relation = Relation::Child;
+        session.state = state;
+        session.title = Some(format!("child-{index}"));
+        let delegation = session.delegation.as_mut().unwrap();
+        delegation.owner = Owner::Session(me.session.lineage);
+        delegation.run_state = Some(run_state);
+        let mut member = live(session);
+        member.active_at = active_at;
+        member
+    };
+
+    // 22 idle children with newer timestamps than the held children below.
+    let mut children: Vec<Member> = (1..=22)
+        .map(|index| {
+            child(
+                index,
+                ActivityState::Idle,
+                State::Succeeded,
+                Some(now - index * MINUTE),
+            )
+        })
+        .collect();
+    let working = child(
+        23,
+        ActivityState::Working,
+        State::Running,
+        Some(now - 30 * MINUTE),
+    );
+    let waiting = child(
+        24,
+        ActivityState::Approval,
+        State::Waiting,
+        Some(now - 40 * MINUTE),
+    );
+    let failed = child(
+        25,
+        ActivityState::Idle,
+        State::Failed,
+        Some(now - 50 * MINUTE),
+    );
+    let interrupted = child(
+        26,
+        ActivityState::Idle,
+        State::Interrupted,
+        Some(now - 60 * MINUTE),
+    );
+    children.extend([working, waiting, failed, interrupted]);
+
+    let (shown, omitted) = ranked(
+        std::iter::once(&me).chain(children.iter()),
+        |_| false,
+        super::super::budget::DEFAULT_ROWS,
+    );
+    assert_eq!(shown.len(), super::super::budget::DEFAULT_ROWS);
+    assert_eq!(omitted.len(), 7);
+    assert_eq!(shown[0].session.relation, Relation::Myself);
+
+    // Waiting, failed, and interrupted children come first (ordered by recency),
+    // then the working child, then the most recently active idle children.
+    let shown_titles: Vec<&str> = shown[1..]
+        .iter()
+        .map(|member| member.session.title.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        shown_titles[..4],
+        ["child-24", "child-25", "child-26", "child-23"]
+    );
+    assert_eq!(shown_titles[4], "child-1");
+    assert_eq!(shown_titles[18], "child-15");
+
+    // Only the oldest idle children were truncated by the default limit of 20.
+    let omitted_titles: Vec<&str> = omitted
+        .iter()
+        .map(|member| member.session.title.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        omitted_titles,
+        [
+            "child-16", "child-17", "child-18", "child-19", "child-20", "child-21", "child-22"
+        ]
+    );
+}
+
+#[test]
+fn ranked_orders_ties_by_most_recent_active_at() {
+    const MINUTE: u64 = 60_000;
+    let now = 1_800_000_000_000;
+    let peer = |index: u64, active_at: Option<u64>| {
+        let mut session = entry();
+        session.id = format!("{index:08x}-0000-4000-8000-000000000001")
+            .parse()
+            .unwrap();
+        session.lineage = Lineage(session.id);
+        session.relation = Relation::Peer;
+        session.delegation = None;
+        session.state = ActivityState::Idle;
+        session.title = Some(format!("peer-{index}"));
+        let mut member = live(session);
+        member.active_at = active_at;
+        member
+    };
+
+    let oldest = peer(1, Some(now - 30 * MINUTE));
+    let newest = peer(2, Some(now - 5 * MINUTE));
+    let unknown = peer(3, None);
+    let middle = peer(4, Some(now - 15 * MINUTE));
+
+    let (shown, omitted) = ranked([&oldest, &unknown, &middle, &newest], |_| false, 10);
+    assert!(omitted.is_empty());
+    let titles: Vec<&str> = shown
+        .iter()
+        .map(|member| member.session.title.as_deref().unwrap())
+        .collect();
+    assert_eq!(titles, ["peer-2", "peer-4", "peer-1", "peer-3"]);
+    assert_eq!(
+        session_row(&newest, None, Detail::Sparse, now)["active_at"],
+        json!((now - 5 * MINUTE) / 1000)
+    );
+    assert!(
+        context(&Row::from(&newest), 8, false, None, now).contains("active 5 min ago"),
+        "{}",
+        context(&Row::from(&newest), 8, false, None, now)
+    );
+}
+
+#[test]
+fn tree_format_member_line_shows_limit_failure_and_active_at() {
+    const MINUTE: u64 = 60_000;
+    let now = 3_600_000;
+
+    let mut limited = live(entry());
+    limited.session.title = Some("Rate-limited worker".into());
+    limited.failure = Some("Claude weekly limit reached · resets 3pm".into());
+    limited.limit = Some(UsageLimit {
+        summary: "Claude weekly limit reached".into(),
+        reset: Some("3pm".into()),
+        resets_at: Some((now / 1000 + 2 * 3600) as i64),
+    });
+    limited.active_at = Some(now - 15 * MINUTE);
+    let limited_line = format_member_line_at(&limited, now);
+    assert!(
+        limited_line.contains("stopped, resets in 2 hr: Claude weekly limit reached"),
+        "{limited_line}"
+    );
+    assert!(limited_line.contains("active 15 min ago"), "{limited_line}");
+    assert!(
+        !limited_line.contains("failed:"),
+        "the limit already says what failed: {limited_line}"
+    );
+
+    let mut failed = live(entry());
+    failed.session.title = Some("Failed worker".into());
+    failed.failure = Some("provider\nexited\u{1b}status 1".into());
+    failed.active_at = Some(now - 10 * MINUTE);
+    let failed_line = format_member_line_at(&failed, now);
+    assert!(
+        failed_line.contains("failed: provider exited status 1"),
+        "{failed_line}"
+    );
+    assert!(failed_line.contains("active 10 min ago"), "{failed_line}");
+    assert!(!failed_line.contains('\u{1b}'), "{failed_line:?}");
 }
 
 /// #2073: a conversation no pane shows says so in both listings.
@@ -1245,7 +1425,7 @@ fn an_account_phrase_says_when_its_reading_is_stale_or_missing() {
     unknown.label = None;
     assert_eq!(
         account_phrase(&unknown, 0),
-        "claude/system: allowance unknown"
+        "claude/system: usage limit unknown"
     );
     unknown.status = Some(cagents::account::UsageStatus::NeedsLogin);
     assert_eq!(account_phrase(&unknown, 0), "claude/system: needs sign-in");
@@ -1261,17 +1441,17 @@ fn an_account_phrase_shows_its_label_as_a_listing_does() {
     labelled.label = Some("team\n\u{202E}plan\u{200B}".into());
     assert_eq!(
         account_phrase(&labelled, 0),
-        "claude team plan: allowance unknown"
+        "claude team plan: usage limit unknown"
     );
     labelled.label = Some("Team plan shared with the design group".into());
     assert_eq!(
         account_phrase(&labelled, 0),
-        "claude Team plan shared with t…: allowance unknown"
+        "claude Team plan shared with t…: usage limit unknown"
     );
     labelled.label = Some("\u{200B} \t".into());
     assert_eq!(
         account_phrase(&labelled, 0),
-        "claude/system: allowance unknown"
+        "claude/system: usage limit unknown"
     );
 }
 
@@ -1949,8 +2129,16 @@ fn rows_say_whose_agent_runs_need_attention() {
     assert_eq!(row(Relation::Peer, State::Succeeded), "");
     assert_eq!(row(Relation::Peer, State::Failed), "agent run failed");
     assert_eq!(
+        row(Relation::Peer, State::Interrupted),
+        "agent run outcome unknown"
+    );
+    assert_eq!(
         row(Relation::Parent, State::Waiting),
         "my parent, run waiting for input"
+    );
+    assert_eq!(
+        row(Relation::Parent, State::Interrupted),
+        "my parent, run outcome unknown"
     );
     assert_eq!(row(Relation::Parent, State::Running), "my parent");
     assert_eq!(
@@ -2002,7 +2190,10 @@ fn topology_and_rollup_human_format_nested_sessions_and_usage() {
     assert!(tree.contains("Lead"));
     assert!(tree.contains("└─ ") && tree.contains("Worker") && tree.contains("ctx 50.0k (50%)"));
 
-    let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup(&sessions));
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&sessions),
+        &BTreeMap::new(),
+    );
     assert!(rollup.contains("Total: 2 chats and terminals"));
     assert!(rollup.contains("ctx 90.0k (max 50%)"));
     assert!(rollup.contains("cagents"));
@@ -2034,7 +2225,10 @@ fn tree_and_rollup_show_control_characters_in_names_as_spaces() {
     let tree = topology_human(&cagents::agent_execution::topology::build_topology(
         &sessions,
     ));
-    let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup(&sessions));
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&sessions),
+        &BTreeMap::new(),
+    );
     // In its own line and among the pending approvals.
     assert_eq!(tree.matches("Fix [2Jit now").count(), 2, "{tree}");
     assert!(rollup.contains("cag ents"), "{rollup}");
@@ -2178,9 +2372,10 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
     );
     assert!(tree.contains("Pending approvals (1):"));
 
-    let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup_at(
-        &sessions, now,
-    ));
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup_at(&sessions, now),
+        &BTreeMap::new(),
+    );
     assert!(
         rollup.contains("1 cold cache (180.0k)"),
         "expected cold cache summary in rollup:\n{rollup}"
@@ -2192,6 +2387,115 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
     assert!(
         rollup.contains("Accounts: personal 1, work 1"),
         "expected account breakdown in rollup:\n{rollup}"
+    );
+}
+
+#[test]
+fn rollup_human_shows_channel_titles_and_short_unique_ids() {
+    let titled: ChannelId = "2d1a5c66-07b4-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let blank: ChannelId = "8f3b19a0-1234-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let unknown: ChannelId = "a4c901de-5678-4c95-ae6c-dee2efafc907".parse().unwrap();
+
+    let session_in = |channel: ChannelId, state: ActivityState| {
+        let mut session = entry();
+        session.id = TerminalId::new();
+        session.delegation = None;
+        session.state = state;
+        session.channel = Some(channel);
+        session.project = Some(PathBuf::from("/repos/cagents"));
+        session.project_name = Some("cagents".into());
+        session.worktree = Some(PathBuf::from("/repos/cagents"));
+        live(session)
+    };
+
+    let sessions = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![
+            session_in(titled, ActivityState::Approval),
+            session_in(blank, ActivityState::Working),
+            session_in(unknown, ActivityState::Idle),
+        ],
+    };
+    let titles = BTreeMap::from([(titled, "Rate limiter".to_owned()), (blank, String::new())]);
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&sessions),
+        &titles,
+    );
+
+    assert!(
+        rollup.contains("  Rate limiter (2d1a5c66)  1 chat or terminal  (1 waiting)"),
+        "expected titled channel with short ID:\n{rollup}"
+    );
+    assert!(
+        rollup.contains("  8f3b19a0  1 chat or terminal  (1 working)"),
+        "expected empty-titled channel to fall back to short ID:\n{rollup}"
+    );
+    assert!(
+        rollup.contains("  a4c901de  1 chat or terminal  (1 idle)"),
+        "expected unknown channel to fall back to short ID:\n{rollup}"
+    );
+    for full in [titled, blank, unknown] {
+        assert!(
+            !rollup.contains(&full.to_string()),
+            "expected abbreviated ID rather than full UUID {full}:\n{rollup}"
+        );
+    }
+}
+
+#[test]
+fn rollup_human_disambiguates_colliding_channel_prefixes_and_sanitizes_titles() {
+    let first: ChannelId = "2d1a5c66-07b4-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let second: ChannelId = "2d1a5c66-9999-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let long: ChannelId = "55aa1234-1111-4c95-ae6c-dee2efafc907".parse().unwrap();
+
+    let session_in = |channel: ChannelId| {
+        let mut session = entry();
+        session.id = TerminalId::new();
+        session.delegation = None;
+        session.state = ActivityState::Working;
+        session.channel = Some(channel);
+        session.project = Some(PathBuf::from("/repos/cagents"));
+        session.project_name = Some("cagents".into());
+        session.worktree = Some(PathBuf::from("/repos/cagents"));
+        live(session)
+    };
+
+    let long_title = "a".repeat(80);
+    let sessions = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![session_in(first), session_in(second), session_in(long)],
+    };
+    let titles = BTreeMap::from([
+        (first, "Rate\u{1b}[2Jlimiter\u{9b}now".to_owned()),
+        (second, " \u{200b}\t ".to_owned()),
+        (long, long_title.clone()),
+    ]);
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&sessions),
+        &titles,
+    );
+
+    assert!(
+        rollup.contains("  Rate [2Jlimiter now (2d1a5c66-0)  1 chat or terminal  (1 working)"),
+        "expected sanitized title and expanded unique prefix:\n{rollup}"
+    );
+    assert!(
+        rollup.contains("  2d1a5c66-9  1 chat or terminal  (1 working)"),
+        "expected invisible-only title to fall back to expanded unique prefix:\n{rollup}"
+    );
+    let expected_clipped = format!("{}…", "a".repeat(TITLE_WIDTH - 1));
+    assert!(
+        rollup.contains(&format!(
+            "  {expected_clipped} (55aa1234-1)  1 chat or terminal  (1 working)"
+        )),
+        "expected long channel title clipped to TITLE_WIDTH:\n{rollup}"
+    );
+    assert!(!rollup.contains(&long_title), "{rollup}");
+    assert!(
+        !rollup.contains(['\u{1b}', '\u{9b}', '\u{200b}']),
+        "{rollup:?}"
     );
 }
 

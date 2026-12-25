@@ -7,6 +7,7 @@ mod full_access;
 mod late_stop;
 mod lead_mode;
 mod lost_helper;
+mod missing_cli;
 mod new_chat_defaults;
 mod observation_retry;
 #[cfg(target_os = "linux")]
@@ -20,6 +21,7 @@ pub(in crate::host) use resume::{confirmed_conversation, save_confirmed_claude_h
 mod retained_automation;
 pub(in crate::host) use retained_automation::{HandedOver, isolated_retained};
 mod sandbox_approval;
+mod saved_run;
 mod transcript;
 mod waiting_automation;
 mod working_directory;
@@ -637,7 +639,7 @@ fn candidate_in_a_channel(
 
 #[test]
 fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text() {
-    use crate::candidates::FeedbackDelivery;
+    use crate::{candidates::FeedbackDelivery, host::candidates::SentFeedback};
 
     if isolated("candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text")
         .is_some()
@@ -660,7 +662,11 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         &host,
         &candidate,
         channel,
-        feedback_id,
+        &SentFeedback {
+            id: feedback_id,
+            by: None,
+            authority: &Authority::default(),
+        },
         &feedback,
         None,
         None,
@@ -680,8 +686,16 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         Some(Account::system(Provider::Claude).id())
     );
     assert_eq!(
-        candidates::previous_new_feedback(&host, &candidate, feedback_id, &feedback, None, None)
-            .unwrap(),
+        candidates::previous_new_feedback(
+            &host,
+            &candidate,
+            None,
+            feedback_id,
+            &feedback,
+            None,
+            None
+        )
+        .unwrap(),
         Some(FeedbackDelivery::Started {
             agent,
             session: Some(session)
@@ -2563,15 +2577,23 @@ fn release_fixture(host: &SharedHost, run: &Run) {
 }
 
 pub(in crate::host) fn fixture() -> (SharedHost, Submit, std::path::PathBuf) {
-    fixture_booted(crate::daemon::read_boot_id().unwrap())
+    fixture_served("execution-fixture", crate::daemon::read_boot_id().unwrap())
+}
+
+/// The daemon that serves the same data next, in the same boot.
+pub(in crate::host) fn fixture_after_a_restart() -> (SharedHost, Submit, std::path::PathBuf) {
+    fixture_served("next-fixture", crate::daemon::read_boot_id().unwrap())
 }
 
 /// The daemon that starts once the computer has restarted.
 pub(in crate::host) fn fixture_after_a_reboot() -> (SharedHost, Submit, std::path::PathBuf) {
-    fixture_booted("a-later-boot".into())
+    fixture_served("execution-fixture", "a-later-boot".into())
 }
 
-fn fixture_booted(boot_id: crate::model::BootId) -> (SharedHost, Submit, std::path::PathBuf) {
+fn fixture_served(
+    host_session: &str,
+    boot_id: crate::model::BootId,
+) -> (SharedHost, Submit, std::path::PathBuf) {
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
     let path = root.join("registry.sqlite3");
     let mut registry = Registry::at(&path).unwrap();
@@ -2583,7 +2605,7 @@ fn fixture_booted(boot_id: crate::model::BootId) -> (SharedHost, Submit, std::pa
         })
         .unwrap();
     let mut state = HostState::new(HostSessionProof {
-        host_session_id: HostSessionId::new("execution-fixture"),
+        host_session_id: HostSessionId::new(host_session),
         boot_id,
         host_incarnation: HostIncarnation::new("incarnation"),
     });
@@ -14935,4 +14957,133 @@ fn a_session_connection_cannot_become_a_relay() {
     )
     .unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+}
+
+#[test]
+fn answer_fields_resolve_exact_ids_and_unique_short_headers() {
+    let field = |id: &str, label: &str| chat::Field {
+        id: id.into(),
+        label: label.into(),
+        description: id.into(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let answer = |field: &str, value: &str| chat::Answer {
+        field: field.into(),
+        values: vec![value.into()],
+    };
+    let style_id = "Which style should the How to run it section use?";
+    let algo_id = "Which rate limiting algorithm should we implement?";
+    let request = chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "fw-qreq-1".into(),
+        title: "Claude questions".into(),
+        description: chat::CLAUDE_QUESTION_WAITING.into(),
+        fields: vec![field(style_id, "Style"), field(algo_id, "Algorithm")],
+        actions: Vec::new(),
+        subject: None,
+    };
+
+    // Unique short header (exact case and case-insensitive) resolves to canonical field.id.
+    assert_eq!(
+        resolve_answer_fields(
+            &request,
+            vec![
+                answer("Style", "Brief"),
+                answer("algorithm", "Token bucket"),
+            ],
+        )
+        .unwrap(),
+        vec![answer(style_id, "Brief"), answer(algo_id, "Token bucket"),]
+    );
+
+    // Full question key still matches directly, and repeated answers via alias + full key merge.
+    assert_eq!(
+        resolve_answer_fields(
+            &request,
+            vec![answer(style_id, "Brief"), answer("Style", "Detailed")],
+        )
+        .unwrap(),
+        vec![chat::Answer {
+            field: style_id.into(),
+            values: vec!["Brief".into(), "Detailed".into()],
+        }]
+    );
+
+    // Unknown field names the accepted fields cleanly.
+    let error = resolve_answer_fields(&request, vec![answer("Unknown", "x")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has no field Unknown; accepted fields: Style, Algorithm"
+    );
+
+    // Duplicate headers are rejected with a clear ambiguity error naming the full keys.
+    let ambiguous = chat::Request {
+        fields: vec![
+            field("Which header style?", "Style"),
+            field("Which footer style?", "Style"),
+        ],
+        ..request.clone()
+    };
+    let error = resolve_answer_fields(&ambiguous, vec![answer("Style", "Brief")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has multiple fields labeled Style; use the full field key: \"Which header style?\", \"Which footer style?\""
+    );
+    let error = resolve_answer_fields(&ambiguous, vec![answer("style", "Brief")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has multiple fields labeled style; use the full field key: \"Which header style?\", \"Which footer style?\""
+    );
+    // Unknown field on a request with duplicate headers names the full keys, not the ambiguous label.
+    let error = resolve_answer_fields(&ambiguous, vec![answer("Other", "x")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has no field Other; accepted fields: \"Which header style?\", \"Which footer style?\""
+    );
+    // Full keys still succeed even when headers collide.
+    assert_eq!(
+        resolve_answer_fields(&ambiguous, vec![answer("Which header style?", "Brief")]).unwrap(),
+        vec![answer("Which header style?", "Brief")]
+    );
+
+    // Exact field.id always takes precedence over another field's label.
+    let precedence = chat::Request {
+        fields: vec![field("Style", "Header"), field("Which style?", "Style")],
+        ..request.clone()
+    };
+    assert_eq!(
+        resolve_answer_fields(&precedence, vec![answer("Style", "Brief")]).unwrap(),
+        vec![answer("Style", "Brief")]
+    );
+
+    // A field whose ID contains '=' suggests and resolves via its unique label,
+    // even when the label is longer than the ID.
+    let with_equals = chat::Request {
+        fields: vec![field("a=b", "Equation")],
+        ..request.clone()
+    };
+    assert_eq!(
+        resolve_answer_fields(&with_equals, vec![answer("Equation", "1")]).unwrap(),
+        vec![answer("a=b", "1")]
+    );
+    let error = resolve_answer_fields(&with_equals, vec![answer("bogus", "1")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has no field bogus; accepted field: Equation"
+    );
+
+    // Empty fields list reports that the request takes no fields.
+    let empty = chat::Request {
+        fields: Vec::new(),
+        ..request
+    };
+    let error = resolve_answer_fields(&empty, vec![answer("reason", "because")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has no field reason (this request takes no fields)"
+    );
 }

@@ -1,6 +1,7 @@
-//! The steward queue: branches and pull requests the person marked for an
-//! agent to work through, softly or up to merging them. The queue only keeps
-//! them in order. What runs is an automation of the person's own, started by
+//! The steward queue: branches and pull requests the person, or an agent with
+//! Full approvals, marked for an agent to work through, softly or up to
+//! merging them. The queue only keeps them in order. What runs is an
+//! automation of the person's own, started by
 //! [`When::StewardQueue`](crate::automations::When::StewardQueue) once for
 //! each item, in that item's worktree, with a prompt they wrote.
 
@@ -12,7 +13,7 @@ use uuid::Uuid;
 use super::items::ItemRef;
 use crate::{
     github_identity::PullRequestKey,
-    model::AgentId,
+    model::{AgentId, TerminalId},
     prompt_data::{self, Prompt},
     work::{ItemKey, branch_display, branch_name},
 };
@@ -93,6 +94,10 @@ pub struct Entry {
     pub mode: Mode,
     pub state: State,
     pub queued_at_unix_ms: u64,
+    /// The session of the agent that queued it, or that said last how far it
+    /// is to be taken. Absent where the person did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_by: Option<TerminalId>,
     /// When its run ended, after which the item no longer changes by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_unix_ms: Option<u64>,
@@ -140,7 +145,7 @@ pub fn same_pull_request(a: &str, b: &str) -> bool {
 }
 
 /// A request of `steward.queue.v1`, answered with the whole queue. Any
-/// session can read it; only the person changes it.
+/// session can read it; the person and agents with Full approvals change it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {

@@ -893,7 +893,7 @@ impl fmt::Display for RoutingRefusal {
             Self::LoginNeeded => f.write_str("Sign-in needed"),
             Self::ModelNotOffered => f.write_str("The requested model or effort is unavailable"),
             Self::UsageUnconfirmed { gap } => {
-                write!(f, "Model allowance could not be verified because {gap}")
+                write!(f, "Model usage limit could not be verified because {gap}")
             }
             Self::Limited { .. } => f.write_str("The provider is limiting usage"),
             Self::PermissionDenied => f.write_str("Permission denied"),
@@ -913,7 +913,7 @@ impl fmt::Display for RoutingAlternative<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(refusal) => write!(f, "{refusal}"),
-            Self::LessToSpare => f.write_str("Less of its allowance is at risk of going unused"),
+            Self::LessToSpare => f.write_str("Less of its usage limit is at risk of going unused"),
             Self::InUse => f.write_str("Work on it uses it up before its reset"),
             Self::Risky { risk_basis_points } => write!(
                 f,
@@ -941,7 +941,7 @@ impl fmt::Display for RoutingEvaluation {
             Ok(RoutingBasis::Capacity(score)) => {
                 write!(
                     f,
-                    " — {}% of the {} allowance left",
+                    " — {}% of the {} usage limit left",
                     percent(score.remaining_basis_points),
                     score.window.period()
                 )?;
@@ -999,7 +999,7 @@ fn duration(ms: u64) -> String {
 }
 
 impl ScoredWindow {
-    /// The period's name as an adjective: "the weekly allowance".
+    /// The period's name as an adjective: "the weekly usage limit".
     pub fn period(self) -> &'static str {
         match self {
             Self::Weekly => "weekly",
@@ -1008,12 +1008,12 @@ impl ScoredWindow {
         }
     }
 
-    /// The allowance as a noun phrase: "the session allowance".
+    /// The usage limit as a noun phrase: "the session usage limit".
     pub fn allowance(self) -> &'static str {
         match self {
-            Self::Weekly => "the weekly allowance",
-            Self::Session => "the session allowance",
-            Self::Other => "another allowance",
+            Self::Weekly => "the weekly usage limit",
+            Self::Session => "the session usage limit",
+            Self::Other => "another usage limit",
         }
     }
 }
