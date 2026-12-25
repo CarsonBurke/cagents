@@ -1027,6 +1027,11 @@ class DarwinProof(unittest.TestCase):
                 limits = run.home / "Library/Application Support/dev.cagents.cagents/agent-concurrency.toml"
                 self.assertTrue(limits.is_file())
                 self.assertIn("total = 24", limits.read_text(encoding="utf-8"))
+                # When --chats is omitted (the default with --profile smoke/full), fall back to the profile default.
+                run.options = SimpleNamespace(chats=None, profile="smoke", providers=["omp"], other_chats=2)
+                run.others = SimpleNamespace(chats={})
+                run.allow_runs()
+                self.assertIn("total = 24", limits.read_text(encoding="utf-8"))
         with patch.object(proof.flushes.sys, "platform", "darwin"):
             reason = proof.flushes.cant_trace()
             self.assertIsNotNone(reason)

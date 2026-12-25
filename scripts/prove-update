@@ -38,6 +38,7 @@ from pathlib import Path
 import re
 import select
 import shlex
+import traceback
 import shutil
 import signal
 import socket
@@ -1096,7 +1097,18 @@ class Proof(torture.TortureRun):
 
     def allow_runs(self):
         """Every chat has a turn at once, which is more than the default limit."""
-        runs = min((self.options.chats + len(self.others.chats)) * 2 + 16, 256)
+        profile = getattr(self.options, "profile", "full")
+        chats = (
+            self.options.chats
+            if self.options.chats is not None
+            else torture.PROFILES[profile]["chats"]
+        )
+        other_chats = max(
+            len(self.others.chats),
+            len(getattr(self.options, "providers", ()) or ())
+            * (getattr(self.options, "other_chats", 0) or 0),
+        )
+        runs = min((chats + other_chats) * 2 + 16, 256)
         if torture.is_darwin():
             folder = self.home / "Library/Application Support" / f"dev.cagents.{self.runtime_subdir.name}"
         else:
@@ -2189,6 +2201,7 @@ def carry_out(proof):
         proof.run_kills()
         proof.settle_and_verify_end()
     except Exception as error:
+        traceback.print_exc(file=sys.stderr)
         proof.record_failure("harness_exception", "harness", repr(error))
         proof.give_up()
 
