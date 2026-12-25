@@ -198,6 +198,7 @@ fn a_definite_device_save_refusal_cannot_become_a_verification_candidate() {
 #[cfg(feature = "ui")]
 #[test]
 fn a_save_is_lost_only_without_an_answer() {
+    use super::image_upload::{SendError, Unopened};
     use crate::{control::ControlError, terminal::ipc::FrameError};
     use std::io::ErrorKind;
 
@@ -226,6 +227,31 @@ fn a_save_is_lost_only_without_an_answer() {
     ] {
         let said = error.to_string();
         assert!(!super::write_failure(error).reason.lost, "{said}");
+    }
+
+    // A file that isn't text goes over a connection of its own.
+    let opening = |error: Unopened| {
+        error.message("desktop", |failure, _| {
+            SendError::Failed(format!("{failure:?}"))
+        })
+    };
+    for error in [
+        ControlError::Connect(ErrorKind::ConnectionRefused.into()),
+        ControlError::ConnectionClosed,
+        timeout(),
+    ] {
+        let said = error.to_string();
+        assert!(
+            matches!(opening(error.into()), SendError::Lost(_)),
+            "{said}"
+        );
+    }
+    for error in [
+        ControlError::DeviceIdentity(crate::device::IdentityError::Unowned).into(),
+        ControlError::UnsupportedVersion { actual: 1 }.into(),
+        Unopened::from("The background service is still stopping".to_owned()),
+    ] {
+        assert!(matches!(opening(error), SendError::Failed(_)));
     }
 }
 
