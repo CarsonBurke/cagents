@@ -272,7 +272,6 @@ fn repository(
     let _shared = shared.filter(|_| changes);
     cagents_source_control::device::execute_request_for_peer(request, stream.map(AsFd::as_fd))
 }
-
 /// A page reads up to hundreds of transcripts, which must not hold back
 /// shutdown or an upgrade, so reading lets the gate go. Asking an agent starts
 /// it in its account home, so that keeps the gate an account operation waits
