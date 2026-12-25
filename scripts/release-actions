@@ -10,7 +10,9 @@
 #                 (see require-update-sources), the release
 #                 before it trusts the Actions key (else it is signed locally
 #                 with a key that release trusts), it is of that release's
-#                 trust generation (else it begins one, signed locally), and
+#                 trust generation (else it begins one, signed locally),
+#                 builds of older generations have a release to lead them on
+#                 that everybody was offered (else it does, signed locally), and
 #                 the keys its source trusts are exactly
 #                 RELEASE_TRUSTED_KEYS. Writes version=
 #                 and sign=true|false to $GITHUB_OUTPUT when set.
@@ -46,10 +48,17 @@
 #                 platform succeeded, whatever the run's conclusion, taking the
 #                 artifact of the attempt in which it succeeded. Writes run_id=
 #                 and artifact_id= to $GITHUB_OUTPUT on a hit.
-#   qualified-commits
-#                 List recent main commits (newest first) that already have an
-#                 unexpired qualified Linux bundle on GitHub Actions, as
-#                 tab-separated `COMMIT\tMACOS_READY` lines (`true` or `false`).
+#   qualified-commits [COMMIT]
+#                 List recent main commits (newest first), or COMMIT alone, that
+#                 already have an unexpired qualified Linux bundle on GitHub
+#                 Actions, as tab-separated `COMMIT\tMACOS_READY` lines (`true`
+#                 or `false`). From 0.2.20 on, a run's bundles count only once
+#                 its file lists and pieces are made and checked; a commit that
+#                 lacks only that is a `COMMIT\tunchecked\tREASON` line.
+#   require-checked-files COMMIT
+#                 From 0.2.20 on, require a live qualified Linux bundle of
+#                 COMMIT whose file lists and pieces are made and checked, so
+#                 that a fault in them shows before its tag is pushed.
 #   keygen        Make the Actions signing key in memory, store it as the
 #                 release environment's secret RELEASE_SIGNING_KEY, and its
 #                 public half and the keys releases may then trust as the
@@ -100,7 +109,7 @@ finish() {
 }
 trap finish EXIT
 
-# Memory-backed scratch for a private key, removed however the script ends.
+# Memory-backed scratch, for a private key too, removed however the script ends.
 make_scratch() {
     SCRATCH=$(mktemp -d "${CAGENTS_SIGNING_SCRATCH:-/dev/shm}/cagents-$1.XXXXXX")
 }
@@ -161,8 +170,9 @@ require_desktop_source() {
         || fail "$commit predates the file lists every release has from 0.2.20 on; select a commit that makes them"
 }
 
+# With --exclude-pre-releases, those that everybody was offered.
 published_releases() {
-    gh release list -R "$REPOSITORY" --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName' \
+    gh release list -R "$REPOSITORY" --exclude-drafts "$@" --limit 1000 --json tagName --jq '.[].tagName' \
         || fail 'cannot list the published releases'
 }
 
@@ -244,7 +254,7 @@ require_live_sources() {
 
 admit() {
     local tag=$1 version sha manifest since declared published newest actions trusted at_commit generation earlier earlier_commit
-    local sources=() reader_tags=() reader_commits=() i
+    local sources=() reader_tags=() reader_commits=() i offered offered_tags=() offered_generations=() earlier_generation older later leading
     [[ $tag =~ ^v(.*)$ && ${BASH_REMATCH[1]} =~ $VERSION_PATTERN ]] || fail "$tag is not a release tag"
     version=${tag#v}
     sha=$(repository_git rev-parse --verify --quiet "refs/tags/$tag^{commit}") || fail "this checkout has no tag $tag"
@@ -270,6 +280,7 @@ admit() {
     if [[ -n $newest ]]; then
         version_after "$version" "$newest" || fail "$version is not newer than the published $newest"
     fi
+    offered=$(published_releases --exclude-pre-releases) || exit 1
 
     # Every published release before this one reads it. As publish-release
     # requires, its source keeps each one a live-update source, and each one
@@ -285,11 +296,16 @@ admit() {
         check_published_tag_commit "$earlier" "$earlier_commit"
         reads_updates "$earlier_commit" || continue
         sources+=("$earlier" "$earlier_commit")
-        if [[ $(generation_at "$earlier_commit") == "$generation" ]]; then
+        earlier_generation=$(generation_at "$earlier_commit")
+        if [[ $earlier_generation == "$generation" ]]; then
             reader_tags+=("$earlier")
             reader_commits+=("$earlier_commit")
         fi
-    done <<< "$published"
+        if grep -qxF -- "$earlier" <<< "$offered"; then
+            offered_tags+=("$earlier")
+            offered_generations+=("$earlier_generation")
+        fi
+    done < <(sort -V <<< "$published")
     require_published_update_sources "$sha" "$tag" ${sources[@]+"${sources[@]}"}
     output "version=$version" "commit=$sha"
 
@@ -307,6 +323,21 @@ admit() {
         output sign=false
         return
     fi
+    # So is one after releases that began it but that nobody was offered, or
+    # that were taken back: as publish-release requires, it leads the builds of
+    # the older generations on in their place.
+    ((generation == 1)) || make_scratch admit
+    for ((older = 1; older < generation; older++)); do
+        later=()
+        for ((i = 0; i < ${#offered_tags[@]}; i++)); do
+            ((offered_generations[i] <= older)) || later+=("${offered_tags[i]}")
+        done
+        leading=$(first_release_leading_on "$(metadata_name "$older")" "$SCRATCH" ${later[@]+"${later[@]}"}) || exit 1
+        [[ -z $leading ]] || continue
+        notice "No release that everybody was offered leads builds of trust generation $older on, so $tag does: it is signed locally with a key they trust."
+        output sign=false
+        return
+    done
     for ((i = 0; i < ${#reader_tags[@]}; i++)); do
         earlier=${reader_tags[i]}
         if ! grep -qxF -- "$actions" <(keys_at "${reader_commits[i]}"); then
@@ -382,6 +413,38 @@ PREPARED_RUNS=5
 PREPARED_JOB_LISTS=10
 QUALIFIED_ARTIFACT_LISTS=25
 QUALIFIED_READY_LIMIT=3
+
+# The job that makes and checks a run's file lists and pieces, as the tag's own
+# run will, and the first version that isn't qualified without it.
+FILES_JOB='Compress the files updates fetch'
+FILES_JOB_SINCE=0.2.20
+
+# Whether COMMIT declares a version that needs the files job. One this checkout
+# lacks cannot be cut from it either, so nothing asks more of it.
+needs_files_job() {
+    local version
+    version=$(repository_git show "$1:Cargo.toml" 2>/dev/null \
+        | sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}') || return 1
+    [[ $version =~ $VERSION_PATTERN \
+        && $(printf '%s\n%s\n' "$FILES_JOB_SINCE" "$version" | sort -V | tail -n1) == "$version" ]]
+}
+
+# Why the files job of RUN, which has STATUS and started at HEAD, does not count
+# in its newest ATTEMPT; nothing if it passed. GitHub lists a job only once the
+# jobs it needs have ended.
+files_job_missing() {
+    local run=$1 attempt=$2 status=$3 head=$4
+    gh api --method GET "repos/$REPOSITORY/actions/runs/$run/attempts/$attempt/jobs" -F per_page=100 \
+        | jq -r --arg job "$FILES_JOB" --arg status "$status" --arg sha "$head" \
+            --arg url "https://github.com/$REPOSITORY/actions/runs/$run" '
+            [.jobs[] | select(.name == $job and .head_sha == $sha)][0] as $files
+            | "the job \"\($job)\" of its qualification run" as $it
+            | if $files.conclusion == "success" then empty
+              elif $files == null and $status == "completed" then "its qualification run has no job \"\($job)\" (\($url))"
+              elif $files == null or $files.status != "completed" then "\($it) has not finished (\($url))"
+              else "\($it) ended \($files.conclusion) (\($url))" end
+        '
+}
 
 # When JOB (or optional FALLBACK job) ran and finished in RUN's ATTEMPT, itself
 # started at HEAD, if it succeeded there, as a tab-separated pair.
@@ -472,10 +535,10 @@ prepared_bundle() {
 }
 
 qualified_commits() {
-    local repository_id=${GITHUB_REPOSITORY_ID:-} runs run sha head status conclusion lists=0
-    local artifacts linux_attempts macos_attempts attempt span both_ready=0 candidate
+    local only=${1:-} repository_id=${GITHUB_REPOSITORY_ID:-} runs run newest sha head status conclusion lists=0
+    local artifacts linux_attempts macos_attempts attempt span both_ready=0 candidate reason
     local -a order=()
-    local linux_ready=$'\n' macos_ready=$'\n' seen=$'\n'
+    local linux_ready=$'\n' macos_ready=$'\n' seen=$'\n' unchecked=$'\n'
     if [[ -z $repository_id || ( -n ${GITHUB_REPOSITORY:-} && $GITHUB_REPOSITORY != "$REPOSITORY" ) ]]; then
         repository_id=$(gh api --method GET "repos/$REPOSITORY" --jq '.id') \
             || fail "cannot read repository metadata for $REPOSITORY"
@@ -485,18 +548,19 @@ qualified_commits() {
     # enough history to look past bursts of superseded cancelled dispatches.
     runs=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
         -f branch=main -f event=workflow_dispatch -F per_page=100 \
-        | jq -r --argjson repo "$repository_id" --argjson limit "$QUALIFIED_ARTIFACT_LISTS" "$QUALIFIED_COMMIT"'
+        | jq -r --arg only "$only" --argjson repo "$repository_id" --argjson limit "$QUALIFIED_ARTIFACT_LISTS" "$QUALIFIED_COMMIT"'
             [.workflow_runs[]
                 | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
                     and .event == "workflow_dispatch"
                     and (.status == "completed" or .status == "in_progress")
                     and .repository.id == $repo and .head_repository.id == $repo
-                    and (.head_sha | type) == "string" and qualified_commit != null)]
+                    and (.head_sha | type) == "string" and qualified_commit != null
+                    and ($only == "" or qualified_commit == $only))]
             | sort_by(.id) | reverse | .[:$limit][]
-            | [.id, qualified_commit, .head_sha, .status, (.conclusion // "-")] | @tsv
+            | [.id, (.run_attempt // 1), qualified_commit, .head_sha, .status, (.conclusion // "-")] | @tsv
         ') || fail 'cannot list qualified release runs'
-    while IFS=$'\t' read -r run sha head status conclusion; do
-        [[ $run =~ ^[1-9][0-9]*$ && $sha =~ ^[0-9a-f]{40}$ && $head =~ ^[0-9a-f]{40}$ ]] || continue
+    while IFS=$'\t' read -r run newest sha head status conclusion; do
+        [[ $run =~ ^[1-9][0-9]*$ && $newest =~ ^[1-9][0-9]*$ && $sha =~ ^[0-9a-f]{40}$ && $head =~ ^[0-9a-f]{40}$ ]] || continue
         lists=$((lists + 1))
         ((lists <= QUALIFIED_ARTIFACT_LISTS)) || break
         # Match reuse_qualified_artifact uniqueness: ignore duplicate artifact
@@ -518,6 +582,16 @@ qualified_commits() {
         if [[ $seen != *$'\n'"$sha"$'\n'* ]]; then
             seen+="$sha"$'\n'
             order+=("$sha")
+        fi
+        if needs_files_job "$sha"; then
+            reason=$(files_job_missing "$run" "$newest" "$status" "$head") \
+                || fail "cannot list the jobs of prepared release run $run attempt $newest"
+            if [[ -n $reason ]]; then
+                # The newest run says it best. Without a Linux bundle, that is what the commit lacks.
+                [[ -z $linux_attempts || $unchecked == *$'\n'"$sha"$'\t'* ]] \
+                    || unchecked+="$sha"$'\t'unchecked$'\t'"$reason"$'\n'
+                continue
+            fi
         fi
         # A completed+success run proves every non-skipped job succeeded; for
         # in-progress, failed or cancelled runs, verify each attempt's job
@@ -561,13 +635,28 @@ qualified_commits() {
         fi
     done <<< "$runs"
     for sha in ${order[@]+"${order[@]}"}; do
-        [[ $linux_ready == *$'\n'"$sha"$'\n'* ]] || continue
-        if [[ $macos_ready == *$'\n'"$sha"$'\n'* ]]; then
+        if [[ $linux_ready != *$'\n'"$sha"$'\n'* ]]; then
+            grep "^$sha"$'\t' <<< "$unchecked" || :
+        elif [[ $macos_ready == *$'\n'"$sha"$'\n'* ]]; then
             printf '%s\ttrue\n' "$sha"
         else
             printf '%s\tfalse\n' "$sha"
         fi
     done
+}
+
+require_checked_files() {
+    local commit=$1 row state reason
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'require-checked-files needs a full commit SHA'
+    needs_files_job "$commit" || return 0
+    row=$(qualified_commits "$commit") || exit 1
+    IFS=$'\t' read -r _ state reason <<< "$row"
+    case $state in
+        true|false) return ;;
+        unchecked) ;;
+        *) reason='no recent qualification run on GitHub has finished its Linux bundle' ;;
+    esac
+    fail "$commit is not qualified: $reason; unless a run of it is still going, start one: gh workflow run release.yml -R $REPOSITORY --ref main -f commit=$commit -f verify_macos=true. It refuses a commit whose release.yml is not main's any more; cut a newer one then"
 }
 
 sign() {
@@ -654,7 +743,8 @@ case ${1:-} in
     require-tests) (($# == 2)) || fail 'usage: require-tests COMMIT'; require_tests "$2" ;;
     require-qualifiable) (($# == 2)) || fail 'usage: require-qualifiable COMMIT'; require_qualifiable "$2" ;;
     prepared-bundle) (($# == 2 || $# == 3)) || fail 'usage: prepared-bundle COMMIT [linux|macos]'; prepared_bundle "$2" "${3:-linux}" ;;
-    qualified-commits) (($# == 1)) || fail 'usage: qualified-commits'; qualified_commits ;;
+    qualified-commits) (($# <= 2)) || fail 'usage: qualified-commits [COMMIT]'; qualified_commits "${2:-}" ;;
+    require-checked-files) (($# == 2)) || fail 'usage: require-checked-files COMMIT'; require_checked_files "$2" ;;
     sign) (($# == 4)) || fail 'usage: sign DIR VERSION COMMIT'; sign "$2" "$3" "$4" ;;
     require-status-environment) (($# == 1)) || fail 'usage: require-status-environment'; require_status_environment ;;
     sign-status) (($# == 4)) || fail 'usage: sign-status DOCUMENT SHA256 STATUS'; sign_status "$2" "$3" "$4" ;;

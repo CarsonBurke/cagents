@@ -141,7 +141,9 @@ use crate::fs_safety;
 use crate::model::{OperationId, WorktreeId};
 #[cfg(all(test, feature = "ui"))]
 use crate::persistence::StateStore;
-pub use cagents_repository::git::{RemoteRecord, ValidatedBranchName, ValidationError};
+pub use cagents_repository::git::{
+    RemoteRecord, ValidatedBranchName, ValidationError, preferred_remote, preferred_remote_name,
+};
 #[doc(hidden)]
 pub use cagents_repository::git_read;
 use serde::{Deserialize, Serialize};

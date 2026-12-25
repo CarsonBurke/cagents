@@ -2577,6 +2577,7 @@ impl State {
                 };
                 if self.files[index].sync == ViewedSync::Unknown {
                     self.notice = Some("Viewed state is still loading. Wait for the remaining files, then try again.".into());
+                    self.pages.error = None;
                     self.pages.hydrate_all = true;
                     return ActionTask::none();
                 }
@@ -3377,6 +3378,7 @@ impl State {
         self.discussion.loading = false;
         self.viewed_after_load.clear();
         self.pages.loading = false;
+        self.pages.revalidating = None;
         let generation = self.generation;
         let load = self.load_generation;
         let cancellation = self.cancellation.clone();
@@ -3420,16 +3422,7 @@ impl State {
             self.clear_answered_notice();
         }
         self.read_error = None;
-        let entries_changed = self
-            .files
-            .iter()
-            .map(|f| &f.entry)
-            .ne(loaded.entries.iter());
-        let previous: HashMap<RepoPath, (bool, ViewedSync)> = self
-            .files
-            .drain(..)
-            .map(|file| (file.entry.path, (file.viewed, file.sync)))
-            .collect();
+        let previous_files = std::mem::take(&mut self.files);
         // The open file compares against the whole basis, which the base
         // moving under the pull request changes as surely as a new head.
         let basis_changed = self
@@ -3467,6 +3460,7 @@ impl State {
             // revision. Later marks keep showing until demanded, then only
             // their own page is reread.
             self.pages.loading = false;
+            self.pages.revalidating = None;
             self.pages.revalidate.clear();
             self.pages.error = None;
         }
@@ -3483,6 +3477,31 @@ impl State {
             self.comparisons = viewed::Comparisons::default();
         }
         self.files = join_files(&loaded.entries, &loaded.files);
+        if !revision_changed && loaded.next_file_cursor.is_some() && !self.pages.origin.is_empty() {
+            for file in &loaded.files.files {
+                if let Ok(path) = RepoPath::parse(&file.path) {
+                    self.pages.origin.remove(&path);
+                }
+            }
+            if !self.pages.origin.is_empty() {
+                let listed: BTreeSet<RepoPath> = self
+                    .files
+                    .iter()
+                    .map(|file| file.entry.path.clone())
+                    .collect();
+                for file in &previous_files {
+                    if !listed.contains(&file.entry.path)
+                        && self.pages.origin.contains_key(&file.entry.path)
+                    {
+                        self.files.push(ReviewFile {
+                            entry: file.entry.clone(),
+                            viewed: false,
+                            sync: ViewedSync::Unknown,
+                        });
+                    }
+                }
+            }
+        }
         self.keep_seen_of(&loaded.context.viewer);
         self.put_back_refused();
         self.read_marks(&loaded.files.files, &loaded.range);
@@ -3500,6 +3519,10 @@ impl State {
                 }
             }
         }
+        let previous: HashMap<&RepoPath, (bool, ViewedSync)> = previous_files
+            .iter()
+            .map(|file| (&file.entry.path, (file.viewed, file.sync)))
+            .collect();
         let mut verify_later_marks = false;
         for file in &mut self.files {
             if let Some(viewed) = self.viewed.wanted(&file.entry.path) {
@@ -3538,12 +3561,7 @@ impl State {
             self.pages.error = None;
             self.pages.hydrate_all = true;
         }
-        self.cache_dirty |= authority_changed
-            || entries_changed
-            || self
-                .files
-                .iter()
-                .any(|file| previous.get(&file.entry.path) != Some(&(file.viewed, file.sync)));
+        self.cache_dirty |= authority_changed || previous_files != self.files;
         self.files_truncated = loaded.files.truncated;
         self.rebuild_rows();
         self.clear_answered_mark();
@@ -3624,6 +3642,7 @@ impl State {
         if self.files[index].sync == ViewedSync::Unknown {
             self.pages.wanted = Some(self.files[index].entry.path.clone());
             self.pages.seek_unviewed = true;
+            self.pages.error = None;
         } else {
             select(self, self.files[index].entry.path.clone());
         }
@@ -5070,16 +5089,14 @@ impl State {
             windowed,
             |offset, height| Action::BrowserViewport { offset, height },
         );
-        let mut find =
+        let find = crate::ui_controls::field::clearable(
             crate::ui_controls::field::search("Search title, #123, @author", &self.browser_query)
-                .on_input(Action::BrowserQuery);
-        if !modal_open && !self.browser_query.is_empty() {
-            find = find.trailing_icon(crate::ui_controls::field::clear(Action::BrowserQuery(
-                String::new(),
-            )));
-        }
+                .on_input(Action::BrowserQuery),
+            &self.browser_query,
+            (!modal_open).then(|| Action::BrowserQuery(String::new())),
+        );
         let controls = widget::column::with_children(vec![
-            find.into(),
+            find,
             crate::ui_controls::field::select(
                 &BrowserFilter::ALL,
                 Some(self.browser_filter as usize),
