@@ -6214,7 +6214,6 @@ pub(in crate::host) fn owe_modes_had(
     had: &[crate::update::EndedMode],
 ) -> Result<(), String> {
     let modes = host.services().owed_modes();
-    let until = now();
     let mut known = Vec::new();
     for ended in had.iter().filter(|ended| changes_modes(ended.provider)) {
         let unnamed = ended.chat.to_string();
@@ -6228,8 +6227,10 @@ pub(in crate::host) fn owe_modes_had(
         if !ended.as_launched && !is_kept(conversation) && !is_kept(&unnamed) {
             held.owe(Some(&ended.mode));
         }
-        // What its provider's record names is older.
-        modes.knows(conversation, until);
+        // What its provider's record names from before that is older.
+        if let Some(until) = ended.known_until {
+            modes.knows(conversation, until);
+        }
         known.push(ended.chat);
     }
     if known.is_empty() {

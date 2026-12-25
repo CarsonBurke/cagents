@@ -154,6 +154,10 @@ pub struct EndedMode {
     /// Whether it was launched in this mode, which its next process then has
     /// anyway.
     pub as_launched: bool,
+    /// Until when the service knew of every change, in Unix milliseconds, if it
+    /// could say. A conversation whose provider had ended can have gone on
+    /// elsewhere since.
+    pub known_until: Option<u64>,
 }
 
 /// A conversation whose provider goes on without the service that asked it.
@@ -380,6 +384,11 @@ impl EndedMode {
             conversation: name_of(chat, Some(snapshot)).cloned(),
             mode: mode.to_owned(),
             as_launched,
+            known_until: if snapshot.exited {
+                snapshot.finished_at
+            } else {
+                crate::chat::now_ms()
+            },
         })
     }
 }
@@ -1498,7 +1507,7 @@ mod tests {
         let hosted = Hosted::read(&kept.hosted()).unwrap();
         assert!(hosted.offered);
         assert_eq!(hosted.sessions, Some(3));
-        assert_eq!(hosted.modes, [mode_of(&chat, "plan", false)]);
+        assert_eq!(undated(hosted.modes), [mode_of(&chat, "plan", false)]);
         let [ended] = &hosted.ended[..] else {
             panic!("one chat was at work");
         };
@@ -1524,7 +1533,16 @@ mod tests {
             conversation: chat.launch.session_id.clone(),
             mode: mode.into(),
             as_launched,
+            known_until: None,
         }
+    }
+
+    /// `modes` without until when each was known.
+    fn undated(mut modes: Vec<EndedMode>) -> Vec<EndedMode> {
+        for mode in &mut modes {
+            mode.known_until = None;
+        }
+        modes
     }
 
     /// Two accounts can each have a chat of one conversation. The note names
@@ -1589,7 +1607,7 @@ mod tests {
             let mut hosted = Hosted::default();
             hosted.note(None, chat, &snapshot);
             assert!(hosted.ended.is_empty());
-            hosted.modes
+            undated(hosted.modes)
         };
         let at_rest = |mode: Option<&str>| crate::chat::Snapshot {
             ready: true,
@@ -1647,6 +1665,53 @@ mod tests {
         chat.launch.session_id = None;
         let unnamed = noted(&chat, at_rest(Some("readOnly")));
         assert_eq!(unnamed, [mode_of(&chat, "readOnly", false)]);
+    }
+
+    /// Once its provider has ended, the conversation can go on elsewhere in
+    /// another mode, which the service doesn't hear of.
+    #[test]
+    fn a_mode_is_noted_with_until_when_the_service_knew_of_it() {
+        let chat: crate::chat::Session = serde_json::from_value(serde_json::json!({
+            "id": TerminalId::new(),
+            "launch": {
+                "provider": "Codex",
+                "recipe": {
+                    "program": "codex",
+                    "arguments": [],
+                    "working_directory": "/repo",
+                    "environment": {},
+                },
+                "session_id": "thread",
+            },
+        }))
+        .unwrap();
+        let known = |snapshot: crate::chat::Snapshot| {
+            let mut hosted = Hosted::default();
+            hosted.note(None, &chat, &snapshot);
+            hosted.modes[0].known_until
+        };
+        let runs = crate::chat::Snapshot {
+            ready: true,
+            permission_mode: Some("workspaceWrite".into()),
+            finished_at: Some(7),
+            ..Default::default()
+        };
+        let before = crate::chat::now_ms();
+        let now = known(runs.clone());
+        assert!(before.is_some() && before <= now && now <= crate::chat::now_ms());
+
+        let parked = crate::chat::Snapshot {
+            ready: false,
+            exited: true,
+            provider_parked: true,
+            ..runs
+        };
+        assert_eq!(known(parked.clone()), Some(7));
+        let unasked = crate::chat::Snapshot {
+            finished_at: None,
+            ..parked
+        };
+        assert_eq!(known(unasked), None);
     }
 
     /// Also where only what it shows tells that both are one conversation.
