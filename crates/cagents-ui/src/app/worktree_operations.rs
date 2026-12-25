@@ -690,9 +690,9 @@ impl Cagents {
             let setup = if let Some(intent) = &setup_intent {
                 self.prepare_worktree_setup_task(id, worktree.path.clone(), intent, Duration::ZERO)
             } else if let Some(error) = invalid_setup {
-                cosmic::task::message(Message::WorktreeSetupPrepared {
+                cosmic::task::message(Message::WorktreeSetupUnusable {
                     worktree: worktree.path.clone(),
-                    result: Err(format!(".cagents/worktree.toml can't be used: {error}")),
+                    error,
                 })
             } else {
                 Task::none()

@@ -1226,7 +1226,9 @@ cagents work setup prepare .worktrees/fix-login   # copy approved files and prin
 
 Copy-only configurations need no trust; setup commands require explicit user
 approval tied to the file's SHA-256 fingerprint and are never executed
-implicitly. If a worktree's setup never began, for example because the app closed
+implicitly. If the file can't be used when a worktree is created, the worktree is
+made without its setup, and Notices names the fault and the command to run once
+you have fixed it. If a worktree's setup never began, for example because the app closed
 first, Notices says at the next start that it may not have been set up and offers
 **Run setup**. See [Worktree setup](worktree-setup.md) for the full configuration
 format and safety guarantees.

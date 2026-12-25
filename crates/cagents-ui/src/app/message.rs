@@ -747,6 +747,11 @@ pub enum Message {
         worktree: PathBuf,
         result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
     },
+    /// The project's setup file can't be used, for this reason.
+    WorktreeSetupUnusable {
+        worktree: PathBuf,
+        error: String,
+    },
     WorktreeInputResolved {
         project_id: ProjectId,
         operation_id: crate::model::OperationId,

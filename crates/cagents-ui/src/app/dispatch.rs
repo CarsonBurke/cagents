@@ -2669,6 +2669,10 @@ impl Cagents {
             Message::WorktreeSetupPrepared { worktree, result } => {
                 self.finish_worktree_setup_prepare(worktree, result.map(|prep| *prep))
             }
+            Message::WorktreeSetupUnusable { worktree, error } => {
+                self.report_unusable_worktree_setup(&worktree, error);
+                Task::none()
+            }
             Message::WorktreeInputResolved {
                 project_id,
                 operation_id,

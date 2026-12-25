@@ -996,19 +996,12 @@ impl Cagents {
                 Task::none()
             }
             Err(error) => {
-                let place = if crate::device::is_remote() {
-                    "a terminal on the device"
-                } else {
-                    "a terminal"
-                };
                 self.status = Some(
                     TransientNotice::warning(
                         Raised::Asked,
                         format!(
-                            "Created the worktree, but couldn't finish setting it up. If it's still there, you can run `cagents work setup prepare {}` in {place}: it copies the files and prints the setup command.",
-                            cagents::process::shell_quote(
-                                &worktree.display().to_string()
-                            ),
+                            "Created the worktree, but couldn't finish setting it up. If it's still there, you can run {}: it copies the files and prints the setup command.",
+                            setup_prepare_command(&worktree),
                         ),
                     )
                     .with_cause(error),
@@ -1016,6 +1009,30 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    /// Preparing it again would stop at the same fault until it is mended.
+    pub(super) fn report_unusable_worktree_setup(&mut self, worktree: &Path, error: String) {
+        // Of TOML that can't be read, the lines in between draw where it is.
+        let mut lines = error.lines().map(str::trim).filter(|line| !line.is_empty());
+        let first = lines
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([':', '.']);
+        let fault = match lines.next_back() {
+            Some(last) => format!("{first}: {}", last.trim_end_matches('.')),
+            None => first.to_owned(),
+        };
+        self.status = Some(
+            TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "Created the worktree, but its setup didn't run, as `.cagents/worktree.toml` can't be used: {fault}. Fix that file in the project's main checkout, then run {}: it copies the files and prints the setup command.",
+                    setup_prepare_command(worktree),
+                ),
+            )
+            .with_details(error),
+        );
     }
 
     /// Resolves the dialog's request, keeping it open until Git answers.
@@ -1929,6 +1946,19 @@ fn nothing_to_copy(patterns: &[String]) -> String {
     }
     format!(
         "Setup found nothing it can copy for {named}. It leaves out links and anything it can't read."
+    )
+}
+
+/// The command that sets up `worktree`, and where to run it.
+fn setup_prepare_command(worktree: &Path) -> String {
+    let place = if crate::device::is_remote() {
+        "a terminal on the device"
+    } else {
+        "a terminal"
+    };
+    format!(
+        "`cagents work setup prepare {}` in {place}",
+        cagents::process::shell_quote(&worktree.display().to_string())
     )
 }
 
@@ -3330,6 +3360,8 @@ mod tests {
     async fn an_invalid_setup_is_told_once_the_worktree_is_made() {
         use crate::repository::{WorktreeLock, WorktreeRecord};
         use cosmic::iced::futures::StreamExt;
+        const FAULT: &str =
+            "TOML parse error at line 1, column 5\n  |\n1 | copy\n  |     ^\nexpected `=`\n";
         for skipped in [false, true] {
             let Fixture {
                 mut app,
@@ -3339,7 +3371,7 @@ mod tests {
             let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
             app.dialogs.worktree.as_mut().unwrap().draft.skip_setup = skipped;
             let _ = app.update(Message::SubmitWorktree);
-            setup_answered(&mut app, Err("expected `=`".into()));
+            setup_answered(&mut app, Err(FAULT.into()));
             let id = resolution(&app);
             let _ = app.update(Message::WorktreeInputResolved {
                 project_id: project,
@@ -3378,7 +3410,7 @@ mod tests {
                 .await;
             let setup = sent.into_iter().find_map(|action| match action {
                 iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::WorktreeSetupPrepared { .. },
+                    message @ Message::WorktreeSetupUnusable { .. },
                 )) => Some(message),
                 _ => None,
             });
@@ -3389,12 +3421,11 @@ mod tests {
             drop(app.update(setup));
             let notice = &app.notices.entries.back().expect("a notice").notice;
             assert_eq!(notice.severity, NoticeSeverity::Warning);
-            assert!(notice.message.starts_with("Created the worktree, but"));
-            assert!(
-                notice.details.as_deref().is_some_and(
-                    |details| details.contains("worktree.toml can't be used: expected")
-                )
+            assert_eq!(
+                notice.message,
+                "Created the worktree, but its setup didn't run, as `.cagents/worktree.toml` can't be used: TOML parse error at line 1, column 5: expected `=`. Fix that file in the project's main checkout, then run `cagents work setup prepare /one` in a terminal: it copies the files and prints the setup command."
             );
+            assert_eq!(notice.details.as_deref(), Some(FAULT));
         }
     }
 
