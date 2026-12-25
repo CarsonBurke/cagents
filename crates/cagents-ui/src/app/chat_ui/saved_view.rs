@@ -305,6 +305,11 @@ impl Runtime {
             .take_if(|view| matches!(view, SavedView::Unavailable));
     }
 
+    /// Whether this shows a chat that no connection has brought here.
+    pub(in crate::app) fn never_attached(&self) -> bool {
+        self.disconnected && self.handle().is_none()
+    }
+
     /// Whether this is a chat being connected for the first time here, with
     /// nothing on its page or under way that its saved conversation could get
     /// in the way of.

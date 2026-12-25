@@ -1398,6 +1398,37 @@ fn retained_agent_attach_fallback_preserves_draft_and_queue_across_preparation()
     );
 }
 
+/// The saved page is shown while the attach is under way, and what was sent
+/// or written on it goes along to the chat that opens instead.
+#[test]
+fn missing_agent_attach_fallback_takes_along_what_its_page_holds() {
+    if isolated("missing_agent_attach_fallback_takes_along_what_its_page_holds") {
+        return;
+    }
+    let _daemon = ScriptedDaemon::start();
+    let (_checkout, mut app, _hidden, _fenced, attached, _source, _running) =
+        resume_agent_left_without_pane("Sent on the page");
+    chat_ui::send_on_page_for_test(&mut app, attached, "Written after it");
+    let refusal = crate::chat::StartFailure {
+        message: "Exact native chat not found; only saved read-only history can be reattached without a resident actor".into(),
+        recovery: crate::chat::Recovery::Blocked,
+    };
+    let reply = chat_ui::failed_chat_start_message(&app, attached, refusal);
+    drop(app.update(reply));
+
+    assert!(!app.card_state(attached).unwrap().existence.is_open());
+    let fallback = app.workspace.focused().unwrap();
+    assert_ne!(fallback, attached);
+    assert_eq!(
+        app.chat_start_intent_for_test(fallback),
+        Some(crate::chat::Intent::Start)
+    );
+    assert_eq!(
+        app.draft_to_keep(fallback, None).text,
+        "Sent on the page\nWritten after it"
+    );
+}
+
 #[test]
 fn missing_agent_attach_fallback_preserves_other_pane_focus_and_active_channel() {
     if isolated("missing_agent_attach_fallback_preserves_other_pane_focus_and_active_channel") {
