@@ -13,6 +13,16 @@ impl PullRequestDialog {
             && self.branch == unsent.branch
     }
 
+    /// Whether `other` is this pull request as it was sent, whichever way
+    /// each was opened: only a candidate's page names a candidate.
+    fn is_as_sent(&self, other: &UnsentPullRequest) -> bool {
+        let sent = UnsentPullRequest {
+            candidate: other.candidate,
+            ..self.unsent(true)
+        };
+        *other == sent
+    }
+
     fn unsent(&self, sent: bool) -> UnsentPullRequest {
         UnsentPullRequest {
             project: self.project_id,
@@ -88,24 +98,27 @@ impl Cagents {
     /// Settles what is kept of `dialog` once its creation answers. Its text
     /// goes once the pull request exists, also from a dialog that was opened
     /// again meanwhile. What the person has written since stays, and asks to
-    /// check GitHub first only while the outcome is unknown.
+    /// check GitHub first only while the outcome is unknown. `dialog` learns
+    /// the candidate it was opened again from, which the pull request is of.
     pub(super) fn pull_request_answered(
         &mut self,
-        dialog: &PullRequestDialog,
+        dialog: &mut PullRequestDialog,
         result: &Result<PullRequestCreationOutcome, PullRequestNotSent>,
     ) -> Task<Message> {
         let mut closed = Task::none();
         if let Ok(PullRequestCreationOutcome::Created { .. }) = result {
-            let created = dialog.unsent(true);
+            let open = self.dialogs.pull_request.as_ref();
+            let open = open.map(|open| open.unsent(true));
+            // One closed again meanwhile is among those kept.
+            dialog.candidate = dialog.candidate.or_else(|| {
+                (open.iter().chain(&self.dialogs.unsent_pull_requests))
+                    .filter(|unsent| dialog.takes_back(unsent))
+                    .find_map(|unsent| unsent.candidate)
+            });
             self.dialogs
                 .unsent_pull_requests
-                .retain(|unsent| *unsent != created);
-            if self
-                .dialogs
-                .pull_request
-                .as_ref()
-                .is_some_and(|open| open.unsent(true) == created)
-            {
+                .retain(|unsent| !dialog.is_as_sent(unsent));
+            if open.is_some_and(|open| dialog.is_as_sent(&open)) {
                 self.dialogs.pull_request = None;
                 self.pull_request_dictation_forget();
                 if !self.pull_request_restore_covered() {

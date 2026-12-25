@@ -6097,6 +6097,44 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     assert!(app.unsent_text().is_empty());
 }
 
+/// Sent from the sidebar and opened again from its candidate's page before
+/// GitHub answers, the form is still the one that was sent: it closes once the
+/// pull request exists, and the candidate becomes that.
+#[test]
+fn a_pull_request_opened_again_from_its_candidate_closes_once_it_exists() {
+    for closed_again in [false, true] {
+        let mut app = context_inspector_test_app(false);
+        let sent = submitted_pull_request(&mut app);
+        assert_eq!(sent.candidate, None);
+        drop(app.open_pull_request_dialog(PullRequestDialog {
+            title: String::new(),
+            body: String::new().into(),
+            ..sent.clone()
+        }));
+        let candidate = uuid::Uuid::new_v4();
+        let open = app.dialogs.pull_request.as_mut().unwrap();
+        assert_eq!(open.title, sent.title);
+        open.candidate = Some(candidate);
+        if closed_again {
+            drop(app.pull_request_edited());
+            drop(app.update(Message::CancelDialog));
+            assert!(app.dialogs.pull_request.is_none());
+        }
+
+        let created = Ok(PullRequestCreationOutcome::Created {
+            key: crate::github::PullRequestKey::new(sent.repository.clone(), 1).unwrap(),
+            url: Url::parse("https://github.com/owner/repo/pull/1").unwrap(),
+            pull_request: None,
+            normalization_warning: None,
+        });
+        let mut answered = sent.clone();
+        drop(app.pull_request_answered(&mut answered, &created));
+        assert!(app.dialogs.pull_request.is_none());
+        assert!(app.unsent_text().is_empty());
+        assert_eq!(answered.candidate, Some(candidate));
+    }
+}
+
 /// Escape, Cancel and a click outside all leave what was written for the
 /// next time.
 #[test]
@@ -17314,6 +17352,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         prompt_answering: crate::prompt_answering_ui::State::default(),
         work_ui: crate::work_ui::State::default(),
         candidates_ui: crate::candidates_ui::State::default(),
+        comment_chats: candidate_comments::Chats::new(),
         window_comes_back: true,
         automation_approval: automation_approval::State::default(),
         active_workspace: None,

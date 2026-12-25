@@ -119,6 +119,11 @@ pub(super) fn pane_in_a_new_channel(
     card: crate::model::CardId,
     chat: chat::Session,
 ) {
+    show_pane(host, project, card, CardKind::Chat(chat));
+}
+
+/// Shows `kind` in pane `card` of a new channel of `project`.
+fn show_pane(host: &SharedHost, project: &Path, card: crate::model::CardId, kind: CardKind) {
     use crate::{agent_execution::Placement, model::ChannelId, workspace_model::views::Pane};
     let channel = ChannelId::new();
     let registry = registry(host).unwrap();
@@ -143,7 +148,7 @@ pub(super) fn pane_in_a_new_channel(
                 agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
-                kind: CardKind::Chat(chat),
+                kind,
                 scope: Some(project.to_path_buf()),
             }],
         })
@@ -435,6 +440,72 @@ fn resume_refuses_what_it_cannot_name_exactly() {
     assert!(error.contains("No session or agent matches"), "{error}");
     let error = resume(&host, "ab".into()).unwrap_err();
     assert!(error.contains("at least 4 characters"), "{error}");
+}
+
+/// A closed agent leaves nothing to resume, and the refusal begins with the
+/// words by which Candidates knows to start a new chat for a comment.
+#[test]
+fn a_closed_agent_has_no_conversation_to_resume() {
+    if in_child("a_closed_agent_has_no_conversation_to_resume") {
+        return;
+    }
+    let (host, accepted, _) = run_and_stop(crate::daemon::read_boot_id().unwrap(), false);
+    let session = session_of(&host, accepted.agent.id);
+    process(
+        &host,
+        Authority::default(),
+        Operation::Close(accepted.agent.id),
+    )
+    .unwrap();
+    for handle in [session.id.to_string(), accepted.agent.id.to_string()] {
+        let error = resume(&host, handle).unwrap_err();
+        assert!(
+            error.starts_with(crate::agent_execution::NO_CONVERSATION),
+            "{error}"
+        );
+    }
+}
+
+/// A terminal that no longer runs, as after a restart, isn't closed while a
+/// pane shows it: a comment for its agent must not go to a new chat beside it.
+#[test]
+fn a_stopped_terminal_in_a_pane_is_not_called_closed() {
+    use crate::model::{CardId, LaunchRecipe, TerminalContinuity, TerminalSession};
+    if in_child("a_stopped_terminal_in_a_pane_is_not_called_closed") {
+        return;
+    }
+    let (host, _, _) = run_and_stop(crate::daemon::read_boot_id().unwrap(), false);
+    let project = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap())
+        .join("project");
+    let recipe = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: project.clone(),
+        environment: Default::default(),
+    };
+    let terminal = TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: TerminalId::new(),
+        launch: recipe.clone(),
+        transcript_path: None,
+        resume_hint: None,
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe,
+            last_exit: None,
+        },
+    };
+    let id = terminal.id;
+    show_pane(&host, &project, CardId::new(), CardKind::Terminal(terminal));
+    let error = resume(&host, id.to_string()).unwrap_err();
+    assert!(error.contains("is still open"), "{error}");
+    let error = resume(&host, TerminalId::new().to_string()).unwrap_err();
+    assert!(
+        error.starts_with(crate::agent_execution::NO_CONVERSATION),
+        "{error}"
+    );
 }
 
 /// An ID that was given out for a session since replaced, and that nothing
