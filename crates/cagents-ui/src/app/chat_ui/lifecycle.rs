@@ -1438,7 +1438,11 @@ impl Cagents {
             } else {
                 chat::Intent::Start
             };
-        self.open_chat(card, session, intent)
+        let opening = self.open_chat(card, session, intent);
+        if intent == chat::Intent::Start {
+            self.show_page_while_starting(card, saved_view::Connect::Asked);
+        }
+        opening
     }
 
     /// Whether this window knows, without a connection to it, that `session`
@@ -2760,7 +2764,8 @@ impl Cagents {
                 // A paste or attachment still arriving only disables Fresh in
                 // place (see `stopped`); withdrawing the offer would swap the
                 // primary button for Close under the pointer.
-                runtime.offers_fresh_conversation()
+                (runtime.offers_fresh_conversation()
+                    || (runtime.disconnected && self.chat_ui.fresh_offers.contains(&card)))
                     && self.card_state(card).is_some_and(|state| matches!(&state.kind, CardKind::Chat(current) if current == &runtime.session || current == &runtime.return_session()))
             }
             _ => {
@@ -3427,6 +3432,9 @@ impl Cagents {
                 false
             }
             _ if self.chat_out_of_reach(card) => false,
+            // Its page is only the saved conversation: the agent connecting
+            // behind it may be at work.
+            Some(CardRuntime::Chat(_)) if self.chat_opens_to_page(card) => false,
             // Closing gives up the start under way, and with it the agent it
             // goes back to. A start that only waits to be admitted leaves the
             // agent as it is; see `chat_abandon_start`.

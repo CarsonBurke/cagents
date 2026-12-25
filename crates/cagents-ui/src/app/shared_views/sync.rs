@@ -2091,6 +2091,7 @@ impl Cagents {
                 || self.shared_views.defaults.contains_key(&pane.id)
                 || self.pane_move_lifecycle_pending(pane.id)
                 || self.chat_awaiting_admission(pane.id)
+                || self.page_awaits_connection(pane.id)
                 || self.saved_terminals.entries.contains_key(&pane.id)
                 || !self.cards.contains_key(&pane.id)
                 || matches!(self.cards.get(&pane.id), Some(CardRuntime::Loading))

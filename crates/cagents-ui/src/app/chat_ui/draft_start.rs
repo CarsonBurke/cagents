@@ -3018,6 +3018,14 @@ impl Cagents {
         target: Target,
         pending: IdleResumeAction,
     ) -> Task<Message> {
+        if self.chat_opens_to_page(target.card) {
+            // The start it needs is already on its way.
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                runtime.connect.ask();
+            }
+            self.run_once_started(target, pending, true);
+            return Task::none();
+        }
         if self.chat_start_pending(target.card) {
             return Task::none();
         }
@@ -3042,6 +3050,54 @@ impl Cagents {
             self.run_once_started(target, pending, reconnects || saved);
         }
         reconnect
+    }
+
+    /// Sends what is written in `target`'s chat, which isn't connected, by
+    /// connecting it. A chat that opens to its page meanwhile lists the
+    /// message in its queue, and leaves the box free for the next one.
+    pub(super) fn send_once_connected(
+        &mut self,
+        target: Target,
+        mode: PromptMode,
+    ) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime(target) else {
+            return Task::none();
+        };
+        // Only the agent knows its commands, and it reads one only where a
+        // message begins. It goes from the box, to be read as one then.
+        if may_be_command(&runtime.composer.text()) {
+            if !runtime.followups.is_empty() {
+                return self.decline_send(
+                    target,
+                    SendRefusal::SubmissionRejected,
+                    "Send or remove the messages waiting here first, then use this command.",
+                );
+            }
+            let revision = runtime.revision;
+            return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
+        }
+        let connecting = if self.chat_start_pending(target.card) {
+            Task::none()
+        } else {
+            self.handle_chat_ui(Action::Reconnect(target))
+        };
+        let opens_to_page = self.chat_opens_to_page(target.card);
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return connecting;
+        };
+        if !opens_to_page {
+            let revision = runtime.revision;
+            self.run_once_started(target, IdleResumeAction::Submit { revision, mode }, true);
+            return connecting;
+        }
+        runtime.connect.ask();
+        runtime.queue_written(true);
+        self.persist();
+        Task::batch([
+            connecting,
+            self.update_resume_continued(target.card),
+            self.follow_sent_message(target),
+        ])
     }
 
     /// Runs `pending` once the start now under way for `target` has its
@@ -3184,7 +3240,9 @@ impl Cagents {
         step: Option<QueuedStep>,
         latest_reader: LatestReader,
     ) -> Option<Task<Message>> {
-        if self.chat_start_pending(target.card) || self.chat_closed_elsewhere(target.card) {
+        let starting = self.chat_start_pending(target.card)
+            && !(saved_view::reads_history(&command) && self.chat_opens_to_page(target.card));
+        if starting || self.chat_closed_elsewhere(target.card) {
             return None;
         }
         if command.carries_attachments() && self.card_elsewhere(target.card) {
@@ -3578,6 +3636,15 @@ impl Cagents {
         }
         ask_what_became(target, self.card_endpoint(target.card), questions)
     }
+}
+
+/// Whether `text` begins as a command does, for an agent that has yet to say
+/// which ones it has. A path has another slash in its first word.
+fn may_be_command(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix('/')
+        .and_then(|rest| rest.split(char::is_whitespace).next())
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
 }
 
 /// Said where a message was to go once its chat connected, and it didn't.
