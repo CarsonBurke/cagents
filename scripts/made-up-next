@@ -62,7 +62,7 @@ NEW_FIELD = """\
 CHANGES = [
     ("a named operation, made_up.next.v1", [
         Edit(CAPABILITIES, "pub enum Capability {", below="    MadeUpNext,\n"),
-        Edit(CAPABILITIES, "    pub(super) const ALL: &[Self] = &[", below="        Self::MadeUpNext,\n"),
+        Edit(CAPABILITIES, "    const ALL: &[Self] = &[", below="        Self::MadeUpNext,\n"),
         Edit(CAPABILITIES, '            Self::WorkspaceSequence => "workspace.sequence.v1",',
              above='            Self::MadeUpNext => "made_up.next.v1",\n'),
         Edit("src/terminal/ipc/named.rs", "pub struct WorkspaceSequence;", below="""
