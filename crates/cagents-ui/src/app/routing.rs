@@ -227,6 +227,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
         | Message::TrustProject { .. }
+        | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
@@ -344,6 +345,8 @@ pub(super) fn background_poll(message: &Message) -> bool {
                     | phone_ui::Action::ConnectionsObserved { .. }
                     | phone_ui::Action::Probed(_)
                     | phone_ui::Action::Progressed(..)
+                    | phone_ui::Action::AskDevices
+                    | phone_ui::Action::Withdrawn(_)
             )
             // Starts a background read of the Changes panel and nothing
             // else; the read's answer is projected when it lands.
@@ -427,6 +430,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
                 | Message::TrustProject { .. }
+                | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
                 | Message::SettingsDraftChanged { .. }
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings

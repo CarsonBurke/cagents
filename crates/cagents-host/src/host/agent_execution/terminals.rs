@@ -111,6 +111,8 @@ pub(in crate::host) enum Guardrail {
     Names,
     /// Approving the commands a project runs in each new worktree.
     WorktreeSetup,
+    /// Which projects chats trust, so that they start with what those bring.
+    ProjectTrust,
 }
 
 impl Guardrail {
@@ -171,6 +173,10 @@ impl Guardrail {
             Self::WorktreeSetup => (
                 "Only the person approves the setup commands of `.cagents/worktree.toml`",
                 "Ask the person to approve them from New worktree in cagents, or with `cagents work setup trust`.",
+            ),
+            Self::ProjectTrust => (
+                "Only the person says which projects chats trust",
+                "Ask the person to change it in Settings, under Projects.",
             ),
         };
         format!("{what}. This is a consent guardrail, not a security boundary. {instead}")
@@ -1373,6 +1379,17 @@ pub(in crate::host) fn may_drive_browsers_approved(
 fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String> {
     super::caller(host, authority)?;
     Ok(super::caller_ceiling(host, authority)?.is_some_and(|ceiling| ceiling.may_approve()))
+}
+
+/// Whether `authority` is a session on this computer with Full approvals, as
+/// they are now. It may do through cagents what the person may, recorded as
+/// its own doing. A linked computer's session never is one, whatever its
+/// approvals, nor is the person.
+pub(in crate::host) fn full_agent(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<bool, String> {
+    Ok(!super::super::device_trust::is_peer_capability(authority) && full_access(host, authority)?)
 }
 
 /// Admits typing into a terminal the caller's lineage controls. One it

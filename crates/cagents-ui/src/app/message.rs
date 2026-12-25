@@ -838,6 +838,7 @@ pub enum Message {
         project: String,
         trusted: bool,
     },
+    DeviceProjectTrust(device_project_trust::Action),
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,

@@ -484,6 +484,13 @@ pub(super) fn prepare_upgrade_with_carry_policy(
             paired_codex,
         )
     };
+    // The agent in each carried terminal, for the conversations this update
+    // restarts. A terminal refuses the question once its input is cut.
+    let restarts = !terminals.is_empty()
+        || chats
+            .iter()
+            .any(|chat| !chat.source.native_continuity.retains_provider());
+    let mut agents = Vec::with_capacity(carried.len());
     // Exclusive control fences raw client input; it does not stop the PTY
     // parser generating reply frames from later child output. Stop each
     // carried reader losslessly before ACK, then retain the exact reversible
@@ -500,6 +507,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
             }
             state.terminals[&terminal.source.id].handle.clone()
         };
+        agents.push(restarts.then(|| handle.observe_agent_process()).flatten());
         // Input still reaching a terminal's program, or a reply to a query it
         // just made, settles in moments or once it reads. The terminal resumed
         // and every earlier cut rolls back as `prepared_input` drops, so busy
@@ -593,6 +601,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
     let mut checkpoint = Checkpoint::new(proof, saved, carried, chats);
     checkpoint.preserve_carried = require_continuity;
     checkpoint.saved_at_ms = Some(store.next_saved_at_ms());
+    refuse_agents_launched_into_restarted_conversations(&checkpoint, &agents)?;
     let counts = (
         (checkpoint.terminals.len() + checkpoint.carried.len()) as u64,
         checkpoint.chats.len() as u64,
@@ -653,6 +662,44 @@ pub(super) fn prepare_upgrade_with_carry_policy(
     state.begin_shutdown();
     state.shutdown_capabilities.clear();
     Ok(counts)
+}
+
+/// An agent typed into a shell pane keeps naming the conversation it was
+/// launched into after leaving it, and only its process shows that: the pane's
+/// launch is the shell. The restore can't tell it from a second writer, and
+/// would stop once this daemon is gone. `agents` holds the one seen in each of
+/// `checkpoint.carried`, in its order.
+///
+/// A standalone Codex conversation counts on macOS too. Its restore skips
+/// [`crate::upgrade::ensure_no_surviving_process`], but what it reads instead
+/// takes any Codex process whose arguments name the conversation for its
+/// writer.
+fn refuse_agents_launched_into_restarted_conversations(
+    checkpoint: &crate::upgrade::handoff::Checkpoint,
+    agents: &[Option<crate::model::agent_recovery::AgentProcess>],
+) -> Result<(), ProtocolError> {
+    let restarted = checkpoint.restarted_conversations();
+    if restarted.is_empty() {
+        return Ok(());
+    }
+    for (terminal, agent) in checkpoint.carried.iter().zip(agents) {
+        let Some(agent) = agent else {
+            continue;
+        };
+        if restarted.iter().any(|&(pane, provider, conversation)| {
+            pane != terminal.source.id
+                && provider == agent.provider
+                && agent.launched_into(conversation)
+        }) {
+            return Err(upgrade_error(format!(
+                "{} in {} (terminal {}) was started on a conversation that is now open elsewhere, where the update has to restart it. The update was not carried out. Quit that agent or close the other conversation, then update again.",
+                agent.provider.label(),
+                agent.launch.working_directory.display(),
+                terminal.source.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A Codex conversation checkpointed from its own terminal, which the update
@@ -1709,14 +1756,13 @@ pub(super) fn defer_idle_upgrade_restart(
 pub(super) fn restart_or_stop(
     host: &SharedHost,
     chat: &crate::upgrade::handoff::Chat,
-    unattached: &mut Vec<crate::upgrade::handoff::UnattachedChat>,
     queue_budget: &crate::chat::runtime::UpgradeRestoreQueueBudget,
     candidate_authors: Option<&BTreeSet<String>>,
-) -> Result<(), String> {
+) -> Result<Option<crate::upgrade::handoff::UnattachedChat>, String> {
     match candidate_authors.map(|authors| defer_idle_upgrade_restart(host, chat, authors)) {
         Some(Ok(true)) => {
             tracing::info!(session = %chat.source.id, "left a stopped provider for its next prompt");
-            return Ok(());
+            return Ok(None);
         }
         None | Some(Ok(false)) => {}
         Some(Err(error)) => {
@@ -1734,7 +1780,7 @@ pub(super) fn restart_or_stop(
         None => super::super::chat::restore_upgrade_with_queue_budget(host, chat, queue_budget),
     };
     let Err(reason) = restarted else {
-        return Ok(());
+        return Ok(None);
     };
     if crate::daemon::termination_requested() {
         return Err(RESTORE_TERMINATED.to_owned());
@@ -1744,11 +1790,10 @@ pub(super) fn restart_or_stop(
     })?;
     tracing::warn!(session = %chat.source.id, %reason,
         "a conversation the update stopped could not be restarted; its restart was stopped, nothing was resent, and the rest of the update was restored");
-    unattached.push(crate::upgrade::handoff::UnattachedChat::stopped(
+    Ok(Some(crate::upgrade::handoff::UnattachedChat::stopped(
         chat.clone(),
         reason,
-    ));
-    Ok(())
+    )))
 }
 
 #[cfg(test)]
@@ -2269,10 +2314,10 @@ pub(super) fn restore_upgrade_checkpoint(
     let mut unattached = Vec::new();
     let mut reattached = Vec::new();
     let mut interrupted_setups = false;
-    // Restarts stay serial: a Codex TUI needs its exact listener first, and a
-    // failed restart must be positively stopped before restore proceeds. Share
-    // lock queue time so one external lock holder cannot delay every restart
-    // by another minute while this daemon cannot yet accept clients.
+    // Codex restarts stay serial: a TUI needs its exact listener first, and
+    // servers starting together would queue behind each other's startup lock.
+    // Share lock queue time so one external lock holder cannot delay every
+    // restart by another minute while this daemon cannot yet accept clients.
     let queue_budget = crate::chat::runtime::UpgradeRestoreQueueBudget::default();
     // Verified updates need the existing successor roster. Ordinary startup
     // can defer an unopened chat once it knows no candidate needs its author.
@@ -2289,18 +2334,18 @@ pub(super) fn restore_upgrade_checkpoint(
     } else {
         None
     };
+    let started = std::time::Instant::now();
     let restored = (|| {
         // A managed CLI connects to its thread's server. Recreate that exact
         // actor first; starting the TUI first races a socket that does not exist.
         for chat in &checkpoint.chats {
             if ChatRestore::of(chat) == ChatRestore::CodexListener {
-                restart_or_stop(
+                unattached.extend(restart_or_stop(
                     host,
                     chat,
-                    &mut unattached,
                     &queue_budget,
                     candidate_authors.as_ref(),
-                )?;
+                )?);
             }
         }
         // Carried terminals are adopted before anything is relaunched: their
@@ -2383,12 +2428,16 @@ pub(super) fn restore_upgrade_checkpoint(
         // or resent for it. So one refusal, such as Codex no longer finding the
         // thread's rollout, is that conversation's problem to report, not a
         // reason to keep every other session and the daemon itself down.
-        for chat in &checkpoint.chats {
-            if ChatRestore::of(chat) != ChatRestore::Retained
-                || reattached.contains(&chat.source.id)
-            {
-                continue;
-            }
+        // The checkpoint names no conversation twice, so none waits for another.
+        let retained: Vec<_> = checkpoint
+            .chats
+            .iter()
+            .filter(|chat| {
+                ChatRestore::of(chat) == ChatRestore::Retained
+                    && !reattached.contains(&chat.source.id)
+            })
+            .collect();
+        let refused = side_by_side::try_each(&retained, |chat| {
             if crate::daemon::termination_requested() {
                 return Err(RESTORE_TERMINATED.to_owned());
             }
@@ -2397,19 +2446,24 @@ pub(super) fn restore_upgrade_checkpoint(
             } else {
                 super::super::chat::restore_upgrade(host, chat)
             };
-            if let Err(reason) = restore {
-                if crate::daemon::termination_requested() {
-                    return Err(RESTORE_TERMINATED.to_owned());
-                }
-                tracing::warn!(session = %chat.source.id, %reason,
-                    "retained native conversation could not be reattached after the upgrade; its holder and checkpoint evidence were kept and nothing was restarted or resent");
-                host.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .native_adoption_failures
-                    .remember_upgrade(chat, &reason);
-                unattached.push(UnattachedChat::new(chat.clone(), reason));
-            } else {
-                reattached.push(chat.source.id);
+            let Err(reason) = restore else {
+                return Ok(None);
+            };
+            if crate::daemon::termination_requested() {
+                return Err(RESTORE_TERMINATED.to_owned());
+            }
+            tracing::warn!(session = %chat.source.id, %reason,
+                "retained native conversation could not be reattached after the upgrade; its holder and checkpoint evidence were kept and nothing was restarted or resent");
+            host.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .native_adoption_failures
+                .remember_upgrade(chat, &reason);
+            Ok(Some(UnattachedChat::new((*chat).clone(), reason)))
+        })?;
+        for (chat, refused) in retained.iter().zip(refused) {
+            match refused {
+                Some(refused) => unattached.push(refused),
+                None => reattached.push(chat.source.id),
             }
         }
         for terminal in &checkpoint.terminals {
@@ -2502,21 +2556,25 @@ pub(super) fn restore_upgrade_checkpoint(
                 )
                 .map_err(|error| error.message)?;
         }
-        for chat in &checkpoint.chats {
-            if ChatRestore::of(chat) != ChatRestore::Relaunch {
-                continue;
-            }
+        let restart = |chat: &&crate::upgrade::handoff::Chat| {
             if crate::daemon::termination_requested() {
                 return Err(RESTORE_TERMINATED.to_owned());
             }
-            restart_or_stop(
-                host,
-                chat,
-                &mut unattached,
-                &queue_budget,
-                candidate_authors.as_ref(),
-            )?;
+            restart_or_stop(host, chat, &queue_budget, candidate_authors.as_ref())
+        };
+        let (codex, others): (Vec<_>, Vec<_>) = checkpoint
+            .chats
+            .iter()
+            .filter(|chat| ChatRestore::of(chat) == ChatRestore::Relaunch)
+            .partition(|chat| chat.launch.provider == crate::agent::Provider::Codex);
+        for chat in &codex {
+            unattached.extend(restart(chat)?);
         }
+        unattached.extend(
+            side_by_side::try_each(&others, restart)?
+                .into_iter()
+                .flatten(),
+        );
         let recovered = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             checkpoint
@@ -2545,6 +2603,12 @@ pub(super) fn restore_upgrade_checkpoint(
         // Until this is durable, the checkpoint is the only record of what
         // was left unattached, so it must be written before that is consumed.
         store.record_unattached(&unattached, &reattached)?;
+        tracing::info!(
+            conversations = checkpoint.chats.len(),
+            unattached = unattached.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "restored the update's conversations"
+        );
         Ok::<_, String>(())
     })();
     if let Err(mut error) = restored {

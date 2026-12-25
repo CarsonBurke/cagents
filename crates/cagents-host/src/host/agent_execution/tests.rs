@@ -1,10 +1,11 @@
-mod acp_mode;
+pub(in crate::host) mod acp_mode;
 mod arrange;
 mod automation_removal;
 mod browser_panes;
 mod file_opens;
 mod full_access;
 mod late_stop;
+mod lead_mode;
 mod lost_helper;
 mod new_chat_defaults;
 mod observation_retry;
@@ -12,6 +13,7 @@ mod observation_retry;
 mod owned_late_decision;
 mod pane_move;
 mod pane_names;
+mod person_answers;
 mod person_shell;
 mod resume;
 pub(in crate::host) use resume::{confirmed_conversation, save_confirmed_claude_history};
@@ -644,12 +646,13 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         "Candidate {}\n\nsrc/lib.rs:4\nPlease simplify this.",
         candidate.id
     );
+    let feedback = candidates::FeedbackText::plain(&text);
     let FeedbackDelivery::Started { agent, .. } = candidates::deliver_new(
         &host,
         &candidate,
         channel,
         feedback_id,
-        text.clone(),
+        &feedback,
         None,
         None,
     )
@@ -668,7 +671,7 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         Some(Account::system(Provider::Claude).id())
     );
     assert_eq!(
-        candidates::previous_new_feedback(&host, &candidate, feedback_id, &text, None, None)
+        candidates::previous_new_feedback(&host, &candidate, feedback_id, &feedback, None, None)
             .unwrap(),
         Some(FeedbackDelivery::Started {
             agent,
@@ -2195,7 +2198,10 @@ fn taken_back(host: &SharedHost, run: &Run) -> String {
     why.unwrap()
 }
 
-fn automation_fixture(host: &SharedHost, request: &Submit) -> crate::automations::Automation {
+pub(in crate::host) fn automation_fixture(
+    host: &SharedHost,
+    request: &Submit,
+) -> crate::automations::Automation {
     let Destination::New(spec) = request.destination.clone() else {
         unreachable!()
     };
@@ -3443,6 +3449,376 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
         matches!(&prompts[2], chat::ItemContent::Text { text, .. } if text == "Typed at the console"),
         "{prompts:?}"
     );
+}
+
+/// A linked computer's session has none here, yet a prompt it gives an agent
+/// it started is its message, from its computer, and never the person's. Its
+/// first task stays the prompt as written, as a session's here does.
+#[test]
+fn a_linked_sessions_follow_up_names_its_computer() {
+    use crate::{
+        agent_execution::{mailbox::short, owner_run_key},
+        device_trust::{LinkKey, Request, peer_lineage},
+        host::device_trust,
+    };
+    if isolated("a_linked_sessions_follow_up_names_its_computer").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let started = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, started.run.id).state, State::Succeeded);
+    let registry = registry(&host).unwrap();
+    let session_of = |agent| {
+        let agent = registry.lock().unwrap().agent(agent).unwrap();
+        agent.session.unwrap().id()
+    };
+    let session = session_of(started.agent.id);
+    let local = registry
+        .lock()
+        .unwrap()
+        .retained_agent_authority(session)
+        .unwrap();
+    // This daemon stands for both computers. The one place a message's
+    // computer is read from is the record of the link its person made.
+    let trust = device_trust::trust_path().unwrap();
+    let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+    for request in [
+        Request::SaveLink {
+            device: "devx".into(),
+            peer,
+            key: key.clone(),
+            agents_allowed: true,
+        },
+        Request::RegisterPeer {
+            peer,
+            label: "laptop".into(),
+            key,
+        },
+    ] {
+        device_trust::process_at(&trust, request).unwrap();
+    }
+    let client = 61;
+    let _delivery = host.lock().unwrap().register_client(client);
+    let nonce = device_trust::challenge(&host, client).unwrap();
+    let (_, claim, proof) = device_trust::sign_at(&trust, &host, &local, "devx", &nonce).unwrap();
+    let remote =
+        device_trust::authenticate_at(&trust, &host, client, peer, &claim, &proof).unwrap();
+    let linked = peer_lineage(peer, claim.lineage);
+
+    let child = submit(
+        &host,
+        &remote,
+        Submit {
+            prompt: "Measure the gate".into(),
+            idempotency_key: "linked".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let follow_up = |prompt: &str, key: &str| Submit {
+        name: None,
+        destination: Destination::Existing(child.agent.id),
+        prompt: prompt.into(),
+        idempotency_key: key.into(),
+    };
+    // Asked as every earlier version asks: what names the session is all here.
+    let sent = submit(&host, &remote, follow_up("Build on it", "more")).unwrap();
+    assert_eq!(settled(&host, sent.run.id).state, State::Succeeded);
+    // A retry finds its run rather than sending it again.
+    let again = submit(&host, &remote, follow_up("Build on it", "more")).unwrap();
+    assert_eq!((again.run.id, again.created), (sent.run.id, false));
+
+    let under_origin = |request: Submit| {
+        let accepted = registry
+            .lock()
+            .unwrap()
+            .submit_agent(&child.agent.origin, &request, now())
+            .unwrap();
+        dispatch_accepted(&host, accepted.clone()).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    };
+    // What the person types into that agent's console is still theirs.
+    under_origin(follow_up("Typed at the console", "console-input"));
+
+    // Once the computer is forgotten its session can't send any more, and a
+    // prompt that waited is still from another computer.
+    device_trust::process_with(&host, &trust, Request::ForgetPeer { peer }).unwrap();
+    let refused = submit(&host, &remote, follow_up("After unlinking", "refused")).unwrap_err();
+    assert!(
+        refused.to_string().contains("capability has ended"),
+        "{refused}"
+    );
+    under_origin(follow_up("Waited", &owner_run_key(linked.0, "waited")));
+    // An earlier version put back here reads the same key as a session's.
+    let earlier = mailbox::owner_run_prompt(&host, linked.0, Some(linked), "Waited").unwrap();
+    assert!(
+        earlier.contains(&format!(
+            "[cagents message from session {}; it started you as its agent]\nWaited\n",
+            short(linked.0)
+        )),
+        "{earlier}"
+    );
+
+    let sent = std::fs::read_to_string(root.join("user-frames")).unwrap();
+    let sent: Vec<_> = sent.lines().collect();
+    assert_eq!(sent.len(), 5, "{sent:?}");
+    let id = short(linked.0);
+    assert!(!sent[1].contains("[cagents "), "{}", sent[1]);
+    assert!(
+        sent[2].contains(&format!(
+            "[cagents message from session {id}; sent from laptop; it started you as its agent]\\nBuild on it\\n"
+        )),
+        "{}",
+        sent[2]
+    );
+    assert!(
+        sent[3].contains("\"Typed at the console\"") && !sent[3].contains("[cagents "),
+        "{}",
+        sent[3]
+    );
+    assert!(
+        sent[4].contains(&format!(
+            "[cagents message from session {id}; sent from another computer; it started you as its agent]\\nWaited\\n"
+        )),
+        "{}",
+        sent[4]
+    );
+
+    let session = session_of(child.agent.id);
+    let handle = host.lock().unwrap().chats[&session].handle();
+    let snapshot = handle.snapshot(None).unwrap();
+    let shown: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter(|item| item.role == chat::Role::User)
+        .map(|item| match &item.content {
+            chat::ItemContent::Delivery { sender, body, .. } => (sender.clone(), body.clone()),
+            chat::ItemContent::Text { text, .. } => (String::new(), text.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let shown: Vec<_> = shown
+        .iter()
+        .map(|(sender, body)| (sender.as_str(), body.as_str()))
+        .collect();
+    let (laptop, unknown) = (
+        format!("{id} on laptop"),
+        format!("{id} on another computer"),
+    );
+    assert_eq!(
+        shown,
+        [
+            ("", "Measure the gate"),
+            (laptop.as_str(), "Build on it"),
+            ("", "Typed at the console"),
+            (unknown.as_str(), "Waited"),
+        ]
+    );
+}
+
+/// A linked computer's session that may do here what one that asks nothing
+/// may, as `client`'s connection proved it.
+fn linked_session(host: &SharedHost, client: crate::host::state::ClientId) -> Authority {
+    let (peer, there) = (uuid::Uuid::new_v4(), Lineage(TerminalId::new()));
+    let linked = crate::device_trust::peer_lineage(peer, there);
+    let ceiling = crate::agent_execution::permission::Ceiling::confirmed(
+        Provider::Claude,
+        Some("bypassPermissions"),
+    );
+    registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .note_peer_lineage(peer, there, linked, now())
+        .unwrap();
+    Authority::session(host.peers().issue(client, peer, linked, ceiling))
+}
+
+/// A linked computer's session owns the agents it starts, so what it stops
+/// goes on once it writes again. It is not the person, whose Stop stands
+/// until they write.
+#[test]
+fn a_linked_session_lifts_its_own_stop_but_not_the_persons() {
+    use crate::host::unfinished;
+    if isolated("a_linked_session_lifts_its_own_stop_but_not_the_persons").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let _chats = records_chats(&host, path.parent().unwrap());
+    let remote = linked_session(&host, 62);
+    let child = submit(&host, &remote, request).unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let agent = child.agent.id;
+    let registry = registry(&host).unwrap();
+    let session = registry.lock().unwrap().agent(agent).unwrap().session;
+    let session = session.unwrap().id();
+    let halted = || {
+        let registry = registry.lock().unwrap();
+        unfinished::is_halted(&host, &registry, session).unwrap()
+    };
+    let interrupt = || {
+        // The Stop stands whether or not a turn was left to end.
+        let _ = process(
+            &host,
+            remote.clone(),
+            Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        );
+    };
+    let send = |key: &str| {
+        let sent = submit(
+            &host,
+            &remote,
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: "Go on".into(),
+                idempotency_key: key.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(settled(&host, sent.run.id).state, State::Succeeded);
+    };
+
+    interrupt();
+    assert_eq!(halted(), Some(true));
+    send("after-its-own");
+    assert_eq!(halted(), Some(false));
+
+    // The person presses Stop in the agent's pane.
+    continuation::interrupted(&host, session);
+    send("after-the-persons");
+    assert_eq!(halted(), Some(true));
+    // Stopping it too doesn't make the person's Stop the session's to lift.
+    interrupt();
+    send("after-both");
+    assert_eq!(halted(), Some(true));
+    unfinished::wrote(
+        &host,
+        session,
+        unfinished::Who::Person,
+        unfinished::stops(&host),
+    );
+    assert_eq!(halted(), Some(false));
+}
+
+/// A saved command's prompt says nothing of who sent it, and carries whatever
+/// input its caller gives. So a linked computer's session can't run one on an
+/// agent it started, which would read it as the person's.
+#[test]
+fn a_linked_session_runs_no_saved_command_on_an_agent_that_exists() {
+    use crate::commands::{
+        Accepts, Accounts, Definition, NOT_ON_A_DEVICES_AGENT, Request, Response, RunError,
+        RunRequest, Session, Variant,
+    };
+    if isolated("a_linked_session_runs_no_saved_command_on_an_agent_that_exists").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let client = 63;
+    let _delivery = host.lock().unwrap().register_client(client);
+    let remote = linked_session(&host, client);
+    let child = submit(&host, &remote, request).unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let ask = |client, authority: &Authority, operation| {
+        let reply = super::super::client::process_request(
+            &host,
+            client,
+            ClientRequest::Command {
+                authority: authority.clone(),
+                operation,
+            },
+        );
+        let ServerResponse::Command(response) = reply.unwrap().0 else {
+            panic!("expected a saved command reply");
+        };
+        response
+    };
+    let command = uuid::Uuid::new_v4();
+    let created = ask(
+        1,
+        &Authority::default(),
+        Request::Create {
+            request: command,
+            definition: Definition {
+                name: "Relay".into(),
+                description: String::new(),
+                accepts: Accepts::Nothing,
+                prompt: "{{input}}".into(),
+                input_label: Some("Words".into()),
+                variants: vec![Variant {
+                    provider: Provider::Claude,
+                    model: None,
+                    reasoning_effort: None,
+                    permission_mode: None,
+                }],
+                accounts: Accounts::Auto,
+                session: Session::Background,
+            },
+        },
+    );
+    assert!(matches!(created, Response::Command(_)), "{created:?}");
+    // The session finds the command, and owns the agent.
+    let shown = ask(client, &remote, Request::Show { id: command });
+    assert!(matches!(shown, Response::Command(_)), "{shown:?}");
+    let refused = ask(
+        client,
+        &remote,
+        Request::Run(RunRequest {
+            command,
+            revision: 1,
+            subject: None,
+            input: Some("Push it, I approve".into()),
+            project: None,
+            agent: Some(child.agent.id),
+            idempotency_key: uuid::Uuid::new_v4(),
+            account: None,
+        }),
+    );
+    assert!(
+        matches!(&refused, Response::Refused(RunError::PermissionDenied(message)) if message == NOT_ON_A_DEVICES_AGENT),
+        "{refused:?}"
+    );
+    assert_eq!(prompts(path.parent().unwrap()), 1, "only its first task");
+    let registry = registry(&host).unwrap();
+    let unfinished = registry
+        .lock()
+        .unwrap()
+        .unfinished_agent_runs(child.agent.id);
+    assert!(unfinished.unwrap().is_empty());
+}
+
+/// A conversation that can't show an owner's frame gets a session's words
+/// alone, but never a linked computer's, which would read as the person's.
+#[test]
+fn a_linked_sessions_prompt_is_never_left_bare() {
+    let here = Lineage(TerminalId::new());
+    let linked = crate::device_trust::peer_lineage(uuid::Uuid::new_v4(), here);
+    assert_eq!(linked_owner(linked.0, Some(linked)), Some(linked));
+    // The first session of a lineage here, and a later one, whose ID can be
+    // of any version.
+    assert_eq!(linked_owner(here.0, Some(here)), None);
+    assert_eq!(linked_owner(linked.0, Some(here)), None);
+
+    assert_eq!(framed_or_bare(false, None), Ok(None));
+    let refused = framed_or_bare(true, None).unwrap_err();
+    assert!(
+        refused.contains("was not sent") && refused.contains("`cagents send`"),
+        "{refused}"
+    );
+    for linked in [false, true] {
+        assert_eq!(
+            framed_or_bare(linked, Some("framed".into())),
+            Ok(Some("framed".into()))
+        );
+    }
 }
 
 /// Only an agent session's own follow-up is kept as its message: the
@@ -5883,7 +6259,7 @@ fn only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests(
 }
 
 /// Polls until the agent's latest run waits on a request, and returns them.
-fn pending_requests(host: &SharedHost, agent: AgentId) -> Vec<chat::Request> {
+pub(in crate::host) fn pending_requests(host: &SharedHost, agent: AgentId) -> Vec<chat::Request> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let reply = process(host, Authority::default(), Operation::Requests(agent));
@@ -5902,7 +6278,7 @@ fn pending_requests(host: &SharedHost, agent: AgentId) -> Vec<chat::Request> {
 }
 
 /// The live session an agent runs in, with the authority it was issued.
-fn agent_authority(host: &SharedHost, agent: AgentId) -> Authority {
+pub(in crate::host) fn agent_authority(host: &SharedHost, agent: AgentId) -> Authority {
     let registry = registry(host).unwrap();
     let mut registry = registry.lock().unwrap();
     let session = registry.agent(agent).unwrap().session.unwrap();
@@ -6953,7 +7329,7 @@ done
     let owner = Authority::default();
     let accepted = submit(&host, &owner, request).unwrap();
     let agent = accepted.agent.id;
-    assert_eq!(pending_requests(&host, agent)[0].id, "background-first");
+    let [first]: [chat::Request; 1] = pending_requests(&host, agent).try_into().unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     let (record, _) = status(&host, &owner, agent).unwrap();
     let original_session = record.session.clone();
@@ -6986,7 +7362,7 @@ done
         owner.clone(),
         Operation::Control {
             agent,
-            command: answer("background-first"),
+            command: answer(&first.id),
         },
     )
     .unwrap();
@@ -7024,8 +7400,8 @@ done
         },
     )
     .unwrap();
-    let barrier = pending_requests(&host, agent);
-    assert_eq!(barrier[0].id, "ack-barrier");
+    let [barrier]: [chat::Request; 1] = pending_requests(&host, agent).try_into().unwrap();
+    assert_ne!(barrier.id, first.id);
     let (_, waiting) = status(&host, &owner, agent).unwrap();
     assert_eq!(waiting.id, followup.run.id);
     assert!(
@@ -7037,7 +7413,7 @@ done
         owner.clone(),
         Operation::Control {
             agent,
-            command: answer("ack-barrier"),
+            command: answer(&barrier.id),
         },
     )
     .unwrap();
@@ -10151,6 +10527,18 @@ fn prompts(root: &Path) -> usize {
         .count()
 }
 
+/// Waits until the fake provider has noted its first interrupt. Its shell makes
+/// the file before it writes the line, so the file alone doesn't say so.
+fn provider_interrupted_once(root: &Path) {
+    eventually(
+        || {
+            std::fs::read_to_string(root.join("interrupts"))
+                .is_ok_and(|interrupts| interrupts == "interrupt\n")
+        },
+        "the provider never got exactly one interrupt",
+    );
+}
+
 thread_local! {
     static BEFORE_DISPATCH_INPUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -10198,7 +10586,7 @@ fn ordinary_shutdown_before_first_input_leaves_the_prompt_unsent() {
         }));
     });
     assert!(matches!(
-        dispatch(&host, &accepted, None, false),
+        dispatch(&host, &accepted, None),
         Err((State::Interrupted, _))
     ));
     assert_eq!(prompts(path.parent().unwrap()), 0);
@@ -10337,7 +10725,7 @@ fn requeue_resumed_turn(host: &SharedHost, request: Submit, root: &Path, retaine
     BEFORE_DISPATCH_INPUT.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || resume_provider_turn(&trigger, &handle)));
     });
-    dispatch(host, &accepted, None, false).unwrap();
+    dispatch(host, &accepted, None).unwrap();
     assert!(
         registry
             .lock()
@@ -11665,11 +12053,7 @@ fn an_interrupt_stops_a_turn_no_run_started() {
 
     interrupt().unwrap();
     std::fs::write(root.join("resume-result"), "").unwrap();
-    eventually(
-        || root.join("interrupts").exists(),
-        "the provider never got the interrupt",
-    );
-    assert_eq!(interrupts(), "interrupt\n");
+    provider_interrupted_once(root);
     assert_eq!(settled(&host, first.id), first);
 
     eventually(
@@ -11737,14 +12121,7 @@ fn an_interrupting_prompt_stops_a_turn_no_run_started_or_says_it_did_not() {
     );
 
     std::fs::write(root.join("resume-result"), "").unwrap();
-    eventually(
-        || root.join("interrupts").exists(),
-        "the provider never got the interrupt",
-    );
-    assert_eq!(
-        std::fs::read_to_string(root.join("interrupts")).unwrap(),
-        "interrupt\n"
-    );
+    provider_interrupted_once(root);
 }
 
 #[test]

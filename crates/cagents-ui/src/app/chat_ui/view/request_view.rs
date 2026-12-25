@@ -1587,6 +1587,34 @@ mod tests {
     }
 
     #[test]
+    fn a_change_that_comes_with_a_folder_says_how_long_accepting_it_lasts() {
+        let answers = Answers::new();
+        let mut request = asks(vec![edit("a.rs", 3)]);
+        request.subject.as_mut().unwrap().allows = None;
+        request.actions = vec![
+            choice(
+                "accept",
+                "Allow this folder in this chat",
+                chat::subject::ACCEPTS_FOLDER,
+            ),
+            choice("no", "Deny", ""),
+        ];
+        let cards = cards(&request);
+        assert!(on(&cards, &answers).main_answer().is_none());
+        let (said, buttons) = read(on(&cards, &answers));
+        assert!(buttons.contains(&"Allow this folder in this chat".into()));
+        assert!(!buttons.contains(&"Allow once".into()), "{buttons:?}");
+        assert!(
+            said.contains(
+                &"Allow this folder in this chat: Codex may keep writing in that folder until \
+                  this chat closes."
+                    .into()
+            ),
+            "{said:?}"
+        );
+    }
+
+    #[test]
     fn the_answers_stay_in_view_under_a_long_plan_and_a_long_change() {
         let renderer = crate::app::tests::headless_renderer();
         let answers = Answers::new();

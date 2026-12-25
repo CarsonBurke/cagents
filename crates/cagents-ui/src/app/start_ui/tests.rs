@@ -528,18 +528,8 @@ fn enter_on_a_finished_clone_opens_it() {
     let card = press_clone(&mut app);
     assert!(end_clone(&mut app, card, 0, None));
     app.start_ui.opened_clone = None;
-    let Some(CardKind::Terminal(session)) = app.card_state_mut(card).map(|state| &mut state.kind)
-    else {
-        panic!("the clone's terminal");
-    };
-    if let TerminalContinuity::RelaunchAvailable {
-        last_exit: Some(exit),
-        ..
-    } = &mut session.continuity
-    {
-        // Long enough ago that Enter wasn't meant for Git.
-        exit.occurred_at_unix_ms = 1;
-    }
+    // Seen long enough ago that Enter wasn't meant for Git.
+    app.terminal_recovery.ends_seen.clear();
     let _ = app.relaunch_from_ended_screen(card);
     assert_eq!(app.start_ui.opened_clone, Some(card));
     assert!(app.ended_terminal(card).is_some());
@@ -821,6 +811,11 @@ fn a_sign_in_started_here_closes_its_tab_and_keeps_the_wait() {
 
         app.retire_ended_terminal(sign_in, 0, None, false);
         let _ = app.sync_sign_ins();
+        // An update that is taking the window isn't stopped by it.
+        app.window_exit.update_prepared = true;
+        let _ = app.tidy_ended_terminal(sign_in);
+        assert_eq!(app.terminal_close_state.completed_release, None);
+        app.window_exit.update_prepared = false;
         let _ = app.update(Message::AccountUi(account_ui::Action::SignInWorked(
             sign_in,
         )));

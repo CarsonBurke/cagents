@@ -185,7 +185,12 @@ impl Runtime {
         let saved_history = self.has_connected_saved_history(snapshot);
         let enabled = self.offer_enabled(transitioning, saved_history);
         if let Some(reopen) = self.start_blocked {
-            let guidance = reopen.guidance(unresumable, self.is_draft(), self.update_wait);
+            let guidance = reopen.guidance(
+                unresumable,
+                self.is_draft(),
+                self.update_wait,
+                &self.computer(),
+            );
             if reopen == blocked_recovery::Reopen::UpdateRecovery {
                 // The pane reopens, or gets its Send back, by itself once the
                 // daemon says its recovery finished. Until it says so, trying
@@ -417,7 +422,11 @@ impl Runtime {
         let reattaching = rejoin.follows();
         // One this window never reached lost nothing here.
         let lost = self.handle().is_some();
-        let guidance = if reattaching {
+        let guidance = if reattaching && !lost {
+            format!(
+                "This chat isn't connected yet. Reconnecting; {provider} may already be working, and your draft is kept."
+            )
+        } else if reattaching {
             format!(
                 "Lost the connection to this chat. Reconnecting; {provider} may still be working, and your draft is kept."
             )
