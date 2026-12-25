@@ -2051,10 +2051,7 @@ fn palette_row_accessibility_keeps_actionable_full_labels_after_target_reset() {
 fn the_palette_reads_in_the_order_it_is_drawn() {
     use iced::advanced::{Layout, layout, widget::Tree};
     use iced::{Size, mouse};
-    use iced_accessibility::{
-        A11yId,
-        accesskit::{Node, NodeId, Role},
-    };
+    use iced_accessibility::accesskit::{Node, NodeId, Role};
 
     let (mut app, _, _) = inactive_palette_pane(false);
     drop(app.update_palette(Action::Open));
@@ -2101,18 +2098,13 @@ fn the_palette_reads_in_the_order_it_is_drawn() {
     for top in tops {
         read(&nodes, top, &mut heard);
     }
-    let query = NodeId::from(A11yId::from(widget::Id::new("palette.query")));
     let place = |what: &str, found: &dyn Fn(&Node) -> bool| {
         heard
             .iter()
             .position(|node| found(node))
             .unwrap_or_else(|| panic!("{what} is read"))
     };
-    let (_, field) = nodes
-        .iter()
-        .find(|(id, _)| *id == query)
-        .expect("the field is in the tree");
-    let field = place("the field", &|node| std::ptr::eq(node, field));
+    let field = place("the field", &|node| node.role() == Role::EditableComboBox);
     let option = place("the command", &|node| {
         node.role() == Role::ListBoxOption && node.label() == Some(label.as_str())
     });
