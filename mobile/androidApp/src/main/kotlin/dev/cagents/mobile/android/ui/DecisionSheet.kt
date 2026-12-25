@@ -1203,7 +1203,7 @@ private fun WorkingDirectory(directory: String, sessions: Boolean) {
         Spacer(Modifier.width(6.dp))
         Text(
             // Where the request doesn't say, the session's folder is all that is known.
-            if (sessions) "Session folder: $directory" else "In $directory",
+            if (sessions) "The chat's folder: $directory" else "In $directory",
             style = MaterialTheme.typography.bodySmall,
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
