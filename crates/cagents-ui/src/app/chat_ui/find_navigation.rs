@@ -18,6 +18,8 @@ pub struct Intent {
     document: Arc<AtomicU64>,
     moved: Arc<AtomicBool>,
     moves: Arc<AtomicU64>,
+    trips: Arc<AtomicU64>,
+    trip: u64,
 }
 impl Intent {
     pub(super) fn current(&self) -> bool {
@@ -30,6 +32,13 @@ impl Intent {
     pub(super) fn cancel(&self) {
         self.moves.fetch_add(1, Ordering::AcqRel);
         self.moved.store(true, Ordering::Release);
+        // Apart from the clock, which a resize may have moved on already.
+        let _ = self.trips.compare_exchange(
+            self.trip,
+            self.trip.wrapping_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.outdate();
     }
     /// What was measured for this no longer holds, and the reader is still
@@ -67,6 +76,8 @@ pub(super) struct State {
     moved: Arc<AtomicBool>,
     /// See [`State::moves`].
     moves: Arc<AtomicU64>,
+    /// See [`State::trip`].
+    trips: Arc<AtomicU64>,
     /// How large the transcript was when last drawn with Find open, and how
     /// much height the list took from it.
     room: Option<(iced::Size, f32)>,
@@ -165,6 +176,7 @@ impl State {
     }
     fn cancel_navigation(&mut self) {
         self.clock.fetch_add(1, Ordering::AcqRel);
+        self.trips.fetch_add(1, Ordering::AcqRel);
         self.pending = None;
     }
     /// Ends a navigation that could not bring its match on screen.
@@ -236,6 +248,12 @@ impl State {
     pub(super) fn intent_epoch(&self) -> u64 {
         self.clock.load(Ordering::Acquire)
     }
+    /// Which way somewhere the reader is on. Another begins wherever the
+    /// [`Self::intent_epoch`] moves on, except where only what was measured
+    /// is outdated, as by a resize: that takes nobody off their way.
+    pub(super) fn trip(&self) -> u64 {
+        self.trips.load(Ordering::Acquire)
+    }
     pub(super) fn changed_document(&self) {
         self.document.fetch_add(1, Ordering::AcqRel);
     }
@@ -245,6 +263,8 @@ impl State {
             document: self.document.clone(),
             moved: self.moved.clone(),
             moves: self.moves.clone(),
+            trips: self.trips.clone(),
+            trip: self.trip(),
             epoch: IntentEpoch(self.clock.load(Ordering::Acquire)),
         }
     }
