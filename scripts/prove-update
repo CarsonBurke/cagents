@@ -814,13 +814,25 @@ def failed_versions(state):
     return [entry.get("version") for entry in state.get("failed") or [] if isinstance(entry, dict)]
 
 
-def update_button_ref(seen, version):
-    """The click reference of an Update button for `version` in observed window text, if shown."""
-    for target in (f"Update to {version}", "Update to "):
+def _update_button_match(seen, version, *, include_updating=False):
+    targets = [f"Update to {version}", "Update to "]
+    if include_updating:
+        targets.extend((f"Updating to {version}", "Updating to "))
+    for target in targets:
         for reference, text in seen.items():
             if target in text:
-                return reference
-    return None
+                return reference, target
+    return None, None
+
+
+def update_button_ref(seen, version, *, include_updating=False):
+    """The click reference of an Update button for `version` in observed window text, if shown."""
+    return _update_button_match(seen, version, include_updating=include_updating)[0]
+
+
+def update_button_text(seen, version, *, include_updating=False):
+    """Canonical substring label of an Update button for `version` in observed window text, if shown."""
+    return _update_button_match(seen, version, include_updating=include_updating)[1]
 
 
 def window_update_error(seen):
@@ -1805,7 +1817,13 @@ class InstalledProof(Proof):
         if not self.is_reprepare_leg(kill_index):
             return 0
         target = self.route[kill_index]
-        return max(20, math.ceil(self.next_ready_ms.get(target, 10000) / 1000.0) + 12)
+        # Re-preparing a previously refused version at owner's size runs the full try-out on copies again.
+        chats = getattr(self.options, "chats", None)
+        if chats is None:
+            profile = getattr(self.options, "profile", "full")
+            chats = torture.PROFILES.get(profile, {}).get("chats", 0)
+        size_extra = 35 if chats >= 20 else 0
+        return max(20, math.ceil(self.next_ready_ms.get(target, 10000) / 1000.0) + 12 + size_extra)
 
     def leg_patience(self, leg):
         if self.is_reprepare_leg(leg["leg"]):
@@ -1855,7 +1873,14 @@ class InstalledProof(Proof):
             self.rehearse("launch", "main")
             self.windows.wait_for(bool, "window")
             time.sleep(3.0)
-            self.rehearse("drive", "click", "New channel")
+            for left in (2, 1, 0):
+                try:
+                    self.rehearse("drive", "click", "New channel")
+                    break
+                except RuntimeError:
+                    if not left:
+                        raise
+                    time.sleep(1.5)
             self.windows.wait_for(lambda titles: any(title.startswith("sh · ") for title in titles), "terminal in the window")
 
     def replace_service(self, kill_index, pinned_pid, pinned_fd):
@@ -2393,18 +2418,34 @@ class InstalledProof(Proof):
         def click_windows():
             attempts = []
             try:
-                for click_index in (1, 2):
-                    with self.at_desktop:
-                        self.rehearse("drive", "click", "--stale-ok", main_ref)
-                    attempts.append({"window": "main_window", "click": click_index, "clicked": main_ref})
+                with self.at_desktop:
+                    self.rehearse("drive", "click", "--stale-ok", main_ref)
+                attempts.append({"window": "main_window", "click": 1, "clicked": main_ref})
+                # Re-verify the button by text before a second click so a window that already followed
+                # never receives a stale coordinate click on another toolbar icon.
+                second_click_text = update_button_text(self.seen(), target, include_updating=True)
+                if second_click_text:
+                    try:
+                        with self.at_desktop:
+                            self.rehearse("drive", "click", second_click_text)
+                        attempts.append({"window": "main_window", "click": 2, "clicked": second_click_text})
+                    except RuntimeError as error:
+                        attempts.append({"window": "main_window", "click": 2, "clicked": None, "gone": str(error)[:120]})
+                else:
+                    attempts.append({"window": "main_window", "click": 2, "clicked": None})
                 if second_id is not None:
                     self.focus_window_id(second_id)
                     time.sleep(0.05)
-                    second_ref = update_button_ref(self.seen(), target)
-                    if second_ref:
-                        with self.at_desktop:
-                            self.rehearse("drive", "click", "--stale-ok", second_ref)
-                    attempts.append({"window": "second_window", "id": second_id, "clicked": second_ref})
+                    second_text = update_button_text(self.seen(), target, include_updating=True)
+                    if second_text:
+                        try:
+                            with self.at_desktop:
+                                self.rehearse("drive", "click", second_text)
+                            attempts.append({"window": "second_window", "id": second_id, "clicked": second_text})
+                        except RuntimeError as error:
+                            attempts.append({"window": "second_window", "id": second_id, "clicked": None, "gone": str(error)[:120]})
+                    else:
+                        attempts.append({"window": "second_window", "id": second_id, "clicked": None})
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 attempts.append({"error": str(error)[:200]})
             finally:
