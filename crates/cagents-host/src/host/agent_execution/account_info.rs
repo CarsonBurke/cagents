@@ -440,6 +440,11 @@ impl Accounts {
         Some(self.session_account(&account))
     }
 
+    /// The last observed allowance for a known account.
+    pub(super) fn of_account(&self, account: &Account) -> SessionAccount {
+        self.session_account(account)
+    }
+
     fn session_account(&self, account: &Account) -> SessionAccount {
         let entry = account.cache_key().and_then(|key| self.cached.get(&key));
         let usage = entry.map(|entry| &entry.snapshot);

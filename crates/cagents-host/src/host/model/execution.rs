@@ -7345,12 +7345,18 @@ fn apply_run_update(
             } else {
                 state
             };
-            // The turn a usage limit stopped may go on under another account.
-            if matches!(settler, Settler::Provider { .. }) && state == State::Failed {
-                if let Some(held) = limits::hold(tx, &run, &result, now_ms)? {
+            // A provider failure from usage, sign-in, or (for automations)
+            // capacity/connection, or a daemon launch failure before the
+            // prompt was sent, holds the run instead of draining the queue.
+            if matches!(settler, Settler::Provider { .. } | Settler::Daemon)
+                && state == State::Failed
+            {
+                if let Some(held) = limits::hold(tx, &run, &result, now_ms, settler)? {
                     return Ok(held);
                 }
-                limits::say_why_over(tx, &run, &mut result)?;
+                if matches!(settler, Settler::Provider { .. }) {
+                    limits::say_why_over(tx, &run, &mut result)?;
+                }
             }
             if matches!(settler, Settler::Provider { .. })
                 && state != State::Succeeded

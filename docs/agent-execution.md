@@ -129,7 +129,17 @@ hint: `cagents agent status AGENT` shows its latest result
 ```
 
 A prompt sent while the agent works waits, unsent, and starts once that work
-ends, in the order things were sent. `agent send --interrupt` stops the work
+ends, in the order things were sent. If the head run stops because the provider
+requires sign-in, hit a usage or allowance limit, or its executable could not
+start, cagents holds that run and keeps later queued prompts behind it instead
+of draining them into the same failure (a brand-new agent whose initial launch
+fails with nothing else queued behind it fails immediately as before).
+`cagents agent status` says why it
+waits (including when later prompts are queued behind the held head),
+`cagents agent interrupt` withdraws waiting prompts, and the held run goes on
+by itself once sign-in, usage, or the provider executable is available again.
+Ordinary failures, crashes, and Stop continue to advance the queue behind them.
+`agent send --interrupt` stops the work
 instead, and its prompt is what the agent reads next: prompts and messages
 already waiting keep their order behind it. Of two sent this way, the later
 goes first. A run that already began and goes on by itself, such as one a

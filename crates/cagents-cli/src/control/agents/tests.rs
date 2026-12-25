@@ -5253,6 +5253,121 @@ fn requests_and_answer_commands_render_daemon_filtered_requests_without_extra_rp
     server.join().unwrap();
 }
 
+/// `cagents agent status` surfaces wait diagnostics for sign-in, usage/no-allowance,
+/// and launch failures — including when a later prompt is queued behind the held
+/// head — in both human output and `--json`, without duplicating the usage-limit
+/// continuation boilerplate.
+#[test]
+fn status_shows_wait_reasons_for_held_and_queued_runs_without_duplicating_usage_line() {
+    use cagents::agent_execution::{
+        State,
+        directory::{Delegation, Entry, Member, Owner, Relation, Surface, UsageLimit},
+    };
+
+    let cases = [
+        (
+            "sign-in on held head",
+            "Waiting for Claude Code sign-in. Sign in under Accounts and this run goes on by itself, or withdraw with `cagents agent interrupt`.",
+        ),
+        (
+            "usage/no-allowance behind held head",
+            "Queued behind an earlier run: Waiting because this Muse login has no usage allowance (No active subscription). Add a subscription or switch logins and retry, or withdraw with `cagents agent interrupt`.",
+        ),
+        (
+            "launch failure behind held head",
+            "Queued behind an earlier run: Waiting because Claude Code could not start (executable not found). Install or fix `claude` and this run goes on by itself, or withdraw with `cagents agent interrupt`.",
+        ),
+    ];
+
+    let show = ShowArgs {
+        full: false,
+        tail: 20,
+    };
+
+    for (label, diagnostic) in cases {
+        let (_, Reply::Status { agent, mut run }) = running() else {
+            unreachable!()
+        };
+        run.state = State::Accepted;
+        run.result.diagnostic = Some(diagnostic.into());
+        let observed = ObservedStatus {
+            agent: agent.clone(),
+            run: run.clone(),
+            state: run.state,
+        };
+        let rendered = observed.lines(false, show, Handles::default(), true);
+        assert!(rendered.contains("Accepted"), "{label}: {rendered}");
+        assert!(rendered.contains(diagnostic), "{label}: {rendered}");
+        let data = observed.data();
+        assert_eq!(
+            data["run"]["result"]["diagnostic"], diagnostic,
+            "{label}: {data}"
+        );
+
+        // When a usage limit is also reported on the member, `with_standing`
+        // keeps the daemon's explicit wait diagnostic without duplicating the
+        // older generic continuation line.
+        let id = cagents::model::TerminalId::new();
+        let mut member = Member {
+            session: Entry {
+                id,
+                surface: Surface::Chat,
+                provider: Some(Provider::Claude),
+                title: None,
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state: cagents::agent::ActivityState::Idle,
+                directory: None,
+                worktree: None,
+                project: None,
+                project_name: None,
+                delegation: Some(Delegation {
+                    agent: agent.id,
+                    owner: Owner::User,
+                    run: Some(run.id),
+                    run_state: Some(State::Accepted),
+                }),
+                relation: Relation::Child,
+                lineage: cagents::agent_execution::Lineage(id),
+            },
+            exited: false,
+            failure: None,
+            active_at: None,
+            limit: Some(UsageLimit {
+                summary: "Claude weekly limit reached".into(),
+                reset: Some("3pm".into()),
+                resets_at: None,
+            }),
+            account: None,
+            cache: None,
+            context: None,
+            request: None,
+            background: None,
+            standing: None,
+        };
+        let standing_output = with_standing(rendered.clone(), Some(&member), 0);
+        assert!(
+            standing_output.contains(diagnostic),
+            "{label}: {standing_output}"
+        );
+        assert!(
+            !standing_output.contains("The run goes on by itself once there is usage again"),
+            "{label}: should not duplicate generic line: {standing_output}"
+        );
+
+        // Without a member limit (e.g., sign-in, no-allowance, or launch
+        // failure), the wait diagnostic is still clearly shown.
+        member.limit = None;
+        let without_limit = with_standing(rendered, Some(&member), 0);
+        assert!(
+            without_limit.contains(diagnostic),
+            "{label}: {without_limit}"
+        );
+    }
+}
+
 #[test]
 fn requests_lines_and_json_include_wait_age_and_asked_at_ms_only_when_known() {
     use cagents::chat::{Choice, Request, RequestKind};

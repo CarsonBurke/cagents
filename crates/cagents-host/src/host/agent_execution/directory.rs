@@ -1058,7 +1058,10 @@ pub(in crate::host) fn running_model(handle: &crate::chat::runtime::Handle) -> O
 /// models has allowances of its own, while the account counts as usable for as
 /// long as any of them has some left. Where the pool can't be told, no window
 /// dates a limit, and only an account with nothing spent lifts one.
-fn on_antigravity_pool(mut account: SessionAccount, model: Option<&str>) -> SessionAccount {
+pub(in crate::host) fn on_antigravity_pool(
+    mut account: SessionAccount,
+    model: Option<&str>,
+) -> SessionAccount {
     let spent = |account: &SessionAccount| {
         account
             .remaining
