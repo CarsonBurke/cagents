@@ -66,6 +66,8 @@ enum MakeWorktree {
     MakeAndRefuse,
     /// Makes it and closes the connection without answering.
     MakeAndLose,
+    /// Refuses without making it, as when Git can't.
+    Refuse,
     /// Closes the connection without making it or answering, as a daemon
     /// that stops does.
     Lose,
@@ -363,33 +365,44 @@ impl Computer {
                                     device_service::GitOperation::CreateWorktree { name, branch },
                             },
                     } => {
-                        if let MakeWorktree::Lose = make_worktree {
-                            break;
-                        }
+                        let refused = ServerMessage::Error(ProtocolError {
+                            code: ProtocolErrorCode::InvalidRequest,
+                            message: format!("a branch named '{branch}' already exists"),
+                            retryable: false,
+                        });
                         let folder = root.join(".worktrees").join(name);
-                        git(
-                            &root,
-                            &[
-                                "worktree",
-                                "add",
-                                "--quiet",
-                                "-b",
-                                &branch,
-                                &folder.to_string_lossy(),
-                            ],
-                        );
+                        let make = || {
+                            git(
+                                &root,
+                                &[
+                                    "worktree",
+                                    "add",
+                                    "--quiet",
+                                    "-b",
+                                    &branch,
+                                    &folder.to_string_lossy(),
+                                ],
+                            );
+                        };
                         match make_worktree {
-                            MakeWorktree::Make => ServerMessage::Response {
-                                response: ServerResponse::DeviceOperation {
-                                    reply: device_service::Reply::Text("Created".into()),
-                                },
-                            },
-                            MakeWorktree::MakeAndRefuse => ServerMessage::Error(ProtocolError {
-                                code: ProtocolErrorCode::InvalidRequest,
-                                message: format!("a branch named '{branch}' already exists"),
-                                retryable: false,
-                            }),
-                            MakeWorktree::MakeAndLose | MakeWorktree::Lose => break,
+                            MakeWorktree::Make => {
+                                make();
+                                ServerMessage::Response {
+                                    response: ServerResponse::DeviceOperation {
+                                        reply: device_service::Reply::Text("Created".into()),
+                                    },
+                                }
+                            }
+                            MakeWorktree::MakeAndRefuse => {
+                                make();
+                                refused
+                            }
+                            MakeWorktree::MakeAndLose => {
+                                make();
+                                break;
+                            }
+                            MakeWorktree::Refuse => refused,
+                            MakeWorktree::Lose => break,
                         }
                     }
                     ClientRequest::Agent {
@@ -1527,6 +1540,30 @@ fn a_worktree_whose_answer_was_lost_is_found_when_asked_again() {
     computer.make_worktree = MakeWorktree::MakeAndRefuse;
     let (done, _) = ask(&computer, "raced");
     assert_eq!(done.unwrap(), Done::Worktree("raced".into()));
+}
+
+#[test]
+fn a_worktree_git_is_still_filling_is_not_answered_as_made() {
+    let mut computer = Computer::new();
+    // Git names a new worktree's branch before it writes the files, and
+    // writes the index once they are all there.
+    std::fs::remove_file(computer.checkout.repository.join("worktrees/feature/index")).unwrap();
+    computer.make_worktree = MakeWorktree::Refuse;
+    let (code_, asked) = code(computer.ask(
+        "worktree.create",
+        json!({"project": computer.project_id(), "branch": "feature"}),
+    ));
+    assert_eq!(code_, api::ErrorCode::BadRequest);
+    assert!(
+        matches!(
+            asked[..],
+            [
+                ClientRequest::ReadWorkspaceModel,
+                ClientRequest::DeviceOperation { .. }
+            ]
+        ),
+        "{asked:?}"
+    );
 }
 
 #[test]

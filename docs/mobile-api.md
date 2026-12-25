@@ -1444,10 +1444,10 @@ worktree does, in the project's managed worktree folder (`.worktrees` in its
 main checkout) under the branch's name with each `/` as `-`. The branch
 can't start with `-`, and its folder name is at most 80 letters, digits,
 dots, hyphens and underscores. If the project already has a worktree on
-that branch, it answers with that one, so repeating a request whose answer
-was lost is safe. Git may still refuse a name, or a branch that already
-exists, with `bad_request`. A repository with no main checkout, such as a
-bare one, can't have one made from the phone.
+that branch, with its files written, it answers with that one, so repeating a
+request whose answer was lost is safe. Git may still refuse a name, or a
+branch that already exists, with `bad_request`. A repository with no main
+checkout, such as a bare one, can't have one made from the phone.
 
 `channel.create` adds a channel whose `channel` ID the phone chooses, a
 random UUID: repeating the request with the same ID and `worktree` changes

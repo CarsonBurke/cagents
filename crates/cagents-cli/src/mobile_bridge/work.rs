@@ -33,6 +33,7 @@ use cagents::{
     model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind, TerminalId},
     names::is_bidi_control,
     new_agents::{self, Computer, Defaults, Harness, Replaced},
+    project_location::git_directories,
     settings::AppSettings,
     workspace_model::{self, ModelEdit, ModelProject, WorkspaceModel},
 };
@@ -1227,7 +1228,8 @@ fn create_worktree(
     let on_branch = |project: &ModelProject| {
         worktrees(project).into_iter().find_map(|(name, checkout)| {
             (workspace_model::checkout_branch(&project.repository, &checkout).as_deref()
-                == Some(branch))
+                == Some(branch)
+                && checked_out(&checkout))
             .then_some(name)
         })
     };
@@ -1253,6 +1255,12 @@ fn create_worktree(
             "The computer may or may not have made the worktree",
         )),
     }
+}
+
+/// Whether Git has written the files of the worktree at `checkout`. It names
+/// a new worktree's branch before them and writes its index after them.
+fn checked_out(checkout: &std::path::Path) -> bool {
+    git_directories(checkout).is_some_and(|directories| directories.private.join("index").is_file())
 }
 
 /// Adds the channel `id` to `project`, as `cagents channel spawn` does,
