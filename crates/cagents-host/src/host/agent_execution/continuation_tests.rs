@@ -72,6 +72,11 @@ fn ran_out(handle: &runtime::Handle) -> bool {
         && (handle.finished_at().is_some() || !handle.background_subagents().is_empty())
 }
 
+/// Whether this computer has no network, for a test in a process of its own.
+fn set_offline(offline: bool) {
+    network::OFFLINE.store(offline, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Has the process of a conversation end while it is idle, as one does that
 /// nobody used for a while.
 fn pause(handle: &runtime::Handle) {
@@ -1472,14 +1477,13 @@ fn a_conversation_waits_for_the_network_once_its_usage_is_back() {
         return;
     }
     let chat = Limited::waiting();
-    let offline = |offline| network::OFFLINE.store(offline, std::sync::atomic::Ordering::Relaxed);
-    offline(true);
+    set_offline(true);
     chat.reset_passed(RECHECK);
     chat.account_is_back();
     chat.assert_rests();
     assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
 
-    offline(false);
+    set_offline(false);
     chat.look_now();
     chat.assert_goes_on_where_it_is();
 }
@@ -4316,6 +4320,20 @@ impl LimitedAgent {
         run
     }
 
+    /// It waits as an automation's run does that lost its connection, and is
+    /// due to be asked again.
+    fn lost_its_connection(&self) {
+        self.chat.change_wait(|wait| {
+            let due = now() - RECHECK.as_millis() as u64;
+            wait.automation = Some(AutomationWait {
+                cause: Cause::Connection,
+                again_ms: Some(due),
+            });
+            let waits = wait.waits_for.as_mut().unwrap();
+            (waits.own, waits.account, waits.until_ms) = (true, wait.on.clone(), Some(due));
+        });
+    }
+
     /// Begins a turn that stays open, and has Claude keep what it said and
     /// used in it so far.
     fn at_work(&self) -> RunId {
@@ -6000,6 +6018,83 @@ fn an_agents_run_ends_where_nobody_can_sign_in_to_its_duplicate() {
     assert_eq!(ended.state, RunState::Failed, "{ended:?}");
     assert_eq!(ended.result.diagnostic.as_deref(), Some(ACCOUNT_ARCHIVED));
     assert_eq!(agent.chat.running(), []);
+}
+
+/// A lost connection comes back whatever account the run is on, so another can
+/// take it once there is a network, and not before.
+#[test]
+fn a_run_that_lost_its_connection_leaves_an_account_removed_meanwhile() {
+    if isolated("host::agent_execution::continuation::tests::a_run_that_lost_its_connection_leaves_an_account_removed_meanwhile").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.waiting_run();
+    agent.chat.reboot();
+    agent.chat.scan();
+    agent.lost_its_connection();
+    let starts = agent.chat.starts(&agent.chat.accounts.default);
+    set_offline(true);
+    agent.remove_account();
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.other, UsageStatus::Ok, 0.0);
+    // The second waits for what the first began.
+    for _ in 0..2 {
+        agent.chat.look_now();
+        agent.chat.scan();
+    }
+    eventually("the attempt under way ending", || {
+        !agent.chat.continuations().continuations().moving()
+    });
+    assert!(agent.is_held(run));
+    assert_eq!(agent.chat.prompts().len(), 2);
+    let automation = agent.chat.wait().unwrap().automation.unwrap();
+    assert_eq!(automation.cause, Cause::Connection);
+
+    set_offline(false);
+    agent.chat.look_now();
+    agent.chat.scan();
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    agent.chat.assert_moved();
+    assert_eq!(agent.chat.starts(&agent.chat.accounts.default), starts);
+    let prompts = agent.chat.prompts();
+    let [_, _, on] = prompts.as_slice() else {
+        panic!("it is asked once: {prompts:?}");
+    };
+    assert!(
+        on.contains("Continued on Work. Personal was archived."),
+        "{on}"
+    );
+}
+
+/// No network brings back an account that was removed, so its owner is told
+/// without one.
+#[test]
+fn a_run_that_lost_its_connection_ends_where_its_only_account_was_removed() {
+    if isolated("host::agent_execution::continuation::tests::a_run_that_lost_its_connection_ends_where_its_only_account_was_removed").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|accounts, request| {
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.account = Some(accounts.default.id());
+    });
+    let run = agent.waiting_run();
+    agent.chat.reboot();
+    agent.chat.scan();
+    agent.lost_its_connection();
+    set_offline(true);
+    agent.remove_account();
+    agent.chat.look_now();
+    agent.chat.scan();
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Failed, "{ended:?}");
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(ACCOUNT_ARCHIVED));
+    assert_eq!(agent.chat.running(), []);
+    assert_eq!(agent.chat.prompts().len(), 2);
 }
 
 /// It waited for a sign-in, which can't come any more, and now waits for the

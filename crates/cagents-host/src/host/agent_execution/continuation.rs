@@ -2857,8 +2857,9 @@ fn room_elsewhere(host: &SharedHost, agent: &Agent) -> Result<bool, String> {
 
 /// Whether what is known of the `accounts` shows room for the conversation of
 /// `session` on one it may go on under, other than `on`, which it has, and
-/// those it `left` that can't take it back yet. Whether one is `closed` to it can take reading files, so that is asked only
-/// of those with room, and with the registry unlocked.
+/// those it `left` that can't take it back yet. Whether one is `closed` to it
+/// can take reading files, so that is asked only of those with room, and with
+/// the registry unlocked.
 fn others_have_room(
     host: &SharedHost,
     accounts: &AccountSelection,
