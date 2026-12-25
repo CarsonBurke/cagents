@@ -116,9 +116,11 @@ fn popup(host: &Host, button: MouseButton) -> (Option<String>, bool, Option<Open
                 pane,
                 url,
                 background,
+                gesture,
                 opened,
             } => {
                 assert_eq!(*pane, PANE);
+                assert!(*gesture, "a click opened it");
                 Some((url.clone(), *background, *opened))
             }
             _ => None,

@@ -537,6 +537,10 @@ pub enum Message {
         opener: CardId,
         url: Url,
         background: bool,
+        /// A press or key of the person's led to it.
+        gesture: bool,
+        /// When the window was heard of, already loading.
+        asked: Instant,
         window: Option<crate::browser::PageWindow>,
     },
     /// The page in this pane closed itself, as a sign-in's window does.

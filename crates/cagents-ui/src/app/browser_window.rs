@@ -97,6 +97,8 @@ mod tests {
             opener: page,
             url: blank(),
             background,
+            gesture: true,
+            asked: Instant::now(),
             window,
         }));
         let opened = app
@@ -190,6 +192,8 @@ mod tests {
             opener: CardId::new(),
             url: blank(),
             background: false,
+            gesture: true,
+            asked: Instant::now(),
             window: Some(PageWindow::fixture()),
         }));
         assert_eq!(order(&app), ids);
@@ -275,6 +279,8 @@ mod tests {
             opener: ids[0],
             url: blank(),
             background: false,
+            gesture: true,
+            asked: Instant::now(),
             window: Some(PageWindow::fixture()),
         }));
         assert_eq!(order(&app), ids);

@@ -1490,12 +1490,39 @@ mod action_tests {
             opener: page,
             url: Url::parse("https://accounts.example.test/").unwrap(),
             background: false,
+            gesture: true,
+            asked: Instant::now(),
             window: Some(crate::browser::PageWindow::fixture()),
         }));
         let window = app.workspace.focused().unwrap();
         assert_ne!(window, page);
         assert_eq!(spawns.spawns().len(), 1);
         assert_eq!(app.page_opener(window), Some(page));
+    }
+
+    /// Runs `act` with no descriptor to spare, so it can open no port.
+    #[cfg(feature = "browser-protocol-fixture")]
+    fn without_descriptors(act: impl FnOnce()) {
+        let limit = |soft: libc::rlim_t, hard: libc::rlim_t| {
+            let limit = libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: hard,
+            };
+            // SAFETY: setrlimit only reads the struct it is given.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        };
+        let mut before = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes this valid struct.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) },
+            0
+        );
+        limit(0, before.rlim_max);
+        act();
+        limit(before.rlim_cur, before.rlim_max);
     }
 
     /// In a device's window, `localhost` typed in a browser pane or opened
@@ -1545,6 +1572,8 @@ mod action_tests {
             opener: page,
             url,
             background: false,
+            gesture: true,
+            asked: Instant::now(),
             window: Some(crate::browser::PageWindow::fixture()),
         };
         let sent = |app: &Cagents| {
@@ -1584,6 +1613,59 @@ mod action_tests {
             drop(app.update(Message::BrowserNavigate(card)));
             assert_eq!(sent(&app), [at(here)], "typed {port}");
         }
+
+        // Without a port to open, the page stays and so does what was typed.
+        let other = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = other.local_addr().unwrap().port();
+        let card = app.workspace.focused().unwrap();
+        let typed = BrowserAddress::user_input(format!("localhost:{port}/app"));
+        let Some(CardRuntime::Browser(browser)) = app.cards.get_mut(&card) else {
+            panic!("no page in {card:?}")
+        };
+        browser.address = typed.clone();
+        without_descriptors(|| drop(app.update(Message::BrowserNavigate(card))));
+        assert!(sent(&app).is_empty());
+        let Some(CardRuntime::Browser(browser)) = app.cards.get(&card) else {
+            panic!("no page in {card:?}")
+        };
+        assert_eq!(browser.address, typed);
+
+        // A window the page opened by itself opens no port, and neither does
+        // one whose page has closed.
+        let cards = app.durable.cards.len();
+        let window =
+            |opener: CardId, url: Url, gesture: bool, asked: Instant| Message::OpenPageWindow {
+                opener,
+                url,
+                background: false,
+                gesture,
+                asked,
+                window: Some(crate::browser::PageWindow::fixture()),
+            };
+        drop(app.update(window(page, at(port), false, Instant::now())));
+        assert_eq!(last(), at(port));
+        assert!(sent(&app).is_empty());
+        drop(app.update(window(CardId::new(), at(port), true, Instant::now())));
+        assert_eq!(app.durable.cards.len(), cards + 1);
+        let device = crate::device::selected().unwrap();
+        let opened_now = crate::device::loopback::open(device, &at(port)).unwrap();
+        assert!(opened_now.carry.is_some(), "neither opened the port");
+
+        // Two windows that were loading before their port opened both go
+        // again. One asked for since doesn't, though it names the address
+        // another way.
+        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let any = Url::parse(&format!("http://0.0.0.0:{port}/app")).unwrap();
+        let asked = Instant::now();
+        let _carried_too = app.update(window(page, any.clone(), true, asked));
+        assert_eq!(last(), at(port), "nothing else took the port");
+        assert_eq!(sent(&app), [at(port)]);
+        drop(app.update(window(page, any.clone(), true, asked)));
+        assert_eq!(sent(&app), [at(port)]);
+        drop(app.update(window(page, any, true, Instant::now())));
+        assert!(sent(&app).is_empty());
 
         // The page's menu, here and in the system browser.
         drop(app.update(Message::OpenBrowserFromPage(at(there))));

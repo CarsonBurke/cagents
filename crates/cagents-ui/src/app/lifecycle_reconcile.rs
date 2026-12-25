@@ -1313,6 +1313,8 @@ impl Cagents {
                 DelegateRequest::NewWindow {
                     url,
                     background,
+                    gesture,
+                    asked,
                     window,
                 } => {
                     let url = url.unwrap_or_else(|| {
@@ -1327,6 +1329,8 @@ impl Cagents {
                                 opener: id,
                                 url,
                                 background,
+                                gesture,
+                                asked,
                                 window,
                             })
                         });
