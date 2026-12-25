@@ -1,5 +1,8 @@
 use super::*;
-use cagents::repository::test_fixture::git::{git, git_output, service};
+use cagents::repository::{
+    PushTarget,
+    test_fixture::git::{git, git_output, service},
+};
 use std::{cell::Cell, fs, path::Path};
 
 const REPOSITORY: &str = "https://github.com/o/r";
@@ -71,7 +74,8 @@ impl Fixture {
         self.read_as(name, false, None)
     }
 
-    /// `preview` answers in place of a remote on the network.
+    /// `preview` answers in place of a remote on the network, which nothing
+    /// here asks for its default branch.
     fn read_as(&self, name: &str, gone: bool, preview: Option<&PushPreview>) -> PullRequestBranch {
         read_pull_request_branch(
             self.work.clone(),
@@ -83,10 +87,35 @@ impl Fixture {
                 (RepositoryRequest::PushPreview { .. }, Some(preview)) => {
                     Ok(RepositoryReply::PushPreview(preview.clone()))
                 }
+                (
+                    RepositoryRequest::PushPreview {
+                        request, commit, ..
+                    },
+                    None,
+                ) => ask(
+                    RepositoryRequest::PushPreview {
+                        request,
+                        commit,
+                        default_branch: false,
+                    },
+                    cancellation,
+                ),
                 (request, _) => ask(request, cancellation),
             },
         )
         .unwrap()
+    }
+
+    /// Reads `name` where the repository says that `default` is its default.
+    fn read_where(&self, name: &str, default: &str) -> PullRequestBranch {
+        let preview = PushPreview {
+            address: Some(REPOSITORY.into()),
+            elsewhere: false,
+            branch: RemoteBranch::Tracked,
+            default_branch: Some(default.into()),
+            unpushed_submodules: Vec::new(),
+        };
+        self.read_as(name, false, Some(&preview))
     }
 
     /// What `push` does where `origin` is the bare repository.
@@ -302,6 +331,7 @@ fn an_address_git_makes_into_an_ssh_alias_is_the_same_repository() {
         address: Some("git@github-work:o/r".into()),
         elsewhere: true,
         branch: RemoteBranch::Absent,
+        default_branch: None,
         unpushed_submodules: Vec::new(),
     };
     fixture.git(&["checkout", "topic"]);
@@ -367,10 +397,11 @@ fn a_main_that_git_pushes_to_a_fork_is_not_sent_to_changes() {
         "main",
         "work may land on it. If me/r is your fork, push it to me/r in a terminal first",
     );
+    // It follows none, and Changes would publish that to origin.
     fixture.git(&["branch", "--unset-upstream"]);
     fixture.assert_kept(
         "main",
-        "work may land on it. If me/r is your fork, push it in Changes first",
+        "work may land on it. If me/r is your fork, push it to me/r in a terminal first",
     );
 }
 
@@ -427,6 +458,7 @@ fn a_fork_that_is_only_pushed_to_is_named_too() {
         address: Some("git@github.com:me/r.git".into()),
         elsewhere: true,
         branch: RemoteBranch::Absent,
+        default_branch: None,
         unpushed_submodules: Vec::new(),
     };
     let found = fixture.read_as("topic", false, Some(&preview));
@@ -526,12 +558,116 @@ fn commits_github_has_and_this_checkout_lacks_are_said() {
         Some("GitHub has newer commits of topic. The pull request will include them.")
     );
 
-    fixture.git(&["commit", "--amend", "-m", "amended"]);
+    // Someone else's commit there, and another here.
+    let fixture = Fixture::topic(&["one"]);
+    fixture.online(&["push", "--set-upstream", "origin", "topic"]);
+    git(&fixture.source, &["fetch"]);
+    git(&fixture.source, &["checkout", "topic"]);
+    commit(&fixture.source, "theirs");
+    git(&fixture.source, &["push", "origin", "topic"]);
+    fixture.online(&["fetch", "origin"]);
+    commit(&fixture.work, "two");
     fixture.assert_kept(
         "topic",
         "o/r has commits of it that aren't here, and the pull request is made from those. To \
          send yours, pull in Changes first",
     );
+}
+
+#[test]
+fn a_branch_that_replaced_what_it_pushed_isn_t_told_to_pull() {
+    let fixture = Fixture::topic(&["one"]);
+    fixture.online(&["push", "--set-upstream", "origin", "topic"]);
+    fixture.git(&["commit", "--amend", "-m", "amended"]);
+    let why = |others: &str| {
+        format!(
+            "o/r still has commits that topic replaced, as an amend or rebase does, and the pull \
+             request is made from those. Pulling would bring them back. To send yours, \
+             {others}replace the old ones in a terminal first"
+        )
+    };
+    fixture.assert_kept("topic", &why(""));
+
+    git(&fixture.source, &["fetch"]);
+    git(&fixture.source, &["checkout", "topic"]);
+    commit(&fixture.source, "theirs");
+    git(&fixture.source, &["push", "origin", "topic"]);
+    fixture.online(&["fetch", "origin"]);
+    fixture.assert_kept("topic", &why("bring over the other commits there, then "));
+}
+
+#[test]
+fn a_main_that_is_only_behind_has_nothing_to_move() {
+    let fixture = Fixture::new();
+    commit(&fixture.source, "theirs");
+    git(&fixture.source, &["push"]);
+    fixture.online(&["fetch", "origin"]);
+    let found = fixture.read("main");
+    assert_eq!(found.sends, Sends::Blocked);
+    assert_eq!(found.base, "main");
+    assert_eq!(
+        found.line.as_deref(),
+        Some("GitHub has newer commits of main, and it has none of its own to propose.")
+    );
+    commit(&fixture.work, "ours");
+    fixture.assert_kept("main", LANDS);
+}
+
+/// A repository that was started here and pushed notes no default branch.
+#[test]
+fn a_default_branch_only_the_repository_says_is_known() {
+    let fixture = Fixture::new();
+    fixture.git(&["remote", "set-head", "origin", "--delete"]);
+    fixture.git(&["checkout", "--no-track", "-b", "trunk", "origin/main"]);
+    fixture.online(&["push", "--set-upstream", "origin", "trunk"]);
+    fixture.git(&["checkout", "--no-track", "-b", "topic", "origin/trunk"]);
+    commit(&fixture.work, "one");
+    fixture.online(&["push", "--set-upstream", "origin", "topic"]);
+    commit(&fixture.work, "two");
+    let found = fixture.read_where("topic", "trunk");
+    assert_eq!(found.base, "trunk");
+    pushed(found);
+
+    fixture.git(&["checkout", "trunk"]);
+    commit(&fixture.work, "ahead");
+    let found = fixture.read_where("trunk", "trunk");
+    assert_eq!(found.sends, Sends::Nothing);
+    assert_eq!(
+        found.line,
+        Some(format!("This doesn't publish trunk: {LANDS}."))
+    );
+}
+
+#[test]
+fn a_repository_is_asked_for_its_default_branch() {
+    let fixture = Fixture::topic(&["one"]);
+    fixture.address("origin", fixture.remote());
+    let branch = ValidatedBranchName::parse("topic").unwrap();
+    let said = |default_branch| {
+        let request = RepositoryRequest::PushPreview {
+            request: PushRequest {
+                worktree: fixture.work.clone(),
+                branch: branch.clone(),
+                target: PushTarget::SetUpstream {
+                    remote: "origin".into(),
+                    remote_branch: branch.clone(),
+                },
+            },
+            commit: Oid::parse_object(fixture.head()).unwrap(),
+            default_branch,
+        };
+        ask(request, &CancellationToken::new())
+            .and_then(RepositoryReply::into_push_preview)
+            .unwrap()
+            .default_branch
+    };
+    assert_eq!(said(true).as_deref(), Some("main"));
+    assert_eq!(said(false), None);
+
+    let empty = fixture.remote.with_file_name("empty.git");
+    git(&fixture.work, &["init", "--bare", empty.to_str().unwrap()]);
+    fixture.address("origin", empty.to_str().unwrap());
+    assert_eq!(said(true), None);
 }
 
 #[test]
@@ -647,7 +783,7 @@ fn a_branch_someone_else_published_meanwhile_is_not_replaced() {
     fixture.assert_kept(
         "topic",
         "o/r has commits of it that aren't here, and the pull request is made from those. To \
-         send yours, pull in Changes first",
+         send yours, pull those in a terminal first",
     );
 }
 

@@ -3135,6 +3135,24 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         remote_ref: &RemoteSideRef,
         inherited_count: Option<&OsStr>,
     ) -> Option<CommandSpec> {
+        self.endpoint_command(
+            worktree,
+            endpoint,
+            &["--refs", "--exit-code"],
+            remote_ref.as_str(),
+            inherited_count,
+        )
+    }
+
+    /// `git ls-remote` with `options` for `pattern` at exactly `endpoint`.
+    pub(super) fn endpoint_command(
+        &self,
+        worktree: &Path,
+        endpoint: &OsStr,
+        options: &[&str],
+        pattern: &str,
+        inherited_count: Option<&OsStr>,
+    ) -> Option<CommandSpec> {
         let count = match inherited_count {
             None => 0,
             Some(value) => value.to_str()?.parse::<u32>().ok()?,
@@ -3153,21 +3171,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // once, while retaining all inherited auth and transport configuration.
         // Environment framing also preserves '=' and non-UTF8 endpoint bytes,
         // and keeps credential-bearing URLs out of process arguments.
+        let mut arguments = vec!["ls-remote"];
+        arguments.extend(options);
+        arguments.extend(["--", &marker, pattern]);
         Some(
-            self.git_read(
-                worktree,
-                [
-                    "ls-remote",
-                    "--refs",
-                    "--exit-code",
-                    "--",
-                    &marker,
-                    remote_ref.as_str(),
-                ],
-            )
-            .env("GIT_CONFIG_COUNT", (count + 1).to_string())
-            .env(format!("GIT_CONFIG_KEY_{count}"), key)
-            .env(format!("GIT_CONFIG_VALUE_{count}"), marker),
+            self.git_read(worktree, arguments)
+                .env("GIT_CONFIG_COUNT", (count + 1).to_string())
+                .env(format!("GIT_CONFIG_KEY_{count}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{count}"), marker),
         )
     }
 

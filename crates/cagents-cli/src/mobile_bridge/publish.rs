@@ -529,6 +529,7 @@ impl<R: Repository + Change> Steps<'_, R> {
                     target: target.clone(),
                 },
                 commit: head.clone(),
+                default_branch: false,
             })?
             .into_push_preview()
             .map_err(unexpected)?;

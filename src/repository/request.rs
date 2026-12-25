@@ -165,6 +165,10 @@ pub enum RepositoryRequest {
     PushPreview {
         request: PushRequest,
         commit: Oid,
+        /// Also asks the remote which branch is its default. A device that
+        /// doesn't know this leaves it unsaid.
+        #[serde(default)]
+        default_branch: bool,
     },
     /// What the repository's stash holds, newest first. Appended.
     Stashes {
@@ -671,6 +675,40 @@ mod tests {
         );
     }
 
+    /// Neither side of a push preview needs the other to know of default
+    /// branches.
+    #[test]
+    fn a_push_preview_from_before_default_branches_is_read() {
+        let reply =
+            r#"{"PushPreview":{"address":null,"branch":"Tracked","unpushed_submodules":[]}}"#;
+        let preview = serde_json::from_str::<RepositoryReply>(reply)
+            .unwrap()
+            .into_push_preview()
+            .unwrap();
+        assert_eq!(preview.default_branch, None);
+
+        let branch = ValidatedBranchName::parse("main").unwrap();
+        let asked = |default_branch| RepositoryRequest::PushPreview {
+            request: PushRequest {
+                worktree: "/srv/demo".into(),
+                branch: branch.clone(),
+                target: PushTarget::SetUpstream {
+                    remote: "origin".into(),
+                    remote_branch: branch.clone(),
+                },
+            },
+            commit: Oid::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            default_branch,
+        };
+        let mut json = serde_json::to_value(asked(true)).unwrap();
+        let fields = json["PushPreview"].as_object_mut().unwrap();
+        assert!(fields.remove("default_branch").is_some());
+        assert_eq!(
+            serde_json::from_value::<RepositoryRequest>(json).unwrap(),
+            asked(false)
+        );
+    }
+
     /// Every reply a device sends is read back as it was written.
     #[test]
     fn requests_and_replies_round_trip_as_json() {
@@ -724,6 +762,7 @@ mod tests {
                 address: Some("git@example.invalid:acme/shop".into()),
                 elsewhere: true,
                 branch: RemoteBranch::At(oid.clone()),
+                default_branch: Some("trunk".into()),
                 unpushed_submodules: vec!["lib".into()],
             }),
             RepositoryReply::Diff(DiffContent::Unmerged {

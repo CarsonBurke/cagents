@@ -17,6 +17,9 @@ pub struct PushPreview {
     #[serde(default)]
     pub elsewhere: bool,
     pub branch: RemoteBranch,
+    /// The remote's default branch, where it was asked and said.
+    #[serde(default)]
+    pub default_branch: Option<String>,
     /// The submodules at commits none of their remotes has, for which the
     /// configuration has Git refuse the push.
     pub unpushed_submodules: Vec<String>,
@@ -105,6 +108,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             address: address.and_then(|address| address.into_string().ok()),
             elsewhere,
             branch,
+            default_branch: None,
             unpushed_submodules: self.unpushed_submodules(
                 worktree,
                 remote,
@@ -181,6 +185,41 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
             _ => RemoteBranch::Unanswered,
         }
+    }
+
+    /// The default branch of what is at `address`, asked as `branch_at` asks;
+    /// `None` where it has none yet or doesn't say.
+    pub fn default_branch_at(
+        &self,
+        worktree: &Path,
+        address: &str,
+        cancellation: &CancellationToken,
+    ) -> Option<String> {
+        let inherited = std::env::var_os("GIT_CONFIG_COUNT");
+        let command = self.endpoint_command(
+            worktree,
+            OsStr::new(address),
+            &["--symref"],
+            "HEAD",
+            inherited.as_deref(),
+        )?;
+        let output = self
+            .executor
+            .execute(
+                &asking_nobody(command).timeout(REMOTE_ANSWERS),
+                cancellation,
+            )
+            .ok()
+            .filter(|output| output.success)?;
+        // `HEAD` also finds refs that merely end in it.
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("ref: refs/heads/")?
+                    .strip_suffix("\tHEAD")
+            })
+            .map(str::to_owned)
     }
 
     /// The submodules for which `git push --recurse-submodules=check` refuses

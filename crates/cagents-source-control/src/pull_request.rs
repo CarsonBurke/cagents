@@ -6,7 +6,8 @@ use cagents::{
         CancellationToken, HeadState, HistoryRevision, MutationFailure, NoPushPlace, Oid,
         ProcessFailureKind, PushOutcome, PushPlace, PushPreview, PushRequest, RemoteBranch,
         RemoteRefRecord, RepositoryReply, RepositoryRequest, RepositorySnapshot, SnapshotOptions,
-        SnapshotRead, ValidatedBranchName, ValidatedRefName, WorkRange, push_place, remote_branch,
+        SnapshotRead, TrackingState, ValidatedBranchName, ValidatedRefName, WorkRange, push_place,
+        remote_branch,
     },
 };
 use std::path::PathBuf;
@@ -69,6 +70,8 @@ struct Destination {
     at: Option<Oid>,
     /// It is the repository the pull request goes to.
     same: bool,
+    /// The default branch there, if it was asked and is that repository.
+    default: Option<String>,
     /// The repository as the address names it, for the person.
     shown: String,
     head: String,
@@ -154,9 +157,16 @@ pub fn read_pull_request_branch(
                 branch,
                 target: place.target.clone(),
             };
+            // Nothing here says it in a repository that was pushed but never
+            // cloned or fetched.
+            let default_branch = [Some(place.remote.as_str()), listed.as_deref()]
+                .into_iter()
+                .flatten()
+                .all(|remote| snapshot.remote_head(remote).is_none());
             let preview = ask(RepositoryRequest::PushPreview {
                 request: request.clone(),
                 commit: commit.clone(),
+                default_branch,
             })?
             .into_push_preview()?;
             found.unanswered =
@@ -183,8 +193,12 @@ pub fn read_pull_request_branch(
         Ok((_, to)) => to.same,
         Err(_) => true,
     };
-    let base =
-        base_remote.and_then(|remote| base_on(&snapshot, remote, into_itself.then_some(name)));
+    let default = match &destination {
+        Ok((_, to)) => to.default.as_deref(),
+        Err(_) => None,
+    };
+    let base = base_remote
+        .and_then(|remote| base_on(&snapshot, remote, default, into_itself.then_some(name)));
     let between = |from: &Oid, to: &Oid| -> Result<Option<WorkRange>, String> {
         ask(RepositoryRequest::WorkRange {
             worktree: worktree.clone(),
@@ -225,11 +239,12 @@ pub fn read_pull_request_branch(
         return Ok(found);
     }
 
-    // Changes pushes a branch to the one it follows, wherever Git would push it.
-    let to_followed = upstream(&snapshot, name).is_none_or(|follows| {
+    // Changes pushes to and pulls from the branch this one follows, wherever Git
+    // would push it. For one that follows none it suggests `origin`.
+    let follows_there = upstream(&snapshot, name).is_some_and(|follows| {
         follows.as_str() == format!("refs/remotes/{}/{}", to.remote, to.branch)
     });
-    let there = if to_followed {
+    let there = if follows_there {
         "in Changes".to_owned()
     } else {
         format!("to {} in a terminal", to.shown)
@@ -244,10 +259,28 @@ pub fn read_pull_request_branch(
         .filter_map(|remote| snapshot.remote_head(remote))
         .filter_map(|head| remote_branch(&snapshot.remotes, head))
         .map(|(_, branch)| branch)
+        .chain(to.default)
         .collect();
+    let ahead = match &to.at {
+        Some(at) => between(at, &commit)?,
+        None => None,
+    };
+    let behind = ahead
+        .as_ref()
+        .is_some_and(|ahead| ahead.merge_base == commit);
     // Also not a fork's: a repository that was renamed or transferred still
     // takes what is pushed to its old address, and looks like one.
-    if defaults.contains(&to.branch) || matches!(to.branch.as_str(), "main" | "master") {
+    let lands = defaults.contains(&to.branch) || matches!(to.branch.as_str(), "main" | "master");
+    if behind {
+        let newer = format!("GitHub has newer commits of {name}");
+        if lands && to.same && own.is_none() {
+            found.base = name.to_owned();
+            return Ok(found.blocked(format!("{newer}, and it has none of its own to propose.")));
+        }
+        found.line = Some(format!("{newer}. The pull request will include them."));
+        return Ok(found);
+    }
+    if lands {
         let why = if to.same {
             "it is the branch work lands on. Put your commits on a branch of their own first: \
              choose New worktree from this branch… in the worktree's menu"
@@ -279,9 +312,13 @@ pub fn read_pull_request_branch(
         if !snapshot.remote_refs.iter().any(|known| {
             known.remote == to.remote || listed.as_deref() == Some(known.remote.as_str())
         }) {
+            let from = if snapshot.remotes.len() == 1 {
+                "from Changes"
+            } else {
+                "in a terminal"
+            };
             let why = format!(
-                "no branch of {} is known here. Publish its main branch from Changes first, or \
-                 fetch",
+                "no branch of {} is known here. Publish its main branch {from} first, or fetch",
                 to.shown
             );
             return Ok(found.kept(name, &why));
@@ -315,12 +352,7 @@ pub fn read_pull_request_branch(
         found.sends = Sends::Publish(push);
         return Ok(found);
     };
-    match between(at, &commit)? {
-        Some(ahead) if ahead.merge_base == commit => {
-            found.line = Some(format!(
-                "GitHub has newer commits of {name}. The pull request will include them."
-            ));
-        }
+    match ahead {
         Some(ahead) if ahead.merge_base == *at => {
             // A branch GitHub lacks can't be its default; one it has can.
             if defaults.is_empty() {
@@ -344,9 +376,23 @@ pub fn read_pull_request_branch(
             found.uncounted = Some(line("them"));
             found.sends = Sends::More(push);
         }
+        _ if follows_there && snapshot.upstream_replaced > 0 => {
+            let others = match snapshot.status.tracking {
+                TrackingState::Compared { behind, .. } if behind > snapshot.upstream_replaced => {
+                    "bring over the other commits there, then "
+                }
+                _ => "",
+            };
+            let why = format!(
+                "{} still has commits that {name} replaced, as an amend or rebase does, and the pull \
+                 request is made from those. Pulling would bring them back. To send yours, \
+                 {others}replace the old ones in a terminal first",
+                to.shown
+            );
+            return Ok(found.kept(name, &why));
+        }
         _ => {
-            // Changes also pulls from the branch this one follows.
-            let pull = if to_followed {
+            let pull = if follows_there {
                 "pull in Changes"
             } else {
                 "pull those in a terminal"
@@ -432,21 +478,25 @@ fn destination(
         address,
         at,
         same,
+        default: preview.default_branch.filter(|_| same),
         shown: format!("{}/{}", key.owner, key.name),
         head,
     })
 }
 
 /// The branch of `remote` that work from here goes into, if it has it.
+/// `default` is what the remote itself said.
 fn base_on<'a>(
     snapshot: &'a RepositorySnapshot,
     remote: &str,
+    default: Option<&str>,
     own: Option<&str>,
 ) -> Option<&'a RemoteRefRecord> {
     let named = |name: &ValidatedRefName| short_name(snapshot, name);
     [
         snapshot.created_base.as_ref().and_then(named),
         snapshot.remote_head(remote).and_then(named),
+        default.map(str::to_owned),
         Some("main".to_owned()),
         Some("master".to_owned()),
     ]
@@ -628,6 +678,7 @@ pub fn publish_branch(
         RepositoryRequest::PushPreview {
             request: request.clone(),
             commit: commit.clone(),
+            default_branch: false,
         },
         cancellation,
     )

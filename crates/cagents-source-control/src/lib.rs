@@ -260,8 +260,18 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::PushRemote { worktree, branch } => {
             RepositoryReply::PushRemote(service.push_remote(&worktree, &branch, cancellation)?)
         }
-        RepositoryRequest::PushPreview { request, commit } => {
-            RepositoryReply::PushPreview(service.push_preview(&request, &commit, cancellation)?)
+        RepositoryRequest::PushPreview {
+            request,
+            commit,
+            default_branch,
+        } => {
+            let mut preview = service.push_preview(&request, &commit, cancellation)?;
+            if default_branch {
+                preview.default_branch = preview.address.as_deref().and_then(|address| {
+                    service.default_branch_at(&request.worktree, address, cancellation)
+                });
+            }
+            RepositoryReply::PushPreview(preview)
         }
     })
 }
