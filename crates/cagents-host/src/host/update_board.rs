@@ -17,6 +17,9 @@ use crate::{
 pub(in crate::host) struct UpdateBoard(Mutex<Board>);
 
 struct Board {
+    /// Says of a revision that it is this service's.
+    service: uuid::Uuid,
+    changes: u64,
     status: Status,
     /// Whoever waits for the next change.
     waiting: Vec<(u64, mpsc::SyncSender<()>)>,
@@ -26,6 +29,8 @@ struct Board {
 impl Default for UpdateBoard {
     fn default() -> Self {
         Self(Mutex::new(Board {
+            service: uuid::Uuid::new_v4(),
+            changes: 0,
             status: Status {
                 here: Here {
                     running: crate::version().to_owned(),
@@ -39,6 +44,12 @@ impl Default for UpdateBoard {
     }
 }
 
+impl Board {
+    fn revision(&self) -> String {
+        format!("{}-{}", self.service.simple(), self.changes)
+    }
+}
+
 impl UpdateBoard {
     fn board(&self) -> MutexGuard<'_, Board> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -49,6 +60,7 @@ impl UpdateBoard {
         let before = board.status.clone();
         edit(&mut board.status);
         if board.status != before {
+            board.changes += 1;
             for (_, waiting) in &board.waiting {
                 // A full channel already wakes whoever it belongs to.
                 let _ = waiting.try_send(());
@@ -76,7 +88,7 @@ impl UpdateBoard {
         let id = board.next;
         board.next += 1;
         board.waiting.push((id, wake));
-        while known == Some(&board.status) && !cancel.is_cancelled() {
+        while known == Some(&board.revision()) && !cancel.is_cancelled() {
             let Some(left) = until.checked_duration_since(Instant::now()) else {
                 break;
             };
@@ -85,7 +97,10 @@ impl UpdateBoard {
             board = self.board();
         }
         board.waiting.retain(|(waiting, _)| *waiting != id);
-        board.status.clone()
+        Status {
+            revision: board.revision(),
+            ..board.status.clone()
+        }
     }
 }
 
@@ -123,7 +138,7 @@ mod tests {
 
     fn asked(known: Option<&Status>, hold_seconds: u64) -> Question {
         Question {
-            known: known.cloned(),
+            known: known.map(|status| status.revision.clone()),
             told: None,
             hold_seconds,
         }

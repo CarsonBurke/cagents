@@ -469,7 +469,7 @@ pub enum TopCommand {
     },
     /// Update cagents to its newest release.
     #[command(
-        after_help = "Your chats, agents and terminals keep running. Windows close and open again. If the new version doesn't start, the one you have comes back."
+        after_help = "Your chats, agents and terminals carry on. Windows close and open again. If the new version doesn't start, the one you have comes back."
     )]
     Update {
         /// Update to this release instead of the newest.

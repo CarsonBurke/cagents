@@ -207,7 +207,7 @@ cagents daemon stop --confirm
 | `daemon start` | Start the background service if it is not already running; one that is still closing is waited for, up to 30 seconds |
 | `daemon status` | Report whether the background service runs, with `cli_version` and `daemon_version` |
 | `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the background service at boot through a systemd user unit, and optionally resume stopped chats and agents when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
-| `update [VERSION]` | Update to the newest release, or to VERSION, without a question, and wait for completion. An installed version that the service doesn't run yet goes first |
+| `update [VERSION]` | Update to the newest release, or to a newer VERSION, without asking whether to, and wait for completion. An installed version that the service doesn't run yet goes first |
 | `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
 | `daemon stop` | Stop the background service and wait for exit (see below) |
 | `daemon restart [--check \| --confirm DAEMON]` | Stop the background service and start it again, even when it doesn't answer (see below) |

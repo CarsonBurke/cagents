@@ -338,7 +338,7 @@ cagents update
 
 This updates to the newest release without asking, and waits until it is done. Agents
 that are working carry on after the update. To get another
-[release](https://github.com/CarsonBurke/cagents/releases), name it:
+newer [release](https://github.com/CarsonBurke/cagents/releases), name it:
 `cagents update 0.2.21`. If an update already runs, the command waits for that one.
 cagents 0.2.19 and older don't have this command; update them with
 `cagents daemon upgrade --version 0.2.20`.

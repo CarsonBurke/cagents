@@ -11,6 +11,7 @@ impl From<UpdateError> for AppError {
 
 pub(super) fn execute(version: Option<String>) -> Result<CommandOutput, AppError> {
     let hosted = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV).is_some();
+    let named = version.is_some();
     let finished = direct::run(|| {
         if hosted {
             start_in_service(version)
@@ -18,7 +19,7 @@ pub(super) fn execute(version: Option<String>) -> Result<CommandOutput, AppError
             Ok(direct::start(version.as_deref())?)
         }
     })?;
-    Ok(output(finished))
+    Ok(output(finished, named))
 }
 
 /// What a chat or terminal runs carries its session's authority, which must
@@ -44,12 +45,16 @@ fn start_in_service(version: Option<String>) -> Result<Option<UpdateJob>, AppErr
     Ok(answer.started()?)
 }
 
-fn output(finished: Option<UpdateJob>) -> CommandOutput {
+fn output(finished: Option<UpdateJob>, named: bool) -> CommandOutput {
     let (version, updated, human) = match finished {
         Some(job) => (job.version, true, job.message),
         None => {
             let version = cagents::version().to_owned();
-            let human = format!("cagents {version} is the newest version");
+            let human = if named {
+                format!("cagents {version} is already installed")
+            } else {
+                format!("cagents {version} is the newest version")
+            };
             (version, false, human)
         }
     };

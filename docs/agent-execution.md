@@ -516,8 +516,8 @@ lifecycle requests. It may merge a pull request (`cagents work merge`), remove
 a worktree and bring it back (`cagents work rm`, `cagents work restore`) and
 approve a project's worktree setup commands (`cagents work setup trust`), each
 with the checks the person gets. It may update cagents (`cagents update`): the
-daemon starts the update worker as its own child, without the session's
-authority. Its permission is read again on every request, so a session whose
+daemon starts the update worker, without the session's authority and outside
+its own process tree, so that it isn't taken for a session. Its permission is read again on every request, so a session whose
 mode is lowered loses this at once. Each such change is written to the daemon log with the agent's lineage, and a request
 that names an authority must carry the session's own, so commands, candidates,
 messages and account resets record the agent rather than the person. A merge,

@@ -770,7 +770,8 @@ fn resume_reserved(
         let watcher = matches!(launch, ReadyLaunch::Terminal(_))
             .then(|| progress::TerminalChanges::watch_directory(&state).ok())
             .flatten();
-        let mut worker = spawn_update_worker(&bin.join("cagents"), &job.id, log, &lock)?;
+        let worker = crate::descriptor_limit::companion(bin.join("cagents"));
+        let mut worker = spawn_update_worker(worker, &job.id, log, &lock)?;
         drop(lock.into_file());
         let exited = match launch {
             ReadyLaunch::Terminal(report) => {
