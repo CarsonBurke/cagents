@@ -957,6 +957,14 @@ fn latest(id: &str, phase: UpdatePhase, message: &str) -> LatestUpdate {
     }
 }
 
+fn updating() -> Look {
+    Look::Updating(latest("new", UpdatePhase::Installing, "Installing"))
+}
+
+fn waiting(message: &str) -> Look {
+    Look::Updating(latest("new", UpdatePhase::WaitingForIdle, message))
+}
+
 /// Watches an update whose device answers with `looks` in turn, the last one
 /// for good, `every` apart, and returns its end and how often it was looked at.
 fn watched(before: Option<&str>, looks: Vec<io::Result<Look>>, every: Duration) -> (Ending, usize) {
@@ -992,13 +1000,7 @@ fn an_update_whose_link_was_lost_is_looked_for_until_it_ends() {
     let old = || Ok(Look::Ended(latest("old", UpdatePhase::Failed, "Last week")));
     let (ending, asked) = watched(
         Some("old"),
-        vec![
-            no_route(),
-            old(),
-            Ok(Look::Updating),
-            no_route(),
-            Ok(finished),
-        ],
+        vec![no_route(), old(), Ok(updating()), no_route(), Ok(finished)],
         LOOK_EVERY,
     );
     assert_eq!(ending, Ending::Installed(OURS.version.into()));
@@ -1006,11 +1008,7 @@ fn an_update_whose_link_was_lost_is_looked_for_until_it_ends() {
 
     for phase in [UpdatePhase::Failed, UpdatePhase::Cancelled] {
         let stopped = Look::Ended(latest("new", phase, "The disk is full"));
-        let (ending, _) = watched(
-            Some("old"),
-            vec![Ok(Look::Updating), Ok(stopped)],
-            LOOK_EVERY,
-        );
+        let (ending, _) = watched(Some("old"), vec![Ok(updating()), Ok(stopped)], LOOK_EVERY);
         assert_eq!(ending, Ending::Stopped("The disk is full".into()));
         let error = ended("build-host", ending, None).unwrap_err().to_string();
         assert!(error.contains("The disk is full"), "{error}");
@@ -1024,13 +1022,13 @@ fn an_update_still_going_on_or_out_of_reach_is_not_called_a_failure() {
         assert!(!error.to_string().contains("did not"), "{error}");
         error.downcast::<Unsettled>().unwrap()
     };
-    let (ending, _) = watched(None, vec![Ok(Look::Updating)], Duration::from_secs(60));
+    let (ending, _) = watched(None, vec![Ok(updating())], Duration::from_secs(60));
     assert_eq!(ending, Ending::Updating);
     let updating = unsettled(ending);
     assert!(!updating.lost);
     assert_eq!(updating.to_string(), "build-host is already being updated.");
 
-    let (ending, asked) = watched(None, vec![Ok(Look::Updating), no_route()], LOOK_EVERY);
+    let (ending, asked) = watched(None, vec![Ok(updating()), no_route()], LOOK_EVERY);
     assert_eq!(ending, Ending::Unknown);
     assert_eq!(
         asked as u64,
@@ -1078,7 +1076,7 @@ fn that_an_update_is_still_going_on_is_said_once() {
         || {
             looks += 1;
             match looks {
-                1..=5 | 7..=9 => Ok(Look::Updating),
+                1..=5 | 7..=9 => Ok(updating()),
                 6 => no_route(),
                 _ => Ok(Look::Ended(latest("new", UpdatePhase::Complete, ""))),
             }
@@ -1091,6 +1089,60 @@ fn that_an_update_is_still_going_on_is_said_once() {
     );
     assert_eq!(ending, Ending::Installed(OURS.version.into()));
     assert_eq!(said, 1);
+}
+
+/// The device limits a wait for its chats itself, and can start that again.
+#[test]
+fn a_wait_for_chats_is_watched_for_as_long_as_it_lasts() {
+    let waits = |hours: u64| (0..hours * 60).map(|_| Ok(waiting("1 chat still finishing: api")));
+    let finished = Look::Ended(latest("new", UpdatePhase::Complete, "Updated"));
+    let looks = waits(5).chain([Ok(updating()), Ok(finished)]).collect();
+    let (ending, asked) = watched(None, looks, Duration::from_secs(60));
+    assert_eq!(ending, Ending::Installed(OURS.version.into()));
+    assert_eq!(asked, 5 * 60 + 2);
+    // Once it is over, the rest has its usual time.
+    let looks = waits(5).chain([Ok(updating())]).collect();
+    let (ending, asked) = watched(None, looks, Duration::from_secs(60));
+    assert_eq!(ending, Ending::Updating);
+    assert_eq!(asked as u64, 5 * 60 + WATCH_FOR.as_secs() / 60);
+}
+
+#[test]
+fn what_an_update_waits_for_is_said_when_it_changes() {
+    let mut looks = [
+        waiting("2 chats still finishing: api, web"),
+        waiting("2 chats still finishing: api, web"),
+        waiting("1 chat still finishing: web"),
+        updating(),
+        updating(),
+        Look::Ended(latest("new", UpdatePhase::Complete, "")),
+    ]
+    .into_iter();
+    let mut said = Vec::new();
+    let mut elapsed = Duration::ZERO;
+    watch(
+        None,
+        || Ok(looks.next().unwrap()),
+        || {
+            elapsed += LOOK_EVERY;
+            elapsed
+        },
+        &mut |step| {
+            said.push(match step {
+                Step::Waiting(what) => what.to_owned(),
+                Step::Following => "following".into(),
+                step => panic!("{step:?}"),
+            });
+        },
+    );
+    assert_eq!(
+        said,
+        [
+            "2 chats still finishing: api, web",
+            "1 chat still finishing: web",
+            "following"
+        ]
+    );
 }
 
 /// The end of an earlier update says nothing of this one, which may take a
@@ -1124,8 +1176,8 @@ fn a_device_says_how_its_latest_update_is_going() {
     assert_eq!(reply(serde_json::Value::Null), Look::NoUpdate);
     let installing = latest("new", UpdatePhase::Installing, "Installing");
     assert_eq!(
-        reply(serde_json::to_value(installing).unwrap()),
-        Look::Updating
+        reply(serde_json::to_value(&installing).unwrap()),
+        Look::Updating(installing)
     );
     let complete = latest("new", UpdatePhase::Complete, "Updated");
     assert_eq!(
@@ -1319,6 +1371,47 @@ fn a_busy_device_is_followed_past_the_update_it_had_on_record() {
         .unwrap_err();
     let busy = error.downcast::<Unsettled>().unwrap();
     assert_eq!((busy.lost, busy.before.as_deref()), (false, Some("old")));
+}
+
+/// The command there stops following a long wait before the update ends.
+#[test]
+fn a_command_that_gives_up_on_a_wait_leaves_the_update_to_be_followed() {
+    let root = tempfile::tempdir().unwrap();
+    let record = |phase, message| serde_json::json!({ "ok": true, "data": { "update": latest("new", phase, message) } });
+    let before = serde_json::json!({ "ok": true, "data": { "update": null } });
+    // Asked before the handover, when its command fails, and to its end.
+    let session = session(
+        root.path(),
+        &format!(
+            "case $remote in\n\
+             'sh -s') cat >/dev/null; root=$(dirname \"$0\"); echo look >>\"$root/looks\"\n\
+             case $(wc -l <\"$root/looks\" | tr -d ' ') in\n\
+             1) echo '{before}' ;;\n\
+             2) echo '{}' ;;\n\
+             *) echo '{}' ;;\n\
+             esac ;;\n\
+             *) echo 'The update is still running' >&2; exit 1 ;;\n\
+             esac",
+            record(UpdatePhase::WaitingForIdle, "1 chat still finishing: api"),
+            record(UpdatePhase::Complete, "Updated"),
+        ),
+    );
+    let options = Options {
+        yes: true,
+        wait_for_idle: true,
+    };
+    session
+        .hand_over(
+            &device("cagents"),
+            "/opt/cagents",
+            OURS.version,
+            None,
+            options,
+            &mut |_| {},
+        )
+        .unwrap();
+    let looks = fs::read_to_string(root.path().join("looks")).unwrap();
+    assert_eq!(looks.lines().count(), 3);
 }
 
 /// Runs `$remote` in a home of its own, as the device's login shell would.

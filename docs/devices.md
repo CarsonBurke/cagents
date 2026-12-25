@@ -381,12 +381,17 @@ that needs the installer first. **Update when idle** is `--wait-for-idle`: the
 device installs the update once its chats finish their turns, and holds new
 messages to them until then. It can't be cancelled from this computer once the
 device has taken over. The device does the waiting, so it goes on when the
-window closes or the connection is lost. But when something there changes that
-the update has to ask about again, such as another terminal it would stop, and
-nobody is connected to answer, it ends after 30 minutes with nothing installed.
-A chat still working after 2 hours ends the update with nothing interrupted and
-nothing installed. A Mac whose cagents is older than 0.2.7 can't be asked to
-wait.
+window closes or the connection is lost. A chat still working after 2 hours
+ends the update with nothing interrupted and nothing installed. When something
+there changes that the update has to ask about again, such as a chat that was
+closed, this computer answers as it did before, also with the window closed, and
+the 2 hours start again. If the connection was lost, nobody answers, and the
+update ends after 30 minutes with nothing installed. Work that the update would
+have to stop ends it at once.
+
+A Mac runs the update with the cagents it has. Older than 0.2.7, it can't be
+asked to wait. Older than 0.2.20, it can still interrupt a chat that starts a
+turn just as the update begins to install.
 
 From the handover on, the device installs the update by itself. If the
 connection is lost then, cagents looks for the device for up to two minutes and

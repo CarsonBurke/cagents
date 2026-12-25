@@ -3213,9 +3213,10 @@ fn terminal_driver_waits_for_worker_recovery_before_returning_failure() {
 }
 
 /// A large release on a slow connection downloads for longer than the
-/// time the CLI gives the rest of the update; it keeps following.
+/// time the CLI gives the rest of the update; it keeps following. So does a
+/// wait for chats, which starts again with each review confirmed.
 #[test]
-fn the_cli_follows_a_download_for_as_long_as_it_takes() {
+fn the_cli_follows_a_download_or_a_wait_for_as_long_as_it_takes() {
     struct Terminal {
         phases: Vec<UpdatePhase>,
         job: UpdateJob,
@@ -3268,25 +3269,30 @@ fn the_cli_follows_a_download_for_as_long_as_it_takes() {
         in_flight: Vec::new(),
         recorded_by: None,
     };
-    let mut terminal = Terminal {
-        phases: vec![
-            UpdatePhase::Downloading,
-            UpdatePhase::Downloading,
-            UpdatePhase::Verifying,
-            UpdatePhase::Verifying,
-            UpdatePhase::Complete,
-            UpdatePhase::Complete,
-        ],
-        job: job.clone(),
-        deadlines: Vec::new(),
-    };
-    drive_terminal_review_with(job, false, impact::Policy::WhenIdle, &mut terminal).unwrap();
-    let [first, second, verifying, verified] = terminal.deadlines[..] else {
-        panic!("{:?}", terminal.deadlines);
-    };
-    // Each look at the download starts the time again; after it, the
-    // time runs.
-    assert!(second > first);
-    assert_eq!(verifying, second);
-    assert_eq!(verified, second);
+    for (slow, after) in [
+        (UpdatePhase::Downloading, UpdatePhase::Verifying),
+        (UpdatePhase::WaitingForIdle, UpdatePhase::ClosingWindows),
+    ] {
+        let mut terminal = Terminal {
+            phases: vec![
+                slow.clone(),
+                slow,
+                after.clone(),
+                after,
+                UpdatePhase::Complete,
+                UpdatePhase::Complete,
+            ],
+            job: job.clone(),
+            deadlines: Vec::new(),
+        };
+        drive_terminal_review_with(job.clone(), false, impact::Policy::WhenIdle, &mut terminal)
+            .unwrap();
+        let [first, second, next, last] = terminal.deadlines[..] else {
+            panic!("{:?}", terminal.deadlines);
+        };
+        // Each look at it starts the time again; after it, the time runs.
+        assert!(second > first);
+        assert_eq!(next, second);
+        assert_eq!(last, second);
+    }
 }

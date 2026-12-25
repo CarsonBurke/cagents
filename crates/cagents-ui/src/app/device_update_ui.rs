@@ -851,10 +851,11 @@ pub(super) fn strip<'a, M: Clone + 'static>(
                 ))
                 .into(),
             ),
-            // What it says meanwhile names the chats.
+            // What it says meanwhile names the chats, and that it installs. This
+            // holds for both.
             CancelStage::Waiting => text.push(
                 design::caption(format!(
-                    "{device} installs it once its chats finish their turns. It waits up to 2 hours, even if this window closes, and then stops without installing anything. With this window closed, it also stops if a change there needs a new answer. It can’t be cancelled from here."
+                    "{device} waits up to 2 hours for its chats, then installs the update, also with this window closed. If they take longer, nothing is installed. If the connection is lost, it may also stop when a change there needs a new answer. It can’t be cancelled from here."
                 ))
                 .into(),
             ),

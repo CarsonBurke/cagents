@@ -66,6 +66,25 @@ fn remote_waits_for_idle(remote: &Remote) -> bool {
         .is_some_and(|current| current >= WAIT_FOR_IDLE_SINCE)
 }
 
+/// The device's own cagents, which drives its update, can't be asked to let
+/// its chats finish first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CannotWait {
+    pub device: String,
+}
+
+impl std::fmt::Display for CannotWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let device = &self.device;
+        write!(
+            f,
+            "{device}'s installed cagents cannot be asked to wait for its conversations from here. Update it without --wait-for-idle to interrupt and resume their turns, or update from the cagents app on {device}."
+        )
+    }
+}
+
+impl std::error::Error for CannotWait {}
+
 /// What `update` did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -252,6 +271,8 @@ pub enum Step<'a> {
     LinkLost,
     /// The device's own update, which nothing here drives, is still under way.
     Following,
+    /// The same, while it waits, as it says, for its chats to finish.
+    Waiting(&'a str),
     Verifying,
     /// A note the person should act on, such as a PATH that lacks cagents.
     Note(&'a str),
@@ -540,16 +561,15 @@ fn update_unless_cancelled(
         && matches!(plan.action, Action::MacRelease { .. })
         && !remote_waits_for_idle(&remote)
     {
-        return Err(io::Error::other(format!(
-            "{name}'s installed cagents cannot be asked to wait for its conversations from here. Update it without --wait-for-idle to interrupt and resume their turns, or update from the cagents app on {name}.",
-            name = device.name
-        )));
+        return Err(io::Error::other(CannotWait {
+            device: device.name.clone(),
+        }));
     }
     // One already under way there would refuse this one, so say so before
     // sending a build for nothing.
     if hands_over
         && let Some(cli) = &remote.resolved
-        && session.look(cli)? == Look::Updating
+        && matches!(session.look(cli)?, Look::Updating(_))
     {
         return Err(already_updating(device, None).into());
     }
@@ -686,7 +706,7 @@ fn already_updating(device: &Device, before: Option<String>) -> Unsettled {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Look {
     NoUpdate,
-    Updating,
+    Updating(LatestUpdate),
     Ended(LatestUpdate),
     /// Its cagents predates the question, or couldn't answer it.
     Silent,
@@ -707,7 +727,7 @@ impl Look {
             Ok(reply) => match reply.data.update {
                 None => Self::NoUpdate,
                 Some(latest) if latest.phase.is_terminal() => Self::Ended(latest),
-                Some(_) => Self::Updating,
+                Some(latest) => Self::Updating(latest),
             },
             Err(_) => Self::Silent,
         }
@@ -738,13 +758,14 @@ const LOOK_FOR: Duration = Duration::from_secs(2 * 60);
 /// How long an update handed over just before the link was lost has to show
 /// up on the device's record.
 const STARTS_WITHIN: Duration = Duration::from_secs(15);
-/// How long an update that is still going on is watched. The device ends the
-/// record of one whose worker is gone, so this only bounds a long wait there.
+/// How long an update that is still going on is watched, from when it last
+/// waited for chats: that has a limit of its own there. The device ends the
+/// record of one whose worker is gone.
 const WATCH_FOR: Duration = Duration::from_secs(45 * 60);
 
 /// Watches a device's update until it ends. `pause` waits before the next look
 /// and returns how long the watch has lasted. That it is still going on is
-/// reported once.
+/// reported once, and what it waits for whenever that changes.
 fn watch(
     before: Option<&str>,
     mut look: impl FnMut() -> io::Result<Look>,
@@ -754,17 +775,22 @@ fn watch(
     let mut elapsed = Duration::ZERO;
     let mut answered = Duration::ZERO;
     let mut missing_since = None;
-    let mut following = false;
+    let mut waited_until = Duration::ZERO;
+    let mut reported = None;
     loop {
         match look() {
-            Ok(Look::Updating) => {
+            Ok(Look::Updating(latest)) => {
                 answered = elapsed;
                 missing_since = None;
-                if elapsed >= WATCH_FOR {
+                let waits = (latest.phase == UpdatePhase::WaitingForIdle).then_some(latest.message);
+                if waits.is_some() {
+                    waited_until = elapsed;
+                } else if elapsed - waited_until >= WATCH_FOR {
                     return Ending::Updating;
                 }
-                if !std::mem::replace(&mut following, true) {
-                    progress(Step::Following);
+                if reported.as_ref() != Some(&waits) {
+                    progress(waits.as_deref().map_or(Step::Following, Step::Waiting));
+                    reported = Some(waits);
                 }
             }
             Ok(Look::Ended(latest)) if Some(latest.id.as_str()) != before => {
@@ -1946,24 +1972,30 @@ impl Session {
         progress: &mut dyn FnMut(Step),
     ) -> io::Result<()> {
         let before = match self.look(cli)? {
-            Look::Updating => return Err(already_updating(device, None).into()),
+            Look::Updating(_) => return Err(already_updating(device, None).into()),
             Look::Ended(latest) => Some(latest.id),
             Look::NoUpdate | Look::Silent => None,
         };
         self.update.commit()?;
         progress(Step::Committed);
         progress(Step::Upgrading);
-        match self.upgrade(device, cli, release, options)? {
-            Handover::Finished => Ok(()),
+        match self.upgrade(device, cli, release, options) {
+            Ok(Handover::Finished) => return Ok(()),
             // What holds its lock need not be an update, so the one on record
             // may still be the one from before.
-            Handover::Busy => Err(already_updating(device, before).into()),
-            Handover::LinkLost => {
-                progress(Step::LinkLost);
-                self.settle(device, cli, version, before, progress)
-                    .map(drop)
-            }
+            Ok(Handover::Busy) => return Err(already_updating(device, before).into()),
+            Ok(Handover::LinkLost) => progress(Step::LinkLost),
+            // The command there gives up on a long wait before the update
+            // does. At a terminal it may be the person who ended it.
+            Err(_)
+                if options.yes
+                    && self
+                        .look(cli)
+                        .is_ok_and(|look| matches!(look, Look::Updating(_))) => {}
+            Err(error) => return Err(error),
         }
+        self.settle(device, cli, version, before, progress)
+            .map(drop)
     }
 
     /// Hands the device's daemon over to the staged build through its own

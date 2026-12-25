@@ -293,10 +293,13 @@ pub(super) fn drive_terminal_review_with(
     // The review the person confirmed. A renewal it still covers, by the same
     // rule the worker uses to keep an approval, needs no second answer.
     let mut confirmed: Option<impact::Preview> = None;
+    // Whether something it waits for was named.
+    let mut waited = false;
     // The worker gives a confirmed wait for turns up to its own limit, and
     // then needs time to install; follow it that long from when it has the
     // release. The download has its own deadline, which grows with the
-    // release, so it is followed for as long as it takes.
+    // release, so it is followed for as long as it takes. So is a wait,
+    // whose limit starts again with each review confirmed.
     let follow = Duration::from_secs(45 * 60) + confirmation::DRAIN_LIMIT;
     let mut deadline = Instant::now() + follow;
     let mut finishing_message_shown = false;
@@ -314,7 +317,10 @@ pub(super) fn drive_terminal_review_with(
             .ok_or_else(|| {
                 invalid("The update job changed; inspect the current update in the app.")
             })?;
-        if matches!(job.phase, UpdatePhase::Starting | UpdatePhase::Downloading) {
+        if matches!(
+            job.phase,
+            UpdatePhase::Starting | UpdatePhase::Downloading | UpdatePhase::WaitingForIdle
+        ) {
             deadline = Instant::now() + follow;
         }
         if job.phase.is_terminal() {
@@ -356,6 +362,14 @@ pub(super) fn drive_terminal_review_with(
                 )?;
                 finishing_message_shown = true;
             }
+        } else if matches!(
+            job.phase,
+            UpdatePhase::ClosingWindows | UpdatePhase::Installing
+        ) {
+            if std::mem::take(&mut waited) {
+                writeln!(terminal, "The wait is over; installing the update.")?;
+                waiting = None;
+            }
         } else if let Some(confirmation) = job.active_confirmation() {
             if job.phase == UpdatePhase::WaitingForIdle {
                 // Someone confirmed this review, here or in the app. That
@@ -372,6 +386,7 @@ pub(super) fn drive_terminal_review_with(
                 let labels = confirmation.preview.waiting_for_idle();
                 if let Some(progress) = idle_wait_progress(waiting.as_ref(), &labels) {
                     write!(terminal, "{progress}")?;
+                    waited = true;
                 }
                 waiting = Some(labels);
                 // Approval belongs to this review, even if a worker republishes

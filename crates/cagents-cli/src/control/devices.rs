@@ -312,6 +312,7 @@ fn update(name: &str, run: Run, controlled: bool) -> Result<CommandOutput, AppEr
                 format!("Lost the connection to {name}. It may still be updating; looking again…")
             }
             Step::Following => format!("{name} is still updating…"),
+            Step::Waiting(what) => format!("{name} waits to update. {what}"),
             Step::Verifying => format!("Connecting to {name}…"),
             Step::Note(text) => {
                 note = Some(text.to_owned());
@@ -324,7 +325,7 @@ fn update(name: &str, run: Run, controlled: bool) -> Result<CommandOutput, AppEr
         Run::Update(options) => provision::update(&device, options, &control, &mut progress),
         Run::Follow { before } => provision::follow(&device, before, &control, &mut progress),
     }
-    .map_err(update_error)?;
+    .map_err(|error| update_error(error, controlled))?;
     let protocol = cagents::terminal_ipc::PROTOCOL_VERSION;
     let (state, sent, human) = match outcome {
         Outcome::AlreadyCompatible { running: true } => (
@@ -404,14 +405,28 @@ fn write_or_drop(mut to: impl io::Write, text: std::fmt::Arguments) {
 }
 
 /// An update whose end isn't known is a kind of its own, with what a later
-/// `--follow` needs to find out.
-fn update_error(error: io::Error) -> AppError {
-    match error.downcast::<cagents::device::provision::Unsettled>() {
-        Ok(unsettled) => AppError {
-            kind: "device_update_unsettled",
-            message: unsettled.to_string(),
-            details: Some(json!({ "lost": unsettled.lost, "before": unsettled.before })),
-        },
+/// `--follow` needs to find out. A window, which has the update `controlled`,
+/// has buttons rather than options.
+fn update_error(error: io::Error, controlled: bool) -> AppError {
+    use cagents::device::provision::{CannotWait, Unsettled};
+    let error = match error.downcast::<Unsettled>() {
+        Ok(unsettled) => {
+            return AppError {
+                kind: "device_update_unsettled",
+                message: unsettled.to_string(),
+                details: Some(json!({ "lost": unsettled.lost, "before": unsettled.before })),
+            };
+        }
+        Err(error) => error,
+    };
+    match error.downcast::<CannotWait>() {
+        Ok(CannotWait { device }) if controlled => AppError::new(
+            "device",
+            format!(
+                "{device}'s installed cagents can't be asked to wait for its chats from here. Choose Update now to interrupt their turns, which then resume, or update from the cagents app on {device}."
+            ),
+        ),
+        Ok(cannot_wait) => AppError::new("device", cannot_wait),
         Err(error) => AppError::new("device", error),
     }
 }
@@ -662,15 +677,29 @@ mod tests {
             lost: true,
             before: Some("earlier".into()),
         };
-        let error = update_error(unsettled.into());
+        let error = update_error(unsettled.into(), false);
         assert_eq!(error.kind, "device_update_unsettled");
         assert_eq!(
             error.details,
             Some(json!({ "lost": true, "before": "earlier" }))
         );
         assert!(!error.message.contains("did not"), "{}", error.message);
-        let refused = update_error(io::Error::other("no space left"));
+        let refused = update_error(io::Error::other("no space left"), false);
         assert_eq!((refused.kind, refused.details), ("device", None));
+    }
+
+    #[test]
+    fn a_window_is_told_of_its_button_and_a_terminal_of_the_option() {
+        let said = |controlled| {
+            let cannot_wait = cagents::device::provision::CannotWait {
+                device: "studio".into(),
+            };
+            update_error(io::Error::other(cannot_wait), controlled).message
+        };
+        let window = said(true);
+        assert!(window.contains("Choose Update now"), "{window}");
+        assert!(!window.contains("--"), "{window}");
+        assert!(said(false).contains("without --wait-for-idle"));
     }
 
     #[test]
