@@ -2830,6 +2830,134 @@ fn an_approval_states_what_it_asks_in_parts() {
     assert_eq!(main, None);
 }
 
+/// Claude Code repeats a command's description in both the request envelope
+/// and `input.description` (and may repeat it in `decision_reason`); the
+/// approval card and fallback description state each distinct line once,
+/// in order.
+#[test]
+fn a_bash_approval_deduplicates_repeated_descriptions() {
+    let asked = |description: &str, decision_reason: &str, input: Value| {
+        let mut raw = approval("p", "Bash", input);
+        raw["request"]["description"] = json!(description);
+        raw["request"]["decision_reason"] = json!(decision_reason);
+        let step = Claude::default().receive(raw).unwrap();
+        let request = requested(&step).clone();
+        (*request.subject.unwrap(), request.description)
+    };
+
+    // Identical `request.description` and `input.description` appear once.
+    let (subject, description) = asked(
+        "Force-push rebased branch",
+        "",
+        json!({
+            "command": "git push --force-with-lease origin feat/rate-limits",
+            "description": "Force-push rebased branch",
+        }),
+    );
+    assert_eq!(subject.reason, "Force-push rebased branch");
+    assert_eq!(
+        description,
+        "Force-push rebased branch\n\n```sh\ngit push --force-with-lease origin feat/rate-limits\n```"
+    );
+
+    // Distinct `request.description`, `decision_reason`, and `input.description`
+    // all stay, in order.
+    let (subject, description) = asked(
+        "Publish branch",
+        "Not in the allow list",
+        json!({
+            "command": "git push --force-with-lease origin feat/rate-limits",
+            "description": "Force-push rebased branch",
+        }),
+    );
+    assert_eq!(
+        subject.reason,
+        "Publish branch\nNot in the allow list\nForce-push rebased branch"
+    );
+    assert_eq!(
+        description,
+        "Publish branch\nNot in the allow list\nForce-push rebased branch\n\n```sh\ngit push --force-with-lease origin feat/rate-limits\n```"
+    );
+}
+
+/// Matching `decision_reason` and trimmed whitespace variants are also
+/// deduplicated across `Bash` and other tools, even when another line sits
+/// between repeats.
+#[test]
+fn an_approval_deduplicates_matching_decision_reason_and_non_adjacent_repeats() {
+    let asked = |tool: &str, description: &str, decision_reason: &str, input: Value| {
+        let mut raw = approval("p", tool, input);
+        raw["request"]["description"] = json!(description);
+        raw["request"]["decision_reason"] = json!(decision_reason);
+        let step = Claude::default().receive(raw).unwrap();
+        let request = requested(&step).clone();
+        (*request.subject.unwrap(), request.description)
+    };
+
+    // `request.description` and `input.description` match even with a
+    // distinct `decision_reason` between them and surrounding whitespace.
+    let (subject, description) = asked(
+        "Bash",
+        "  Force-push rebased branch  ",
+        "Not in the allow list",
+        json!({
+            "command": "git push --force-with-lease origin feat/rate-limits",
+            "description": "Force-push rebased branch\n",
+        }),
+    );
+    assert_eq!(
+        subject.reason,
+        "Force-push rebased branch\nNot in the allow list"
+    );
+    assert_eq!(
+        description,
+        "Force-push rebased branch\nNot in the allow list\n\n```sh\ngit push --force-with-lease origin feat/rate-limits\n```"
+    );
+
+    // All three identical (after trimming and stripping ANSI escapes from
+    // `decision_reason`) collapse to a single line.
+    let (subject, description) = asked(
+        "Bash",
+        "Force-push rebased branch",
+        "\u{1b}[31mForce-push rebased branch\u{1b}[0m",
+        json!({
+            "command": "git push --force-with-lease origin feat/rate-limits",
+            "description": "Force-push rebased branch",
+        }),
+    );
+    assert_eq!(subject.reason, "Force-push rebased branch");
+    assert_eq!(
+        description,
+        "Force-push rebased branch\n\n```sh\ngit push --force-with-lease origin feat/rate-limits\n```"
+    );
+
+    // Non-Bash tools also avoid repeating `request.description` when
+    // `decision_reason` matches it.
+    let (subject, description) = asked(
+        "Edit",
+        "Update config",
+        "Update config",
+        json!({"file_path": "src/app.rs", "old_string": "let a = 1;", "new_string": "let a = 2;"}),
+    );
+    assert_eq!(subject.reason, "Update config");
+    assert_eq!(
+        description,
+        "Update config\nsrc/app.rs\n\n```diff\n@@ -1,1 +1,1 @@\n-let a = 1;\n+let a = 2;\n```"
+    );
+
+    let (subject, description) = asked(
+        "WebFetch",
+        "Fetch release notes",
+        "Fetch release notes",
+        json!({"url": "https://example.com"}),
+    );
+    assert_eq!(subject.reason, "Fetch release notes");
+    assert_eq!(
+        description,
+        "Fetch release notes\n\n```text\nurl: https://example.com\n```"
+    );
+}
+
 /// What a patch can't show of an edit, an argument this version doesn't
 /// know and a path only Claude Code names are on the card and in the
 /// description alike.
