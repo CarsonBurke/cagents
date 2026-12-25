@@ -1856,7 +1856,7 @@ fn automation_switcher_selects_the_view_on_screen_and_a_run_keeps_its_origin() {
     state.run = Some(detail.clone());
     assert_eq!(selected(&state, false), Section::RunHistory);
     let [(root, back), (name, automation_link)] = state.run_trail(&detail);
-    assert_eq!((root, name), ("Run history", "Daily review"));
+    assert_eq!((&*root, &*name), ("Run history", "Daily review"));
     assert!(
         automation_link.is_none(),
         "the trail stays inside Run history"
@@ -2878,6 +2878,32 @@ fn a_long_name_gives_up_width_before_the_trail_around_it() {
             "at {width} px the name is shortened instead"
         );
     }
+}
+
+/// Two names that differ only in what they hide read differently, on the page
+/// and in the way back from it. The form keeps the name as it is.
+#[test]
+fn a_name_that_hides_something_shows_it_wherever_it_is_read() {
+    let mut owner = automation();
+    owner.definition.name = "Daily\u{200b} review".into();
+    let shown = r"Daily\u{200b} review";
+    let state = State {
+        section: Section::RunHistory,
+        run: Some(run_of(&owner)),
+        ..Default::default()
+    };
+    let outline = Outline::of(&state, 900.0, 700.0);
+    assert_eq!(
+        outline
+            .texts
+            .iter()
+            .filter(|(text, _)| text.starts_with(shown))
+            .count(),
+        2,
+        "the trail and the title: {:?}",
+        outline.texts
+    );
+    assert!(!outline.says("\u{200b}"));
 }
 
 #[test]

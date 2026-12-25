@@ -211,7 +211,7 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool) -> S
             "paused"
         },
         automation.revision,
-        automation.definition.name
+        cagents::hidden_text::shown_line(&automation.definition.name)
     );
     let why = automation.paused_because.as_deref();
     if let Some(why) = why.or(automation.blocked.as_deref()) {
@@ -266,7 +266,7 @@ fn answering_human(status: &cagents::automations::prompts::Status) -> String {
         format!(
             "{}\t{}\t{}",
             coverage.session,
-            coverage.name,
+            cagents::hidden_text::shown_line(&coverage.name),
             if coverage.on { "on" } else { "off" }
         )
     }));
@@ -394,7 +394,7 @@ fn list_human(entries: &[cagents::automations::Summary], again: &str, page: usiz
             .map(|entry| {
                 [
                     entry.id.to_string(),
-                    entry.name.clone(),
+                    cagents::hidden_text::shown_line(&entry.name).into_owned(),
                     entry.provider.executable().into(),
                     status_human(entry),
                     entry.directory.display().to_string(),
@@ -459,7 +459,7 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                 [
                     run.id.to_string(),
                     run.automation.to_string(),
-                    run.name.clone(),
+                    cagents::hidden_text::shown_line(&run.name).into_owned(),
                     run.state_label().into(),
                     super::format::relative_time(run.created_ms, now_ms),
                     detail,
@@ -786,6 +786,12 @@ mod tests {
         assert!(human.contains("Morning check"));
         assert!(human.contains("Blocked: Missing account repair required"));
         assert!(human.ends_with("/repo"));
+        let hiding = cagents::automations::Summary {
+            name: "Morning\u{200b} check".into(),
+            ..entry.clone()
+        };
+        let human = list_human(&[hiding], "cagents automation list", 20);
+        assert!(human.contains(r"Morning\u{200b} check"), "{human}");
         let status = |change: fn(&mut cagents::automations::Summary)| {
             let mut entry = entry.clone();
             entry.blocked = None;

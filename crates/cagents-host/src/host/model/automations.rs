@@ -1310,7 +1310,8 @@ impl Registry {
                 let firing: Firing = decode(record)?;
                 Ok(format!(
                     "Automation ‘{}’ ({}) has a precheck or cleanup still pending",
-                    firing.name, firing.id
+                    crate::hidden_text::shown_line(&firing.name),
+                    firing.id
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;

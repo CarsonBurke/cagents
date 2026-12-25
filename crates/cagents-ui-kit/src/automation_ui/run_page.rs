@@ -19,7 +19,7 @@ impl State {
             breadcrumb(self.run_trail(run), "Run", Some(1), busy),
             crate::design::title(format!(
                 "{} · {}",
-                run.definition.name,
+                crate::hidden_text::shown_line(&run.definition.name),
                 firing_state_label(firing, calendar)
             ))
             .into(),

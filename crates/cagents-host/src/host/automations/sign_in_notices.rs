@@ -142,7 +142,7 @@ impl Transfer {
 }
 
 fn event(untold: &Untold, name: &str) -> Event {
-    let conversation = presentation::title(name);
+    let conversation = presentation::title(&crate::hidden_text::shown_line(name));
     Event {
         target: Target::Automation {
             id: untold.automation,

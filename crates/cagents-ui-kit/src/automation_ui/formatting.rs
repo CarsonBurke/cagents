@@ -290,12 +290,11 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
 /// ellipsis with its full text in a tooltip, so the views and the current
 /// page around it always keep their whole labels.
 pub(super) fn breadcrumb<'a>(
-    parents: impl IntoIterator<Item = (&'a str, Option<Action>)>,
+    parents: impl IntoIterator<Item = (Cow<'a, str>, Option<Action>)>,
     current: &'a str,
     name: Option<usize>,
     busy: bool,
 ) -> Element<'a, Action> {
-    let label = |text: &'a str| crate::ui_controls::fade_text(text);
     let mut trail = widget::row::with_capacity(5)
         .spacing(space::XXS)
         .align_y(Alignment::Center);
@@ -305,7 +304,7 @@ pub(super) fn breadcrumb<'a>(
             Some(action) => {
                 let back = format!("Back to {text}");
                 crate::interaction::tooltip(
-                    widget::button::custom(label(text))
+                    widget::button::custom(crate::ui_controls::fade_text(text))
                         .name(back.clone())
                         .class(crumb_style())
                         .padding([space::XXS, space::XS])
@@ -315,7 +314,8 @@ pub(super) fn breadcrumb<'a>(
             }
             None => {
                 let crumb = widget::container(
-                    label(text).class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+                    crate::ui_controls::fade_text(text.clone())
+                        .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
                 )
                 .padding([space::XXS, space::XS]);
                 if named {
@@ -336,7 +336,7 @@ pub(super) fn breadcrumb<'a>(
                 crate::design::COMPACT_ICON_SIZE,
             ));
     }
-    trail.push(label(current)).into()
+    trail.push(crate::ui_controls::fade_text(current)).into()
 }
 
 /// A trail level that leads back: quiet until hovered, as a peer view tab

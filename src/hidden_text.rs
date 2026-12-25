@@ -6,6 +6,8 @@
 //! [`reveal`], [`reveal_line`] or [`reveal_command`], which write each of
 //! those characters out, and [`NOTE`] says once that they did.
 
+use std::borrow::Cow;
+
 use crate::notifications::presentation::{hides, is_blank};
 
 /// Said once beside text that had something written out.
@@ -41,6 +43,12 @@ pub fn reveal(text: &str) -> Option<String> {
 /// too: a line break or tab, and each blank after another.
 pub fn reveal_line(text: &str) -> Option<String> {
     written_out(text, Kind::Line)
+}
+
+/// `text`, such as a name, as it shows on a line: as it is, or as
+/// [`reveal_line`] writes it out.
+pub fn shown_line(text: &str) -> Cow<'_, str> {
+    reveal_line(text).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
 /// [`reveal`] for what a shell runs, where every character counts: nothing
@@ -249,6 +257,16 @@ mod tests {
             reveal_line(text).as_deref(),
             Some(r"src\u{a}Permissions: Ask\u{9}first\u{d}\u{a}")
         );
+    }
+
+    #[test]
+    fn a_name_shows_as_it_is_unless_it_hides_something() {
+        for name in ["Nightly triage", "👩🏽‍💻 Prüfung ❤️", "می\u{200c}خواهم"]
+        {
+            assert!(matches!(shown_line(name), Cow::Borrowed(shown) if shown == name));
+        }
+        assert_eq!(shown_line("Night\u{200b}ly"), r"Night\u{200b}ly");
+        assert_eq!(shown_line("\u{202e}ylthgiN"), r"\u{202e}ylthgiN");
     }
 
     #[test]

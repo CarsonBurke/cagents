@@ -298,11 +298,14 @@ fn marked_notice(label: &str, queue: &Queue, item: &ItemRef) -> TransientNotice 
             match (&entry.automation, &entry.note) {
                 (Some(automation), None) => TransientNotice::success(
                     Raised::Asked,
-                    format!("Queued “{label}” for “{}”{how}.", automation.name),
+                    format!(
+                        "Queued “{label}” for “{}”{how}.",
+                        crate::hidden_text::shown_line(&automation.name)
+                    ),
                 ),
                 (Some(automation), Some(note)) => warning(format!(
                     "Queued “{label}” for “{}”{how}, but it can’t be taken yet.",
-                    automation.name
+                    crate::hidden_text::shown_line(&automation.name)
                 ))
                 .with_details(note.clone()),
                 (None, _) => warning(format!(
