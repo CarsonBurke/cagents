@@ -2027,6 +2027,7 @@ impl Runtime {
             {
                 return;
             }
+            self.select_delivery_heading(builder, item);
             literal.catalog(builder, item, self.row_expanded(item));
             return;
         }
@@ -2051,6 +2052,7 @@ impl Runtime {
             {
                 let _ = body; // Literal Notice is indexed only from its exact accepted DTO above.
             } else {
+                self.select_delivery_heading(builder, item);
                 builder.markdown(&item.id, &[0], cached.markdown.snapshot_items());
             }
         }
@@ -2071,8 +2073,8 @@ impl Runtime {
                     Some(open) => open[place],
                     None => self.row_expanded(item),
                 };
-                for content in step.contents() {
-                    if shown {
+                for (content, drawn) in step.drawn_contents(item, card.is_some()) {
+                    if shown && drawn {
                         builder.markdown(&item.id, &[1, index as u32], content.snapshot_items());
                     }
                     index += 1;
@@ -2107,7 +2109,10 @@ impl Runtime {
             None => self.row_expanded(item),
         };
         if detail && raw {
-            if let Some(input) = &cached.tool_input {
+            let drawn = step::drawn_call(&item.content, cached);
+            if drawn.input
+                && let Some(input) = &cached.tool_input
+            {
                 builder.indexed(
                     &item.id,
                     &[4],
@@ -2115,7 +2120,8 @@ impl Runtime {
                     input.reader_source.prefixes(),
                 );
             }
-            if let Some(output) = &cached.tool_output
+            if drawn.output == step::DrawnOutput::Text
+                && let Some(output) = &cached.tool_output
                 && !output.text.is_empty()
             {
                 builder.indexed(
@@ -3101,7 +3107,7 @@ impl Runtime {
         if let Some((url, instructions)) = &snapshot.open_url {
             content.push(
                 widget::column::with_children(vec![
-                    body(instructions.as_str()),
+                    body(crate::chat::subject::spelled_out(instructions)),
                     widget::button::custom(design::body("Open authorization page"))
                         .class(crate::ui_controls::control_style(false, None))
                         .on_press(action(Action::OpenUrl(url.clone())))

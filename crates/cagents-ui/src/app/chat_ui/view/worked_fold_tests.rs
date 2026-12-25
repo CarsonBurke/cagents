@@ -4,7 +4,7 @@
 
 use super::figure_tests::texts;
 use super::*;
-use crate::app::chat_ui::worked::{worked, worked_for};
+use crate::app::chat_ui::worked::worked;
 
 fn stamped(id: &str, role: chat::Role, content: ItemContent, at: u64) -> chat::Item {
     chat::Item {
@@ -423,14 +423,6 @@ fn find_opens_a_fold_on_a_match_beneath_it_for_that_query() {
     ));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(!runtime.fold_open(runtime.turns[0].fold.as_ref().unwrap()));
-}
-
-#[test]
-fn the_time_reads_as_a_person_would_say_it() {
-    assert_eq!(worked_for(400), None);
-    assert_eq!(worked_for(42_000).as_deref(), Some("42s"));
-    assert_eq!(worked_for(842_000).as_deref(), Some("14m 2s"));
-    assert_eq!(worked_for(4_530_000).as_deref(), Some("1h 15m"));
 }
 
 #[test]

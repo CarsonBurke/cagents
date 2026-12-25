@@ -758,6 +758,15 @@ impl Cagents {
         runtime.find_navigation.whole.stay();
         self.find_wanted(target)
     }
+    /// Finds `query` and goes to its first match, as opening Find, typing it
+    /// and pressing Enter does. The keyboard stays where it is.
+    pub(in crate::app) fn find_first(&mut self, target: Target, query: String) -> Task<Message> {
+        Task::batch([
+            self.open_find(target),
+            self.find_typed(target, query),
+            self.find_enter(target),
+        ])
+    }
     /// Closes Find and brings the reader back to where they were before it
     /// moved them.
     pub(super) fn leave_find(&mut self, target: Target) -> Task<Message> {
@@ -2469,6 +2478,9 @@ fn raw_scan_inner(
             // the part it is in.
             // A command that took several steps keeps each one's folds apart.
             let several = coordinated.len() > 1;
+            let card = coordinated
+                .iter()
+                .any(chat::coordination::Coordination::is_card);
             for (index, reading) in coordinated.iter().enumerate() {
                 use chat::coordination::Kind;
                 let place = several.then_some(index);
@@ -2518,6 +2530,7 @@ fn raw_scan_inner(
                         .outcome
                         .run
                         .as_ref()
+                        .filter(|_| super::coordination::draws_result(item, reading, card))
                         .map(|run| ("result".into(), run.result.as_str())),
                 );
                 for (part, text) in texts {
@@ -2605,9 +2618,6 @@ fn raw_scan_inner(
             let raw_disclosure = !matches!(&item.content, ItemContent::Delivery { .. })
                 && raw.raw_disclosure
                 && words;
-            let card = coordinated
-                .iter()
-                .any(chat::coordination::Coordination::is_card);
             // A card folds its call beneath what its steps said, which a
             // match there opens, where it is not in what they said: as
             // its first disclosure step's detail, where it took several.
