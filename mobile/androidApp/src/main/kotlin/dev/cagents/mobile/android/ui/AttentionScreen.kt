@@ -366,6 +366,8 @@ private fun AttentionCard(
         relativeAge(session?.activeAt, now),
     ).joinToString(" · ").ifBlank { null }
     val elsewhere = when {
+        // Its own words say where.
+        session?.savedRequest != null && entry.detail == session.savedRequest -> null
         // The phone only shows a terminal.
         session?.surface == SessionSurface.Terminal -> "Answer it in its terminal on ${computer ?: "the computer"}.".takeIf { entry.ask.needsAnswer }
         target != null -> null

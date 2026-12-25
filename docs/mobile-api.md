@@ -647,6 +647,14 @@ there (absent in the project's main checkout). A `waiting` session whose
 provider says what it waits for has `waiting_for`: `approval`, `question`
 or `plan`.
 
+An agent that asked to save a command or an automation, which the person has
+yet to decide, is `waiting` for `approval` too, whatever else it does. It has
+no `request`, as only the window on the computer decides it. Its
+`saved_request` says so and what it asked: `Decide on your computer: Save the
+command “Release notes”`. Show that as it is. The conversation's `state` and
+`requests` don't tell of it. Its `waiting` notice has the same `preview`.
+Computers from before it leave it out and say what the agent does otherwise.
+
 On a computer with the `request_summaries` feature, a `waiting` chat
 session whose request the computer can put in a line has `request`, with
 its `kind` (`approval`, `question` or `consent`, as for a pending request)

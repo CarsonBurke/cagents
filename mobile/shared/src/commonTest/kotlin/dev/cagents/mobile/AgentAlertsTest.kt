@@ -12,6 +12,7 @@ import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.Session
+import dev.cagents.mobile.protocol.WaitingFor
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -57,6 +58,33 @@ class AgentAlertsTest {
     @Test
     fun aSessionTheComputerNoLongerListsHasNoAlert() {
         assertTrue(AgentAlerts.of(emptyList(), listOf(failed("n1", "gone"))).isEmpty())
+    }
+
+    /** Its notice comes after the list says it waits, and may be read on the computer first. */
+    @Test
+    fun aSavedRequestAlertsOnceHoweverItIsHeardOf() {
+        val says = "Decide on your computer: Save the command “Release notes”"
+        val waiting = session("s", Activity.Waiting, 1).copy(waitingFor = WaitingFor.Approval, savedRequest = says)
+        val notice = Notice(id = "n1", kind = NoticeKind.Waiting, asks = true, title = "Agent needs your attention", session = "s", preview = says, request = RequestKind.Approval)
+        fun alert(session: Session, vararg notices: Notice) = AgentAlerts.of(listOf(session), notices.toList()).single()
+        val listed = alert(waiting)
+        val both = alert(waiting, notice)
+        val worked = alert(waiting.copy(activeAt = 2))
+        for (alert in listOf(listed, both)) {
+            assertEquals(Ask.Approval, alert.entry.ask)
+            assertEquals(says, alert.entry.detail)
+            // Nothing here answers it.
+            assertNull(alert.entry.request)
+        }
+        for ((before, after) in listOf(listed to both, both to worked)) {
+            val plan = AgentAlerts.plan(listOf(after), posted = listOf(PostedAlert("s", before.key)), shown = setOf(before.key))
+            assertEquals(listOf(false), plan.post.map { it.alerting })
+        }
+        // Decided, it asks nothing.
+        assertTrue(AgentAlerts.of(listOf(session("s", Activity.Idle, 1)), listOf(notice)).isEmpty())
+        val another = alert(waiting.copy(savedRequest = "Decide on your computer: Save the command “Deploy”"))
+        val plan = AgentAlerts.plan(listOf(another), posted = listOf(PostedAlert("s", both.key)), shown = setOf(both.key))
+        assertEquals(listOf(true), plan.post.map { it.alerting })
     }
 
     private fun alertFor(session: String, request: String) =

@@ -730,6 +730,6 @@ private fun activityText(activity: Activity): String = when (activity) {
  * computer says it, such as "Approve Bash: cargo test", else what kind.
  */
 fun askText(session: Session): String {
-    val summary = session.request?.summary?.takeIf { it.isNotBlank() } ?: return stateText(session)
+    val summary = session.request?.summary?.takeIf { it.isNotBlank() } ?: return session.savedRequest ?: stateText(session)
     return if (AttentionInbox.askOf(session) == Ask.Approval) "Approve $summary" else summary
 }

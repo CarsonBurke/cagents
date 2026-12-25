@@ -70,10 +70,15 @@ object AgentAlerts {
             ?: entry.notices.firstOrNull()?.let { "notice/$it" }
             ?: "waiting/${session.id}/${session.activeAt ?: 0}"
 
-    /** The exact request a session row shows, when the computer identifies it. */
+    /**
+     * The exact request a session row shows, when the computer identifies it.
+     * A saved one goes by what it says, whether or not its notice came yet or
+     * was read on the computer.
+     */
     fun seenKey(session: Session): String? {
         if (session.activity != Activity.Waiting || session.exited) return null
-        val request = session.request ?: return null
+        val request = session.request
+            ?: return session.savedRequest?.let { "saved-request/${session.id.length}/${session.id}/$it" }
         val identity = request.token?.takeIf { it.isNotBlank() }?.let { "token/$it" }
             ?: request.id?.takeIf { it.isNotBlank() }?.let { "id/$it" }
             ?: return null
@@ -87,7 +92,7 @@ object AgentAlerts {
      */
     fun seenKey(entry: AttentionEntry): String? {
         val session = entry.session ?: return null
-        if (entry.ask.needsAnswer && entry.ask != Ask.Messages && entry.ask != Ask.Automation && session.request != null) {
+        if (entry.ask.needsAnswer && entry.ask != Ask.Messages && entry.ask != Ask.Automation && (session.request != null || session.savedRequest != null)) {
             val request = seenKey(session) ?: return null
             val newest = entry.notices.firstOrNull { id -> entry.asides.any { id in it.notices } }
             return newest?.let { "$request+${seenNoticeKey(it)}" } ?: request

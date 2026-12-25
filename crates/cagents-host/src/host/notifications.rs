@@ -156,12 +156,6 @@ const TERMINAL_WAIT_PREFIX: &str = "terminal-wait:";
 
 /// A request an agent saved for the person to decide, as to schedule work. It
 /// waits whatever its conversation does meanwhile, until it is decided.
-const SAVED_REQUEST_PREFIX: &str = "saved-request:";
-
-fn saved_request_key(id: Uuid) -> String {
-    format!("{SAVED_REQUEST_PREFIX}{id}")
-}
-
 /// Whether the unread notice of `unread` stays when `later` arrives for the same
 /// conversation: a failure does as [`Kind::outlasts`] says, and so does a saved
 /// request, which its agent finishing leaves undecided. The person was told of
@@ -170,7 +164,7 @@ fn outlasts(unread: &Event, later: &Event) -> bool {
     matches!(later.target, Target::Session(_))
         && (unread.evidence.kind.outlasts(later.evidence.kind)
             || unread.evidence.kind == Kind::Waiting
-                && unread.evidence.key.starts_with(SAVED_REQUEST_PREFIX)
+                && unread.evidence.is_saved_request()
                 && later.evidence.kind == Kind::Succeeded)
 }
 
@@ -201,7 +195,7 @@ impl WaitingClear {
             && match &self.source_prefix {
                 Some(prefix) => event.evidence.key.starts_with(prefix),
                 // Its agent working on decides no saved request.
-                None => !event.evidence.key.starts_with(SAVED_REQUEST_PREFIX),
+                None => !event.evidence.is_saved_request(),
             }
     }
 }
@@ -738,7 +732,7 @@ impl Handle {
             for session in sessions {
                 pending.clear_waiting(WaitingClear {
                     target: Target::Session(session),
-                    source_prefix: Some(saved_request_key(id)),
+                    source_prefix: Some(crate::notifications::Evidence::saved_request(id).key),
                 });
             }
         });
@@ -1077,10 +1071,7 @@ pub(super) fn saved_request_waits(host: &SharedHost, session: TerminalId) {
             session,
             provider,
             asker.directory,
-            crate::notifications::Evidence {
-                key: saved_request_key(id),
-                kind: Kind::Waiting,
-            },
+            crate::notifications::Evidence::saved_request(id),
         );
         // The broker names the conversation.
         event.content = Some(crate::notifications::Content {
@@ -2987,7 +2978,7 @@ async fn run(
             let (mut event, receipt) = pending.next_event().expect("checked that an event remains");
             // Someone who turned off what waits for them still hears that the
             // agent finished, which an unread request would keep from them.
-            if !policy.waiting && event.evidence.key.starts_with(SAVED_REQUEST_PREFIX) {
+            if !policy.waiting && event.evidence.is_saved_request() {
                 continue;
             }
             name_conversation(&host, &mut event);

@@ -1650,6 +1650,12 @@ pub struct Session {
     /// in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<RequestSummary>,
+    /// Where to decide what a `waiting` session asked to save or schedule, and
+    /// what that is, as `Decide on your computer: Save the command “Release
+    /// notes”`. Show it as it is: no `request` goes with it, and only the
+    /// computer's window decides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_request: Option<String>,
     /// The provider has exited; its conversation may still be readable.
     pub exited: bool,
     /// The provider's last reported failure, such as a usage limit.

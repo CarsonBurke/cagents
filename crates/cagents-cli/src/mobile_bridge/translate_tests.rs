@@ -952,6 +952,18 @@ fn only_unacknowledged_notices_reach_the_phone_newest_first() {
     assert_eq!(sent[0].title, "Agent needs your attention");
     assert!(sent.iter().all(|notice| notice.asks));
 
+    // What only the computer decides says so, for an app that offers a request.
+    let mut saved = notice(false, "Save the command “Release notes”");
+    saved.event.evidence = notifications::Evidence::saved_request(uuid::Uuid::new_v4());
+    let saved = notices(&notifications::Snapshot {
+        notices: vec![saved],
+        diagnostic: None,
+    });
+    assert_eq!(
+        saved[0].preview.as_deref(),
+        Some("Decide on your computer: Save the command “Release notes”")
+    );
+
     let mut question = notice(false, "question");
     question.event.content.as_mut().unwrap().request = Some(notifications::RequestType::Question);
     let mut failed = notice(false, "failed");
@@ -1798,6 +1810,26 @@ fn a_phone_is_told_what_an_agent_is_really_doing() {
     let mut gone = member(Does::Idle, Some(Standing::NotRunning), refused);
     gone.exited = true;
     assert_eq!(told(&gone).1, None);
+    // Its provider knows nothing of what it asked to save, at work or not.
+    for state in [Does::Idle, Does::Working] {
+        let asks = member(state, Some(Standing::Approval), None);
+        let session = session(&asks, &mut unnamed);
+        assert_eq!(session.activity, api::Activity::Waiting);
+        assert_eq!(session.waiting_for, Some(api::WaitingFor::Approval));
+        assert_eq!((session.standing, session.request), (None, None));
+        let asked = Some("Save the command “Release notes”");
+        assert_eq!(
+            saved_request(&asks, asked).as_deref(),
+            Some("Decide on your computer: Save the command “Release notes”")
+        );
+        // Decided, it goes at once; what its provider asks comes first.
+        for other in [
+            member(state, Some(Standing::Idle), None),
+            member(Does::Question, Some(Standing::Approval), None),
+        ] {
+            assert_eq!(saved_request(&other, asked), None);
+        }
+    }
     // The person settled this failure on the computer.
     let settled = member(Does::Idle, Some(Standing::Idle), Some("Exited with 1"));
     assert_eq!(told(&settled), (api::Activity::Idle, None, None));

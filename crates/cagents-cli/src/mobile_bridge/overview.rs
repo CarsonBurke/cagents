@@ -20,7 +20,7 @@ use cagents::{
     agent_execution::{Authority, directory},
     control::{ControlClient, ControlError},
     model::{HostSessionProof, TerminalId},
-    terminal::ipc::MobileWatch,
+    terminal::ipc::{MobileWatch, named::AgentStanding},
     workspace_model::WorkspaceModel,
 };
 
@@ -183,9 +183,14 @@ fn sessions(
     model: &mut Option<WorkspaceModel>,
 ) -> Result<api::Event, ControlError> {
     let mut members = read_sessions(control)?;
-    let standings = read_standings(control)?;
+    let doing: HashMap<_, _> = read_doing(control)?
+        .into_iter()
+        .map(|agent| (agent.session, agent))
+        .collect();
     for member in &mut members {
-        member.standing = standings.get(&member.session.id).copied();
+        member.standing = doing
+            .get(&member.session.id)
+            .and_then(|agent| Standing::named(&agent.standing));
     }
     // The daemon announces a sessions change for every model edit, so
     // a renamed, reordered or new channel reaches the phone too. The
@@ -204,7 +209,15 @@ fn sessions(
     };
     let sessions = members
         .iter()
-        .map(|member| translate::session(member, &mut name))
+        .map(|member| {
+            let asks = doing
+                .get(&member.session.id)
+                .and_then(|agent| agent.saved_request.as_deref());
+            api::Session {
+                saved_request: translate::saved_request(member, asks),
+                ..translate::session(member, &mut name)
+            }
+        })
         .collect();
     let projects = model.map(|model| translate::projects(model, &mut name));
     Ok(api::Event::Sessions(api::Sessions { sessions, projects }))
@@ -236,16 +249,24 @@ fn read_sessions(control: &mut ControlClient) -> Result<Vec<directory::Member>, 
 
 /// What the daemon says each agent is doing. The list stands without it, in
 /// the words of a daemon that can't say.
-pub(super) fn read_standings(
-    control: &mut ControlClient,
-) -> Result<BTreeMap<TerminalId, Standing>, ControlError> {
-    match control.agent_standings(Authority::default()) {
+fn read_doing(control: &mut ControlClient) -> Result<Vec<AgentStanding>, ControlError> {
+    match control.agents_doing(Authority::default()) {
         Err(error @ ControlError::Remote { .. }) => {
             tracing::debug!(%error, "cannot read what each agent is doing");
-            Ok(BTreeMap::new())
+            Ok(Vec::new())
         }
         read => read,
     }
+}
+
+/// The standings of [`read_doing`], without those this build doesn't know.
+pub(super) fn read_standings(
+    control: &mut ControlClient,
+) -> Result<BTreeMap<TerminalId, Standing>, ControlError> {
+    Ok(read_doing(control)?
+        .into_iter()
+        .filter_map(|agent| Some((agent.session, Standing::named(&agent.standing)?)))
+        .collect())
 }
 
 /// The shared model as it is now: `held` while the daemon names it current,

@@ -268,6 +268,8 @@ internal data class ConversationView(
     val lastHeard: TimeMark?,
     /** The request the lists name for the session, which the decision sheet opens on. */
     val leadingRequest: String? = null,
+    /** What it asked to save or schedule, which its conversation doesn't show and the computer decides. */
+    val savedRequest: String? = null,
     /** The provider, as the bridge names it, for its mark. */
     val provider: String? = null,
     /** The usage limit that stopped its agent. */
@@ -295,6 +297,7 @@ internal data class ConversationView(
                 remote.connection, Capabilities.of(remote, computer), remote.live,
                 remote.conversations[session]?.staleSince ?: remote.lastHeard,
                 leadingRequest = listed?.request?.id,
+                savedRequest = listed?.savedRequest,
                 provider = listed?.provider,
                 limit = listed?.limit,
                 startWorkWithheld = remote.withholds(Feature.StartWork),
