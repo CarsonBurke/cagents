@@ -168,6 +168,11 @@ impl IdleResumeAction {
         match self {
             Self::Submit { .. } => Some(NOT_SENT),
             Self::PermissionMode { .. } => Some("the permissions didn't change"),
+            // The picker reads them by itself in a chat that runs, but only a
+            // press starts one for them.
+            Self::Command(Command::RefreshPermissions) => {
+                Some("the permission settings weren't loaded")
+            }
             Self::Command(command) => command_undone(command),
         }
     }

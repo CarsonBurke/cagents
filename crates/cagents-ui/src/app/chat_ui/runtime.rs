@@ -1152,6 +1152,30 @@ impl Runtime {
             .filter(|followup| followup.restored != Some(update_held::Restored::Doubtful))
     }
 
+    /// Those of [`Self::going_followups`] that go next, as one prompt: a
+    /// command by itself, or else all before the next command.
+    pub(super) fn next_followups(&self, snapshot: &Snapshot) -> Vec<&Followup> {
+        let mut going = self.going_followups();
+        let Some(first) = going.next() else {
+            return Vec::new();
+        };
+        let mut next = vec![first];
+        if !is_command(&first.text, snapshot) {
+            next.extend(going.take_while(|followup| !is_command(&followup.text, snapshot)));
+        }
+        next
+    }
+
+    /// Whether a command is among several messages held here, which the
+    /// composer would make one message of.
+    pub(super) fn holds_command_among_others(&self) -> bool {
+        self.followups.len() > 1
+            && self
+                .followups
+                .iter()
+                .any(|followup| is_command(&followup.text, &self.snapshot))
+    }
+
     /// Whether what this window holds waits for its account to have usage
     /// again, or for the conversation to move to one that has. The turn these
     /// messages follow would only fail them there.
@@ -4571,7 +4595,7 @@ impl Runtime {
                     self.preparation.forget(key);
                     let mut cached = CachedItem::preparing(item, theme);
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(false).finished(item.at);
+                    cached.figures = self.figures.shared(false).finished(key, item.at);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
                     if is_parent {
@@ -4617,7 +4641,10 @@ impl Runtime {
                     cached.diagnostic = true;
                     cached.item = Some(item.clone());
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+                    cached.figures = self
+                        .figures
+                        .shared(context.is_some())
+                        .finished(key, item.at);
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
@@ -4641,7 +4668,10 @@ impl Runtime {
                         CachedItem::updated(&item.content, theme, previous, false, false, None);
                     cached.item = Some(item.clone());
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+                    cached.figures = self
+                        .figures
+                        .shared(context.is_some())
+                        .finished(key, item.at);
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
@@ -4817,7 +4847,10 @@ impl Runtime {
                         cached.placeholder |= report_reveal;
                     }
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+                    cached.figures = self
+                        .figures
+                        .shared(context.is_some())
+                        .finished(key, item.at);
                     cached.reader_context.clone_from(&context);
                     if self.preparation.was_deferred() {
                         // A saved row that waits is met again at the head of
@@ -4847,7 +4880,10 @@ impl Runtime {
                 });
             if let Some(cached) = cache.get_mut(key) {
                 cached.reader_memory = self.scroll_memory.clone();
-                cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+                cached.figures = self
+                    .figures
+                    .shared(context.is_some())
+                    .finished(key, item.at);
                 cached.reader_context.clone_from(&context);
                 if is_picture(&item.content) {
                     // Snapshot items are immutable. A retained Arc makes the
@@ -4919,7 +4955,10 @@ impl Runtime {
             }
             cached.item = Some(item.clone());
             cached.reader_memory = self.scroll_memory.clone();
-            cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+            cached.figures = self
+                .figures
+                .shared(context.is_some())
+                .finished(key, item.at);
             cached.reader_context.clone_from(&context);
             cache.insert(key.to_owned(), cached);
             presentation_changed = true;
@@ -5146,5 +5185,6 @@ impl Runtime {
         self.presentation_revision = self.presentation_revision.wrapping_add(1);
         self.find_navigation.changed_document();
         self.refresh_find();
+        images::sync_answer_viewer(self);
     }
 }
