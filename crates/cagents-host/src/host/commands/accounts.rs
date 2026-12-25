@@ -81,6 +81,8 @@ pub(super) fn select(
         forecast,
     } = select_from(definition, target, ceiling, override_account, &accounts)?;
     let account = accounts.select(&spec).map_err(RunError::Unavailable)?;
+    crate::host::account_lifecycle::admit_agent(host, &account)
+        .map_err(|error| RunError::Unavailable(error.message))?;
     let reservation = routing.reserve(
         &account,
         accounts.proposal().autonomous,

@@ -11023,8 +11023,27 @@ fn an_account_is_not_removed_while_an_agent_waits_to_start_on_it() {
             panic!("the account was let go of under its agent");
         };
         assert!(refused.retryable, "{refused:?}");
-        assert!(refused.message.contains(key), "{refused:?}");
+        let close = format!("`cagents agent close {}`", waiting.agent.id);
+        let title = {
+            let registry = registry(&host).unwrap();
+            let registry = registry.lock().unwrap();
+            let channel = waiting.agent.channel().unwrap();
+            registry.channel(channel).unwrap().unwrap().title
+        };
+        let shown = format!("in the channel “{title}” is waiting to start");
+        for said in [key, &close, &shown] {
+            assert!(refused.message.contains(said), "{refused:?}");
+        }
         assert!(waits_for_slot(&host, waiting.run.id), "it still waits");
+        let second = ask(&format!("{key}-second"), Some(account)).unwrap();
+        let refused = archive(account).err().unwrap().message;
+        assert!(refused.starts_with("2 agents are waiting"), "{refused}");
+        process(
+            &host,
+            Authority::default(),
+            Operation::Close(second.agent.id),
+        )
+        .unwrap();
 
         process(
             &host,
@@ -11037,6 +11056,199 @@ fn an_account_is_not_removed_while_an_agent_waits_to_start_on_it() {
         assert!(late.contains("being removed"), "{late}");
         drop(removing);
     }
+}
+
+/// An agent that a killed daemon left with its launch reserved can't be
+/// closed. Its run was interrupted, so it keeps no account from being removed.
+/// One with a prompt queued for its conversation does, though no pane shows it.
+#[test]
+fn an_account_is_kept_for_an_agents_unfinished_work_only() {
+    use super::account_selection::tests::Accounts;
+    use crate::{account::remote::Operation as Lifecycle, host::AccountReservation};
+    if isolated("an_account_is_kept_for_an_agents_unfinished_work_only").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let accounts = Accounts::of(Provider::Claude);
+    let account = &accounts.other;
+    let archive = || {
+        AccountReservation::for_operation(
+            &host,
+            &Lifecycle::Archive {
+                id: account.id(),
+                move_to: None,
+            },
+        )
+    };
+    let session = || {
+        HostedSession::Chat(chat::Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                session_id: Some(uuid::Uuid::new_v4().to_string()),
+                recipe: crate::model::LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: path.parent().unwrap().join("project"),
+                    environment: [(
+                        "CLAUDE_CONFIG_DIR".to_owned(),
+                        account.resolved_home().unwrap().display().to_string(),
+                    )]
+                    .into(),
+                    unset_environment: Default::default(),
+                },
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        })
+    };
+    let registry = registry(&host).unwrap();
+    let accept = |key: &str| {
+        let mut request = Submit {
+            name: Some(key.into()),
+            idempotency_key: key.into(),
+            ..request.clone()
+        };
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.account = Some(account.id());
+        registry
+            .lock()
+            .unwrap()
+            .submit_agent(&Origin::User, &request, now())
+            .unwrap()
+    };
+
+    let lost = accept("lost");
+    {
+        let mut registry = registry.lock().unwrap();
+        assert!(registry.claim_agent_dispatch(&lost, now()).unwrap());
+        registry
+            .reserve_agent_launch(lost.agent.id, &session())
+            .unwrap();
+        registry.interrupt_unproven_agent_runs(now()).unwrap();
+        assert_eq!(
+            registry.agent_run(lost.run.id).unwrap().state,
+            State::Interrupted
+        );
+        assert!(
+            registry
+                .active_agents()
+                .unwrap()
+                .iter()
+                .any(|agent| agent.id == lost.agent.id),
+            "its launch is still reserved"
+        );
+    }
+    drop(archive().unwrap());
+
+    let queued = accept("queued");
+    registry
+        .lock()
+        .unwrap()
+        .bind_agent(queued.agent.id, None, session())
+        .unwrap();
+    let refused = archive().err().unwrap();
+    assert!(refused.retryable, "{refused:?}");
+    for said in ["queued", "still has work to do on this account"] {
+        assert!(refused.message.contains(said), "{refused:?}");
+    }
+}
+
+/// A saved command starts no agent on an account being removed, not even one
+/// that would only wait for a slot.
+#[test]
+fn a_saved_command_is_refused_on_an_account_being_removed() {
+    use super::account_selection::tests::Accounts;
+    use crate::{
+        account::{UsageStatus, remote::Operation as Lifecycle},
+        commands::{
+            Accepts, Accounts as Choice, Definition, Request, Response, RunError, RunRequest,
+            Session, Variant,
+        },
+        host::AccountReservation,
+    };
+    use uuid::Uuid;
+    if isolated("a_saved_command_is_refused_on_an_account_being_removed").is_some() {
+        return;
+    }
+    let (host, original, _path) = fixture();
+    let accounts = Accounts::of(Provider::Claude);
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
+    take_the_only_slot(&host, &original);
+    let Destination::New(spec) = original.destination else {
+        unreachable!()
+    };
+    let request = |operation| {
+        let ServerResponse::Command(response) = super::super::client::process_request(
+            &host,
+            1,
+            ClientRequest::Command {
+                authority: Authority::default(),
+                operation,
+            },
+        )
+        .unwrap()
+        .0
+        else {
+            panic!("expected a saved command reply");
+        };
+        response
+    };
+    let command = Uuid::new_v4();
+    let created = request(Request::Create {
+        request: command,
+        definition: Definition {
+            name: "Read".into(),
+            description: String::new(),
+            accepts: Accepts::Nothing,
+            prompt: "Read the owned fixture".into(),
+            input_label: None,
+            variants: vec![Variant {
+                provider: Provider::Claude,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+            }],
+            accounts: Choice::Auto,
+            session: Session::Background,
+        },
+    });
+    assert!(matches!(created, Response::Command(_)), "{created:?}");
+    let run = || {
+        request(Request::Run(RunRequest {
+            command,
+            revision: 1,
+            subject: None,
+            input: None,
+            project: Some(spec.target.repository.clone()),
+            agent: None,
+            idempotency_key: Uuid::new_v4(),
+            account: Some(accounts.other.id()),
+        }))
+    };
+    let removing = AccountReservation::for_operation(
+        &host,
+        &Lifecycle::Archive {
+            id: accounts.other.id(),
+            move_to: None,
+        },
+    )
+    .unwrap();
+    let refused = run();
+    assert!(
+        matches!(&refused, Response::Refused(RunError::Unavailable(why))
+            if why.contains("being removed")),
+        "{refused:?}"
+    );
+    drop(removing);
+    let accepted = run();
+    assert!(matches!(accepted, Response::Run(_)), "{accepted:?}");
 }
 
 /// Raising the limit changes no run, so the courier has to look by itself.

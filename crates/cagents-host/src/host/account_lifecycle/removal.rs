@@ -2,7 +2,7 @@ use super::{Home, SharedHost, pending_operation, refusal};
 use crate::{
     account::Account,
     agent::Provider,
-    agent_execution::{Submit, agent_label},
+    agent_execution::{Agent, HostedSession, Origin, Submit, agent_label},
     host::model::{ActorCensus, Registry},
     model::{CardKind, LaunchRecipe},
     terminal_ipc::ProtocolError,
@@ -42,13 +42,17 @@ pub(super) fn ensure_unoccupied(
     }
 
     let registry = super::super::agent_execution::registry(host).map_err(refusal)?;
-    let panes = {
+    let (started, panes) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(agent) = waiting_agent(&registry, account).map_err(refusal)? {
-            return Err(pending_operation(format!(
-                "An agent is waiting to start on this account: “{agent}”. Close it before removing the account."
-            )));
-        }
+        let (started, mut waiting): (Vec<_>, Vec<_>) = agents_at_work(&registry)
+            .map_err(refusal)?
+            .into_iter()
+            .partition(|agent| agent.session.is_some());
+        // Until it has a conversation, as while it waits for a free slot, only
+        // its record says which account an agent will use.
+        let id = account.id();
+        waiting.retain(|agent| agent.spec.account.as_ref() == Some(&id));
+        require_no_work(&registry, &waiting)?;
         let mut after = None;
         loop {
             let owners = registry
@@ -85,11 +89,27 @@ pub(super) fn ensure_unoccupied(
             }
             after = owners.last().map(|owner| owner.actor());
         }
-        registry.open_account_panes().map_err(refusal)?
+        (started, registry.open_account_panes().map_err(refusal)?)
     };
     for pane in panes {
         require_closed(&pane, source)?;
     }
+    // A conversation shown in no pane, whose next prompt would open it again.
+    let mut working = Vec::new();
+    for agent in started {
+        let kind = match &agent.session {
+            Some(HostedSession::Chat(session)) => CardKind::Chat(session.clone()),
+            Some(HostedSession::Terminal(session)) => CardKind::Terminal(session.clone()),
+            None => continue,
+        };
+        if uses_home(&kind, source)? {
+            working.push(agent);
+        }
+    }
+    require_no_work(
+        &registry.lock().unwrap_or_else(|p| p.into_inner()),
+        &working,
+    )?;
     ensure_no_detached_holders(
         host,
         &proof,
@@ -120,27 +140,97 @@ pub(super) fn ensure_unoccupied(
     Ok(())
 }
 
-/// What an agent is called that was accepted on `account` and has no
-/// conversation yet, as while it waits for a free slot. Only its record says
-/// which account it will use.
-fn waiting_agent(registry: &Registry, account: &Account) -> Result<Option<String>, String> {
-    let id = account.id();
-    let Some(agent) = registry
-        .active_agents()?
-        .into_iter()
-        .find(|agent| agent.session.is_none() && agent.spec.account.as_ref() == Some(&id))
-    else {
-        return Ok(None);
+/// The open agents with a run that has not ended. One whose launch or run was
+/// interrupted owes nothing, and can be impossible to close.
+fn agents_at_work(registry: &Registry) -> Result<Vec<Agent>, String> {
+    let mut working = Vec::new();
+    for agent in registry.active_agents()? {
+        if !registry.unfinished_agent_runs(agent.id)?.is_empty() {
+            working.push(agent);
+        }
+    }
+    Ok(working)
+}
+
+/// Refuses the removal for `agents`, which have work to do on the account and
+/// either all have a conversation or all have none. Says how to end the first.
+fn require_no_work(registry: &Registry, agents: &[Agent]) -> Result<(), ProtocolError> {
+    match agents.first() {
+        Some(first) => Err(pending_operation(
+            work_refusal(registry, first, agents.len()).map_err(refusal)?,
+        )),
+        None => Ok(()),
+    }
+}
+
+fn work_refusal(registry: &Registry, agent: &Agent, count: usize) -> Result<String, String> {
+    let id = agent.id;
+    let started = agent.session.is_some();
+    let channel = match agent.channel() {
+        Some(channel) => registry.channel(channel)?,
+        None => None,
     };
-    let task = registry
-        .unfinished_agent_runs(agent.id)?
-        .first()
-        .map(|run| registry.agent_request(run.id))
-        .transpose()?;
-    Ok(Some(agent_label(
+    let mut shown = format!("“{}”", agent_name(registry, agent)?);
+    if let Some(channel) = &channel {
+        let title = match channel.title.as_str() {
+            "" => "New channel",
+            title => title,
+        };
+        shown = format!("{shown} in the channel “{title}”");
+    }
+    let work = match (started, count) {
+        (false, 1) => format!("The agent {shown} is waiting to start on this account."),
+        (false, _) => format!(
+            "{count} agents are waiting to start on this account, the first of them {shown}."
+        ),
+        (true, 1) => format!("The agent {shown} still has work to do on this account."),
+        (true, _) => format!(
+            "{count} agents still have work to do on this account, the first of them {shown}."
+        ),
+    };
+    // Only its owner closes an agent. Nothing in the app does so for one that
+    // has no pane, except deleting its channel before it starts.
+    let how = match agent.origin {
+        Origin::User => {
+            format!("Close it with `cagents agent close {id}` in a terminal outside cagents")
+        }
+        Origin::Child { .. } => format!(
+            "Close it with `cagents agent close {id}` from the chat or terminal that started it"
+        ),
+        Origin::Automation { .. } => "Cancel its automation's run".to_owned(),
+        Origin::Browser => "Wait for it to finish".to_owned(),
+    };
+    let otherwise = match (&agent.origin, &channel) {
+        (Origin::Automation { .. }, _) => "",
+        (Origin::Browser, _) if started => "",
+        _ if started => " You can also wait for it to finish.",
+        (_, Some(_)) => {
+            " Deleting the channel also ends it, within about 15 seconds, and closes the channel's chats and terminals."
+        }
+        _ if agent.channel().is_some() => {
+            " Its channel was deleted, so it ends within about 15 seconds."
+        }
+        _ => "",
+    };
+    Ok(format!("{work} {how}, then try again.{otherwise}"))
+}
+
+/// What the app calls `agent`: its conversation's name, or before it has one
+/// its own name and first task.
+fn agent_name(registry: &Registry, agent: &Agent) -> Result<String, String> {
+    if let Some(session) = &agent.session
+        && let Some(name) = registry.saved_names(session.id())?.name(None)
+    {
+        return Ok(name);
+    }
+    let task = match registry.unfinished_agent_runs(agent.id)?.first() {
+        Some(run) => Some(registry.agent_request(run.id)?),
+        None => None,
+    };
+    Ok(agent_label(
         agent.name.as_deref().unwrap_or_default(),
         task.as_ref().map(Submit::subject),
-    )))
+    ))
 }
 
 fn ensure_no_detached_holders(
