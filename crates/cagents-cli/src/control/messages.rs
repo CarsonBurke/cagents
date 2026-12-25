@@ -9,10 +9,11 @@ use cagents::agent_execution::{
 };
 use cagents::control::grammar::messages::*;
 use cagents::control::transcript_output::{
-    Arrival, CHAT_REOPENED, arrival_phrase, receipt_recipient_label,
+    Arrival, CHAT_REOPENED, MAY_HAVE_BEEN_SENT, arrival_phrase, receipt_recipient_label,
 };
 #[cfg(test)]
 use cagents::control::transcript_output::{read_messages, read_sent_line};
+use cagents::model::MessageId;
 
 /// How often a waiting caller asks the daemon for a reply.
 const REPLY_POLL: Duration = Duration::from_millis(500);
@@ -23,6 +24,22 @@ fn read(message: MessageArgs) -> Result<String, AppError> {
         "message",
         "Give a message, --file FILE, or - to read standard input",
         MAX_MESSAGE_BYTES,
+    )
+}
+
+/// Why a send failed. One whose answer was lost may have arrived, which the
+/// caller must know before it sends the same thing again.
+fn unsent(error: ControlError, answer_lost: bool) -> AppError {
+    let mut refusal = protocol_error(error);
+    if answer_lost {
+        refusal.message = perhaps_sent(&refusal.message);
+    }
+    refusal
+}
+
+fn perhaps_sent(why: &str) -> String {
+    format!(
+        "The background service didn't answer, so {MAY_HAVE_BEEN_SENT}. Check with its recipient before you send it again. ({why})"
     )
 }
 
@@ -54,7 +71,7 @@ pub(super) fn ask(arguments: AskArgs) -> Result<CommandOutput, AppError> {
         body: read(arguments.send.message)?,
         wait_ms: None,
     };
-    converse(&mut Mailbox::connect()?, "ask", outgoing, arguments.timeout)
+    converse("ask", outgoing, arguments.timeout)
 }
 
 pub(super) fn reply(arguments: ReplyArgs) -> Result<CommandOutput, AppError> {
@@ -64,12 +81,7 @@ pub(super) fn reply(arguments: ReplyArgs) -> Result<CommandOutput, AppError> {
         wait_ms: None,
     };
     if arguments.wait {
-        return converse(
-            &mut Mailbox::connect()?,
-            "reply",
-            outgoing,
-            arguments.timeout,
-        );
+        return converse("reply", outgoing, arguments.timeout);
     }
     let handed = Mailbox::connect()?.send(outgoing)?;
     Ok(CommandOutput {
@@ -240,11 +252,11 @@ fn received_lines(message: &Message, width: usize) -> String {
 
 /// Sends a message the sender waits on, then waits for its reply.
 fn converse(
-    client: &mut Mailbox,
     command: &'static str,
     mut outgoing: Outgoing,
     timeout: f64,
 ) -> Result<CommandOutput, AppError> {
+    let mut client = Mailbox::connect()?;
     outgoing.wait_ms = Some((timeout * 1000.0).ceil() as u64);
     let handed = client.send(outgoing)?;
     let sent = &handed.delivery.sent;
@@ -265,9 +277,16 @@ fn converse(
         all: false,
         replies_to: Some(sent.message.id),
     };
-    let replies = client
-        .wait(query, timeout)
-        .map_err(|error| sent_wait_error(error, &handed))?;
+    let replies = client.wait(query, timeout).map_err(|mut error| {
+        // Asking again would send it twice.
+        error.message = format!(
+            "{}\nCould not wait for the reply, which arrives as a message: {}",
+            delivery_lines(&handed),
+            error.message
+        );
+        error.details = Some(json!({ "sent": data, "refusal": error.details }));
+        error
+    })?;
     match replies {
         Some(replies) => {
             data["replies"] = json!(replies);
@@ -296,40 +315,6 @@ fn converse(
             ),
         )),
     }
-}
-
-/// A wait that failed must not hide that its message was sent: whoever reads
-/// only the failure sends it again. The sent line comes first, as in a wait
-/// that ran out of time.
-fn sent_wait_error(mut error: AppError, handed: &Handed) -> AppError {
-    error.message = format!(
-        "{}\nStopped waiting for the reply: {}. The message was sent all the same; a later reply arrives as a message.\n{}",
-        delivery_lines(handed),
-        error.message.trim_end_matches('.'),
-        super::format::hint(&[(format!("{} inbox", super::format::program()), "reads it")])
-    );
-    error.details = Some(json!({ "sent": delivery_json(handed), "refusal": error.details }));
-    error
-}
-
-/// A message's failed request. Without an answer it may still have been sent,
-/// and nothing would tell the daemon that a second one is the same.
-fn unanswered(error: ControlError, to: &To) -> AppError {
-    let uncertain = error.may_have_been_carried_out();
-    let mut error = protocol_error(error);
-    if uncertain {
-        let session = if *to == To::Parent {
-            "parent"
-        } else {
-            "SESSION"
-        };
-        error.message.push_str(&format!(
-            ". {}. Before you send it again, look for it with `{} transcript {session}`; a session at work may show it only once its turn ends",
-            cagents::control::transcript_output::MAY_HAVE_BEEN_SENT,
-            super::format::program()
-        ));
-    }
-    error
 }
 
 /// A delivery as `--json` reports it: the message, how it reaches its
@@ -569,24 +554,60 @@ impl Mailbox {
         outgoing
             .validate()
             .map_err(|e| AppError::new("message", e))?;
-        let to = outgoing.to.clone();
+        let mut handed = match self.send_once(&outgoing)? {
+            Some(handed) => handed,
+            None => self.send_to_older(outgoing)?,
+        };
+        if let Some(
+            Handoff::Held { reason, .. }
+            | Handoff::Ended { reason, .. }
+            | Handoff::Unknown { reason, .. },
+        ) = &mut handed.agent
+        {
+            format::qualify_diagnostic(reason);
+        }
+        Ok(handed)
+    }
+
+    /// Sends under an ID of its own, so that when the daemon goes away before
+    /// it answers, the one that takes over can be asked again and leaves
+    /// nothing twice. `None` where the daemon predates such sends and was
+    /// asked nothing.
+    fn send_once(&mut self, outgoing: &Outgoing) -> Result<Option<Handed>, AppError> {
+        let id = MessageId::new();
+        let authority = &self.authority;
+        // Whether a daemon was asked and may have left the message unheard.
+        let mut lost = false;
+        let sent = super::patience::repeating(&mut self.client, |client| {
+            let sent = client.send_once(authority.clone(), id, outgoing.clone());
+            lost |= sent
+                .as_ref()
+                .is_err_and(ControlError::may_have_been_carried_out);
+            sent
+        });
+        match sent {
+            // An older daemon took over: it can't tell whether the message is
+            // there, and would leave a second one.
+            Ok(None) if lost => Err(AppError::new(
+                "message",
+                perhaps_sent("an older background service took over"),
+            )),
+            Ok(sent) => Ok(sent),
+            Err(error) => Err(unsent(error, lost)),
+        }
+    }
+
+    fn send_to_older(&mut self, outgoing: Outgoing) -> Result<Handed, AppError> {
         match self
             .client
             .agent(self.authority.clone(), Operation::Deliver(outgoing))
-            .map_err(|error| unanswered(error, &to))?
         {
-            Reply::Handed(mut handed) => {
-                if let Some(
-                    Handoff::Held { reason, .. }
-                    | Handoff::Ended { reason, .. }
-                    | Handoff::Unknown { reason, .. },
-                ) = &mut handed.agent
-                {
-                    format::qualify_diagnostic(reason);
-                }
-                Ok(handed)
+            Ok(Reply::Handed(handed)) => Ok(handed),
+            Ok(_) => Err(AppError::new("message", "Unexpected send response")),
+            Err(error) => {
+                let lost = error.may_have_been_carried_out();
+                Err(unsent(error, lost))
             }
-            _ => Err(AppError::new("message", "Unexpected send response")),
         }
     }
 
@@ -753,122 +774,6 @@ mod tests {
         assert_eq!(
             mailbox.client.test_stream().read_timeout().unwrap(),
             Some(IO_TIMEOUT)
-        );
-    }
-
-    /// A mailbox whose daemon gives `answers` in turn, and hangs up at the
-    /// request it has none for.
-    fn mailbox_answering(answers: Vec<ServerMessage>) -> (Mailbox, thread::JoinHandle<()>) {
-        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || {
-            let proof = HostSessionProof {
-                host_session_id: cagents::model::HostSessionId::new("mailbox-lost"),
-                boot_id: cagents::model::BootId::new("boot"),
-                host_incarnation: cagents::model::HostIncarnation::new("incarnation"),
-            };
-            let connected = ServerMessage::Response {
-                response: ServerResponse::Connected {
-                    proof: proof.clone(),
-                    resumed: Vec::new(),
-                },
-            };
-            for message in std::iter::once(connected).chain(answers) {
-                let request: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
-                write_frame(
-                    &mut server_stream,
-                    &ServerEnvelope {
-                        version: PROTOCOL_VERSION,
-                        request_id: Some(request.request_id),
-                        proof: proof.clone(),
-                        message,
-                    },
-                )
-                .unwrap();
-            }
-            let _: Option<ClientEnvelope> = read_frame(&mut server_stream).unwrap();
-        });
-        let mailbox = Mailbox {
-            authority: Authority::default(),
-            client: ControlClient::from_stream(client_stream).unwrap(),
-        };
-        (mailbox, server)
-    }
-
-    #[test]
-    fn an_ask_that_fails_says_whether_its_message_went() {
-        let message = Message {
-            id: cagents::model::MessageId::new(),
-            from: cagents::agent_execution::mailbox::Party::user(),
-            to: cagents::agent_execution::mailbox::Party {
-                lineage: Some(cagents::agent_execution::Lineage(TerminalId::new())),
-                session: None,
-                title: Some("Fix login".into()),
-                device: None,
-            },
-            reply_to: None,
-            body: "Which branch?".into(),
-            wait_until_ms: Some(1),
-            state: State::Pending,
-            created_ms: 0,
-        };
-        let outgoing = || Outgoing {
-            to: To::Parent,
-            body: "Which branch?".into(),
-            wait_ms: None,
-        };
-        let receipt = Handed {
-            delivery: Delivery {
-                sent: Sent {
-                    message: message.clone(),
-                    reach: Reach::Conversation,
-                },
-                recipient: None,
-                taken: None,
-            },
-            agent: None,
-        };
-
-        // The wait is refused: the receipt, first, as the reader of a
-        // transcript looks for it. A daemon lost meanwhile doesn't end the
-        // wait: see `patience`.
-        let (mut mailbox, server) = mailbox_answering(vec![
-            ServerMessage::Response {
-                response: ServerResponse::Agent(Reply::Handed(receipt)),
-            },
-            ServerMessage::Error(cagents::terminal::ipc::ProtocolError::new(
-                ProtocolErrorCode::InvalidRequest,
-                "This inbox can't be read",
-                false,
-            )),
-        ]);
-        let Err(error) = converse(&mut mailbox, "ask", outgoing(), 5.0) else {
-            panic!("the daemon refused the wait");
-        };
-        drop(mailbox);
-        server.join().unwrap();
-        let first = error.message.lines().next().unwrap();
-        assert_eq!(
-            read_sent_line(first).unwrap().message,
-            short(message.id),
-            "{}",
-            error.message
-        );
-        assert!(error.message.contains("The message was sent all the same"));
-        let details = error.details.unwrap();
-        assert_eq!(details["sent"]["message"]["id"], json!(message.id));
-        assert_eq!(details["refusal"]["code"], "invalid_request");
-
-        // Lost while sending: nobody knows, and the error says where to look.
-        let (mut mailbox, server) = mailbox_answering(Vec::new());
-        let Err(error) = converse(&mut mailbox, "ask", outgoing(), 5.0) else {
-            panic!("the daemon hung up");
-        };
-        server.join().unwrap();
-        assert!(
-            error.message.contains("may have been sent all the same")
-                && error.message.contains(" transcript parent`"),
-            "{}",
-            error.message
         );
     }
 

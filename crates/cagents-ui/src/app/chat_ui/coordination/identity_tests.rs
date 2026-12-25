@@ -1157,7 +1157,7 @@ fn a_waited_prompt_whose_wait_fails_still_reads_as_sent() {
         (lost.clone(), "No answer yet", Tone::Warning),
         (
             format!(
-                "cagents: The background service closed the connection. {}. Before you send it again, look for it",
+                "cagents: The background service didn't answer, so {}. Check with its recipient before you send it again. (an older background service took over)",
                 crate::control::transcript_output::MAY_HAVE_BEEN_SENT
             ),
             "Not confirmed",

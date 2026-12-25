@@ -32,6 +32,7 @@ impl Connection<'_> {
 impl Transport for Connection<'_> {
     fn send(&mut self, request: Request, deadline: Option<Instant>) -> Result<Response, AppError> {
         let authority = self.context.authority.clone();
+        let scoped = self.context.scoped();
         let client = self.client()?;
         // Reading a run is what a wait repeats, so it outlasts the daemon.
         if matches!(request, Request::ShowRun { .. }) && deadline.is_some() {
@@ -39,6 +40,19 @@ impl Transport for Connection<'_> {
                 client.command_before(authority.clone(), request.clone(), deadline)
             })
             .map_err(request_error);
+        }
+        // A session's command starts no daemon, so what a key keeps from
+        // happening twice is asked again of the one that takes over.
+        if scoped && deadline.is_none() && has_key(&request) {
+            let mut lost = false;
+            let answer = super::patience::repeating(client, |client| {
+                let sent = client.command_before(authority.clone(), request.clone(), None);
+                lost |= sent
+                    .as_ref()
+                    .is_err_and(ControlError::may_have_been_carried_out);
+                sent
+            });
+            return keyed_answer(answer, lost);
         }
         client
             .command_before(authority, request, deadline)
@@ -52,6 +66,36 @@ impl Transport for Connection<'_> {
         let authority = self.context.authority.clone();
         super::agents::read_wait_mail(self.client()?, &authority, deadline).map_err(request_error)
     }
+}
+
+fn has_key(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Create { .. } | Request::Edit { .. } | Request::Run(_)
+    )
+}
+
+/// The answer to a request with a key. Where one before it was `lost`,
+/// whatever refuses the request now, it may have been done then: it fails as a
+/// lost connection does, which is told with its key.
+fn keyed_answer(answer: Result<Response, ControlError>, lost: bool) -> Result<Response, AppError> {
+    let answer = answer.map_err(request_error);
+    if !lost {
+        return answer;
+    }
+    answer.and_then(checked).map_err(|error| {
+        if matches!(error.kind, "connection" | "timeout") {
+            return error;
+        }
+        AppError {
+            kind: "connection",
+            message: format!(
+                "The background service went away before it answered, so this may have been done. ({})",
+                error.message
+            ),
+            details: error.details,
+        }
+    })
 }
 
 fn request_error(error: ControlError) -> AppError {
