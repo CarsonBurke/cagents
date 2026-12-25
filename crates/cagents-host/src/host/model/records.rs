@@ -16,7 +16,7 @@ use std::{
 /// What row `id` of `table` was read as, for a list, which goes on without
 /// one that can't be read. Lists are read again and again, so each such row
 /// is logged once. A try-out counts them.
-pub(super) fn readable<T>(
+pub(in crate::host) fn readable<T>(
     table: &'static str,
     id: &str,
     read: Result<T, impl Display>,
@@ -84,7 +84,7 @@ pub(super) fn agent_over_stored(
 /// `new` as the record to write over the one that `stored` selects of `id`,
 /// with what only a later release knows of it. Fails where that one can't be
 /// read, rather than lose what it says.
-pub(super) fn over_stored<T: Serialize + DeserializeOwned>(
+pub(in crate::host) fn over_stored<T: Serialize + DeserializeOwned>(
     db: &Connection,
     stored: &str,
     id: impl Display,
@@ -104,10 +104,21 @@ pub(super) fn over_stored<T: Serialize + DeserializeOwned>(
     }
 }
 
-fn keep_unknown<T: Serialize + DeserializeOwned>(stored: &str, new: &T) -> Result<String, String> {
+pub(in crate::host) fn keep_unknown<T: Serialize + DeserializeOwned>(
+    stored: &str,
+    new: &T,
+) -> Result<String, String> {
     let known = serde_json::from_str::<T>(stored)
         .map_err(|error| format!("The saved record can't be read: {error}"))?;
-    let known = encode(&known)?;
+    keep_unknown_with(stored, &known, new)
+}
+
+pub(in crate::host) fn keep_unknown_with<T: Serialize + DeserializeOwned>(
+    stored: &str,
+    known: &T,
+    new: &T,
+) -> Result<String, String> {
+    let known = encode(known)?;
     let new = encode(new)?;
     if known == stored {
         return Ok(new);
