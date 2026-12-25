@@ -206,8 +206,19 @@ const ADMISSION_WAIT_ALLOWANCE: Duration = Duration::from_secs(10);
 pub struct AdmissionFence {
     // Fields drop in order: the fence is released before its declaration, so
     // a window can never find this admission's fence undeclared.
-    _fence: OwnedLock,
-    _declaration: Option<OwnedLock>,
+    fence: OwnedLock,
+    declaration: Option<OwnedLock>,
+}
+
+/// An [`AdmissionFence`] on its way to the process that goes on with it. The
+/// fence stays held as long as anybody has a copy, so closing one frees nothing
+/// that another still holds.
+#[cfg(any(feature = "host", test))]
+#[derive(Debug)]
+pub struct PassedFence {
+    pub fence: std::os::fd::OwnedFd,
+    /// Without it, windows that start take whoever has the fence for an update.
+    pub declaration: Option<std::os::fd::OwnedFd>,
 }
 
 #[cfg(any(feature = "host", test))]
@@ -225,9 +236,34 @@ impl AdmissionFence {
         // this admission without the declaration.
         let declaration = declare_admission(runtime);
         let fence = owned_lock(&fence_path_in(runtime), libc::LOCK_EX | libc::LOCK_NB)?;
+        Ok(Self { fence, declaration })
+    }
+
+    /// Leaves the fence, still held, to whoever is given this.
+    pub fn pass_on(self) -> PassedFence {
+        PassedFence {
+            fence: self.fence.into_file().into(),
+            declaration: self
+                .declaration
+                .map(|declaration| declaration.into_file().into()),
+        }
+    }
+
+    /// Goes on with the fence of another process.
+    ///
+    /// # Errors
+    ///
+    /// It isn't this installation's fence, or it was freed and somebody else
+    /// has it now.
+    fn go_on_with(passed: PassedFence) -> io::Result<Self> {
+        let fence = File::from(passed.fence);
+        validate_fence_inode(&fence)?;
         Ok(Self {
-            _fence: fence,
-            _declaration: declaration,
+            // Changes nothing while it is held, as it is meant to be.
+            fence: owned_file_lock(fence, libc::LOCK_EX | libc::LOCK_NB)?,
+            declaration: passed
+                .declaration
+                .map(|declaration| OwnedLock::held(declaration.into())),
         })
     }
 }
@@ -530,7 +566,14 @@ impl DaemonAdmissionGuard {
     }
 
     pub fn acquire() -> io::Result<Self> {
+        Self::acquire_after(None)
+    }
+
+    /// Goes on with the fence that the daemon before this one passed on, if it
+    /// did.
+    pub fn acquire_after(passed: Option<PassedFence>) -> io::Result<Self> {
         Self::acquire_with_publication(
+            passed,
             #[cfg(target_os = "macos")]
             false,
         )
@@ -539,10 +582,11 @@ impl DaemonAdmissionGuard {
     #[doc(hidden)]
     #[cfg(all(target_os = "macos", feature = "host"))]
     pub fn acquire_for_standby(standby: &crate::daemon::standby::Activated) -> io::Result<Self> {
-        Self::acquire_with_publication(standby.holds_darwin_publication())
+        Self::acquire_with_publication(None, standby.holds_darwin_publication())
     }
 
     fn acquire_with_publication(
+        passed: Option<PassedFence>,
         #[cfg(target_os = "macos")] authenticated_publication: bool,
     ) -> io::Result<Self> {
         let runtime = runtime_directory()?;
@@ -572,8 +616,18 @@ impl DaemonAdmissionGuard {
                 _fence: LaunchFence::Inherited { file, descriptor },
             }
         } else {
+            let passed = passed.and_then(|passed| {
+                AdmissionFence::go_on_with(passed)
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "the launch fence passed on to this daemon is of no use");
+                    })
+                    .ok()
+            });
             DaemonLaunch::Owned {
-                _fence: AdmissionFence::acquire_in(&runtime)?,
+                _fence: match passed {
+                    Some(fence) => fence,
+                    None => AdmissionFence::acquire_in(&runtime)?,
+                },
             }
         };
         let legacy = hold_off_legacy_windows(&runtime)?;
@@ -992,7 +1046,7 @@ mod tests {
         let admission = AdmissionFence::acquire_in(runtime.path()).unwrap();
         release.join().unwrap();
         assert!(
-            admission._declaration.is_some(),
+            admission.declaration.is_some(),
             "the admission outwaited the probe"
         );
         drop(admission);
@@ -1002,7 +1056,7 @@ mod tests {
         // holder did before declarations.
         let stuck = owned_lock(&declaration, libc::LOCK_EX | libc::LOCK_NB).unwrap();
         let admission = AdmissionFence::acquire_in(runtime.path()).unwrap();
-        assert!(admission._declaration.is_none());
+        assert!(admission.declaration.is_none());
         drop(stuck);
         assert!(matches!(
             fence_holder(runtime.path()).unwrap(),

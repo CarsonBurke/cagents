@@ -174,6 +174,15 @@ impl Service {
         );
     }
 
+    /// What whoever starts a service or installs holds meanwhile.
+    fn launch_fence(&self) -> PathBuf {
+        fs::read_dir(self.socket().ancestors().nth(2).unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|end| end == "update"))
+            .unwrap()
+    }
+
     fn data(&self) -> PathBuf {
         self.fixture
             .root
@@ -618,18 +627,47 @@ fn a_version_that_does_not_start_changes_nothing() {
     assert_eq!(service.status().updating, None);
 }
 
+/// Whoever installs waits until another version serves. In between, nobody
+/// would be there for as long as the installer works.
+#[test]
+fn an_installer_that_waits_gets_no_place_between_two_versions() {
+    let service = Service::start();
+    let first = service.first.id();
+    let version = Version::that_works();
+    service.wait_until_ready();
+    let installer = fs::File::open(service.launch_fence()).unwrap();
+    let socket = service.socket();
+    service.update(version.tree());
+    // The one that lets go has the fence first.
+    service.eventually("fence in other hands", || match installer.try_lock() {
+        Ok(()) => {
+            installer.unlock().unwrap();
+            None
+        }
+        Err(_) => Some(()),
+    });
+    let waiting = thread::spawn(move || {
+        installer.lock().unwrap();
+        // Shorter than a version waits for the fence.
+        let served = any_version::hello(&socket, Instant::now() + Duration::from_secs(5));
+        installer.unlock().unwrap();
+        served
+    });
+    let second = service.served_by_another_than(first);
+    let served = waiting.join().unwrap();
+    assert!(
+        matches!(&served, Ok(hello) if hello.pid == second),
+        "the installer found {served:?}: {}",
+        service.log()
+    );
+}
+
 /// An installer keeps every service from starting while it works.
 #[test]
 fn a_service_lets_nobody_take_its_place_while_an_installer_works() {
     let service = Service::start();
     let first = service.first.id();
-    let runtime = service.socket().ancestors().nth(2).unwrap().to_owned();
-    let fence = fs::read_dir(&runtime)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|end| end == "update"))
-        .unwrap();
-    let installer = fs::File::open(fence).unwrap();
+    let installer = fs::File::open(service.launch_fence()).unwrap();
     let hold = service.fixture.root.path().join("hold");
     let version = Version::that_waits_for(&hold);
 

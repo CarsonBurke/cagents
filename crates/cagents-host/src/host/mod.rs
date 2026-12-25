@@ -620,18 +620,17 @@ const SUCCESSOR_PATIENCE: Duration = Duration::from_secs(10);
 /// markers so later terminal children cannot inherit a consumed descriptor.
 pub unsafe fn prepare_daemon_admission(
     #[cfg(target_os = "macos")] standby: Option<&daemon::standby::Activated>,
-    supervision: Supervision,
+    mut supervision: Supervision,
 ) -> Result<DaemonAdmission, HostError> {
     use crate::instance::DaemonAdmissionGuard;
-    #[cfg(target_os = "macos")]
-    let acquire = || {
-        standby.map_or_else(
-            DaemonAdmissionGuard::acquire,
-            DaemonAdmissionGuard::acquire_for_standby,
-        )
+    let mut passed = supervision.take_fence();
+    let mut acquire = || {
+        #[cfg(target_os = "macos")]
+        if let Some(standby) = standby {
+            return DaemonAdmissionGuard::acquire_for_standby(standby);
+        }
+        DaemonAdmissionGuard::acquire_after(passed.take())
     };
-    #[cfg(not(target_os = "macos"))]
-    let acquire = DaemonAdmissionGuard::acquire;
     // A window that starts in this moment holds the fence too. Whoever starts
     // a daemon looks again; one that was started again does it itself.
     let deadline = supervision

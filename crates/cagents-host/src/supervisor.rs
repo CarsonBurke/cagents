@@ -32,6 +32,7 @@ use crate::{
         supervision::{SERVICE, SUPERVISOR_ENV, TRIAL_ENV},
     },
     descriptor_frame::{FrameByteOrder, receive_json_with_fds_until, send_json_with_fds_until},
+    instance::PassedFence,
     pinned_process::{PinnedProcess, peer_credentials},
 };
 use serde::{Deserialize, Serialize};
@@ -167,6 +168,10 @@ struct Word {
     /// What each descriptor that came along is, in order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     descriptors: Vec<String>,
+    /// The launch fence, with `gone` and with `go`: it goes from one daemon to
+    /// the next without being free. It comes along as descriptors.
+    #[serde(skip)]
+    fence: Option<PassedFence>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -331,24 +336,35 @@ struct Kept {
 impl Kept {
     const LISTENER: &str = "listener";
     const LOCK: &str = "lock";
+    const FENCE: &str = "fence";
+    const DECLARATION: &str = "declaration";
 
-    fn from_descriptors(names: &[String], descriptors: Vec<OwnedFd>) -> io::Result<Option<Self>> {
+    /// What came along with a word, and the launch fence if that did.
+    fn from_descriptors(
+        names: &[String],
+        descriptors: Vec<OwnedFd>,
+    ) -> io::Result<(Option<Self>, Option<PassedFence>)> {
         if names.len() != descriptors.len() {
             return Err(invalid("descriptors came without their names"));
         }
         let (mut listener, mut lock) = (None, None);
+        let (mut fence, mut declaration) = (None, None);
         for (name, descriptor) in names.iter().zip(descriptors) {
             match name.as_str() {
                 Self::LISTENER => listener = Some(UnixListener::from(descriptor)),
                 Self::LOCK => lock = Some(File::from(descriptor)),
+                Self::FENCE => fence = Some(descriptor),
+                Self::DECLARATION => declaration = Some(descriptor),
                 _ => {}
             }
         }
-        match (listener, lock) {
-            (Some(listener), Some(lock)) => Ok(Some(Self { listener, lock })),
-            (None, None) => Ok(None),
-            _ => Err(invalid("the listener and the lease come together")),
-        }
+        let kept = match (listener, lock) {
+            (Some(listener), Some(lock)) => Some(Self { listener, lock }),
+            (None, None) => None,
+            _ => return Err(invalid("the listener and the lease come together")),
+        };
+        let fence = fence.map(|fence| PassedFence { fence, declaration });
+        Ok((kept, fence))
     }
 
     /// Has the lease name this process until the next daemon has it.
@@ -474,11 +490,31 @@ impl Channel {
     }
 
     fn hand_over(&self, word: Word, kept: &Kept) -> io::Result<()> {
-        let word = Word {
-            descriptors: vec![Kept::LISTENER.into(), Kept::LOCK.into()],
-            ..word
-        };
-        self.frame(&word, &[kept.listener.as_fd(), kept.lock.as_fd()])
+        self.pass_on(word, Some(kept))
+    }
+
+    /// Says `word`, and sends along what belongs to it. This process has the
+    /// launch fence no longer than that: a version that doesn't know it by its
+    /// name takes it anew.
+    fn pass_on(&self, mut word: Word, kept: Option<&Kept>) -> io::Result<()> {
+        let fence = word.fence.take();
+        let mut along = Vec::new();
+        if let Some(kept) = kept {
+            along.push((Kept::LISTENER, kept.listener.as_fd()));
+            along.push((Kept::LOCK, kept.lock.as_fd()));
+        }
+        if let Some(passed) = &fence {
+            along.push((Kept::FENCE, passed.fence.as_fd()));
+            if let Some(declaration) = &passed.declaration {
+                along.push((Kept::DECLARATION, declaration.as_fd()));
+            }
+        }
+        let (names, descriptors): (Vec<_>, Vec<_>) = along
+            .into_iter()
+            .map(|(name, descriptor)| (name.to_owned(), descriptor))
+            .unzip();
+        word.descriptors = names;
+        self.frame(&word, &descriptors)
     }
 
     fn frame(&self, word: &Word, descriptors: &[BorrowedFd<'_>]) -> io::Result<()> {
@@ -517,7 +553,7 @@ impl Channel {
     /// The other end was closed, or can't be understood.
     fn receive(&self) -> io::Result<(Word, Option<Kept>)> {
         crate::descriptor::wait_for_activity(self.0.as_fd(), libc::POLLIN, None)?;
-        let (word, descriptors) = receive_json_with_fds_until::<Word>(
+        let (mut word, descriptors) = receive_json_with_fds_until::<Word>(
             &self.0,
             Instant::now() + FRAME_TIMEOUT,
             FRAME_LIMIT,
@@ -525,7 +561,8 @@ impl Channel {
             FrameByteOrder::LittleEndian,
         )
         .map_err(io::Error::other)?;
-        let kept = Kept::from_descriptors(&word.descriptors, descriptors)?;
+        let (kept, fence) = Kept::from_descriptors(&word.descriptors, descriptors)?;
+        word.fence = fence;
         Ok((word, kept))
     }
 }
@@ -642,7 +679,7 @@ fn supervise() -> io::Result<()> {
                         unselected: place.unselected,
                         ..Go::default()
                     };
-                    service.go(go, &place.kept);
+                    service.go(go, None, &place.kept);
                     break service;
                 }
                 Err(error) => eprintln!("cagentsd supervisor: start the daemon again: {error}"),
@@ -909,10 +946,12 @@ impl Service {
         })
     }
 
-    /// Hands it the place of the one before it.
-    fn go(&mut self, go: Go, kept: &Kept) {
+    /// Hands it the place of the one before it, and the launch fence if that
+    /// one passed it on.
+    fn go(&mut self, go: Go, fence: Option<PassedFence>, kept: &Kept) {
         let word = Word {
             go: Some(go),
+            fence,
             ..Word::default()
         };
         // One that already ended is seen to have by its process, and one that
@@ -1016,8 +1055,8 @@ impl Service {
                 return Ok(Some(outcome));
             }
         }
-        let replaces = match self.part()? {
-            Parted::Gone(note) => note,
+        let (replaces, fence) = match self.part()? {
+            Parted::Gone(note, fence) => (note, fence),
             Parted::Stays(why) => {
                 new.kill()?;
                 eprintln!(
@@ -1042,6 +1081,7 @@ impl Service {
                 trial: Some(before.clone()),
                 ..Go::default()
             },
+            fence,
             &place.kept,
         );
         new.stand_trial(program, before, place).map(Some)
@@ -1128,7 +1168,7 @@ impl Service {
             ..Word::default()
         });
         let deadline = Instant::now() + PARTING;
-        let mut note = None;
+        let (mut note, mut fence) = (None, None);
         loop {
             match hear(&mut [&mut *self], Some(deadline))? {
                 // It carries out the stop, however long that takes.
@@ -1138,12 +1178,13 @@ impl Service {
                         return Ok(Parted::Stays(why));
                     }
                     note = word.gone.or(note);
+                    fence = word.fence.or(fence);
                 }
-                Some((_, Heard::Ended(_))) => return Ok(Parted::Gone(note)),
+                Some((_, Heard::Ended(_))) => return Ok(Parted::Gone(note, fence)),
                 None | Some((_, Heard::Silent)) => {
                     eprintln!("cagentsd supervisor: the daemon doesn't let go, so it is ended");
                     self.kill()?;
-                    return Ok(Parted::Gone(note));
+                    return Ok(Parted::Gone(note, fence));
                 }
             }
         }
@@ -1223,8 +1264,8 @@ enum Warmed {
 
 /// How a daemon went that was asked to let go.
 enum Parted {
-    /// It ended, and left this unless it came to nothing before it could.
-    Gone(Option<Note>),
+    /// It ended, and left these unless it came to nothing before it could.
+    Gone(Option<Note>, Option<PassedFence>),
     /// It couldn't, so it goes on serving.
     Stays(String),
     /// It was told to stop meanwhile, so nobody is to follow.
@@ -1277,6 +1318,8 @@ pub struct Successor {
     channel: Channel,
     kept: Kept,
     go: Go,
+    /// Until this daemon has it as its own.
+    fence: Option<PassedFence>,
 }
 
 impl Supervision {
@@ -1318,7 +1361,20 @@ impl Supervision {
         daemon::install_signal_handlers()?;
         // If this start fails, the next one goes on with the same.
         SERVICE.begin(channel.0.as_fd())?;
-        Ok(Self::After(Box::new(Successor { channel, kept, go })))
+        Ok(Self::After(Box::new(Successor {
+            channel,
+            kept,
+            go,
+            fence: word.fence,
+        })))
+    }
+
+    /// The launch fence, if the daemon before this one passed it on.
+    pub(crate) fn take_fence(&mut self) -> Option<PassedFence> {
+        match self {
+            Self::After(successor) => successor.fence.take(),
+            Self::None | Self::Wanted => None,
+        }
     }
 
     pub(crate) fn successor(&self) -> Option<&Successor> {
@@ -1506,8 +1562,9 @@ impl Successor {
 
 /// What came of a daemon's letting go.
 pub(crate) enum LetGo {
-    /// It has. Its process has to end now.
-    Done(Note),
+    /// It has. Its process has to end now, and the next one goes on with the
+    /// launch fence.
+    Done(Note, PassedFence),
     /// It can't now, and why. It goes on serving.
     Cant(String),
     /// It is stopping, so nobody is to follow.
@@ -2140,8 +2197,8 @@ fn stay_supervised(duties: &Duties, kept: &Kept, channel: Option<Channel>) -> io
 /// taken apart on the way: whatever is still held is freed by the exit, as
 /// after a crash. Returns if this daemon goes on, or stops instead.
 fn part(duties: &Duties, kept: &Kept, channel: &Channel) {
-    let note = match (duties.part)() {
-        LetGo::Done(note) => note,
+    let (note, fence) = match (duties.part)() {
+        LetGo::Done(note, fence) => (note, fence),
         LetGo::Cant(why) => {
             tracing::warn!(%why, "this daemon can't let go now, so it goes on");
             // A supervisor that can't hear it has ended. The next one hears
@@ -2154,10 +2211,14 @@ fn part(duties: &Duties, kept: &Kept, channel: &Channel) {
         }
         LetGo::Stopping => return,
     };
-    let gone = channel.say(&Word {
-        gone: Some(note),
-        ..Word::default()
-    });
+    let gone = channel.pass_on(
+        Word {
+            gone: Some(note),
+            fence: Some(fence),
+            ..Word::default()
+        },
+        None,
+    );
     if let Err(error) = gone {
         tracing::warn!(%error, "the daemon's supervisor ended before another daemon had its place; starting this one again");
         if let Err(error) = start_again(duties, kept) {

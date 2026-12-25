@@ -62,8 +62,6 @@ pub use ui_startup::connect_ui_launcher;
 pub mod state_claim;
 #[doc(hidden)]
 pub mod ui_options;
-#[cfg(any(feature = "host", test))]
-pub use daemon_admission::AdmissionFence;
 pub use daemon_admission::DAEMON_FENCE_ENV;
 #[cfg(feature = "host")]
 pub use daemon_admission::DaemonAdmissionGuard;
@@ -71,6 +69,8 @@ pub use daemon_admission::DaemonStillStarting;
 pub(crate) use daemon_admission::has_inherited_fence;
 #[doc(hidden)]
 pub use daemon_admission::inherit_daemon_fence;
+#[cfg(any(feature = "host", test))]
+pub use daemon_admission::{AdmissionFence, PassedFence};
 pub(crate) use daemon_admission::{LaunchFence, daemon_launch_is_updating};
 
 pub use crate::instance_identity::{
