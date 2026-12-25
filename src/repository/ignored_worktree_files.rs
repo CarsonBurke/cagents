@@ -82,6 +82,7 @@ fn validate_disposable_directories(names: &[String]) -> Result<(), ValidationErr
 }
 
 impl<E: ProcessExecutor> RepositoryService<E> {
+    /// Stored per clone, shared by its linked worktrees without changing tracked files.
     pub fn disposable_ignored_directories(
         &self,
         worktree: &Path,
@@ -102,23 +103,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         })?;
         validate_disposable_directories(&names)?;
         Ok(names)
-    }
-
-    /// Stored per clone, shared by its linked worktrees without changing tracked files.
-    pub fn set_disposable_ignored_directories(
-        &self,
-        worktree: &Path,
-        names: &[String],
-        cancellation: &CancellationToken,
-    ) -> Result<(), RepositoryError> {
-        validate_disposable_directories(names)?;
-        let value =
-            serde_json::to_string(names).map_err(|error| ValidationError::Io(error.to_string()))?;
-        self.run_checked(
-            &self.git_mutation(worktree, ["config", "--local", DISPOSABLE_CONFIG, &value]),
-            cancellation,
-        )?;
-        Ok(())
     }
 
     /// Enumerate ignored files, never collapsed directories: matching a known
@@ -423,11 +407,13 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let configure = |names: &[String]| {
+            let names = serde_json::to_string(names).unwrap();
+            git(root, &["config", "--local", DISPOSABLE_CONFIG, &names]);
+        };
         let mut names = default_disposable_ignored_directories();
         names.push("cache".into());
-        service
-            .set_disposable_ignored_directories(root, &names, &cancellation)
-            .unwrap();
+        configure(&names);
         assert!(
             service
                 .notable_ignored_files(root, &cancellation)
@@ -443,16 +429,15 @@ mod tests {
         .unwrap();
         fs::write(root.join("cache.data"), "user data").unwrap();
         names.push("cache.data".into());
-        service
-            .set_disposable_ignored_directories(root, &names, &cancellation)
-            .unwrap();
+        configure(&names);
         assert_eq!(
             service.notable_ignored_files(root, &cancellation).unwrap(),
             vec![RepoPath::from_bytes(b"cache.data").unwrap()]
         );
+        configure(&["../secret".into()]);
         assert!(
             service
-                .set_disposable_ignored_directories(root, &["../secret".into()], &cancellation)
+                .disposable_ignored_directories(root, &cancellation)
                 .is_err()
         );
     }
