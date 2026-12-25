@@ -4559,6 +4559,8 @@ pub(super) struct Runtime {
     /// `turn_generation` counts turns: only that turn is at work on its step
     /// in hand, and a finished plan is put away once a later turn starts.
     pub(super) plan_turn: u64,
+    /// Whether the reader folded the pinned Plan card to its single-line summary.
+    pub(super) plan_collapsed: bool,
     drop_hover: bool,
     file_suggestions: file_suggestions::State,
     pub(super) target: Target,

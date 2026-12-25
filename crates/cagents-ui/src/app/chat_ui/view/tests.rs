@@ -20837,6 +20837,129 @@ fn a_long_plan_step_wraps_within_two_lines_and_the_card_within_its_ceiling() {
 }
 
 #[test]
+fn a_collapsed_plan_card_folds_to_one_line_and_scales_ceiling_to_short_panes() {
+    use chat::PlanState::{Active, Done, Pending};
+    use iced::advanced::{
+        Layout, layout,
+        widget::{Operation as _, Tree},
+    };
+    let plan = [
+        plan_step("Reproduce with 50 concurrent requests", Done),
+        plan_step("Hold the token behind the single-flight lock", Active),
+        plan_step("Run the focused auth tests", Pending),
+    ];
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    assert!(Action::TogglePlan(target).is_from_reader());
+    let mut folded = plan_card_in(
+        &plan,
+        true,
+        true,
+        plan_ceiling(900.0),
+        Some(Action::TogglePlan(target)),
+    );
+    let renderer = crate::app::tests::headless_renderer();
+    let (_tree, node) = laid_out(&mut folded, &renderer, iced::Size::new(520.0, 400.0));
+    assert!(
+        node.size().height <= 48.0,
+        "collapsed plan card must stay one compact row tall: {:?}",
+        node.size()
+    );
+    let said = texts(&mut folded, iced::Size::new(520.0, 400.0));
+    assert!(
+        said.iter().any(|text| text == "Plan")
+            && said.iter().any(|text| text == "1 of 3")
+            && said
+                .iter()
+                .any(|text| text == "Hold the token behind the single-flight lock"),
+        "collapsed plan card should keep title, active step, and progress: {said:?}"
+    );
+    assert!(plan_ceiling(400.0) < PLAN_CEILING);
+    assert_eq!(plan_ceiling(900.0), PLAN_CEILING);
+
+    // Keyboard focus must stay on the toggle button across collapse and expand.
+    let card = plan_card_in(
+        &plan,
+        true,
+        false,
+        plan_ceiling(900.0),
+        Some(Action::TogglePlan(target)),
+    );
+    let mut tree = Tree::new(card.as_widget());
+    let viewport = iced::Rectangle::with_size(iced::Size::new(520.0, 400.0));
+    let toggle_id = card_control_id(target.card, "chat-plan-toggle");
+    for (index, collapsed) in [false, true, false].into_iter().enumerate() {
+        let mut next = plan_card_in(
+            &plan,
+            true,
+            collapsed,
+            plan_ceiling(900.0),
+            Some(Action::TogglePlan(target)),
+        );
+        tree.diff(next.as_widget_mut());
+        let node = next.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        if index == 0 {
+            let mut focus =
+                iced::advanced::widget::operation::focusable::focus::<()>(toggle_id.clone());
+            next.as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+        }
+        let mut count = iced::advanced::widget::operation::focusable::count();
+        next.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut iced::advanced::widget::operation::black_box(&mut count),
+        );
+        assert!(
+            matches!(
+                count.finish(),
+                iced::advanced::widget::operation::Outcome::Some(found) if found.focused.is_some()
+            ),
+            "plan toggle must keep keyboard focus across collapse={collapsed}"
+        );
+    }
+
+    // Replacing a collapsed plan with a brand-new plan expands it again while
+    // same-plan progress updates keep it collapsed.
+    let (mut runtime, _handle) = prepared_runtime_for_test(&[]);
+    let mut first = (*runtime.snapshot).clone();
+    first.turn_generation = 1;
+    first.plan_turn = Some(1);
+    first.plan = plan.to_vec();
+    runtime.install_snapshot(Arc::new(first.clone()), None);
+    runtime.plan_collapsed = true;
+
+    let mut progress = first.clone();
+    progress.plan[1].status = Done;
+    progress.plan[2].status = Active;
+    runtime.install_snapshot(Arc::new(progress), None);
+    assert!(
+        runtime.plan_collapsed,
+        "in-place progress updates on the same plan must keep it collapsed"
+    );
+
+    let mut fresh = first;
+    fresh.turn_generation = 2;
+    fresh.plan_turn = Some(2);
+    fresh.plan = vec![
+        plan_step("Audit rate-limit notices", Active),
+        plan_step("Capture before and after screenshots", Pending),
+    ];
+    runtime.install_snapshot(Arc::new(fresh), None);
+    assert!(
+        !runtime.plan_collapsed,
+        "a brand-new plan must expand instead of staying hidden under the previous collapse"
+    );
+}
+
+#[test]
 fn assistant_prose_reserves_no_dead_footer_space_and_has_symmetric_tool_spacing() {
     let tool = |id: &str| chat::Item {
         id: id.into(),
