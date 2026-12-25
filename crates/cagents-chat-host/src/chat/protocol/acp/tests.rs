@@ -9340,6 +9340,62 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
     assert_eq!(resume(&saved, &records, false), (true, None));
 }
 
+/// A mode change that waits on the turn, or is withdrawn, never hides that the
+/// turn is being stopped or waits on its background commands.
+#[test]
+fn a_mode_change_keeps_saying_what_the_turn_is_at() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &["--mode", "default"]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup =
+        antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+    let (_, mut acp) =
+        prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Start the build and wait for it.");
+    let choose = |acp: &mut Acp, mode: &str| {
+        let step = acp
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        statuses(&step)
+            .into_iter()
+            .map(|(busy, detail)| (busy, detail.to_owned()))
+            .collect::<Vec<_>>()
+    };
+
+    // At plain work, the change says what it waits for.
+    let waits = choose(&mut acp, BYPASS);
+    assert!(
+        matches!(waits.as_slice(), [(true, detail)]
+            if detail.contains("Always proceed when this turn ends")),
+        "{waits:?}"
+    );
+    assert_eq!(
+        choose(&mut acp, "default"),
+        [(true, "Working".to_owned())],
+        "withdrawn"
+    );
+
+    for frame in [
+        json!({"sessionUpdate": "tool_call", "toolCallId": "build", "kind": "execute",
+            "title": "make release", "status": "in_progress"}),
+        json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "The build runs in the background."}}),
+        json!({"sessionUpdate": "usage_update", "used": 200, "size": 1048576}),
+    ] {
+        acp.receive(update(&session, frame)).unwrap();
+    }
+    let background = [(true, chat::WAITING_ON_BACKGROUND_WORK.to_owned())];
+    assert_eq!(choose(&mut acp, BYPASS), background);
+    assert_eq!(choose(&mut acp, "default"), background, "withdrawn");
+
+    acp.command(Command::Interrupt).unwrap();
+    let stopping = [(true, chat::TURN_STOPPING.to_owned())];
+    assert_eq!(choose(&mut acp, BYPASS), stopping);
+    assert_eq!(choose(&mut acp, "default"), stopping, "withdrawn");
+}
+
 /// Antigravity takes Always proceed only as a switch of its process, so an
 /// open chat crossing it moves to a new process that resumes the same
 /// conversation, once the running turn ends, and its choice is kept.

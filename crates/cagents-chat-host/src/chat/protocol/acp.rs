@@ -1050,9 +1050,21 @@ impl Acp {
                 .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
     }
 
-    /// The status that says a mode change waits on the running turn.
-    fn restart_status(&self) -> Option<Event> {
-        Some(self.activity.status(self.restart_notice()?))
+    /// The status as it stands once a mode change begins or stops waiting on
+    /// the turn. As in [`Self::annotate_restart`], only plain work says so.
+    fn standing_status(&self) -> Event {
+        let detail = match self.turn.as_ref().map(|turn| turn.phase) {
+            Some(TurnPhase::Cancelling) => chat::TURN_STOPPING.to_owned(),
+            Some(TurnPhase::WaitingOnBackground) => chat::WAITING_ON_BACKGROUND_WORK.to_owned(),
+            Some(TurnPhase::Working) | None => self.restart_notice().unwrap_or_else(|| {
+                if self.activity.is_busy() {
+                    "Working".to_owned()
+                } else {
+                    "Ready".to_owned()
+                }
+            }),
+        };
+        self.activity.status(detail)
     }
 
     /// While a mode change waits on the turn, the turn's plain working

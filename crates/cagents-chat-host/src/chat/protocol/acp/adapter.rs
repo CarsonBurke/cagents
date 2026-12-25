@@ -268,7 +268,7 @@ impl Acp {
                     // The new process records the choice once it confirms it.
                     self.restart_to = Some(mode);
                     if self.restart_waits() {
-                        step.events.extend(self.restart_status());
+                        step.events.push(self.standing_status());
                     }
                     return Ok(step);
                 }
@@ -276,12 +276,7 @@ impl Acp {
                 // still waiting for the turn to end.
                 let withdrawn = self.restart_to.take().is_some();
                 if withdrawn {
-                    step.events
-                        .push(self.activity.status(if self.activity.is_busy() {
-                            "Working"
-                        } else {
-                            "Ready"
-                        }));
+                    step.events.push(self.standing_status());
                 }
                 self.chosen_mode = Some(mode.clone());
                 if self.bypass {
