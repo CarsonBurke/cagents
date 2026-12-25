@@ -6585,6 +6585,30 @@ fn window_shutdown_retries_a_session_that_was_captured_but_not_written() {
     );
 }
 
+/// A save that stopped with the app left a version nothing makes up for.
+#[test]
+fn what_a_stopped_save_left_is_told_at_the_next_start() {
+    if cagents_ui_kit::repository_widget::test_support::isolated_test(
+        "app::tests::what_a_stopped_save_left_is_told_at_the_next_start",
+    ) {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (file, copies) = (
+        directory.path().join("file"),
+        directory.path().join("copies"),
+    );
+    std::fs::write(&file, "text").unwrap();
+    let left = cagents_ui_kit::editor::retained_save::leave_for_test(&copies, &file);
+    let start = cagents_ui_kit::editor::unsaved::keep_in(copies).expect("nothing is kept yet");
+    start.join().unwrap();
+    let mut app = editor();
+    drop(app.update(Message::ToggleTabFocus));
+    let told = cagents_ui_kit::ui_controls::display_path(&left);
+    assert!(app.notice.as_deref().unwrap().contains(&*told));
+    assert!(left.exists());
+}
+
 #[test]
 fn cancelling_a_chooser_preserves_the_document_and_existing_notice() {
     let mut app = editor();

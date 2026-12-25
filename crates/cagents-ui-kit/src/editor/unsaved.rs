@@ -8,6 +8,9 @@
 //! by a lock, so a copy whose process is gone is one nobody can save any
 //! more: opening its file again brings the text back, as edits the reader
 //! decides about.
+//!
+//! The records of saves under way are kept here too, for the next start to
+//! clear up after one that was cut short: see [`super::retained_save`].
 
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -35,21 +38,66 @@ const KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// process's rather than one about to be locked.
 const SETTLED_AFTER: Duration = Duration::from_secs(60 * 60);
 const LOCK: &str = "lock";
+/// What the name of every save's record starts with. A copy's starts with a
+/// hash, so neither is taken for the other.
+const RECORD: &str = "save-";
 
 static STORE: OnceLock<Store> = OnceLock::new();
+/// What the person is still to be told about saves that were cut short.
+static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Keeps this process's copies under `directory`. Until this is called, none
-/// are kept. Copies nobody came back for are removed meanwhile.
-pub fn keep_in(directory: PathBuf) {
-    if STORE.set(Store::new(directory)).is_err() {
-        return;
-    }
-    let pruning = std::thread::Builder::new()
+/// are kept. Meanwhile the thread it answers clears up after saves that were
+/// cut short, for [`take_notice`] to tell about, and removes copies nobody
+/// came back for.
+pub fn keep_in(directory: PathBuf) -> Option<std::thread::JoinHandle<()>> {
+    STORE.set(Store::new(directory)).ok()?;
+    std::thread::Builder::new()
         .name("unsaved-copies".into())
-        .spawn(|| STORE.get().expect("just set").prune());
-    if let Err(error) = pruning {
-        tracing::warn!(%error, "could not look for old unsaved copies");
-    }
+        .spawn(|| {
+            let store = STORE.get().expect("just set");
+            // First, as pruning gives up the records of old saves as well.
+            let left = super::retained_save::settle(&store.records());
+            lock(&NOTICES).extend(left);
+            store.prune();
+        })
+        .inspect_err(|error| tracing::warn!(%error, "could not look for old unsaved copies"))
+        .ok()
+}
+
+/// Something the person is to be told about what an earlier run left, once.
+pub fn take_notice() -> Option<String> {
+    lock(&NOTICES).pop()
+}
+
+/// Keeps the record of a save that `record` makes, until the caller removes
+/// it. None is made where no copies are kept either.
+pub(super) fn keep_record(
+    record: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> io::Result<Option<PathBuf>> {
+    #[cfg(test)]
+    let store = TEST_STORE.get().or_else(|| STORE.get());
+    #[cfg(not(test))]
+    let store = STORE.get();
+    let Some(store) = store else {
+        return Ok(None);
+    };
+    let record = record()?;
+    let path = store
+        .session()?
+        .join(format!("{RECORD}{}", uuid::Uuid::new_v4()));
+    let mut file = private_file(&path)?;
+    file.write_all(&record)
+        .and_then(|()| file.sync_all())
+        .inspect_err(|_| remove(&path))?;
+    Ok(Some(path))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Where this thread's saves keep their records instead of [`STORE`].
+    static TEST_STORE: std::cell::Cell<Option<&'static Store>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The newest text a finished process left unsaved for `file`.
@@ -73,7 +121,7 @@ impl Recovered {
     }
 }
 
-struct Store {
+pub(super) struct Store {
     directory: PathBuf,
     session: Mutex<Option<Session>>,
 }
@@ -137,6 +185,18 @@ impl Store {
             })
     }
 
+    /// The records of saves whose processes are gone.
+    pub(super) fn records(&self) -> Vec<PathBuf> {
+        self.abandoned()
+            .flat_map(|directory| copies(&directory))
+            .map(|(_, path)| path)
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.as_bytes().starts_with(RECORD.as_bytes()))
+            })
+            .collect()
+    }
+
     fn find(&self, file: &Path) -> Option<Recovered> {
         let prefix = copy_prefix(file);
         let (_, copy, base) = self
@@ -164,7 +224,8 @@ impl Store {
         (text.len() as u64 <= MAX_EDITABLE_FILE_BYTES).then_some(Recovered { text, base, copy })
     }
 
-    /// Removes copies nobody came back for, and the directories left empty.
+    /// Removes copies and records nobody came back for, and the directories
+    /// left empty.
     fn prune(&self) {
         let now = SystemTime::now();
         let older = |time: SystemTime, than| now.duration_since(time).is_ok_and(|age| age > than);
@@ -188,7 +249,39 @@ impl Store {
     }
 }
 
-/// The finished copies in one process's directory, with when each was made.
+#[cfg(test)]
+impl Store {
+    pub(super) fn for_test(directory: PathBuf) -> &'static Self {
+        Box::leak(Box::new(Self::new(directory)))
+    }
+
+    /// Keeps the records of this thread's saves here until the guard drops.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(super) fn keep_this_threads_records(&'static self) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_STORE.set(None);
+            }
+        }
+        TEST_STORE.set(Some(self));
+        Reset
+    }
+
+    /// Ends the process the store stands for, which lets its lock go. A child
+    /// another test is starting holds every open file until it runs its
+    /// program, so closing the lock file alone could leave it held.
+    pub(super) fn end(&self) {
+        let ended = lock(&self.session).take();
+        if let Some(Session { _lock: held, .. }) = ended {
+            held.unlock().unwrap();
+        }
+    }
+}
+
+/// The finished copies and the records of saves in one process's directory,
+/// with when each was made.
 fn copies(directory: &Path) -> Vec<(SystemTime, PathBuf)> {
     fs::read_dir(directory)
         .into_iter()
@@ -355,14 +448,29 @@ impl UnsavedCopy {
     }
 }
 
+/// Leaves the directory of a process that is gone under `directory`.
+#[cfg(any(test, feature = "test-support"))]
+fn abandoned_for_test(directory: &Path) -> PathBuf {
+    let session = directory.join(uuid::Uuid::new_v4().to_string());
+    DirBuilder::new().recursive(true).create(&session).unwrap();
+    private_file(&session.join(LOCK)).unwrap();
+    session
+}
+
+/// Leaves `record` under `directory` as a process that is gone would.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn leave_record_for_test(directory: &Path, record: &[u8]) {
+    let path = abandoned_for_test(directory).join(format!("{RECORD}left"));
+    private_file(&path)
+        .and_then(|mut file| file.write_all(record))
+        .unwrap();
+}
+
 /// Leaves `text`, an edit of `base`, for `file` under `directory` as a process
 /// that is gone would.
 #[cfg(test)]
 pub(crate) fn leave_for_test(directory: &Path, file: &Path, base: &str, text: &str) {
-    let session = directory.join(uuid::Uuid::new_v4().to_string());
-    DirBuilder::new().recursive(true).create(&session).unwrap();
-    private_file(&session.join(LOCK)).unwrap();
-    let copy = session.join(format!(
+    let copy = abandoned_for_test(directory).join(format!(
         "{}{}-1",
         copy_prefix(file),
         blake3::hash(base.as_bytes()).to_hex()
@@ -441,7 +549,7 @@ mod tests {
     }
 
     fn store(directory: &Path) -> &'static Store {
-        Box::leak(Box::new(Store::new(directory.join("unsaved"))))
+        Store::for_test(directory.join("unsaved"))
     }
 
     fn version(text: &str) -> blake3::Hash {
@@ -456,16 +564,6 @@ mod tests {
         assert_eq!(write_next(store, &copy.0), Turn::Done);
     }
 
-    /// Ends the process `store` stands for, which lets its lock go. A child
-    /// another test is starting holds every open file until it runs its
-    /// program, so closing the lock file alone could leave it held.
-    fn end(store: &Store) {
-        let ended = lock(&store.session).take();
-        if let Some(Session { _lock: held, .. }) = ended {
-            held.unlock().unwrap();
-        }
-    }
-
     #[test]
     fn unsaved_text_comes_back_once_its_process_is_gone() {
         let root = tempfile::tempdir().unwrap();
@@ -476,7 +574,7 @@ mod tests {
         keep(&copy, before, file, 2, "second");
         assert_eq!(after.find(file), None, "its window can still save it");
 
-        end(before);
+        before.end();
         let found = after.find(file).expect("the unsaved text");
         assert_eq!(found.text, "second");
         assert_eq!(found.base, version("base"));
@@ -502,7 +600,7 @@ mod tests {
         assert!(found.copy.exists());
         keep(&recovered, after, file, 1, "second, and more");
         assert!(!found.copy.exists());
-        end(after);
+        after.end();
         let last = store(root.path()).find(file).unwrap();
         assert_eq!(last.text, "second, and more");
         recovered.clear();
@@ -524,7 +622,7 @@ mod tests {
         );
         copy.clear();
         assert_eq!(write_next(before, &copy.0), Turn::NothingLeft);
-        end(before);
+        before.end();
         assert_eq!(after.find(file), None);
     }
 
@@ -540,7 +638,7 @@ mod tests {
         assert_eq!(write_next(before, &copy.0), Turn::Failed);
         fs::remove_file(&before.directory).unwrap();
         assert_eq!(write_next(before, &copy.0), Turn::Done);
-        end(before);
+        before.end();
         assert_eq!(after.find(file).unwrap().text, "typed");
     }
 
@@ -553,7 +651,7 @@ mod tests {
         keep(&copy, before, old, 1, "typed");
         // Nothing was typed since, and a write may be under way.
         keep(&copy, before, new, 1, "typed");
-        end(before);
+        before.end();
         assert_eq!(after.find(old), None);
         assert_eq!(after.find(new).unwrap().text, "typed");
     }
@@ -566,7 +664,7 @@ mod tests {
         let (first, second) = (UnsavedCopy::default(), UnsavedCopy::default());
         keep(&first, before, old, 1, "old");
         keep(&second, before, recent, 1, "recent");
-        end(before);
+        before.end();
         let found = after.find(old).unwrap();
         File::options()
             .write(true)

@@ -5474,6 +5474,31 @@ fn card_close_still_discards_ordinary_editor_dirtiness() {
     assert!(app.pane_close_owned(card));
 }
 
+/// A save that stopped with the app left a version nothing makes up for.
+#[test]
+fn what_a_stopped_save_left_is_told_at_the_next_start() {
+    if crate::repository_widget::test_support::isolated_test(
+        "app::tests::what_a_stopped_save_left_is_told_at_the_next_start",
+    ) {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (file, copies) = (
+        directory.path().join("file"),
+        directory.path().join("copies"),
+    );
+    std::fs::write(&file, "text").unwrap();
+    let left = crate::editor::retained_save::leave_for_test(&copies, &file);
+    let start = crate::editor::unsaved::keep_in(copies).expect("nothing is kept yet");
+    start.join().unwrap();
+    let mut app = context_inspector_test_app(true);
+    drop(app.update(Message::Frame(std::time::Instant::now())));
+    let told = crate::ui_controls::display_path(&left);
+    let mut notices = app.notices.recent();
+    assert!(notices.any(|entry| entry.notice.message.contains(&*told)));
+    assert!(left.exists());
+}
+
 #[test]
 fn application_close_advances_only_after_current_durability_fence_resolves() {
     if crate::repository_widget::test_support::isolated_test(
