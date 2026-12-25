@@ -1,4 +1,3 @@
-#[cfg(feature = "ui")]
 mod carried;
 #[cfg(any(feature = "ui", test))]
 mod chat_terminal_handoff;

@@ -66,6 +66,32 @@ fn command() -> clap::Command {
                 .action(clap::ArgAction::SetTrue),
         )
         .arg(
+            clap::Arg::new("try-out")
+                .long("try-out")
+                .value_name("DIR")
+                .help(
+                    "Say in one line of JSON whether this version can use what is saved here, \
+                     tried on copies in DIR, which must be empty, then exit. The daemon that \
+                     runs goes on, and the copies stay for --back.",
+                )
+                .value_parser(clap::value_parser!(std::path::PathBuf)),
+        )
+        .arg(
+            clap::Arg::new("back")
+                .long("back")
+                .requires("try-out")
+                .action(clap::ArgAction::SetTrue)
+                .help("Try the copies in DIR as another version left them there"),
+        )
+        .arg(
+            // How a version tries itself on copies of what is saved here.
+            clap::Arg::new("start-in")
+                .long("start-in")
+                .value_name("DIR")
+                .value_parser(clap::value_parser!(std::path::PathBuf))
+                .hide(true),
+        )
+        .arg(
             clap::Arg::new("ceditor-notifications")
                 .long(cagents::instance::CEDITOR_NOTIFICATION_ARGUMENT.trim_start_matches("--"))
                 .hide(true)
@@ -163,6 +189,30 @@ fn main() -> std::process::ExitCode {
             matches.get_flag("base-only"),
             matches.get_one::<String>("first").map(String::as_str),
         );
+    }
+    if let Some(directory) = matches.get_one::<std::path::PathBuf>("try-out") {
+        let outcome = if matches.get_flag("back") {
+            cagents_host::host::try_back(directory)
+        } else {
+            cagents_host::host::try_out(directory)
+        };
+        println!("{outcome}");
+        return if outcome.ok {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
+    // Before anything looks for a directory of the person's or asks their
+    // shell: it keeps to the copies and to itself.
+    if let Some(directory) = matches.get_one::<std::path::PathBuf>("start-in") {
+        return match cagents_host::host::start_in(directory) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cagentsd: {error}");
+                error.exit_code().into()
+            }
+        };
     }
     if matches.get_flag("stored-schema") {
         return match cagents_host::host::stored_schema() {
