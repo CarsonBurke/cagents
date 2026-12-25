@@ -1,9 +1,14 @@
 //! Conditional pathname publication for ordinary Save and workspace edits.
 //!
-//! A private acquisition and RENAME_NOREPLACE protect the destination name.
-//! They cannot exclude a noncooperating writer holding an already-open file
-//! descriptor after the final content/metadata fence. The protected INTERNAL
-//! namespace assumption applies to the complete transaction/retry lifetime of
+//! The replacement is written privately and then swapped with the file, so the
+//! file's name is never without one, whenever the program ends. What came out
+//! is verified and swapped back if somebody else had changed it. A filesystem
+//! that can't swap has the file taken and the replacement put in its place
+//! with RENAME_NOREPLACE; `interrupted` finishes what ends in between.
+//!
+//! These protect the destination name. They cannot exclude a noncooperating
+//! writer holding an already-open file descriptor after the final
+//! content/metadata fence. The protected INTERNAL namespace assumption applies to the complete transaction/retry lifetime of
 //! the freshly owned0700 original directory and its private entries. Its public
 //! directory name, ancestors and reconstructed lookalikes are not trusted.
 //! Existing-FD content/version mutations remain in scope up to the final fence;
@@ -13,6 +18,12 @@ use crate::{
     filesystem_recovery_context::FilesystemRecoveryContext,
     recovery_authority::{RecoveryAuthority, RecoverySlot},
 };
+
+pub(crate) mod interrupted;
+
+/// What a file taken away to make room for its replacement is called, where
+/// the two can't be swapped.
+const TAKEN: &str = "previous";
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum RetainedSaveError {
@@ -569,9 +580,11 @@ struct Holding {
     publication: fs_safety::DirectoryPublication,
     private_metadata: fs::Metadata,
     // Keep authenticated file identities alive with an unresolved holding.
-    // This producer retains at most four file FDs plus the receipt's bounded
-    // directory handles, below MAX_RECOVERY_DESCRIPTORS (16).
+    // This producer retains at most four file FDs and the record plus the
+    // receipt's bounded directory handles, below MAX_RECOVERY_DESCRIPTORS (16).
     files: Vec<File>,
+    /// Its lock says that this save is still going on.
+    record: io::Result<File>,
     context: FilesystemRecoveryContext,
     // Native owners above close before their creation/private charge releases.
     slot: Option<RecoverySlot>,
@@ -612,6 +625,7 @@ impl Holding {
         // The factory established actual owner-only700 on this retained inode
         // before returning. Use its receipt directly, without
         // another fallible descriptor clone or a fresh mode baseline.
+        let record = interrupted::begin(publication.directory());
         Ok(Self {
             parent,
             publication,
@@ -619,6 +633,7 @@ impl Holding {
             context,
             slot: Some(slot),
             files: vec![source],
+            record,
             directory_warnings,
         })
     }
@@ -688,6 +703,7 @@ impl Holding {
     fn remove_empty(&mut self, _parent: &Root) -> Result<(), FileIoError> {
         if !self.publication.is_removed() {
             self.validate_payload().map_err(io_error)?;
+            interrupted::remove_record(self.root()).map_err(resolve_error)?;
             self.publication.cleanup_empty().map_err(resolve_error)?;
         } else {
             self.context.placement().validate().map_err(io_error)?;
@@ -715,6 +731,7 @@ impl Holding {
                 .resolve_recovery()
                 .map_err(|error| error.to_string())?;
             // Unknown private contents remain retained for explicit resolution.
+            interrupted::remove_record(self.root()).map_err(|error| error.to_string())?;
             self.publication
                 .cleanup_empty()
                 .map_err(|error| error.to_string())?;
@@ -733,6 +750,15 @@ impl Holding {
                 .push(format!("source directory durability unconfirmed: {error}"));
         }
         Ok(())
+    }
+    /// Confirms the entries of the private directory. A failure affects what a
+    /// power cut leaves, not the save itself, so it becomes a warning.
+    fn confirm_entries(&mut self) {
+        if let Err(error) = sync_entries(self.root()) {
+            self.directory_warnings.push(format!(
+                "private save directory durability unconfirmed: {error}"
+            ));
+        }
     }
     fn location(&self) -> String {
         format!(
@@ -758,20 +784,22 @@ std::thread_local! {
     static FAIL_CLEANUP_PARENT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn sync_acquired_directory(directory: &Root) -> io::Result<()> {
+fn sync_entries(directory: &Root) -> io::Result<()> {
     #[cfg(test)]
-    if FAIL_ACQUIRED_DIRECTORY_SYNC.with(|flag| flag.replace(false)) {
-        return Err(io::Error::other("injected acquired directory sync failure"));
+    if FAIL_ENTRIES_SYNC.with(|flag| flag.replace(false)) {
+        return Err(io::Error::other(
+            "injected private save directory sync failure",
+        ));
     }
     fs_safety::sync_directory(directory)
 }
 #[cfg(test)]
 std::thread_local! {
-    static FAIL_ACQUIRED_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_ENTRIES_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The replacement is prepared privately, then the actual current destination
-/// is acquired and verified. Publication and error restoration never replace
+/// is acquired, in exchange for it where the filesystem can, and verified. Publication and error restoration never replace
 /// an entry another writer installed at the destination.
 fn publish_with_hooks(
     parent: &Root,
@@ -921,15 +949,22 @@ fn publish_in_holding(
         let mut prepared = SaveBaseline::capture(readable, Some(blake3::hash(bytes)))?;
         prepared.hash_limit = bytes.len() as u64;
         prepared.verify(readable, false)?;
-        temporary_baseline = Some(prepared);
+        let prepared = temporary_baseline.insert(prepared);
+        let recorded = match &mut holding.record {
+            Ok(record) => {
+                interrupted::write(record, parent, name, baseline, prepared, &temporary_name)
+            }
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        };
+        holding.confirm_entries();
         before_publish().map_err(io_error)?;
         // This coherency check is supplementary: the atomic acquisition below,
         // followed by verification of what it ACTUALLY moved, owns the name.
         baseline.verify(destination, false)?;
-        Ok(lost)
+        Ok((lost, recorded))
     })();
-    let lost = match prepare {
-        Ok(lost) => lost,
+    let (lost, recorded) = match prepare {
+        Ok(prepared) => prepared,
         Err(error) => {
             return Err(clean_before_acquire(
                 parent,
@@ -941,7 +976,6 @@ fn publish_in_holding(
             ));
         }
     };
-    let previous = OsStr::new("previous");
     if let Err(error) = holding.release_writer_pins(
         &temporary,
         readable_temporary
@@ -966,28 +1000,62 @@ fn publish_in_holding(
     let temporary = readable_temporary
         .take()
         .expect("authenticated read-only custody");
-    if let Err(error) = holding.validate_payload() {
-        return Err(clean_before_acquire(
-            parent,
-            holding,
-            &temporary_name,
-            readable_temporary.as_ref().unwrap_or(&temporary),
-            temporary_baseline.as_ref(),
-            io_error(error),
-        ));
-    }
-    if let Err(error) =
-        fs_safety::rename_new_between(parent, name.as_os_str(), holding.root(), previous)
-    {
-        return Err(clean_before_acquire(
-            parent,
-            holding,
-            &temporary_name,
-            readable_temporary.as_ref().unwrap_or(&temporary),
-            temporary_baseline.as_ref(),
-            resolve_error(error),
-        ));
-    }
+    let baseline_of_temporary = temporary_baseline.as_ref();
+    let taken = holding
+        .validate_payload()
+        .map_err(io_error)
+        .and_then(|()| {
+            verify_temporary(
+                holding,
+                &temporary_name,
+                &temporary,
+                baseline_of_temporary,
+                false,
+            )
+        })
+        .and_then(|()| {
+            // Filesystems differ in how they say that they can't swap. Any
+            // that really refuses this file refuses to give it away as well.
+            if fs_safety::exchange_between(
+                holding.root(),
+                &temporary_name,
+                parent,
+                name.as_os_str(),
+            )
+            .is_ok()
+            {
+                return Ok(true);
+            }
+            // Only the record would bring the file back from here.
+            recorded.map_err(io_error)?;
+            fs_safety::rename_new_between(
+                parent,
+                name.as_os_str(),
+                holding.root(),
+                OsStr::new(TAKEN),
+            )
+            .map(|()| false)
+            .map_err(resolve_error)
+        });
+    let exchanged = match taken {
+        Ok(exchanged) => exchanged,
+        Err(error) => {
+            return Err(clean_before_acquire(
+                parent,
+                holding,
+                &temporary_name,
+                &temporary,
+                baseline_of_temporary,
+                error,
+            ));
+        }
+    };
+    // Where the file that was at `name` is now.
+    let previous = if exchanged {
+        temporary_name.as_os_str()
+    } else {
+        OsStr::new(TAKEN)
+    };
     let acquired_identity = fs_safety::metadata_beneath(holding.root(), Path::new(previous));
     let verify: Result<(File, fs::Metadata), FileIoError> = (|| {
         acquired_identity
@@ -999,28 +1067,30 @@ fn publish_in_holding(
         let acquired = holding.keep_file(acquired)?;
         baseline.verify(&acquired, true)?;
         let acquired_version = acquired.metadata().map_err(io_error)?;
-        // Directory confirmation affects crash durability, not the verified
-        // live acquisition. Keep regular-file sync and every identity fence
-        // strict while carrying this observation to the final Save warning.
-        if let Err(error) = sync_acquired_directory(holding.root()) {
-            holding.directory_warnings.push(format!(
-                "acquired original directory durability unconfirmed: {error}"
-            ));
-        }
-        verify_temporary(
-            holding,
-            &temporary_name,
-            readable_temporary.as_ref().unwrap_or(&temporary),
-            temporary_baseline.as_ref(),
-        )?;
-        holding.validate_payload().map_err(io_error)?;
-        fs_safety::rename_new_between(holding.root(), &temporary_name, parent, name.as_os_str())
+        if !exchanged {
+            holding.confirm_entries();
+            verify_temporary(
+                holding,
+                &temporary_name,
+                &temporary,
+                baseline_of_temporary,
+                false,
+            )?;
+            holding.validate_payload().map_err(io_error)?;
+            fs_safety::rename_new_between(
+                holding.root(),
+                &temporary_name,
+                parent,
+                name.as_os_str(),
+            )
             .map_err(resolve_error)?;
+        }
         Ok((acquired, acquired_version))
     })();
     let (acquired, acquired_version) = match verify {
         Ok(proof) => proof,
         Err(error) => {
+            let mut replacement_is_private = !exchanged;
             let put_back = (|| {
                 let first = acquired_identity
                     .as_ref()
@@ -1036,26 +1106,50 @@ fn publish_in_holding(
                     ));
                 }
                 holding.validate_payload().map_err(io_error)?;
+                if exchanged {
+                    let published = temporary.metadata().map_err(io_error)?;
+                    replacement_is_private = swap_back(
+                        holding.root(),
+                        previous,
+                        parent,
+                        name.as_os_str(),
+                        &published,
+                    )?;
+                    return Ok(());
+                }
                 fs_safety::rename_new_between(holding.root(), previous, parent, name.as_os_str())
                     .map_err(resolve_error)
             })();
-            let cleanup_temp = remove_temporary(
-                holding,
-                &temporary_name,
-                readable_temporary.as_ref().unwrap_or(&temporary),
-                temporary_baseline.as_ref(),
-            );
+            let cleanup_temp = if replacement_is_private {
+                remove_temporary(
+                    holding,
+                    &temporary_name,
+                    &temporary,
+                    baseline_of_temporary,
+                    exchanged,
+                )
+            } else {
+                Ok(())
+            };
             let mut message = format!("{error}; ");
             match put_back {
                 Ok(()) => {
-                    message.push_str("the acquired entry was restored without replacing newer work");
+                    message
+                        .push_str("the acquired entry was restored without replacing newer work");
                     match fs_safety::sync_directory(parent) {
-                        Ok(()) => {},
-                        Err(error) => message.push_str(&format!("; restoration durability unconfirmed: {error}")),
+                        Ok(()) => {}
+                        Err(error) => message
+                            .push_str(&format!("; restoration durability unconfirmed: {error}")),
                     }
-                    if let Err(error) = holding.remove_empty(parent) { message.push_str(&format!("; {error}")); }
+                    if let Err(error) = holding.remove_empty(parent) {
+                        message.push_str(&format!("; {error}"));
+                    }
                 }
-                Err(error) => message.push_str(&format!("the recovery entry remains as previous in {}; destination left intact: {error}", holding.location())),
+                Err(error) => message.push_str(&format!(
+                    "the recovery entry remains as {} in {}; destination left intact: {error}",
+                    previous.display(),
+                    holding.location()
+                )),
             }
             if let Err(error) = cleanup_temp {
                 message.push_str(&format!("; partial replacement cleanup failed: {error}"));
@@ -1070,6 +1164,10 @@ fn publish_in_holding(
     let mut warnings = Vec::new();
     if let Err(error) = after_publish(parent, holding.root()) {
         warnings.push(error.to_string());
+    }
+    // The replaced version goes only once its replacement is there to stay.
+    if let Err(error) = sync_parent(parent) {
+        warnings.push(format!("replacement durability unconfirmed: {error}"));
     }
     let cleanup = (|| {
         let named = fs_safety::metadata_beneath(holding.root(), Path::new(previous))
@@ -1096,10 +1194,6 @@ fn publish_in_holding(
     }
     for attribute in lost {
         tracing::warn!(path = %parent.path().join(name).display(), %attribute, "saved file did not receive one of its extended attributes");
-    }
-    match sync_parent(parent) {
-        Ok(()) => {}
-        Err(error) => warnings.push(format!("replacement durability unconfirmed: {error}")),
     }
     if warnings.is_empty() {
         Ok(SaveDurability::Durable)
@@ -1143,11 +1237,42 @@ fn append_cleanup(error: FileIoError, cleanup: Result<(), FileIoError>) -> FileI
         Err(cleanup) => FileIoError::Io(format!("{error}; {cleanup}")),
     }
 }
+/// Undoes an exchange that put a replacement at `name` and the file that was
+/// there at `held`. Whether the replacement is at `held` again; it isn't if
+/// somebody had removed it. What else is at `name` by now stays there, and
+/// `held` with it.
+fn swap_back(
+    private: &Root,
+    held: &OsStr,
+    parent: &Root,
+    name: &OsStr,
+    replacement: &fs::Metadata,
+) -> Result<bool, FileIoError> {
+    match fs_safety::exchange_between(private, held, parent, name) {
+        Ok(()) => {}
+        Err(error) if error.is_not_found() => {
+            return fs_safety::rename_new_between(private, held, parent, name)
+                .map(|()| false)
+                .map_err(resolve_error);
+        }
+        Err(error) => return Err(resolve_error(error)),
+    }
+    if fs_safety::metadata_beneath(private, Path::new(held))
+        .is_ok_and(|out| same_file(&out, replacement))
+    {
+        return Ok(true);
+    }
+    fs_safety::exchange_between(private, held, parent, name).map_err(resolve_error)?;
+    Err(io_error("a newer file is at the destination"))
+}
+/// `renamed` says that the file has been moved since `baseline`, which
+/// changes when its entry last did.
 fn verify_temporary(
     holding: &Holding,
     name: &OsStr,
     file: &File,
     baseline: Option<&SaveBaseline>,
+    renamed: bool,
 ) -> Result<(), FileIoError> {
     let named =
         fs_safety::metadata_beneath(holding.root(), Path::new(name)).map_err(resolve_error)?;
@@ -1158,7 +1283,7 @@ fn verify_temporary(
         )));
     }
     if let Some(baseline) = baseline {
-        baseline.verify(file, false)?;
+        baseline.verify(file, renamed)?;
     }
     Ok(())
 }
@@ -1167,9 +1292,10 @@ fn remove_temporary(
     name: &OsStr,
     file: &File,
     baseline: Option<&SaveBaseline>,
+    renamed: bool,
 ) -> Result<(), FileIoError> {
     holding.validate_payload().map_err(io_error)?;
-    verify_temporary(holding, name, file, baseline)?;
+    verify_temporary(holding, name, file, baseline, renamed)?;
     fs_safety::unlink_within(holding.root(), name).map_err(resolve_error)
 }
 fn clean_before_acquire(
@@ -1180,8 +1306,8 @@ fn clean_before_acquire(
     baseline: Option<&SaveBaseline>,
     error: FileIoError,
 ) -> FileIoError {
-    let cleanup =
-        remove_temporary(holding, name, file, baseline).and_then(|()| holding.remove_empty(parent));
+    let cleanup = remove_temporary(holding, name, file, baseline, false)
+        .and_then(|()| holding.remove_empty(parent));
     append_cleanup(error, cleanup)
 }
 
@@ -1215,16 +1341,16 @@ mod tests {
         (directory, root)
     }
     #[test]
-    fn acquired_directory_sync_failure_still_publishes_with_explicit_warning() {
+    fn private_directory_sync_failure_still_publishes_with_explicit_warning() {
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
-                FAIL_ACQUIRED_DIRECTORY_SYNC.with(|flag| flag.set(false));
+                FAIL_ENTRIES_SYNC.with(|flag| flag.set(false));
             }
         }
         let (directory, root) = fixture();
         let context = fixture_context(&root).unwrap();
-        FAIL_ACQUIRED_DIRECTORY_SYNC.with(|flag| flag.set(true));
+        FAIL_ENTRIES_SYNC.with(|flag| flag.set(true));
         let _reset = Reset;
         let result = save_file_at(
             &root,
@@ -1235,12 +1361,55 @@ mod tests {
             &context,
         )
         .unwrap();
-        assert!(!FAIL_ACQUIRED_DIRECTORY_SYNC.with(|flag| flag.get()));
+        assert!(!FAIL_ENTRIES_SYNC.with(|flag| flag.get()));
         assert_eq!(fs::read(directory.path().join("file")).unwrap(), b"mine");
         assert!(result.recovery_authority().is_none());
         assert!(matches!(result.outcome(), SaveOutcome::Saved {
             durability: super::super::SaveDurability::Unconfirmed { error }, ..
-        } if error.contains("acquired original directory durability unconfirmed")));
+        } if error.contains("private save directory durability unconfirmed")));
+    }
+
+    /// Somebody writes to the file through a descriptor they opened before it
+    /// was swapped.
+    #[test]
+    fn a_file_changed_while_it_is_swapped_is_put_back() {
+        let (directory, root) = fixture();
+        let context = fixture_context(&root).unwrap();
+        let file = directory.path().join("file");
+        let destination = fs_safety::open_beneath(&root, Path::new("file")).unwrap();
+        let baseline = SaveBaseline::capture(&destination, Some(blake3::hash(b"base"))).unwrap();
+        let mut theirs = File::options().append(true).open(&file).unwrap();
+        let refused = publish_with_hooks(
+            &root,
+            Path::new("file"),
+            &destination,
+            b"mine",
+            Permissions::from_mode(0o644),
+            &baseline,
+            &context,
+            || Ok(()),
+            |_, _| {
+                assert_eq!(
+                    fs::read(&file)?,
+                    b"mine",
+                    "the name is never without a file"
+                );
+                theirs.write_all(b" and theirs")
+            },
+            |_, _| Ok(()),
+            fs_safety::sync_directory,
+        );
+        let Err(error) = refused else {
+            panic!("the save replaced a newer version");
+        };
+        assert!(error.recovery_authority().is_none(), "{error}");
+        assert_eq!(fs::read(&file).unwrap(), b"base and theirs");
+        assert!(
+            fs::read_dir(context.placement().directory().path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
 
     /// As on NFS, sshfs and older ZFS.
