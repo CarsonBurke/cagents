@@ -1843,6 +1843,8 @@ enum DiskVersionOrigin {
     Undone,
     /// A window that ended before saving them left these edits.
     Recovered,
+    /// The file changed before these edits came along to its new name.
+    Carried,
 }
 
 impl DiskVersion {

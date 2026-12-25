@@ -2244,10 +2244,11 @@ fn disk_notice<'a>(
             .error
             .as_deref()
             .filter(|error| !document.error_from_document_watch && *error != SAVE_CONFLICT);
+        let refused = document.error.as_deref() == Some(SAVE_CONFLICT);
         // Autosave is only worth mentioning to someone who has it on.
         let (heading, detail) = match (version.origin, runtime.auto_save) {
             (DiskVersionOrigin::Recovered, _) if document.older_than_file().is_some() => (
-                if document.error.as_deref() == Some(SAVE_CONFLICT) {
+                if refused {
                     "Not saved: choose which version to keep"
                 } else {
                     "Recovered unsaved edits"
@@ -2269,6 +2270,18 @@ fn disk_notice<'a>(
             (DiskVersionOrigin::Undone, false) => (
                 "Older than the file on disk",
                 "The file has changed since this text was written. Reload takes the file on disk; Keep mine lets your next save replace it.",
+            ),
+            (DiskVersionOrigin::Carried, auto_save) => (
+                if refused {
+                    "Not saved: choose which version to keep"
+                } else {
+                    "Changed on disk"
+                },
+                if auto_save {
+                    "The file has changed since you made these edits, and autosave is paused until you choose. Reload takes the new version, and you can undo it."
+                } else {
+                    "The file has changed since you made these edits. Reload takes the new version, and you can undo it."
+                },
             ),
             (DiskVersionOrigin::Changed, true) => (
                 "Changed on disk",

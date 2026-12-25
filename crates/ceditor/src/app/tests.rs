@@ -7179,6 +7179,22 @@ fn edits_older_than_a_renamed_file_still_have_to_be_chosen() {
         assert_eq!(tab.runtime.selected_path(), Some(Path::new(name)));
         assert_eq!(tab.runtime.editor_text().unwrap(), "unsaved saved\n");
         assert!(tab.runtime.has_save_conflict(), "{name}");
+
+        // Saving is refused, as it was under the old name.
+        let save = app.update(Message::Repository(RepositoryAction::Save {
+            card: id,
+            overwrite: false,
+        }));
+        run_tasks(&mut app, save);
+        assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), "agent\n");
+        let tab = app.tab(id).unwrap();
+        assert!(tab.runtime.is_dirty() && tab.runtime.has_save_conflict());
+        assert!(
+            tab.runtime
+                .save_error()
+                .is_some_and(|error| error.contains("changed on disk")),
+            "{name}"
+        );
     }
 
     // Chosen, the edits are carried like any others.
@@ -7194,6 +7210,15 @@ fn edits_older_than_a_renamed_file_still_have_to_be_chosen() {
     assert_eq!(
         std::fs::read_to_string(root.join("d.txt")).unwrap(),
         "agent\n"
+    );
+    let save = app.update(Message::Repository(RepositoryAction::Save {
+        card: id,
+        overwrite: false,
+    }));
+    run_tasks(&mut app, save);
+    assert_eq!(
+        std::fs::read_to_string(root.join("d.txt")).unwrap(),
+        "unsaved saved\n"
     );
 }
 

@@ -180,30 +180,44 @@ pub trait EditBuffer<E = ()> {
 pub struct Basis {
     order: u64,
     disk: blake3::Hash,
-    recovered: bool,
+    put_over: Option<PutOver>,
     /// The newest version the reader chose text made from this one over, or
     /// zero.
     chosen_over: AtomicU64,
 }
 
+/// Where edits came from that were put over a newer file than they were made
+/// to, rather than made in its buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PutOver {
+    Recovered,
+    Carried,
+}
+
 impl Basis {
     /// The version of the file with the hash `disk`, just read.
     pub fn read(disk: blake3::Hash) -> Arc<Self> {
-        Self::new(disk, false)
+        Self::new(disk, None)
     }
 
     /// An earlier version, to which edits were made that a window left
     /// behind.
     pub fn recovered(disk: blake3::Hash) -> Arc<Self> {
-        Self::new(disk, true)
+        Self::new(disk, Some(PutOver::Recovered))
     }
 
-    fn new(disk: blake3::Hash, recovered: bool) -> Arc<Self> {
+    /// An earlier version, to which edits were made that came along when
+    /// their file was opened again, as at a new name.
+    pub fn carried(disk: blake3::Hash) -> Arc<Self> {
+        Self::new(disk, Some(PutOver::Carried))
+    }
+
+    fn new(disk: blake3::Hash, put_over: Option<PutOver>) -> Arc<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
             order: NEXT.fetch_add(1, Ordering::Relaxed),
             disk,
-            recovered,
+            put_over,
             chosen_over: AtomicU64::new(0),
         })
     }
@@ -226,7 +240,18 @@ impl Basis {
     /// Whether the edits made to it were left behind by a window, and the
     /// reader has never chosen them.
     pub fn is_recovered(&self) -> bool {
-        self.recovered && self.chosen_over.load(Ordering::Relaxed) == 0
+        self.put_over_unchosen() == Some(PutOver::Recovered)
+    }
+
+    /// Whether the edits made to it came along to a newer file, and the
+    /// reader has never chosen them.
+    pub fn is_carried(&self) -> bool {
+        self.put_over_unchosen() == Some(PutOver::Carried)
+    }
+
+    fn put_over_unchosen(&self) -> Option<PutOver> {
+        self.put_over
+            .filter(|_| self.chosen_over.load(Ordering::Relaxed) == 0)
     }
 }
 

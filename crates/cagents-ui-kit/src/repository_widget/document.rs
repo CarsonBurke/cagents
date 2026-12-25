@@ -737,6 +737,8 @@ impl EditorDocument {
         let basis = self.made_from_older().filter(|_| self.dirty)?;
         Some(if basis.is_recovered() {
             DiskVersionOrigin::Recovered
+        } else if basis.is_carried() {
+            DiskVersionOrigin::Carried
         } else {
             DiskVersionOrigin::Undone
         })
@@ -837,7 +839,7 @@ impl EditorDocument {
         let made_from = if recovered {
             Basis::recovered(base)
         } else {
-            Basis::read(base)
+            Basis::carried(base)
         };
         // The file was read after the version the text was made from.
         self.file_basis = Basis::read(self.disk_hash);
