@@ -2,19 +2,17 @@
 
 use super::{
     Accepted, Answer, Ask, Failure, GO, HELLO, Hello, NAME, PREPARE, Preparing, Refused, SENTENCE,
-    STATUS, Status, WATCH, is_release, later, reaches,
+    STATUS, Status, WATCH, is_release, later, reaches, read_lines,
 };
 use crate::{Error, Install, Result, State, Wanted};
 use std::{
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     path::PathBuf,
     sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
 
-/// The longest question read.
-const LONGEST: u64 = 64 * 1024;
 /// How often somebody who watches is told what changed.
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
 /// How long somebody who watches hears nothing at most. It also has a
@@ -50,7 +48,7 @@ pub trait Service {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Running {
-    /// No version if it doesn't say.
+    /// [`Status::UNKNOWN`](super::Status::UNKNOWN) if it doesn't say.
     pub version: String,
     pub serving: bool,
     /// The folder of its version, if it has one.
@@ -112,29 +110,15 @@ pub fn serve(
     }
 }
 
-/// Passes on each line until `pass` has had enough or there are no more.
+/// Passes on each question until `pass` has had enough or there are no more.
 fn read_questions(input: impl Read, mut pass: impl FnMut(Result<Ask, String>) -> bool) {
-    let mut input = BufReader::new(input);
-    loop {
-        let mut question = Vec::new();
-        match (&mut input).take(LONGEST).read_until(b'\n', &mut question) {
-            Ok(0) | Err(_) => return,
-            Ok(_) if question.ends_with(b"\n") => {}
-            // Where the next one begins is anyone's guess.
-            Ok(_) => {
-                pass(Err("The question is too long or was cut short".into()));
-                return;
-            }
-        }
-        if question.trim_ascii().is_empty() {
-            continue;
-        }
-        let question = serde_json::from_slice(&question)
-            .map_err(|error| format!("The question could not be read: {error}"));
-        if !pass(question) {
-            return;
-        }
-    }
+    read_lines(input, |line| {
+        pass(match line {
+            Some(line) => serde_json::from_slice(line)
+                .map_err(|error| format!("The question could not be read: {error}")),
+            None => Err("The question is too long or was cut short".into()),
+        })
+    });
 }
 
 fn refused(refused: Refused) -> Answer {
@@ -311,7 +295,7 @@ fn go(ask: &Ask, here: &Here) -> Result<(), Refused> {
     let wanted = Wanted {
         version: release(ask)?.to_owned(),
         by: name(&ask.by),
-        press: None,
+        ..Wanted::default()
     };
     let mut outcome = Ok(false);
     install

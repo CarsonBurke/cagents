@@ -1518,6 +1518,30 @@ fn a_device_is_known_once_it_has_connected_and_can_again() {
     );
 }
 
+/// A name more for the same device is no other computer to update, and one the
+/// person keeps apart says so.
+#[cfg(feature = "host")]
+#[test]
+fn a_device_is_updated_together_with_this_computer_unless_it_says_otherwise() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let id = |number: u128| uuid::Uuid::from_u128(number).to_string();
+    let devices = serde_json::json!([
+        {"name": "desk", "host": "desk.lan", "device_id": id(1)},
+        {"name": "desk-vpn", "host": "10.0.0.2", "device_id": id(1)},
+        {"name": "server", "host": "server.lan", "update_together": false},
+        {"name": "mac", "host": "mac.lan", "update_together": true},
+        {"name": "later", "host": "-oProxyCommand=true"},
+    ]);
+    fs::write(&path, serde_json::json!({ "devices": devices }).to_string()).unwrap();
+    let linked = linked_from_path(&path).unwrap();
+    let linked: Vec<_> = linked
+        .iter()
+        .map(|linked| (linked.device.name.as_str(), linked.together))
+        .collect();
+    assert_eq!(linked, [("desk", true), ("server", false), ("mac", true)]);
+}
+
 #[test]
 fn only_another_carrier_can_leave_out_the_host() {
     let directory = tempfile::tempdir().unwrap();

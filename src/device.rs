@@ -35,6 +35,8 @@ pub use key::{DeviceKey, DeviceUnavailable};
 mod multiplex;
 mod network;
 pub use network::serve_network;
+#[cfg(feature = "host")]
+pub use network::{Call, Ended, Heard};
 #[cfg(test)]
 mod no_start_tests;
 pub mod placement;
@@ -1548,6 +1550,47 @@ fn known_from_path(path: &Path) -> io::Result<Vec<(DeviceId, Device)>> {
         }
     }
     Ok(known)
+}
+
+/// A saved device as this computer's updates see it.
+#[cfg(feature = "host")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Linked {
+    pub device: Device,
+    /// Whether it is updated together with this computer. It is unless
+    /// `devices.json` says `"update_together": false` for it.
+    pub together: bool,
+}
+
+/// Every saved device that this version can connect to, each once however many
+/// names it is saved under.
+#[cfg(feature = "host")]
+pub fn linked() -> io::Result<Vec<Linked>> {
+    linked_from_path(&configuration_path()?)
+}
+
+#[cfg(feature = "host")]
+fn linked_from_path(path: &Path) -> io::Result<Vec<Linked>> {
+    let mut known = std::collections::BTreeSet::new();
+    let mut linked = Vec::new();
+    for saved in read_devices(path)? {
+        let apart = saved.extra.get("update_together");
+        let together = apart.is_none_or(|it| it.get() != "false");
+        let id = saved.device_id;
+        if let Ok(device) = saved.into_connectable()
+            && id.is_none_or(|id| known.insert(id))
+        {
+            linked.push(Linked { device, together });
+        }
+    }
+    Ok(linked)
+}
+
+/// When a window or command of this user last reached `device`, as far as is
+/// known since this computer started. It asks nobody.
+#[cfg(feature = "host")]
+pub fn last_reached(device: &Device) -> Option<std::time::SystemTime> {
+    shared_ssh::reached(&device.host)
 }
 
 /// The names saved devices had when this process last read or wrote

@@ -20,7 +20,7 @@ use crate::{
     host::{
         agent_execution::{Live, everything_live, registry},
         chat::capacity::is_handed_work,
-        next_version,
+        network, next_version,
         state::{ClientId, SharedHost},
     },
     model::TerminalId,
@@ -93,13 +93,15 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
                     ..none
                 }
             }
-            WORK | STOP | PREPARE | UPDATE | WINDOW_FAILED if peer.requires_session_authority => Answer {
-                refused: Some(Refused::because(
-                    Refused::CALLER,
-                    "An agent's own programs can't ask for this; use the cagents command",
-                )),
-                ..none
-            },
+            WORK | STOP | PREPARE | UPDATE | WINDOW_FAILED if peer.requires_session_authority => {
+                Answer {
+                    refused: Some(Refused::because(
+                        Refused::CALLER,
+                        "An agent's own programs can't ask for this; use the cagents command",
+                    )),
+                    ..none
+                }
+            }
             WORK => Answer {
                 work: Some(work(host)),
                 ..none
@@ -189,7 +191,7 @@ fn tree() -> Option<PathBuf> {
 }
 
 /// The folder of the version that `program` belongs to.
-fn tree_of(program: PathBuf) -> Option<PathBuf> {
+pub(in crate::host) fn tree_of(program: PathBuf) -> Option<PathBuf> {
     let bin = program.parent()?;
     if bin.file_name()? != "bin" {
         return None;
@@ -230,9 +232,9 @@ fn status(host: &SharedHost) -> Status {
         ShutdownState::CleanupFailed { .. } => {
             Some("It could not end everything it runs, so it could not stop".to_owned())
         }
-        ShutdownState::Running | ShutdownState::Draining => {
-            startup_trouble.or_else(|| host.services().supervisor().trouble())
-        }
+        ShutdownState::Running | ShutdownState::Draining => startup_trouble
+            .or_else(|| host.services().supervisor().trouble())
+            .or_else(|| network::trouble(host)),
     };
     let mut status = Status {
         serving: serving(host),
