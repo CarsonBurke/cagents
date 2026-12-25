@@ -107,6 +107,7 @@ impl Default for QuestionIds {
 pub use cagents::pull_request_checkout as checkout;
 pub use cagents::review_cache as cache;
 pub use checkout::CheckoutTarget;
+mod cache_saves;
 pub mod checkout_ui;
 mod description;
 pub mod discussion;
@@ -950,7 +951,14 @@ pub struct State {
     parked_discussions: Vec<(ReviewTarget, discussion_ui::DiscussionState)>,
     api: Arc<dyn GitHubReviewApi>,
     cache: Option<Arc<dyn cache::Store>>,
+    /// Anything the cache holds changed since it was last to be saved.
     cache_dirty: bool,
+    /// The same of nothing but what is written here.
+    drafts_dirty: bool,
+    saves: cache_saves::Saves,
+    /// The review as it was last to be saved, for the next save when only the
+    /// draft changed. Kept while there is one.
+    saved_review: Option<Arc<cache::Snapshot>>,
     cache_order: u64,
     cache_owner: String,
     /// Why the draft couldn't be saved, until a later save succeeds or is
@@ -1175,6 +1183,13 @@ impl State {
     /// What the cache is to hold of this review, once it is known whose it
     /// is. Its drafts are what is written here, not yet marked as changed.
     fn snapshot(&self) -> Option<cache::Snapshot> {
+        let mut review = self.snapshot_without_drafts()?;
+        review.drafts = self.local_drafts();
+        review.drafts_basis = self.draft_cache_basis();
+        Some(review)
+    }
+
+    fn snapshot_without_drafts(&self) -> Option<cache::Snapshot> {
         let (Some(target), Some(range)) = (&self.target, &self.range) else {
             return None;
         };
@@ -1217,17 +1232,12 @@ impl State {
                 .map(|file| file.entry.path.clone())
                 .collect(),
             selected: self.selected.clone(),
-            drafts: self.local_drafts(),
+            drafts: None,
             drafts_changed: false,
             drafts_owner: Some(self.cache_owner.clone()),
             drafts_version: None,
-            drafts_basis: self.draft_cache_basis(),
-            saved_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-                .try_into()
-                .unwrap_or(u64::MAX),
+            drafts_basis: None,
+            saved_ms: crate::live_read::now_ms(),
         })
     }
 
@@ -1239,44 +1249,48 @@ impl State {
         self.cache_order
     }
 
+    /// Saves what changed, after the save being written if there is one. The
+    /// newest change replaces what waits for that.
     fn persist_cache(&mut self) -> ActionTask {
         // A draft saved as being sent stays so until GitHub answers, and a
         // save that overtook that one would have it refused.
-        if self.discussion.has_receipt() || !std::mem::take(&mut self.cache_dirty) {
+        if self.discussion.has_receipt() || !(self.cache_dirty || self.drafts_dirty) {
             return ActionTask::none();
         }
-        let (Some(cache), Some(mut snapshot)) = (self.cache.clone(), self.snapshot()) else {
+        let review_changed = std::mem::take(&mut self.cache_dirty);
+        self.drafts_dirty = false;
+        let saved = self.saved_review.take().filter(|_| !review_changed);
+        let (Some(store), Some(review)) = (
+            self.cache.clone(),
+            saved.or_else(|| self.snapshot_without_drafts().map(Arc::new)),
+        ) else {
             return ActionTask::none();
         };
         let write_order = cache::WriteOrder::capture();
         self.forget_discarded_draft();
-        self.discussion.save_claimed();
-        let draft_version = self
-            .drafts_need_save()
-            .then(|| uuid::Uuid::new_v4().to_string());
-        snapshot.drafts_changed = draft_version.is_some();
-        snapshot.drafts_version = draft_version.clone();
-        if let Some(version) = &draft_version {
-            self.drafts_saving(version.clone(), snapshot.drafts_basis.clone());
+        if let Some(version) = self.saves.withdraw().and_then(|save| save.drafts_version) {
+            self.draft_save_withdrawn(&version);
         }
+        let drafts = self.local_drafts();
+        let drafts_basis = self.draft_cache_basis();
+        let drafts_version =
+            (self.discussion.drafts_go_out()).then(|| uuid::Uuid::new_v4().to_string());
+        if let Some(version) = &drafts_version {
+            self.drafts_saving(version.clone(), drafts_basis.clone());
+        }
+        self.saved_review = drafts.is_some().then(|| Arc::clone(&review));
         let order = self.next_cache_order();
-        let generation = self.generation;
-        ActionTask::perform(
-            async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    write_order.and_then(|write_order| cache.save(&snapshot, &write_order))
-                })
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()));
-                Action::CacheSaved {
-                    generation,
-                    order,
-                    draft_version,
-                    result,
-                }
-            },
-            |action| action,
-        )
+        self.saves.push(cache_saves::Save {
+            store,
+            review,
+            drafts,
+            drafts_version,
+            drafts_basis,
+            saved_ms: crate::live_read::now_ms(),
+            generation: self.generation,
+            order,
+            write_order,
+        })
     }
 
     pub fn new(
@@ -1302,6 +1316,9 @@ impl State {
             api,
             cache: None,
             cache_dirty: false,
+            drafts_dirty: false,
+            saves: cache_saves::Saves::default(),
+            saved_review: None,
             cache_order: 0,
             cache_owner: uuid::Uuid::new_v4().to_string(),
             cache_save_error: None,
@@ -3024,6 +3041,10 @@ impl State {
         self.existing_checkout.reset();
         self.cache_loading = false;
         self.cache_dirty = false;
+        self.drafts_dirty = false;
+        // What still waits is saved without this one.
+        self.saves = cache_saves::Saves::default();
+        self.saved_review = None;
         self.cache_save_error = None;
         self.cached_viewer = None;
         self.restore_selection = None;

@@ -511,13 +511,11 @@ impl DiscussionState {
         self.read_as.as_deref() == Some(viewer)
     }
 
-    /// Has the drafts saved again if whose they are isn't saved with them.
-    /// Only once they can be: a draft that waits to be saved holds the review
-    /// open.
-    pub(super) fn save_claimed(&mut self) {
-        if std::mem::take(&mut self.drafts_claimed) {
-            self.drafts_saved = false;
-        }
+    /// Whether the save about to be made changes the drafts. Drafts saved
+    /// without whose they are count as saved, so that nothing waits for that
+    /// to be added, or stays held if another window's save had it refused.
+    pub(super) fn drafts_go_out(&mut self) -> bool {
+        std::mem::take(&mut self.drafts_claimed) || !self.drafts_saved
     }
 
     #[cfg(test)]
@@ -655,6 +653,34 @@ impl State {
             answer: None,
         };
         discussion.saving.push(save);
+    }
+
+    /// Forgets the save of the drafts at `version`, which a newer one replaced
+    /// before it was written. No other window can have taken anything from it,
+    /// but one may have from an earlier save of the same text.
+    pub(super) fn draft_save_withdrawn(&mut self, version: &str) {
+        let discussion = &mut self.discussion;
+        let Some(index) = (discussion.saving.iter()).position(|save| save.version == version)
+        else {
+            return;
+        };
+        let save = discussion.saving.remove(index);
+        // Drafts that count as saved were in it to add whose they are.
+        discussion.drafts_claimed |= discussion.drafts_saved;
+        if discussion.cache_version.as_deref() == Some(version) {
+            discussion.cache_version = save.basis;
+            let earlier = (discussion.composer_text()).and_then(|text| discussion.saved_as(&text));
+            if earlier.is_some() {
+                discussion.cache_version = earlier;
+            }
+        }
+        let mut cancelled = std::mem::take(&mut discussion.cancelled);
+        for cancelled in &mut cancelled {
+            if cancelled.basis.as_deref() == Some(version) {
+                cancelled.basis = discussion.saved_as(&cancelled.composer.content.text());
+            }
+        }
+        discussion.cancelled = cancelled;
     }
 
     /// What became of the drafts saved at `version`. Answers are taken in the
@@ -1138,7 +1164,11 @@ impl State {
                     | Action::Edit(_)
             )
         {
-            self.cache_dirty = true;
+            if text_edit {
+                self.drafts_dirty = true;
+            } else {
+                self.cache_dirty = true;
+            }
             self.discussion.drafts_saved = false;
         }
         match action {
