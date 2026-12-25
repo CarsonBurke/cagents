@@ -114,12 +114,12 @@ impl AgentState {
         }
     }
 
-    fn waits_on_user(self) -> bool {
+    pub const fn waits_on_user(self) -> bool {
         matches!(self, Self::Agent(standing) if standing.waits_on_user())
     }
 
     /// Where a session sorts: what needs the user, then what is running.
-    fn rank(self) -> u8 {
+    pub const fn rank(self) -> u8 {
         match self {
             Self::Agent(
                 Standing::Approval
@@ -1181,14 +1181,17 @@ impl<'a> View<'a> {
             design::ROW_ICON_SIZE,
         ));
         let (mut working, mut waiting) = (0, 0);
-        for worktree in &project.worktrees {
-            for agent in self
-                .state
-                .agents
-                .get(&(project.id, worktree.id))
-                .into_iter()
-                .flatten()
-            {
+        let rows = project
+            .worktrees
+            .iter()
+            .map(|worktree| (project.id, worktree.id))
+            .chain(
+                project
+                    .folder_key()
+                    .map(|key| (key.project_id, key.worktree_id)),
+            );
+        for row in rows {
+            for agent in self.state.agents.get(&row).into_iter().flatten() {
                 match agent.state {
                     AgentState::Agent(Standing::Working | Standing::Stopping) => working += 1,
                     state if state.waits_on_user() => waiting += 1,
@@ -1235,6 +1238,11 @@ impl<'a> View<'a> {
             .clip(true)
             .into(),
         ];
+        let place = if project.kind == ProjectKind::Git {
+            "this project's worktrees"
+        } else {
+            "this project"
+        };
         if working > 0 {
             title.push(crate::interaction::tooltip(
                 widget::row::with_children(vec![
@@ -1243,16 +1251,21 @@ impl<'a> View<'a> {
                 ])
                 .spacing(space::XXS)
                 .align_y(Alignment::Center),
-                format!("{working} working in this project's worktrees"),
+                format!("{working} working in {place}"),
             ));
         }
         if waiting > 0 {
+            let tip = if waiting == 1 {
+                format!("1 agent waiting for you in {place}")
+            } else {
+                format!("{waiting} agents waiting for you in {place}")
+            };
             title.push(crate::interaction::tooltip(
                 badge(
                     format!("{waiting} waiting"),
                     Tone::Themed(design::warning_color),
                 ),
-                "Agents waiting for you in this project's worktrees",
+                tip,
             ));
         }
         // Its pull requests open as a pane listing them, from which any can be
