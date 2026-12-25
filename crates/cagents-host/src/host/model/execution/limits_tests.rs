@@ -1,6 +1,7 @@
 //! What becomes of a run a usage limit stopped.
-use super::super::tests::{
-    agent_in_a_turn, assert_carries_on, fixture, follow_up, message_run, message_state,
+use super::super::{
+    UpdateSuspension,
+    tests::{agent_in_a_turn, assert_carries_on, fixture, follow_up, message_run, message_state},
 };
 use super::*;
 use crate::agent_execution::{Accepted, Destination, Submit};
@@ -523,21 +524,117 @@ fn a_run_asked_to_stop_does_not_go_on_after_a_limit() {
     }
 }
 
-/// An update asks the provider to stop as well, for the run to go on.
+/// An update asks the provider to stop as well, for the run to go on. An
+/// earlier daemon recorded that as a stop someone asked for, and the update can
+/// ask again after this one took over.
 #[test]
 fn a_run_an_update_stops_goes_on_after_a_limit() {
-    let (mut registry, _directory, spawn) = fixture();
-    let (run, queued) = at_work(&mut registry, &spawn);
-    let agent = registry.agent_run(run).unwrap().agent;
-    let chat = chat(&registry, run);
-    assert_eq!(
-        registry.mark_update_suspension(agent, 4).unwrap(),
-        Some(run)
-    );
-    registry.ask_agent_to_stop(chat, true).unwrap();
-    report(&mut registry, run, State::Failed, limited(), 5);
-    assert!(registry.agent_run_is_held(run).unwrap());
-    assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+    for earlier_daemon in [false, true] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, queued) = at_work(&mut registry, &spawn);
+        let agent = registry.agent_run(run).unwrap().agent;
+        assert_eq!(
+            registry.mark_update_suspension(agent, 4).unwrap(),
+            Some(run)
+        );
+        if earlier_daemon {
+            registry
+                .db
+                .execute(
+                    "UPDATE agent_runs SET stop_asked = 1 WHERE id = ?1",
+                    [run.to_string()],
+                )
+                .unwrap();
+        }
+        registry.mark_update_suspension(agent, 4).unwrap();
+        report(&mut registry, run, State::Failed, limited(), 5);
+        assert!(registry.agent_run_is_held(run).unwrap());
+        assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+    }
+}
+
+/// Someone's stop stands though an update stops the run as well, whichever
+/// comes first and however the run then ends.
+#[test]
+fn a_run_asked_to_stop_does_not_go_on_after_an_update() {
+    for order in ["stop first", "update first", "update ended it", "process"] {
+        for end in ["limit", "stopped", "daemon lost"] {
+            let case = format!("{order}, {end}");
+            let (mut registry, _directory, spawn) = fixture();
+            let (run, queued) = at_work(&mut registry, &spawn);
+            let agent = registry.agent_run(run).unwrap().agent;
+            let chat = chat(&registry, run);
+            let stopped = [(run, UpdateSuspension::Stopped)];
+            match order {
+                "stop first" => {
+                    registry.ask_agent_to_stop(chat, true).unwrap();
+                    registry.mark_update_suspension(agent, 4).unwrap();
+                }
+                "process" => {
+                    registry.ask_agent_to_stop(chat, true).unwrap();
+                    let marked = registry.mark_update_carried_runs(&stopped, 4).unwrap();
+                    assert_eq!(marked, [run], "{case}");
+                }
+                _ => {
+                    registry.mark_update_suspension(agent, 4).unwrap();
+                    registry.ask_agent_to_stop(chat, true).unwrap();
+                    if order == "update ended it" {
+                        // Its provider has no turn left to stop.
+                        registry.ask_agent_to_stop(chat, false).unwrap();
+                    }
+                }
+            }
+            match end {
+                "limit" => report(&mut registry, run, State::Failed, limited(), 5),
+                "stopped" => report(&mut registry, run, State::Cancelled, Default::default(), 5),
+                _ => registry.interrupt_unproven_agent_runs(5).unwrap(),
+            }
+            let ended = registry.agent_run(run).unwrap();
+            assert_eq!(ended.state, State::Cancelled, "{case}");
+            if end == "limit" {
+                assert_eq!(ended.result, limited(), "{case}");
+            }
+            assert!(!registry.agent_run_is_held(run).unwrap(), "{case}");
+            assert!(!registry.agent_run_resumes_after_update(run).unwrap());
+            assert!(!registry.agent_run_continuation_forgone(run).unwrap());
+            assert!(!registry.agent_has_unverified_run(agent).unwrap());
+            // What waits behind it, as a message sent since does, still goes.
+            assert!(registry.agent_run_is_queued(queued).unwrap(), "{case}");
+            assert_eq!(registry.run_ahead_of(queued).unwrap(), None, "{case}");
+        }
+    }
+}
+
+/// A stop its provider refused is none to an update that comes after it. An
+/// update whose own stop is refused leaves the run as it was: asked to stop
+/// where someone had, and free to go on where they are refused as well.
+#[test]
+fn an_update_keeps_no_stop_that_was_refused() {
+    for (withdrawn, refused) in [(false, true), (true, false), (true, true)] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, queued) = at_work(&mut registry, &spawn);
+        let agent = registry.agent_run(run).unwrap().agent;
+        let chat = chat(&registry, run);
+        registry.ask_agent_to_stop(chat, true).unwrap();
+        if withdrawn {
+            registry.mark_update_suspension(agent, 4).unwrap();
+            assert!(registry.agent_run_continuation_forgone(run).unwrap());
+            registry.clear_update_suspension(run).unwrap();
+            assert!(!registry.agent_run_continuation_forgone(run).unwrap());
+            assert!(stop_asked(&registry.db, run).unwrap());
+        }
+        if refused {
+            registry.ask_agent_to_stop(chat, false).unwrap();
+        }
+        registry.mark_update_suspension(agent, 5).unwrap();
+        report(&mut registry, run, State::Cancelled, Default::default(), 6);
+        let reported = registry.agent_run(run).unwrap();
+        if refused {
+            assert_carries_on(&registry, &reported, queued);
+        } else {
+            assert_eq!(reported.state, State::Cancelled);
+        }
+    }
 }
 
 /// 2 says that nobody knows whether a run was asked to stop. It goes on, as it
