@@ -117,6 +117,7 @@ pub enum Capability {
     DeviceSessions,
     StartUpdate,
     UpdateStatus,
+    ChatOwnWindow,
 }
 
 impl Capability {
@@ -211,6 +212,7 @@ impl Capability {
         Self::DeviceSessions,
         Self::StartUpdate,
         Self::UpdateStatus,
+        Self::ChatOwnWindow,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -309,6 +311,7 @@ impl Capability {
             Self::DeviceSessions => "device.sessions.v1",
             Self::StartUpdate => "update.start.v1",
             Self::UpdateStatus => "update.status.v1",
+            Self::ChatOwnWindow => "chat.own_window.v1",
         }
     }
 

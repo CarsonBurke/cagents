@@ -322,6 +322,15 @@ impl Popup {
         matches!(self, Self::Phone | Self::Accounts)
     }
 
+    /// Whether plain Up and Down arrows step through the popup's controls
+    /// alongside Tab.
+    fn steps_with_arrows(self) -> bool {
+        matches!(
+            self,
+            Self::NewTab | Self::Device | Self::Accounts | Self::Phone | Self::Notices
+        )
+    }
+
     /// How the popup closes: see [`crate::ui_controls::Close`]. An account
     /// popover's Escape first withdraws a question it asks.
     pub(super) fn close(self) -> crate::ui_controls::Close<Message> {
@@ -568,8 +577,10 @@ impl widget::menu::Action for PaneMenu {
 }
 
 const NOTICES_CONTROL_ID: &str = "chrome.notices";
-/// The rename's field, and how wide the rename is drawn.
+/// The rename's controls, and how wide the rename is drawn.
 pub(super) const RENAME_INPUT: &str = "chrome.rename.input";
+const RENAME_CANCEL: &str = "chrome.rename.cancel";
+const RENAME_SUBMIT: &str = "chrome.rename.submit";
 pub(super) const RENAME_WIDTH: f32 = 400.0;
 const RETIRING_NOTICES_ID: &str = "chrome.notices.retiring";
 /// What Notices keeps free around its notices, beside the scrollbar's rail.
@@ -724,13 +735,26 @@ impl Cagents {
         self.leave_window_overlay()
     }
 
-    /// Keep Tab traversal and global shortcuts inside the open popup.
-    /// Answers a key a rename or an open popup owns, with the projection
-    /// the answer needs: typing into the rename and moving focus within a
-    /// popup project nothing. `None` when neither owns the key.
+    /// Answers a key a rename or an open popup owns, when no control inside
+    /// captured it first.
+    #[cfg(test)]
     pub(super) fn chrome_key_event(
         &mut self,
         event: &keyboard::Event,
+    ) -> Option<(Task<Message>, Projection)> {
+        self.chrome_key_event_captured(event, false)
+    }
+
+    /// Keep Tab traversal and global shortcuts inside the open popup.
+    /// Answers a key a rename or an open popup owns, with the projection
+    /// the answer needs: typing into the rename and moving focus within a
+    /// popup project nothing. `None` when neither owns the key. `captured` is
+    /// whether a control inside the popup already answered the key, such as a
+    /// nested keyboard list stepping on Up or Down.
+    pub(super) fn chrome_key_event_captured(
+        &mut self,
+        event: &keyboard::Event,
+        captured: bool,
     ) -> Option<(Task<Message>, Projection)> {
         if self.chrome_ui.rename.is_some() {
             if is_escape_press(event) {
@@ -755,7 +779,7 @@ impl Cagents {
                 key: keyboard::Key::Named(key),
                 modifiers,
                 ..
-            } if popup == Popup::NewTab && modifiers.is_empty() => match key {
+            } if !captured && popup.steps_with_arrows() && modifiers.is_empty() => match key {
                 keyboard::key::Named::ArrowUp => Some(true),
                 keyboard::key::Named::ArrowDown => Some(false),
                 _ => None,
@@ -1005,6 +1029,7 @@ impl Cagents {
                     && !self.adopt_automation_approval_keyboard_nav(restore)
                     && !self.adopt_session_recovery_keyboard_nav(restore)
                     && !self.adopt_resume_keyboard_nav(restore)
+                    && !self.adopt_settings_reset_keyboard_nav(restore)
                 {
                     self.core.set_keyboard_nav(restore);
                 }
@@ -3075,7 +3100,9 @@ impl Cagents {
         let hold = self.workspace_write_hold_reason();
         let caption = hold.unwrap_or(caption);
         let submit = submit.filter(|_| hold.is_none());
-        Some(
+        // Tab stays within the rename overlay while shell traversal is off,
+        // while arrows and typing remain the text field's own.
+        Some(crate::interaction::form_focus_scope(
             widget::container(
                 widget::column::with_children(vec![
                     design::heading(match target {
@@ -3091,8 +3118,10 @@ impl Cagents {
                     design::caption(caption).into(),
                     dialog_ui::confirmation_actions(
                         crate::ui_controls::button::secondary("Cancel")
+                            .id(widget::Id::new(RENAME_CANCEL))
                             .on_press(Message::ChromeUi(Action::RenameCancel)),
                         crate::ui_controls::button::primary(submit.unwrap_or("Rename"))
+                            .id(widget::Id::new(RENAME_SUBMIT))
                             .on_press_maybe(
                                 submit.map(|_| Message::ChromeUi(Action::RenameSubmit)),
                             ),
@@ -3102,9 +3131,8 @@ impl Cagents {
             )
             .padding(space::M)
             .width(RENAME_WIDTH)
-            .class(super::palette_ui::overlay_card())
-            .into(),
-        )
+            .class(super::palette_ui::overlay_card()),
+        ))
     }
 
     /// The mark that names a card wherever the card itself is shown: its tab

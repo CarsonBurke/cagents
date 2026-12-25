@@ -1186,6 +1186,10 @@ pub(super) fn start_terminal_view_owned_reserved(
         return Ok((descriptor.resolve_transcript(), redraw_handle));
     }
 
+    super::super::torture_fault::hit_if(
+        !adopting,
+        super::super::torture_fault::TERMINAL_SPAWN_AFTER_HOLDER_BEFORE_PUBLISH,
+    );
     let descriptor = match publish_installed_terminal(
         shared,
         subscriber,
