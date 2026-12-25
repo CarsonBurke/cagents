@@ -3191,6 +3191,19 @@ fn save_completion_keeps_edits_made_while_the_write_was_in_flight_dirty() {
 }
 
 #[test]
+fn a_save_that_kept_another_version_does_not_blame_the_disk() {
+    let mut runtime = RepositoryRuntime::post_persist_warning_fixture(CardId::new());
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("document should remain editable");
+    };
+    document.durability_warning = Some(format!(
+        "{} beside it as other",
+        crate::repository::editor_file::KEPT_ANOTHER_VERSION
+    ));
+    assert_eq!(runtime.save_error(), Some(KEPT_VERSION_SAVE));
+}
+
+#[test]
 fn post_persist_failure_uses_submitted_snapshot_as_baseline_and_fences_edit_back() {
     let card = CardId::new();
     let runtime = RepositoryRuntime::post_persist_warning_fixture(card);

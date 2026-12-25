@@ -2375,6 +2375,11 @@ fn disk_notice<'a>(
         cause = Some(unconfirmed);
         let (heading, detail) = match document.error.as_deref() {
             Some(error) => (None, error),
+            // The cause below names where it is.
+            None if crate::repository::editor_file::kept_another_version(unconfirmed) => (
+                Some("Saved, and another version was kept"),
+                "Your last save is in the file. Another version of it, which something else wrote as it was saved, is kept where the line below says. Reload keeps the file as it is, without anything you typed since; Retry save writes your text again.",
+            ),
             // Says what each button does to the text, since the file and
             // the buffer may differ by now.
             None if runtime.auto_save => (

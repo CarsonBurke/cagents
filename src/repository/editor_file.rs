@@ -207,15 +207,14 @@ impl From<String> for ReplaceRefusal {
     }
 }
 
-/// What a rename leaves as it was: all of a file's version but its change time.
-fn lasting_version(metadata: &std::fs::Metadata) -> impl Eq + use<> {
-    use std::os::unix::fs::MetadataExt;
+/// The words in a finished save's warning that tell a version kept elsewhere
+/// from a disk that didn't confirm the save. A device's warning reaches the
+/// window as text, so the window knows it by these.
+pub const KEPT_ANOTHER_VERSION: &str = "another version of the file was kept";
 
-    (
-        (metadata.dev(), metadata.ino(), metadata.len()),
-        (metadata.mode(), metadata.uid(), metadata.gid()),
-        (metadata.mtime(), metadata.mtime_nsec()),
-    )
+/// Whether `warning`, from a finished save, is about a version kept elsewhere.
+pub fn kept_another_version(warning: &str) -> bool {
+    warning.contains(KEPT_ANOTHER_VERSION)
 }
 
 /// Replaces the regular file at `path` beneath `root` with what `content`
@@ -301,7 +300,9 @@ pub fn publish_replacement<E: Into<ReplaceRefusal>>(
         let name = Path::new(&temporary);
         displaced = fs_safety::metadata_beneath(&parent, name)
             .ok()
-            .filter(|found| lasting_version(found) == lasting_version(&metadata))
+            .filter(|found| {
+                fs_safety::lasting_version(found) == fs_safety::lasting_version(&metadata)
+            })
             .filter(|_| holds(&parent, name));
         if displaced.is_none() {
             warnings.push(take_back(&parent, &target, &temporary, &written)?);
@@ -319,7 +320,7 @@ pub fn publish_replacement<E: Into<ReplaceRefusal>>(
             });
         if !untouched {
             warnings.push(format!(
-                "the replaced version changed as it was replaced, and is kept beside the file as {}",
+                "{KEPT_ANOTHER_VERSION} beside it as {}: a program wrote into it as it was replaced",
                 temporary.display()
             ));
         } else if let Err(error) = fs_safety::unlink_within(&parent, &temporary) {
@@ -344,7 +345,7 @@ fn take_back(
 
     let undone = fs_safety::undo_exchange(parent, target, parent, temporary, |folder, name| {
         fs_safety::metadata_beneath(folder, Path::new(name))
-            .map(|found| lasting_version(&found) == lasting_version(written))
+            .map(|found| fs_safety::lasting_version(&found) == fs_safety::lasting_version(written))
     });
     let kept = temporary.display();
     match undone {
@@ -359,14 +360,31 @@ fn take_back(
             }
             Err(ReplaceRefusal::Changed)
         }
-        UndoneExchange::Newer => Err(ReplaceRefusal::Failed(format!(
+        UndoneExchange::Newer { may_be_newer: true } => Err(ReplaceRefusal::Failed(format!(
+            "the file kept changing as it was being saved; one version is in place, and another, which may be newer, is kept beside it as {kept}"
+        ))),
+        UndoneExchange::Unchecked {
+            restored: false,
+            error,
+        } => Err(ReplaceRefusal::Failed(format!(
+            "the file changed as it was being saved, and could not be checked after that ({error}), so it may hold your text; what it held before is kept beside it as {kept}"
+        ))),
+        UndoneExchange::Unchecked {
+            restored: true,
+            error,
+        } => Err(ReplaceRefusal::Failed(format!(
+            "the file changed as it was being saved, and that version is in place; what the save took out again could not be checked ({error}) and is kept beside it as {kept}"
+        ))),
+        UndoneExchange::Newer {
+            may_be_newer: false,
+        } => Err(ReplaceRefusal::Failed(format!(
             "the file changed twice as it was being saved; the newest version is in place, and the one before it is kept beside it as {kept}"
         ))),
         UndoneExchange::Stuck(error) => Err(ReplaceRefusal::Failed(format!(
             "the file changed as it was being saved, and that version could not be put back ({error}); it is kept beside the file as {kept}"
         ))),
         UndoneExchange::Published(error) => Ok(format!(
-            "the file changed as it was being saved, and the save could not be undone ({error}); that version is kept beside the file as {kept}"
+            "{KEPT_ANOTHER_VERSION} beside it as {kept}: it arrived as the file was being saved, and the save could not be undone ({error})"
         )),
     }
 }
@@ -656,7 +674,7 @@ mod tests {
             .unwrap();
         let saved = edited.save(|| {}, || true, || open.write_all(b" and more").unwrap());
         assert!(
-            matches!(&saved, Ok(Some(why)) if why.contains("is kept beside the file as")),
+            matches!(&saved, Ok(Some(why)) if kept_another_version(why)),
             "{saved:?}"
         );
         assert_eq!(edited.text().as_deref(), Some("mine"));
@@ -674,7 +692,7 @@ mod tests {
         let saved = edited.save(|| {}, refuse, || {});
         drop(fault);
         assert!(
-            matches!(&saved, Ok(Some(why)) if why.contains("could not be undone")),
+            matches!(&saved, Ok(Some(why)) if kept_another_version(why)),
             "{saved:?}"
         );
         assert_eq!(edited.text().as_deref(), Some("mine"));

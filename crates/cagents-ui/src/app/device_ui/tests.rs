@@ -4180,6 +4180,12 @@ fn save_acknowledgement_leaves_edits_made_during_the_write_dirty() {
         // The later edits aren't on the device, so it doesn't say saved.
         (None, None),
         (
+            Some("another version of the file was kept beside it as .cagents-tmp-1"),
+            Some(
+                "Saved on the device, but another version of the file was kept beside it as .cagents-tmp-1",
+            ),
+        ),
+        (
             Some("directory sync failed"),
             Some(
                 "Saved on the device, but it might not survive a power cut there, because its disk didn't confirm it: directory sync failed",

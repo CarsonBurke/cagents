@@ -5433,8 +5433,8 @@ impl RepositoryRuntime {
         match &self.document {
             DocumentState::Editable(document) => document.error.as_deref().or(document
                 .durability_warning
-                .is_some()
-                .then_some(UNCONFIRMED_SAVE)),
+                .as_deref()
+                .map(finished_save_warning)),
             _ => None,
         }
     }

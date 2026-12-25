@@ -1640,15 +1640,33 @@ fn exchange_at(
     Ok(())
 }
 
+/// What a rename leaves as it was: all of a file's version but its change time.
+pub fn lasting_version(metadata: &Metadata) -> impl Eq + use<> {
+    use std::os::unix::fs::MetadataExt;
+
+    (
+        (metadata.dev(), metadata.ino(), metadata.len()),
+        (metadata.mode(), metadata.uid(), metadata.gid()),
+        (metadata.mtime(), metadata.mtime_nsec()),
+    )
+}
+
 /// How [`undo_exchange`] left the two names.
 #[derive(Debug)]
 pub enum UndoneExchange {
     /// The file has what the exchange took from it. The replacement is still
     /// at its private name, to be removed, unless somebody removed it already.
     Restored { replacement_left: bool },
-    /// A newer version has the file's name, and what the exchange took from it
-    /// is at the private one, to be kept.
-    Newer,
+    /// Another version has the file's name, and one more is at the private
+    /// one, to be kept. That one is what the exchange took from the file, and
+    /// so the older, unless it `may_be_newer`.
+    Newer { may_be_newer: bool },
+    /// Why an entry couldn't be compared with the replacement, after which
+    /// nothing was moved. When `restored`, the file has what the exchange took
+    /// from it, and what came out is at the private name. Otherwise the file
+    /// may still have the replacement, and what the exchange took from it is at
+    /// the private name. Either is to be kept.
+    Unchecked { restored: bool, error: ResolveError },
     /// Why the file still has the replacement. What the exchange took from it
     /// is at the private name, to be kept.
     Published(io::Error),
@@ -1670,14 +1688,30 @@ pub fn undo_exchange(
     staged: &OsStr,
     is_replacement: impl Fn(&Root, &OsStr) -> Result<bool, ResolveError>,
 ) -> UndoneExchange {
+    let version = || {
+        metadata_beneath(private, Path::new(staged))
+            .ok()
+            .map(|metadata| lasting_version(&metadata))
+    };
+    let displaced = version();
     let exchanged = match is_replacement(directory, name) {
         Ok(true) => match exchange_between(directory, name, private, staged) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return UndoneExchange::Published(error),
         },
+        Ok(false) => {
+            return UndoneExchange::Newer {
+                may_be_newer: false,
+            };
+        }
         Err(error) if error.is_not_found() => false,
-        Ok(false) | Err(_) => return UndoneExchange::Newer,
+        Err(error) => {
+            return UndoneExchange::Unchecked {
+                restored: false,
+                error,
+            };
+        }
     };
     if !exchanged {
         // Someone removed the file, and with it the replacement.
@@ -1688,15 +1722,23 @@ pub fn undo_exchange(
             Err(error) => UndoneExchange::Stuck(error.to_string()),
         };
     }
-    if matches!(is_replacement(private, staged), Ok(true)) {
-        return UndoneExchange::Restored {
+    match is_replacement(private, staged) {
+        Ok(true) => UndoneExchange::Restored {
             replacement_left: true,
-        };
-    }
-    // Another program was faster than the exchange.
-    match exchange_between(directory, name, private, staged) {
-        Ok(()) => UndoneExchange::Newer,
-        Err(error) => UndoneExchange::Stuck(error.to_string()),
+        },
+        // Another program was faster than the exchange. What it wrote gets
+        // the name, unless yet another is faster than this one: which of
+        // those is newer can't be told, so neither moves again.
+        Ok(false) => match exchange_between(directory, name, private, staged) {
+            Ok(()) => UndoneExchange::Newer {
+                may_be_newer: displaced.is_none() || version() != displaced,
+            },
+            Err(error) => UndoneExchange::Stuck(error.to_string()),
+        },
+        Err(error) => UndoneExchange::Unchecked {
+            restored: true,
+            error,
+        },
     }
 }
 
@@ -3179,6 +3221,50 @@ pub(crate) mod tests {
             &exchange(&one, &other).expect_err("refused")
         ));
         assert_eq!(held(), (b"one".to_vec(), b"other".to_vec()));
+    }
+
+    #[test]
+    fn an_exchange_is_not_undone_blindly() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let held = |name: &str| fs::read_to_string(directory.path().join(name)).expect(name);
+        fs::write(directory.path().join("file"), "saved").expect("write");
+        fs::write(directory.path().join("staged"), "theirs").expect("write");
+        let root = Root::open(directory.path()).expect("root");
+        let (file, staged) = (OsStr::new("file"), OsStr::new("staged"));
+        let unreadable = || {
+            Err(ResolveError::io(
+                Path::new("file"),
+                &io::Error::from_raw_os_error(libc::EMFILE),
+            ))
+        };
+
+        let undone = undo_exchange(&root, file, &root, staged, |_, _| unreadable());
+        assert!(
+            matches!(
+                undone,
+                UndoneExchange::Unchecked {
+                    restored: false,
+                    ..
+                }
+            ),
+            "{undone:?}"
+        );
+        assert_eq!(
+            (held("file"), held("staged")),
+            ("saved".into(), "theirs".into())
+        );
+
+        let undone = undo_exchange(&root, file, &root, staged, |_, name| {
+            if name == file { Ok(true) } else { unreadable() }
+        });
+        assert!(
+            matches!(undone, UndoneExchange::Unchecked { restored: true, .. }),
+            "{undone:?}"
+        );
+        assert_eq!(
+            (held("file"), held("staged")),
+            ("theirs".into(), "saved".into())
+        );
     }
 
     #[test]

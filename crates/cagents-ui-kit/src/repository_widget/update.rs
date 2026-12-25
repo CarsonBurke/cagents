@@ -1640,12 +1640,13 @@ impl RepositoryRuntime {
                         }
                         Err(error) => {
                             let error = error.to_string();
-                            document.error = Some(if document.durability_warning.is_some() {
-                                let stop = if error.ends_with('.') { "" } else { "." };
-                                format!("{error}{stop} {UNCONFIRMED_SAVE}")
-                            } else {
-                                error
-                            });
+                            document.error =
+                                Some(if let Some(warning) = &document.durability_warning {
+                                    let stop = if error.ends_with('.') { "" } else { "." };
+                                    format!("{error}{stop} {}", finished_save_warning(warning))
+                                } else {
+                                    error
+                                });
                         }
                     }
                 }

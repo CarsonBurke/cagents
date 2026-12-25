@@ -4,9 +4,12 @@
 //! with the file in one step, so the name always opens and holds the whole old
 //! or the whole new text, also when the app or the machine stops. What came out
 //! is removed only once it is verified as the text the save was made against.
-//! Otherwise it is swapped back, and whichever version is newest keeps the
-//! name. Until then a refused save's text can be read there, whole. A version
-//! that can't have the name stays in the private folder.
+//! Otherwise it is swapped back, unless a newer version has the name by then.
+//! When more than one arrives during the way back, the name may not get the
+//! newest. A version that can't have the name stays in the private folder, and
+//! so does what can't be read to compare it. Until a refused save is swapped
+//! back its text can be read at the name, whole. A program that opens it there
+//! and writes into it later loses that write.
 //!
 //! A filesystem without such a swap gets the older two steps: the file is moved
 //! to the private folder and verified there, then the new text takes the name
@@ -28,6 +31,7 @@ use super::*;
 use crate::{
     filesystem_recovery_context::FilesystemRecoveryContext,
     recovery_authority::{RecoveryAuthority, RecoverySlot},
+    repository::editor_file::KEPT_ANOTHER_VERSION,
 };
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -505,7 +509,9 @@ impl SaveBaseline {
         let hash_limit = MAX_EDITABLE_FILE_BYTES;
         let hash = match hash {
             Some(hash) => hash,
-            None => hash_file(file, hash_limit)?,
+            None => hash_file(file, hash_limit)
+                .map_err(io_error)?
+                .ok_or_else(changed)?,
         };
         let after = file.metadata().map_err(io_error)?;
         if !same_file(&metadata, &after) || full_version(&metadata) != full_version(&after) {
@@ -527,45 +533,55 @@ impl SaveBaseline {
         Ok(())
     }
     fn verify(&self, file: &File, renamed: bool) -> Result<(), FileIoError> {
-        let before = file.metadata().map_err(io_error)?;
+        if self.matches(file, renamed).map_err(io_error)? {
+            Ok(())
+        } else {
+            Err(changed())
+        }
+    }
+    /// Whether `file` is the one captured, still as it was, or why it couldn't
+    /// be read to tell.
+    fn matches(&self, file: &File, renamed: bool) -> io::Result<bool> {
+        #[cfg(test)]
+        if FAIL_COMPARISON.with(|flag| flag.replace(false)) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        let before = file.metadata()?;
         if !same_file(&self.metadata, &before)
             || stable_version(&self.metadata) != stable_version(&before)
             || (!renamed && full_version(&self.metadata) != full_version(&before))
         {
-            return Err(changed());
+            return Ok(false);
         }
-        let attributes = fs_safety::content_attributes(file).map_err(io_error)?;
-        if attributes != self.attributes {
-            return Err(changed());
-        }
-        if hash_file(file, self.hash_limit)? != self.hash {
-            return Err(changed());
-        }
-        if full_version(&before) != full_version(&file.metadata().map_err(io_error)?) {
-            return Err(changed());
-        }
-        Ok(())
+        Ok(fs_safety::content_attributes(file)? == self.attributes
+            && hash_file(file, self.hash_limit)? == Some(self.hash)
+            && full_version(&before) == full_version(&file.metadata()?))
     }
 }
-fn hash_file(file: &File, limit: u64) -> Result<blake3::Hash, FileIoError> {
-    let mut reader = file.try_clone().map_err(io_error)?;
-    reader.rewind().map_err(io_error)?;
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_COMPARISON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// The hash of what `file` holds, unless that is more than `limit` bytes.
+fn hash_file(file: &File, limit: u64) -> io::Result<Option<blake3::Hash>> {
+    let mut reader = file.try_clone()?;
+    reader.rewind()?;
     let mut hasher = blake3::Hasher::new();
     let mut remaining = limit;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
         let capacity = (remaining.min(buffer.len() as u64 - 1) + 1) as usize;
-        let count = reader.read(&mut buffer[..capacity]).map_err(io_error)?;
+        let count = reader.read(&mut buffer[..capacity])?;
         if count == 0 {
             break;
         }
         if count as u64 > remaining {
-            return Err(changed());
+            return Ok(None);
         }
         remaining -= count as u64;
         hasher.update(&buffer[..count]);
     }
-    Ok(hasher.finalize())
+    Ok(Some(hasher.finalize()))
 }
 fn changed() -> FileIoError {
     FileIoError::Io("The save target identity, contents or access metadata changed.".into())
@@ -1066,16 +1082,16 @@ fn publish_in_holding(
             let cleanup = (|| {
                 let named = fs_safety::metadata_beneath(holding.root(), Path::new(displaced))
                     .map_err(resolve_error)?;
+                let found = destination.metadata().map_err(io_error)?;
                 if !same_file(&version, &named)
                     || full_version(&version) != full_version(&named)
-                    || full_version(&version)
-                        != full_version(&destination.metadata().map_err(io_error)?)
+                    || full_version(&version) != full_version(&found)
+                    || !baseline.matches(destination, true).map_err(io_error)?
                 {
-                    return Err(FileIoError::Io(
-                        "The acquired original changed after publication; it was retained.".into(),
-                    ));
+                    return Err(FileIoError::Io(format!(
+                        "{KEPT_ANOTHER_VERSION}: it was written to as it was replaced"
+                    )));
                 }
-                baseline.verify(destination, true)?;
                 holding.validate_payload().map_err(io_error)?;
                 fs_safety::unlink_within(holding.root(), displaced).map_err(resolve_error)?;
                 holding.remove_empty(parent)
@@ -1112,7 +1128,10 @@ impl Replacement<'_> {
     fn is_at(&self, directory: &Root, name: &OsStr) -> Result<bool, ResolveError> {
         let named = fs_safety::metadata_beneath(directory, Path::new(name))?;
         Ok(same_file(&named, &self.baseline.metadata)
-            && self.baseline.verify(self.file, true).is_ok())
+            && self
+                .baseline
+                .matches(self.file, true)
+                .map_err(|error| ResolveError::io(&directory.path().join(name), &error))?)
     }
 }
 
@@ -1138,6 +1157,8 @@ enum Step {
     Refused,
     /// The name was seen to hold the replacement, which is about to leave it.
     Undo,
+    /// The way back is done, and what came out isn't compared yet.
+    Undone,
 }
 fn reached(step: Step) {
     #[cfg(test)]
@@ -1193,8 +1214,12 @@ fn undo_exchange(
         holding.root(),
         replacement.name,
         |directory, entry| {
+            let at_name = std::ptr::eq(directory, parent);
+            if !at_name {
+                reached(Step::Undone);
+            }
             let found = replacement.is_at(directory, entry);
-            if std::ptr::eq(directory, parent) && matches!(found, Ok(true)) {
+            if at_name && matches!(found, Ok(true)) {
                 reached(Step::Undo);
             }
             found
@@ -1202,14 +1227,37 @@ fn undo_exchange(
     );
     let replacement_left = match undone {
         fs_safety::UndoneExchange::Restored { replacement_left } => replacement_left,
-        fs_safety::UndoneExchange::Newer => {
+        fs_safety::UndoneExchange::Newer { may_be_newer: true } => {
+            return refused(format!(
+                "other versions arrived meanwhile: one has the file's name, and another, which may be newer, is kept in {location}"
+            ));
+        }
+        fs_safety::UndoneExchange::Unchecked {
+            restored: false,
+            error,
+        } => {
+            return refused(format!(
+                "the file could not be checked after that ({error}), so it may hold your text, and what the save displaced is kept in {location}"
+            ));
+        }
+        fs_safety::UndoneExchange::Unchecked {
+            restored: true,
+            error,
+        } => {
+            return refused(format!(
+                "what the file held has its name again, and what the save took out could not be checked ({error}) and is kept in {location}"
+            ));
+        }
+        fs_safety::UndoneExchange::Newer {
+            may_be_newer: false,
+        } => {
             return refused(format!(
                 "a newer version has the file's name, and what the save displaced is kept in {location}"
             ));
         }
         fs_safety::UndoneExchange::Published(error) => {
             return Ok(Displaced::Kept(format!(
-                "{refusal}; the save could not be undone ({error}), and what it displaced is kept in {location}"
+                "{KEPT_ANOTHER_VERSION} in {location}: {refusal}; the save could not be undone ({error})"
             )));
         }
         fs_safety::UndoneExchange::Stuck(error) => {
@@ -1659,6 +1707,98 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_version_overtaken_on_the_way_back_is_told_as_maybe_the_newest() {
+        let (directory, root) = fixture();
+        let context = fixture_context(&root).unwrap();
+        let path = directory.path().join("file");
+        let at = path.clone();
+        let _probe = at_step(move |step| match step {
+            Step::Exchange => Other::Replaces("newer").act(&at),
+            Step::Undo => Other::Replaces("newest").act(&at),
+            Step::Undone => Other::Replaces("last").act(&at),
+            Step::Exchanged | Step::Refused => {}
+        });
+        let error = save_file_at(
+            &root,
+            Path::new("file"),
+            "mine",
+            blake3::hash(b"base"),
+            false,
+            &context,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("may be newer"), "{error}");
+        assert!(error.recovery_authority().is_some());
+        assert_eq!(fs::read(&path).unwrap(), b"newest");
+        assert_eq!(left_in(&context), ["last"]);
+    }
+
+    /// A file that can't be read isn't one somebody else wrote.
+    #[test]
+    fn a_failed_read_on_the_way_back_moves_nothing_and_says_so() {
+        for (failing, held, left, said) in [
+            (Step::Refused, "mine", "newer", "it may hold your text"),
+            (Step::Undone, "newer", "mine", "has its name again"),
+        ] {
+            let (directory, root) = fixture();
+            let context = fixture_context(&root).unwrap();
+            let path = directory.path().join("file");
+            let at = path.clone();
+            let _probe = at_step(move |step| {
+                if step == Step::Exchange {
+                    Other::Replaces("newer").act(&at);
+                }
+                if step == failing {
+                    FAIL_COMPARISON.with(|flag| flag.set(true));
+                }
+            });
+            let error = save_file_at(
+                &root,
+                Path::new("file"),
+                "mine",
+                blake3::hash(b"base"),
+                false,
+                &context,
+            )
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("could not be checked"), "{message}");
+            assert!(message.contains(said), "{message}");
+            assert!(error.recovery_authority().is_some());
+            assert_eq!(fs::read_to_string(&path).unwrap(), held);
+            assert_eq!(left_in(&context), [left]);
+        }
+    }
+
+    #[test]
+    fn a_link_put_at_the_name_gets_it_back() {
+        let (directory, root) = fixture();
+        let context = fixture_context(&root).unwrap();
+        let path = directory.path().join("file");
+        let target = directory.path().join("target");
+        fs::write(&target, "theirs").unwrap();
+        let at = path.clone();
+        let _probe = at_step(move |step| {
+            if step == Step::Exchange {
+                fs::remove_file(&at).unwrap();
+                std::os::unix::fs::symlink("target", &at).unwrap();
+            }
+        });
+        let result = save_file_at(
+            &root,
+            Path::new("file"),
+            "mine",
+            blake3::hash(b"base"),
+            false,
+            &context,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("target"));
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        assert!(left_in(&context).is_empty());
+    }
+
     /// The program that has the file open keeps writing into it.
     #[test]
     fn a_write_into_the_displaced_file_gets_the_name_back() {
@@ -1726,7 +1866,7 @@ mod tests {
             Step::Undo => {
                 fault.get_or_insert_with(fs_safety::fixture_no_exchange);
             }
-            Step::Exchanged | Step::Refused => {}
+            Step::Exchanged | Step::Refused | Step::Undone => {}
         });
         let saved = save_file_at(
             &root,
@@ -1738,7 +1878,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(saved.outcome(), SaveOutcome::Saved { durability: super::super::SaveDurability::Unconfirmed { error }, .. } if error.contains("could not be undone"))
+            matches!(saved.outcome(), SaveOutcome::Saved { durability: super::super::SaveDurability::Unconfirmed { error }, .. } if crate::repository::editor_file::kept_another_version(error))
         );
         assert!(saved.recovery_authority().is_some());
         assert_eq!(fs::read(&path).unwrap(), b"mine");

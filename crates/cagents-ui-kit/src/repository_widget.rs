@@ -1674,6 +1674,19 @@ struct EditorDocument {
 /// before the disk catches up could still lose it.
 const UNCONFIRMED_SAVE: &str = "Your last save is in the file, but it might not survive a power cut, because the disk didn't confirm it.";
 
+/// The same for a save that went through and left another version elsewhere.
+const KEPT_VERSION_SAVE: &str =
+    "Your last save is in the file, and another version of the file was kept elsewhere.";
+
+/// What to say of a save that went through with `warning`.
+fn finished_save_warning(warning: &str) -> &'static str {
+    if crate::repository::editor_file::kept_another_version(warning) {
+        KEPT_VERSION_SAVE
+    } else {
+        UNCONFIRMED_SAVE
+    }
+}
+
 /// Why a save was refused: the file changed after the buffer read it.
 const SAVE_CONFLICT: &str = "The file changed on disk after it was opened.";
 const DEVICE_SAVE_CONFLICT: &str = "The file changed on the device after it was opened.";

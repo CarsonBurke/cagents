@@ -1216,6 +1216,9 @@ impl Cagents {
                 let saved = format!("Saved {} to {device}", destination.display());
                 let notice = match durability {
                     None => TransientNotice::success(Raised::Asked, saved),
+                    Some(kept) if crate::repository::editor_file::kept_another_version(&kept) => {
+                        TransientNotice::warning(Raised::Asked, format!("{saved}, but {kept}"))
+                    }
                     Some(error) => TransientNotice::warning(
                         Raised::Asked,
                         format!("{saved}, but it might not survive a power cut there, because its disk didn't confirm it."),
