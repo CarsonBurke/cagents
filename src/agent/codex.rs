@@ -257,11 +257,12 @@ const STATE_DB: &str = "state_5.sqlite";
 /// file as it was and goes on in a new one, filed on the day it did; its index
 /// says which one the thread is at.
 ///
-/// Without an entry there, the files are searched. A time-ordered thread ID
-/// names its day, so the days around it are searched first; otherwise, or when
-/// they hold none, every day is. The home itself may be a link, as when it is
-/// kept with other configuration; links inside it are refused and the scan is
-/// bounded, so a damaged or hostile history cannot redirect or stall it.
+/// Without it, every day is searched. An index that doesn't have the thread
+/// tells of no later rollout, so the days around the one that a time-ordered
+/// thread ID names are searched first. The home itself may be a link, as when
+/// it is kept with other configuration; links inside it are refused and the
+/// scan is bounded, so a damaged or hostile history cannot redirect or stall
+/// it.
 #[cfg(any(feature = "ui", feature = "host"))]
 pub fn rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, String> {
     check_thread_id(id)?;
@@ -282,8 +283,8 @@ pub fn rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, String> {
                 return current_rollout(found);
             }
         }
-        // It may have named a rollout filed on any later day.
-        Err(error) => tracing::debug!(%error, "Codex's thread index could not be read"),
+        // The thread may have gone on in a rollout filed on any later day.
+        Err(error) => tracing::debug!(%error, "Codex's thread index does not help"),
     }
     let mut found = Vec::new();
     find_rollouts(&sessions, 4, &named, &mut budget, &mut found)?;
@@ -402,24 +403,28 @@ pub fn base_rollout(rollout: &std::path::Path, id: &str) -> Result<PathBuf, Stri
     }
 }
 
-/// The rollout Codex's index has thread `id` at, if it is a file of that
-/// thread's within the canonical `home`.
+/// The rollout Codex's index has thread `id` at, or nothing when it doesn't
+/// have the thread. It is an error when there is no index in the canonical
+/// `home`, as when Codex was told to keep it elsewhere, or when what it names
+/// is not a file of that thread's there.
 #[cfg(any(feature = "ui", feature = "host"))]
 fn indexed_rollout(home: &std::path::Path, id: &str) -> Result<Option<PathBuf>, String> {
     use rusqlite::OptionalExtension as _;
-    let Some(index) = thread_index(home)? else {
-        return Ok(None);
-    };
-    let path = index
+    let index = thread_index(home)?.ok_or("Codex keeps no thread index in its home")?;
+    let Some(path) = index
         .query_row(
             "SELECT rollout_path FROM threads WHERE id = ?1",
             [id],
             |row| row.get::<_, String>(0),
         )
         .optional()
-        .map_err(|error| error.to_string())?;
-    Ok(path
-        .and_then(|path| PathBuf::from(path).canonicalize().ok())
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    PathBuf::from(path)
+        .canonicalize()
+        .ok()
         .filter(|path| {
             path.is_file()
                 && path
@@ -432,7 +437,9 @@ fn indexed_rollout(home: &std::path::Path, id: &str) -> Result<Option<PathBuf>, 
                     .file_stem()
                     .and_then(|stem| rollout_ids(stem.to_str()?))
                     .is_some_and(|(thread, _)| thread == id)
-        }))
+        })
+        .map(Some)
+        .ok_or_else(|| "Codex's thread index names no rollout of the thread".into())
 }
 
 /// Codex's thread index in the canonical `home`, opened to read, or nothing
@@ -659,6 +666,8 @@ mod tests {
             assert_eq!(Provider::Codex.session_file_id(path).as_deref(), Some(id));
         }
 
+        // Codex may keep its index elsewhere.
+        assert_eq!(rollout(&home, id).unwrap(), later);
         std::fs::write(home.join(STATE_DB), "").unwrap();
         let index = rusqlite::Connection::open(home.join(STATE_DB)).unwrap();
         // An index that can't be asked leaves the files' names to say.
@@ -681,12 +690,15 @@ mod tests {
         // It is not followed out of the history, nor to another thread.
         let outside = file("elsewhere", name.clone());
         point(&outside);
-        assert_eq!(rollout(&home, id).unwrap(), first);
-        point(&file(
+        assert_eq!(rollout(&home, id).unwrap(), later);
+        let other = file(
             "sessions/2026/11/09",
             format!("rollout-2026-11-09T10-00-00-{own}.jsonl"),
-        ));
-        assert_eq!(rollout(&home, id).unwrap(), first);
+        );
+        point(&other);
+        assert_eq!(rollout(&home, id).unwrap(), later);
+        // One the index doesn't have is found by its name.
+        assert_eq!(rollout(&home, own).unwrap(), other);
 
         // Archiving moves only the rollout the thread is at.
         std::fs::remove_file(&later).unwrap();
