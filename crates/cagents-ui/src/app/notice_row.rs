@@ -204,6 +204,8 @@ pub enum Action {
     ToggleDetails(Source),
     /// Go to the pane a notice is about.
     OpenPane(CardId),
+    /// Reopen the closed chat a notice says kept its unsent message.
+    ReopenKept(CardId),
     /// Go to the page of Settings a notice speaks of.
     OpenSettings(SettingsCategory),
 }
@@ -336,6 +338,12 @@ impl Cagents {
                     self.chrome_ui.close();
                 }
                 return self.focus_attention_card(card);
+            }
+            Action::ReopenKept(card) => {
+                if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
+                    self.chrome_ui.close();
+                }
+                return self.reopen_closed_pane(card);
             }
             Action::OpenSettings(page) => {
                 if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
@@ -528,8 +536,24 @@ impl Cagents {
                 })
                 .collect(),
             Some(NoticeKey::PaneMoved) => self.moved_pane_action().into_iter().collect(),
+            Some(NoticeKey::KeptDraft(card)) if self.kept_chat_entry(*card).is_some() => {
+                vec![NoticeAction::new(
+                    "Reopen",
+                    "Reopen the chat with its unsent message",
+                    chrome_ui::notice_reopen_id(entry.id),
+                    Message::NoticeRow(Action::ReopenKept(*card)),
+                )]
+            }
             Some(NoticeKey::WorktreeRestore(offer)) => self
                 .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))
+                .into_iter()
+                .collect(),
+            Some(NoticeKey::WorktreeCreate(creation)) => self
+                .worktree_creation_action(*creation, chrome_ui::notice_edit_creation_id(entry.id))
+                .into_iter()
+                .collect(),
+            Some(key @ (NoticeKey::SignIn(_) | NoticeKey::AccountSignIn(_))) => self
+                .sign_in_notice_action(key, chrome_ui::notice_sign_in_id(entry.id))
                 .into_iter()
                 .collect(),
             Some(NoticeKey::DiskNearlyFull) if self.offers_finished_worktrees() => {
@@ -540,6 +564,12 @@ impl Cagents {
                     Message::NoticeRow(Action::OpenSettings(SettingsCategory::Projects)),
                 )]
             }
+            Some(NoticeKey::WindowStillOpen(slot)) => vec![NoticeAction::new(
+                "Show it",
+                "Show the window that is still open",
+                chrome_ui::notice_show_window_id(entry.id),
+                Message::Device(device_ui::Action::ShowWindow(slot.clone())),
+            )],
             Some(NoticeKey::UpdateVerification(_)) => {
                 self.update_way_on(entry).into_iter().collect()
             }

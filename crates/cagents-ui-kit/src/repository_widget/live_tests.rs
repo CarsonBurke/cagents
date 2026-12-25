@@ -2751,6 +2751,37 @@ async fn staging_and_committing_the_change_being_read_keeps_the_line() {
     assert_eq!(runtime.reviewed_basis(), &DiffBasis::IndexToWorktree);
 }
 
+/// The change is committed after Git listed the file and before its texts were
+/// read, which then are the same. It is still found in the commit, and one
+/// that was discarded is not.
+#[tokio::test]
+async fn a_change_committed_before_its_texts_are_read_is_found() {
+    for commits in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        if commits {
+            git(root, &["commit", "-qam", "two"]);
+        } else {
+            git(root, &["checkout", "-q", "--", "notes.md"]);
+        }
+        runtime.retain_displayed_diff();
+        runtime.drop_mutable_diffs();
+        let task = runtime.ensure_current_diff(card);
+        settle(&mut runtime, task).await;
+        assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+        if commits {
+            assert!(runtime.diff_model().unwrap().sides_match());
+        }
+
+        refresh(&mut runtime, card).await;
+        assert_eq!(runtime.lost_change(), !commits);
+        if commits {
+            assert_eq!(runtime.diff_basis, head_change(root, "HEAD"));
+        }
+    }
+}
+
 /// Going back to a change an agent staged goes to it as it was left: staged,
 /// in the list it was opened from.
 #[tokio::test]
@@ -3299,6 +3330,9 @@ async fn undo_brings_back_a_change_reverted_in_its_diff() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let (card, mut runtime) = reading_change(root, false).await;
+    assert!(
+        runtime.configure_save_recovery(Default::default(), vec![root.canonicalize().unwrap()])
+    );
     runtime.set_auto_save(false);
     let changed = runtime.editor_text().unwrap();
     let task = runtime.working_diff_task(card);
@@ -3317,9 +3351,11 @@ async fn undo_brings_back_a_change_reverted_in_its_diff() {
     };
     let task = runtime.update(save());
     settle(&mut runtime, task).await;
+    assert_eq!(runtime.save_error(), None);
     refresh(&mut runtime, card).await;
     assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
-    assert!(runtime.shows_diff() && runtime.lost_change());
+    assert!(runtime.shows_diff());
+    assert!(runtime.lost_change());
     assert!(runtime.displayed_diff_state().is_none());
 
     assert!(runtime.steps_history_in_diff(false));
@@ -3330,6 +3366,7 @@ async fn undo_brings_back_a_change_reverted_in_its_diff() {
         if saved {
             let task = runtime.update(save());
             settle(&mut runtime, task).await;
+            assert_eq!(runtime.save_error(), None);
             refresh(&mut runtime, card).await;
             assert_eq!(
                 std::fs::read_to_string(root.join("notes.md")).unwrap(),

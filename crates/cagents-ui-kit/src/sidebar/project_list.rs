@@ -376,12 +376,20 @@ pub(super) fn view_inner<'a>(
     ));
     content = content.width(Length::Fill).height(Length::Fill);
 
+    // The search field answers its own Escape. From any other control here,
+    // one that nothing else wants closes the field as well.
+    let search_open = !compact && !modal_open && state.nav.controls_expanded;
     design::docked_primary_layer(
         crate::interaction::layer(
-            widget::container(content)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
+            crate::interaction::focused_unclaimed_key(
+                widget::container(content)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                move |event| {
+                    (search_open && crate::interaction::is_plain_escape(event))
+                        .then_some(SidebarAction::ToggleControls)
+                },
+            ),
             // The pane's fill sets it apart from the content, as the
             // inspector's does, so its edge draws no rule at rest.
             widget::container(resize_handle(
@@ -912,6 +920,11 @@ pub fn commit_message_focus_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -
 /// opens.
 pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
     publish_branch_focus_id_for(PanelScope::Standalone, key)
+}
+
+/// The header's Push, or Publish while the branch has no upstream.
+pub fn push_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.entity("panel.push", key.worktree_id)
 }
 
 /// The header's Pull or Fetch.
@@ -2700,9 +2713,11 @@ pub(super) fn worktree_group_row(
             modal_open,
         ));
     RowInteraction::worktree_disclosure(
-        grid.mount(crate::interaction::tooltip(
+        // Its name and whether it is open say what the tip does.
+        grid.mount(crate::interaction::tooltip_described(
             crate::interaction::expanded(control, expanded),
             tip,
+            "",
         )),
         project.id,
         !modal_open,
@@ -4010,7 +4025,7 @@ fn status_of<Message: Clone + 'static>(
                 let tip = match failure {
                     _ if !alone => Cow::Owned(summary.description()),
                     Some(failure) => Cow::Borrowed(failure.label()),
-                    None => Cow::Borrowed(state.look().label),
+                    None => Cow::Borrowed(summary.label(state)),
                 };
                 crate::interaction::tooltip(indicator, tip)
             }
@@ -4282,13 +4297,15 @@ pub(super) fn channel_view(
             inert,
         ));
     let action = row_quick_delete(
-        crate::interaction::tooltip(
+        crate::interaction::tooltip_described(
             action,
             rail_tooltip(
                 &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), new_slot),
                 deletion,
                 compact,
             ),
+            // The name says all the tip does; so for a pane's row too.
+            "",
         ),
         &channel.delete_name,
         gated(
@@ -4505,7 +4522,7 @@ pub(super) fn card_view(
         ));
     RowInteraction::selectable(
         grid.mount(card_context_controls(
-            crate::interaction::tooltip(control, tip),
+            crate::interaction::tooltip_described(control, tip, ""),
             card.id,
             modal_open,
             unfinished.is_some_and(|left| left.settles),
@@ -4676,9 +4693,11 @@ pub(super) fn in_progress_section(
         .on_press_maybe(gated(SidebarAction::ToggleInProgress, modal_open));
     let mut column = widget::column::with_capacity(1 + if collapsed { 0 } else { count })
         .width(Length::Fill)
-        .push(grid.mount(crate::interaction::tooltip(
+        // Its name and whether it is open say what the tip does.
+        .push(grid.mount(crate::interaction::tooltip_described(
             crate::interaction::expanded(header, !collapsed),
             tip,
+            "",
         )));
     if !collapsed {
         for row in rows {
@@ -4756,7 +4775,7 @@ fn in_progress_row(
         .on_press_maybe(gated(action, modal_open));
     let tip = format!("{title} · {place}\n{news}");
     let tip = with_new_slot_hint(Cow::Owned(tip), nav.opens_in_new_slot(row.row())).into_owned();
-    let control = grid.mount(crate::interaction::tooltip(control, tip));
+    let control = grid.mount(crate::interaction::tooltip_described(control, tip, ""));
     let control = match row.item {
         InProgressItem::Channel(channel) => channel_context_controls(
             control,
@@ -5328,7 +5347,11 @@ pub(super) fn worktree_view(
             tooltip.push_str(&line);
         }
     }
-    let action = crate::interaction::tooltip(action, rail_tooltip(&tooltip, deletion, compact));
+    let action = crate::interaction::tooltip_described(
+        action,
+        rail_tooltip(&tooltip, deletion, compact),
+        chrome.description.to_string(),
+    );
     let action = if quick_delete {
         row_quick_delete(
             action,

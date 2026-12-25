@@ -531,6 +531,8 @@ impl Cagents {
                 .flat_map(|view| view.panes.iter().map(|pane| pane.id))
                 .collect::<HashSet<_>>()
         };
+        // Panes that took over what another pane of their chat left unsent.
+        let mut took_unsent = Vec::new();
         // A view read on its own can show where a pane went before the edit
         // that took it out of the view it left. Shown in both, the pane would
         // be published as moving back.
@@ -538,7 +540,13 @@ impl Cagents {
             self.keep_newest_placements(&mut views);
         }
         if let Some(topology) = topology {
-            let adoptions = self.prepare_shared_aliases_in(&views, &owned, selected, topology);
+            let adoptions = self.prepare_shared_aliases_in(
+                &views,
+                &owned,
+                selected,
+                topology,
+                &mut took_unsent,
+            );
             self.publish_adopted_seed_layouts(&mut views, &mut owned, selected, &adoptions);
             // A seed's layout already carries its panes' names.
             self.publish_carried_names(&mut views);
@@ -658,6 +666,11 @@ impl Cagents {
         if !presentation {
             phase.mark("shared_project");
         }
+        // Projecting a view can put a pane back to connecting, and one that
+        // connects asks by itself, so only now is it known which are to ask.
+        for card in took_unsent {
+            tasks.push(self.ask_moved_unconfirmed(card));
+        }
         tasks.push(self.finish_shared_viewport_projection(front, viewport));
         phase.mark(stage("selected_project", "shared_viewport"));
         self.shared_views.applying = false;
@@ -667,7 +680,7 @@ impl Cagents {
         // Held reported titles stay held: publishing them on every view
         // acknowledgment would publish each title again as its own echo.
         let save_timing = measure(Stage::Save);
-        let _ = self.save_projected_workspace(presentation, |app| {
+        let _ = self.save_projected_workspace(presentation, |app, _| {
             let revision =
                 matches!(projection, ViewProjection::All).then(|| app.view_topology_revision());
             if revision.is_some_and(|revision| app.reconciled_publication_still_holds(revision)) {
@@ -751,18 +764,27 @@ impl Cagents {
     #[cfg(test)]
     pub(super) fn prepare_shared_aliases(&mut self, views: &[View], owned: &HashSet<CardId>) {
         let kept = self.kept_view_topology();
-        let _ = self.prepare_shared_aliases_in(views, owned, None, &kept.scope_topology());
+        let _ = self.prepare_shared_aliases_in(
+            views,
+            owned,
+            None,
+            &kept.scope_topology(),
+            &mut Vec::new(),
+        );
         // Outside a reconciliation, no projection follows to take the
         // detached aliases out of the strip.
         self.remove_detached_from_strip();
     }
 
+    /// Adds each pane that takes over an alias's unsent text and messages to
+    /// `took_unsent`.
     pub(super) fn prepare_shared_aliases_in(
         &mut self,
         views: &[View],
         owned: &HashSet<CardId>,
         selected: Option<&HashSet<Scope>>,
         topology: &ViewScopeTopology<'_>,
+        took_unsent: &mut Vec<CardId>,
     ) -> HashMap<Scope, HashMap<CardId, CardId>> {
         self.shared_views.reset_blocked_scopes();
         let display_index = views::ManagedDisplayIndex::new(&self.workspace_model);
@@ -807,38 +829,21 @@ impl Cagents {
                             .shared_views
                             .deferred_seed_publications
                             .contains(&view.scope)
-                        && match &view.scope {
-                            Scope::Channel(id) => self
-                                .durable
-                                .channels
-                                .iter()
-                                .any(|channel| channel.id == *id),
-                            Scope::Worktree { repository, .. } => self
-                                .sidebar_model
-                                .projects
-                                .iter()
-                                .any(|project| &project.repository == repository),
-                        };
+                        && self.view_scope_open_here(&view.scope);
                     if !ready {
                         if copy {
                             continue;
                         }
                         for scope in self.local_scopes_listing_with_topology(alias, topology) {
                             if scope != view.scope {
-                                self.shared_views.blocked.insert(scope);
+                                self.shared_views
+                                    .block_scope(scope, ScopeBlocker::View(view.scope.clone()));
                             }
                         }
                         continue;
                     }
-                    let resolution = if matches!(shared.kind, CardKind::Terminal(_)) {
-                        if self.can_rekey_shared_terminal_draft(alias, shared.id) {
-                            AliasResolution::Adopt
-                        } else {
-                            AliasResolution::Block
-                        }
-                    } else {
-                        self.chat_alias_resolution(alias, shared, copy, &drafted)
-                    };
+                    let taken = drafted.contains(&shared.id);
+                    let resolution = self.alias_resolution(alias, shared, copy, taken);
                     if resolution == AliasResolution::MoveDraft {
                         drafted.insert(shared.id);
                     }
@@ -874,9 +879,15 @@ impl Cagents {
                             // Projecting the view would attach what the alias
                             // still runs to a second pane beside it, so the
                             // whole view waits for it.
-                            self.shared_views.blocked.insert(view.scope.clone());
+                            let blocker = ScopeBlocker::Pane {
+                                alias,
+                                shared: shared.id,
+                                taken,
+                            };
+                            self.shared_views
+                                .block_scope(view.scope.clone(), blocker.clone());
                             for scope in self.local_scopes_listing_with_topology(alias, topology) {
-                                self.shared_views.blocked.insert(scope);
+                                self.shared_views.block_scope(scope, blocker.clone());
                             }
                             let pane = self.alias_name(alias);
                             self.status = Some(TransientNotice::warning(
@@ -900,6 +911,7 @@ impl Cagents {
                     runtime.restore_unsent_after_recall();
                 }
                 self.move_unsent_chat(alias, shared.id);
+                took_unsent.push(shared.id);
             }
             if let CardKind::Terminal(session) = &shared.kind {
                 if !self.rekey_shared_terminal_draft(alias, shared.id) {
@@ -1065,13 +1077,61 @@ impl Cagents {
         }
     }
 
-    /// What becomes of a local chat `alias` of the view's `shared` pane.
-    pub(super) fn chat_alias_resolution(
+    /// What becomes of a local `alias` of the view's `shared` pane. `copy` is
+    /// whether it is a kept copy of a draft, and `taken` whether another
+    /// alias's draft already goes to the shared pane.
+    fn alias_resolution(
         &self,
         alias: CardId,
         shared: &Pane,
         copy: bool,
-        drafted: &HashSet<CardId>,
+        taken: bool,
+    ) -> AliasResolution {
+        if !matches!(shared.kind, CardKind::Terminal(_)) {
+            self.chat_alias_resolution(alias, shared, copy, taken)
+        } else if self.can_rekey_shared_terminal_draft(alias, shared.id) {
+            AliasResolution::Adopt
+        } else {
+            AliasResolution::Block
+        }
+    }
+
+    /// The pane that still keeps `alias` from giving way to `shared`, and with
+    /// what. None once the next pass would let it: this asks what that pass
+    /// asks, so the two agree between passes too.
+    pub(in crate::app) fn pane_holding(
+        &self,
+        alias: CardId,
+        shared: CardId,
+        taken: bool,
+    ) -> Option<(CardId, PaneHold)> {
+        if !self.card_state(alias)?.existence.is_open() {
+            return None;
+        }
+        let pane = self
+            .workspace_model
+            .views
+            .iter()
+            .flat_map(|view| &view.panes)
+            .find(|pane| pane.id == shared)?;
+        let copy = self.is_retained_chat_copy(alias);
+        if self.alias_resolution(alias, pane, copy, taken) != AliasResolution::Block {
+            None
+        } else if matches!(pane.kind, CardKind::Terminal(_)) {
+            self.shared_terminal_hold(alias, shared)
+        } else {
+            // Without work of its own the alias would give way at once.
+            self.chat_local_work(alias).map(|hold| (alias, hold))
+        }
+    }
+
+    /// What becomes of a local chat `alias` of the view's `shared` pane.
+    fn chat_alias_resolution(
+        &self,
+        alias: CardId,
+        shared: &Pane,
+        copy: bool,
+        taken: bool,
     ) -> AliasResolution {
         if !self.shared_chat_has_local_work(alias) {
             return AliasResolution::Adopt;
@@ -1088,7 +1148,7 @@ impl Cagents {
         // stays with the runtime that started it.
         if same_conversation
             && !self.chat_alias_busy(alias)
-            && !drafted.contains(&shared.id)
+            && !taken
             && !self.shared_chat_has_local_work(shared.id)
         {
             return AliasResolution::MoveDraft;
@@ -1125,8 +1185,24 @@ impl Cagents {
         }
     }
 
+    /// Whether this window has `scope`'s channel or project.
+    pub(in crate::app) fn view_scope_open_here(&self, scope: &Scope) -> bool {
+        match scope {
+            Scope::Channel(id) => self
+                .durable
+                .channels
+                .iter()
+                .any(|channel| channel.id == *id),
+            Scope::Worktree { repository, .. } => self
+                .sidebar_model
+                .projects
+                .iter()
+                .any(|project| &project.repository == repository),
+        }
+    }
+
     /// How a notice names local pane `alias`.
-    pub(super) fn alias_name(&self, alias: CardId) -> String {
+    pub(in crate::app) fn alias_name(&self, alias: CardId) -> String {
         self.card_state(alias)
             .map(|card| self.card_display_title(card).trim())
             .filter(|title| !title.is_empty())

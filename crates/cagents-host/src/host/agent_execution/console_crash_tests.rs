@@ -501,6 +501,7 @@ impl Fixture {
                 until: std::time::Instant::now(),
                 withdrawn: &|| false,
                 chosen: false,
+                keeps_settings: false,
             }),
             Default::default(),
         );

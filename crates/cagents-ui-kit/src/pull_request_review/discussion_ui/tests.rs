@@ -559,7 +559,7 @@ fn a_fenced_reanchor_receipt_can_finish_while_an_unrelated_modal_is_open() {
     let callback = crate::pull_request_review::Action::Discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision: state.discussion.composer_revision,
-        context: state.context.clone().unwrap(),
+        context: Box::new(state.context.clone().unwrap()),
         result: Ok(mapped.clone()),
         away: false,
     });
@@ -587,7 +587,7 @@ fn late_reanchor_cannot_retarget_a_replacement_reply() {
     drop(state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision,
-        context,
+        context: Box::new(context),
         result: Ok(anchor()),
         away: false,
     }));
@@ -612,7 +612,7 @@ fn selecting_another_gutter_anchor_invalidates_an_inflight_mapping() {
     drop(state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision,
-        context,
+        context: Box::new(context),
         result: Ok(anchor()),
         away: false,
     }));
@@ -639,7 +639,7 @@ fn same_draft_mapping_preserves_text_typed_while_git_runs() {
     drop(state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision,
-        context,
+        context: Box::new(context),
         result: Ok(mapped.clone()),
         away: false,
     }));
@@ -1356,6 +1356,278 @@ fn dismissing_the_review_returns_to_its_control() {
     assert!(!state.discussion.review_open);
 }
 
+/// Whatever closes what the person was writing in hands the keyboard back to
+/// the control that opened it, or to the diff for a comment on lines.
+#[test]
+fn a_comment_that_closes_returns_the_keyboard_to_what_opened_it() {
+    let mut state = ready();
+    let reply = Action::Reply("thread".into());
+    let on_file = Action::BeginFile("file.rs".into());
+    for (begin, opener) in [
+        (reply, Some(state.reply_id("thread"))),
+        (on_file, Some(state.question_ids.comment_on_file.clone())),
+        (Action::Begin(anchor()), None),
+    ] {
+        drop(state.update_discussion(begin.clone()));
+        drop(state.take_effects());
+        drop(state.update_discussion(Action::Cancel));
+        assert_eq!(
+            state.take_effects(),
+            [Effect::ReturnKeyboard(opener.clone())]
+        );
+
+        drop(state.update_discussion(begin));
+        state.discussion.busy = true;
+        state.discussion.sent = Some(cache::Sent::Composer);
+        drop(state.take_effects());
+        drop(state.update_discussion(Action::Finished {
+            generation: state.generation,
+            outcome: Outcome::Applied,
+        }));
+        assert!(state.discussion.composer.is_none());
+        assert!(
+            state
+                .take_effects()
+                .contains(&Effect::ReturnKeyboard(opener))
+        );
+    }
+}
+
+/// Undo and Dismiss leave with the last offer. The keyboard goes to the
+/// comment that is back, or where cancelling it had led.
+#[test]
+fn an_offer_to_undo_that_leaves_hands_on_the_keyboard() {
+    use crate::ui_controls::focuses;
+    let mut state = ready();
+    let composer = state.question_ids.composer.clone();
+    for (begin, opener) in [
+        (
+            Action::Reply("thread".into()),
+            Some(state.reply_id("thread")),
+        ),
+        (Action::Begin(anchor()), None),
+    ] {
+        drop(state.update_discussion(begin));
+        write_draft(&mut state, "Why twice?");
+        drop(state.update_discussion(Action::Cancel));
+        assert!(focuses(state.update_discussion(Action::Undo), &composer));
+        drop(state.update_discussion(Action::Cancel));
+        drop(state.take_effects());
+        drop(state.update_discussion(Action::Forget));
+        assert_eq!(state.take_effects(), [Effect::ReturnKeyboard(opener)]);
+        drop(state.update_discussion(Action::Forget));
+        assert!(state.take_effects().is_empty(), "nothing was offered");
+    }
+
+    // What is being written goes first.
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.update_discussion(Action::BeginFile("file.rs".into())));
+    drop(state.take_effects());
+    drop(state.update_discussion(Action::Forget));
+    assert_eq!(
+        state.take_effects(),
+        [Effect::ReturnKeyboard(Some(composer))]
+    );
+}
+
+/// The offer before the one dismissed takes its place under the keyboard, so
+/// holding Enter must not dismiss that one as well.
+#[test]
+fn one_press_of_enter_dismisses_one_offer() {
+    use crate::ui_controls::accessibility_probe::{control_bounds, headless_renderer};
+    use cosmic::iced::advanced::{
+        clipboard, mouse,
+        widget::{Operation, operation::Focusable},
+    };
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+
+    /// Focuses the control at a point.
+    struct FocusAt(iced::Point);
+    impl Operation for FocusAt {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            _: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn Focusable,
+        ) {
+            if bounds.contains(self.0) {
+                state.focus();
+            }
+        }
+    }
+
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
+    for action in [
+        Action::Begin(anchor()),
+        Action::Reply("thread".into()),
+        Action::Edit("comment".into()),
+    ] {
+        drop(state.update_discussion(action));
+        write_draft(&mut state, "Why twice?");
+        drop(state.update_discussion(Action::Cancel));
+    }
+    assert_eq!(state.discussion.cancelled.len(), 3);
+
+    let (_, dismiss) = control_bounds(state.notice(false), 900.0)
+        .into_iter()
+        .find(|(name, _)| name == "Dismiss")
+        .expect("the offer can be dismissed");
+    let mut focus = Some(FocusAt(dismiss.center()));
+    let mut renderer = headless_renderer();
+    let mut cache = Cache::default();
+    for (repeat, left) in [(false, 2), (true, 2), (true, 2), (false, 1), (true, 1)] {
+        let mut ui = UserInterface::build(
+            state.notice(false),
+            iced::Size::new(900.0, 2000.0),
+            cache,
+            &mut renderer,
+        );
+        if let Some(mut focus) = focus.take() {
+            ui.operate(&renderer, &mut focus);
+        }
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Enter),
+                modified_key: Key::Named(Named::Enter),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat,
+            })],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        cache = ui.into_cache();
+        for message in messages {
+            drop(state.update_inner(message));
+        }
+        assert_eq!(state.discussion.cancelled.len(), left);
+    }
+}
+
+/// "Dismiss" and "Retry saving draft" leave with their rows. The keyboard goes
+/// to the comment being written, or else back to the diff.
+#[test]
+fn a_notice_that_leaves_hands_on_the_keyboard() {
+    use super::super::Action as ReviewAction;
+    let mut state = ready();
+    let composer = state.question_ids.composer.clone();
+    for place in [None, Some(composer)] {
+        if place.is_some() {
+            drop(state.update_discussion(Action::Begin(anchor())));
+        }
+        drop(state.take_effects());
+        state.notice = Some("Could not mark file.rs as viewed.".into());
+        drop(state.update_inner(ReviewAction::DismissNotice));
+        assert_eq!(
+            state.take_effects(),
+            [Effect::ReturnKeyboard(place.clone())]
+        );
+        drop(state.update_inner(ReviewAction::DismissNotice));
+        assert!(state.take_effects().is_empty(), "nothing was said");
+        state.cache_save_error = Some("Disk full".into());
+        drop(state.update_inner(ReviewAction::RetryCacheSave));
+        assert_eq!(state.take_effects(), [Effect::ReturnKeyboard(place)]);
+    }
+}
+
+/// A comment on a line that was removed is drawn beneath it, too.
+#[test]
+fn a_cancelled_comment_on_a_removed_line_is_shown_again() {
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(Anchor {
+        side: ReviewDiffSide::Left,
+        ..anchor()
+    })));
+    write_draft(&mut state, "Why drop it?");
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.take_effects());
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(
+        state.take_effects(),
+        [
+            Effect::RevealLineDiscussion {
+                side: ReviewDiffSide::Left,
+                line: 7
+            },
+            Effect::ReturnKeyboard(Some(state.question_ids.composer.clone()))
+        ]
+    );
+}
+
+/// Two panes may show the same pull request, whose threads and comments have
+/// the same names in both.
+#[test]
+fn the_controls_of_a_comment_are_its_own_panes() {
+    let (one, other) = (ready(), ready());
+    assert_eq!(one.reply_id("thread"), one.reply_id("thread"));
+    assert_ne!(one.reply_id("thread"), other.reply_id("thread"));
+    assert_ne!(one.edit_id("comment"), other.edit_id("comment"));
+}
+
+/// Answering that what was sent isn't on GitHub leads back to it, to be sent
+/// again.
+#[test]
+fn a_draft_that_was_not_sent_takes_the_keyboard_back() {
+    let settled = |sent, arrived| {
+        let mut state = ready();
+        if sent != cache::Sent::Summary {
+            drop(state.update_discussion(Action::Begin(anchor())));
+            drop(state.update_discussion(Action::Preview));
+        }
+        state.discussion.busy = true;
+        state.discussion.sent = Some(sent);
+        drop(state.update_discussion(Action::Finished {
+            generation: state.generation,
+            outcome: Outcome::Unknown("reply lost".into()),
+        }));
+        drop(state.take_effects());
+        drop(state.update_discussion(Action::Settle { arrived }));
+        (state.take_effects(), state)
+    };
+    let shows = Effect::RevealLine {
+        side: ReviewDiffSide::Right,
+        line: 7,
+    };
+
+    let (effects, state) = settled(cache::Sent::Composer, false);
+    let draft = Effect::ReturnKeyboard(Some(state.question_ids.composer.clone()));
+    assert_eq!(effects, [shows, draft]);
+    assert!(!state.discussion.composer.as_ref().unwrap().preview);
+
+    let (effects, state) = settled(cache::Sent::Composer, true);
+    assert!(state.discussion.composer.is_none());
+    assert_eq!(effects, [Effect::ReturnKeyboard(None)]);
+
+    let (effects, state) = settled(cache::Sent::Summary, false);
+    let review = Effect::ReturnKeyboard(Some(state.question_ids.review.clone()));
+    assert_eq!(effects, [review]);
+
+    // A reply whose discussion is gone by then is above every file.
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
+    drop(state.update_discussion(Action::Reply("thread".into())));
+    write_draft(&mut state, "Agreed");
+    state.discussion.sent = Some(cache::Sent::Composer);
+    state.discussion.unknown = Some("reply lost".into());
+    read_discussion(&mut state, PullRequestConversation::default());
+    drop(state.take_effects());
+    drop(state.update_discussion(Action::Settle { arrived: false }));
+    let draft = Effect::ReturnKeyboard(Some(state.question_ids.composer.clone()));
+    assert_eq!(state.take_effects(), [Effect::RevealFileDiscussion, draft]);
+}
+
 /// The popover opens with the keyboard in the review's summary, so Tab goes
 /// on to its choices and Submit rather than to the pane behind it.
 #[test]
@@ -1559,7 +1831,7 @@ fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
     let answered = state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision: state.discussion.composer_revision,
-        context: state.context.clone().unwrap(),
+        context: Box::new(state.context.clone().unwrap()),
         result: Ok(anchor()),
         away: false,
     });
@@ -1586,7 +1858,7 @@ fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
     let answer = Action::Reanchored {
         generation: state.generation,
         composer_revision: state.discussion.composer_revision,
-        context: state.context.clone().unwrap(),
+        context: Box::new(state.context.clone().unwrap()),
         result: Ok(anchor()),
         away: false,
     };
@@ -1759,7 +2031,8 @@ fn a_cancelled_reply_to_a_thread_that_is_gone_comes_back_on_its_line() {
             } else {
                 reveals_line_7()
             };
-            assert_eq!(state.take_effects(), [shows]);
+            let back = Effect::ReturnKeyboard(Some(state.question_ids.composer.clone()));
+            assert_eq!(state.take_effects(), [shows, back]);
         }
     }
 }
@@ -2461,6 +2734,30 @@ fn review_popover_is_disclosed_on_demand_and_closing_it_drops_a_confirmation() {
     );
 }
 
+/// On your own pull request the popover says once, beside the choices it
+/// greys, that you can only comment, and on another's not at all.
+#[test]
+fn a_review_of_your_own_pull_request_says_once_what_you_cannot_do() {
+    for own in [true, false] {
+        let mut state = ready();
+        state.context.as_mut().unwrap().viewer_is_author = own;
+        drop(state.update_discussion(Action::ToggleReview));
+        let texts = crate::pull_request_review::tests::element_texts(state.review_popup_for_test());
+        let said: Vec<_> = texts
+            .iter()
+            .filter(|text| text.contains("your own pull request"))
+            .collect();
+        if own {
+            assert_eq!(
+                said,
+                ["You can’t approve or request changes on your own pull request."]
+            );
+        } else {
+            assert!(said.is_empty(), "{said:?}");
+        }
+    }
+}
+
 #[test]
 fn a_submitted_review_closes_its_popover_and_resets_the_draft() {
     let mut state = ready();
@@ -2474,6 +2771,8 @@ fn a_submitted_review_closes_its_popover_and_resets_the_draft() {
         outcome: Outcome::Applied,
     }));
     assert!(!state.discussion.review_open);
+    let back = Effect::ReturnKeyboard(Some(state.question_ids.review.clone()));
+    assert!(state.take_effects().contains(&back));
     assert_eq!(state.discussion.event, ReviewEvent::Comment);
     assert!(state.discussion.summary.text().trim().is_empty());
     assert_eq!(state.notice.as_deref(), Some("Review submitted to GitHub."));
@@ -2501,6 +2800,13 @@ fn a_refused_submission_keeps_the_popover_and_its_draft() {
             outcome,
         }));
         assert!(state.discussion.review_open);
+        assert!(
+            !state
+                .take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReturnKeyboard(_))),
+            "the person is still in the popover"
+        );
         assert_eq!(state.discussion.summary.text().trim(), "Needs work");
         assert_eq!(state.discussion.submit_error.as_deref(), Some(said));
         assert!(
@@ -3086,6 +3392,24 @@ fn ctrl_enter_in_a_review_summary_asks_to_submit_it() {
     );
 }
 
+/// The line of a new comment isn't shown over edits that aren't saved, which
+/// the review says instead. What is to be written waits with it.
+#[test]
+fn a_line_is_not_shown_over_edits_that_are_not_saved() {
+    let card = crate::model::CardId::new();
+    let mut runtime = crate::repository_widget::RepositoryRuntime::dirty_fixture(card);
+    assert!(runtime.blocks_navigation() && !runtime.is_saving());
+    let mut state = ready();
+    let begin = super::super::Action::Discussion(Action::Begin(anchor()));
+    let (_, applied) = state.apply_action(card, begin, &mut runtime);
+    assert!(applied.repository_tasks.is_empty(), "the file stays put");
+    assert_eq!(
+        state.notice.as_deref(),
+        Some(crate::pull_request_review::UNSAVED_EDITS)
+    );
+    assert!(state.discussion.composer.is_some());
+}
+
 /// Choosing a line is followed by typing, and by Ctrl+Enter, which does what
 /// the comment's first button does.
 #[test]
@@ -3094,6 +3418,11 @@ fn a_comment_on_a_line_is_written_and_sent_from_the_keyboard() {
     let id = state.question_ids.composer.clone();
     let begun = state.update_discussion(Action::Begin(anchor()));
     assert!(crate::ui_controls::focuses(begun, &id));
+    let shows = |line| Effect::RevealLine {
+        side: ReviewDiffSide::Right,
+        line,
+    };
+    assert_eq!(state.take_effects(), [shows(7)], "its line is drawn first");
     let sent = |state: &State| {
         sent_from(
             state.annotation("file.rs", None, Some(7), false),
@@ -3122,6 +3451,7 @@ fn a_comment_on_a_line_is_written_and_sent_from_the_keyboard() {
         ..anchor()
     }));
     assert!(crate::ui_controls::focuses(moved, &id));
+    assert_eq!(state.take_effects(), [shows(8)]);
     assert!(!state.discussion.composer.as_ref().unwrap().preview);
 }
 
@@ -3479,4 +3809,58 @@ async fn a_comment_shown_in_two_windows_goes_out_once() {
     drop(first.update_discussion(posted));
     assert_eq!(first.discussion.comment.text(), "");
     assert_eq!(api.comments.lock().unwrap().len(), 3);
+}
+
+fn accessible_nodes(mut element: Element<'_, Action>) -> Vec<iced_accessibility::accesskit::Node> {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 600.0)),
+    );
+    let nodes =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .map(|node| node.node().clone())
+        .collect()
+}
+
+/// A review's verdict is one of three, and a screen reader hears which.
+#[test]
+fn a_verdict_says_whether_it_is_chosen() {
+    use iced_accessibility::accesskit::{Role, Toggled};
+    for (selected, toggled) in [(true, Toggled::True), (false, Toggled::False)] {
+        let nodes = accessible_nodes(event_choice(
+            ReviewEvent::Approve,
+            "Ready to merge",
+            selected,
+            true,
+        ));
+        let choice = nodes
+            .iter()
+            .find(|node| node.role() == Role::RadioButton)
+            .expect("a verdict is a radio button");
+        assert_eq!(choice.label(), Some(ReviewEvent::Approve.label()));
+        assert_eq!(choice.description(), Some("Ready to merge"));
+        assert_eq!(choice.toggled(), Some(toggled));
+    }
+}
+
+/// What became of a write is said aloud, wherever the keyboard is.
+#[test]
+fn what_a_write_came_to_is_announced() {
+    let mut state = ready();
+    state.notice = Some("Review submitted to GitHub.".into());
+    let notice = state.pane_notice(false);
+    let nodes = accessible_nodes(notice.map(|_| Action::Preview));
+    assert!(nodes.iter().any(|node| {
+        node.label() == Some("Review submitted to GitHub.") && node.live() == Some(Live::Polite)
+    }));
 }

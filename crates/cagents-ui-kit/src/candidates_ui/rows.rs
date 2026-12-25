@@ -14,7 +14,7 @@ use std::{
 use crate::{
     candidates::{Candidate, State as CandidateState},
     settings::PullRequestFilter,
-    work::{Board, Column, DAY_MS, Item, ItemKey, PullRequestState, Size},
+    work::{Board, Column, DAY_MS, Forge, Item, ItemKey, PullRequestState, Size},
     work_ui::CardRef,
 };
 
@@ -326,6 +326,24 @@ fn tell_namesakes_apart(rows: &mut [Row]) {
     }
 }
 
+/// Whether two boards have the same work, told apart at most by when the
+/// projects and GitHub were last read.
+pub fn same_work(was: &Board, now: &Board) -> bool {
+    let same_forge = |was: &Forge, now: &Forge| match (was, now) {
+        (Forge::Synced { error: was, .. }, Forge::Synced { error: now, .. }) => was == now,
+        (was, now) => was == now,
+    };
+    was.stale_after_days == now.stale_after_days
+        && was.projects.len() == now.projects.len()
+        && was.projects.iter().zip(&now.projects).all(|(was, now)| {
+            was.repository == now.repository
+                && was.base == now.base
+                && was.scan_error == now.scan_error
+                && same_forge(&was.forge, &now.forge)
+        })
+        && was.items == now.items
+}
+
 /// What the person narrowed the list to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
@@ -346,22 +364,19 @@ impl Filter {
             || !self.query.trim().is_empty()
     }
 
-    /// What is typed alone, without the choices beside it.
-    pub fn typed(&self) -> Self {
-        Self {
-            query: self.query.clone(),
-            ..Self::default()
+    /// How many of these rows it lets through: the old ones, which no count
+    /// has among the others, only where there is nothing else.
+    pub fn finds(&self, rows: &[Row]) -> usize {
+        let (old, current): (Vec<_>, Vec<_>) = rows
+            .iter()
+            .zip(self.matches(rows))
+            .filter(|(_, found)| *found)
+            .partition(|(row, _)| row.old);
+        if current.is_empty() {
+            old.len()
+        } else {
+            current.len()
         }
-    }
-
-    /// Whether it keeps one project's work, or what is worked on.
-    pub fn narrows_otherwise(&self) -> bool {
-        self.worked_on || self.project.is_some()
-    }
-
-    /// Whether it lets any of these rows through.
-    pub fn finds_any(&self, rows: &[Row]) -> bool {
-        self.matches(rows).contains(&true)
     }
 
     pub fn has_project(&self, row: &Row) -> bool {
@@ -601,8 +616,8 @@ pub(super) mod tests {
         candidates::StewardMode,
         model::TerminalId,
         work::{
-            Activity, ActivitySource, Comparison, Dirty, Forge, Head, Project, PullRequest,
-            Session, Worktree,
+            Activity, ActivitySource, Comparison, Dirty, Head, Project, PullRequest, Session,
+            Worktree,
         },
     };
 
@@ -1070,8 +1085,8 @@ pub(super) mod tests {
             ..Filter::default()
         };
         assert!(found(&local).is_empty());
-        assert!(!local.finds_any(&rows));
-        assert!(local.typed().finds_any(&rows));
+        assert_eq!(local.finds(&rows), 0);
+        assert_eq!(query("labels").finds(&rows), 1);
         assert_eq!(
             Counts::of(&rows, &local),
             Counts {

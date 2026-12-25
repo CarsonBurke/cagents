@@ -115,6 +115,30 @@ fn start(mut recorder: Recorder) -> io::Result<(Events, Writer)> {
     ))
 }
 
+/// Appends that a stop left `pid` running. The daemon's helpers have no
+/// subscriber, so this writes for itself, from whichever process stopped it.
+pub(crate) fn record_left_running(pid: i32, reason: &'static str) {
+    // A test must not write to the log of whoever runs it.
+    if cfg!(any(test, feature = "test-support")) {
+        return;
+    }
+    let recorded = super::state_path()
+        .and_then(|path| {
+            Recorder::open_version(
+                &path.join("daemon-events"),
+                Product::Daemon,
+                crate::version(),
+            )
+        })
+        .and_then(|mut recorder| {
+            let reason = SourceText(bounded(reason));
+            recorder.append_with_gap(Event::LeftRunning { pid, reason }, &mut 0)
+        });
+    if recorded.is_err() {
+        eprintln!("{LOG_UNAVAILABLE}");
+    }
+}
+
 /// Install the daemon subscriber. Raw stderr keeps its local debug filter.
 /// The separate private sink records only static warning and error metadata.
 pub fn install(default_filter: &str) -> Option<Writer> {

@@ -8,6 +8,24 @@ pub const HOME_OPTION: &str = "--gemini_dir";
 pub const ACP_HOME_ALIAS: &str = "--gemini-dir";
 const HOME_PATH_ERROR: &str = "Antigravity needs an absolute account home";
 
+/// Whether `name` takes the argument after it as its value.
+pub(crate) fn takes_value(name: &str) -> bool {
+    Provider::Antigravity.is_value_option(name)
+        || Provider::Antigravity.is_identity_option(name)
+        || matches!(
+            name,
+            "--input-format"
+                | "--json-schema"
+                | "--output-format"
+                | "--print"
+                | "--print-timeout"
+                | "--prompt"
+                | "--prompt-interactive"
+                | "-i"
+                | "-p"
+        )
+}
+
 fn arguments(arguments: &[String]) -> impl Iterator<Item = (Range<usize>, &str, Option<&str>)> {
     let mut args = arguments.iter().enumerate();
     std::iter::from_fn(move || {
@@ -20,20 +38,7 @@ fn arguments(arguments: &[String]) -> impl Iterator<Item = (Range<usize>, &str, 
         if argument == "--" {
             args = [].iter().enumerate();
         } else if value.is_none()
-            && (Provider::Antigravity.is_value_option(name)
-                || Provider::Antigravity.is_identity_option(name)
-                || matches!(
-                    name,
-                    "--input-format"
-                        | "--json-schema"
-                        | "--output-format"
-                        | "--print"
-                        | "--print-timeout"
-                        | "--prompt"
-                        | "--prompt-interactive"
-                        | "-i"
-                        | "-p"
-                ))
+            && takes_value(name)
             && let Some((end, value)) = args.next()
         {
             return Some((index..end + 1, name, Some(value.as_str())));
@@ -277,12 +282,29 @@ pub const MODES: &[(&str, &str)] = &[
 /// and the only way its ACP server's documentation gives to skip prompts.
 pub const BYPASS_SWITCH: &str = "--dangerously-skip-permissions";
 
-pub fn bypass_options(argv: &[String]) -> impl Iterator<Item = Range<usize>> + '_ {
-    options(argv, &[BYPASS_SWITCH]).filter_map(|(range, value)| value.is_none().then_some(range))
+/// The session mode a conversation started with [`BYPASS_SWITCH`] also takes,
+/// in a chat and in the terminal it is handed to.
+/// On an organisation's account the switch covers commands only: Antigravity
+/// 1.6.4 still asks before each file edit unless the session accepts edits.
+/// Antigravity applies both itself, so what the organisation forbids still
+/// asks.
+pub const BYPASS_SESSION_MODE: &str = "accept-edits";
+
+/// Whether a switch given `value` is off. Antigravity reads one as Go does.
+fn is_off(value: Option<&str>) -> bool {
+    matches!(value, Some("0" | "f" | "F" | "false" | "FALSE" | "False"))
 }
 
+/// Where the bypass switch is on.
+pub fn bypass_options(argv: &[String]) -> impl Iterator<Item = Range<usize>> + '_ {
+    options(argv, &[BYPASS_SWITCH]).filter_map(|(range, value)| (!is_off(value)).then_some(range))
+}
+
+/// Whether the last `--sandbox`, which is the one that counts, is on.
 pub fn names_sandbox(argv: &[String]) -> bool {
-    options(argv, &["--sandbox"]).any(|(_, value)| value != Some("false"))
+    options(argv, &["--sandbox"])
+        .last()
+        .is_some_and(|(_, value)| !is_off(value))
 }
 
 pub fn remove_bypass_options(argv: &mut Vec<String>) {
@@ -555,6 +577,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Antigravity,
     executable: "agy",
     aliases: &[],
+    packaged_program: |_| false,
     label: "Antigravity",
     // A native executable, never a script an interpreter runs.
     recognizes_script: |_| false,
@@ -658,6 +681,54 @@ mod tests {
             "flags provided but not defined: --gemini_dir"
         ));
         assert!(!rejects_home_option("Authentication required"));
+    }
+
+    #[test]
+    fn a_sandbox_turned_off_is_not_one() {
+        let sandboxed = |arguments: &[&str]| {
+            let arguments: Vec<String> = arguments.iter().map(|&a| a.to_owned()).collect();
+            names_sandbox(&arguments)
+        };
+        for value in ["0", "f", "F", "false", "FALSE", "False"] {
+            let off = format!("--sandbox={value}");
+            assert!(!sandboxed(&[&off]), "{off}");
+            assert!(!sandboxed(&["--sandbox", &off]), "{off}");
+            assert!(sandboxed(&[&off, "--sandbox"]), "{off}");
+        }
+        assert!(sandboxed(&["--sandbox"]));
+        assert!(sandboxed(&["--sandbox=true"]));
+        assert!(!sandboxed(&[]));
+    }
+
+    #[test]
+    fn the_bypass_switch_is_found_with_a_value_too() {
+        let mut arguments = [
+            "--dangerously-skip-permissions=true",
+            "--dangerously-skip-permissions=false",
+            "--model",
+            "--dangerously-skip-permissions",
+            "--dangerously-skip-permissions",
+            "--dangerously-skip-permissions=1",
+            "--",
+            "--dangerously-skip-permissions=true",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            bypass_options(&arguments).collect::<Vec<_>>(),
+            [0..1, 4..5, 5..6]
+        );
+        remove_bypass_options(&mut arguments);
+        assert_eq!(
+            arguments,
+            [
+                "--dangerously-skip-permissions=false",
+                "--model",
+                "--dangerously-skip-permissions",
+                "--",
+                "--dangerously-skip-permissions=true",
+            ]
+        );
     }
 
     #[test]

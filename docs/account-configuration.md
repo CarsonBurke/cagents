@@ -11,6 +11,11 @@ each new chat.
    To add a login that already has its own folder, choose **Existing Claude
    home** or the one for your agent.
 
+If a new account's sign-in doesn't finish, its tab offers to try again; closing
+the tab cancels it. If cagents can't check who signed in, or can't save the
+account, its row in the list has **Try again**. You can also leave it: cagents
+checks again when it starts, once an hour has passed since the sign-in began.
+
 With more than one account for an agent, its new chats have an account menu under
 the message box.
 To sign in to an agent that **Add account** doesn't list, use its own command in a
@@ -33,10 +38,15 @@ cagents account info codex/system --refresh --json
 
 `account list` gives one row per active account, and `--archived` adds the
 archived ones, each marked as such. A row has the account's plan, what is left
-of the window that limits it most, and when that window resets. `account info` gives
-every window, reset inventory and extra usage. Both read account registry
-metadata and the usage observations the selected daemon already has. Neither
-signs in, inspects credential files, starts a provider chat, or probes
+of the window that limits it most, and when that window resets. As in the app,
+that is a window of the whole account; one model's own allowance is shown only
+where the account has no other, since the account still runs every other model
+without it. An account that is out shows the window whose reset gives it usage
+again: the last of the windows it used up, or, where each model has its own
+allowance, that of the first model to be back. An account the provider refused
+while its figures showed some left reads `limited`. `account info` gives every
+window, reset inventory and extra usage. Both read account registry metadata and the usage observations the
+selected daemon already has. Neither signs in, inspects credential files, starts a provider chat, or probes
 providers by default. OMP allowances come from its bounded, read-only
 `usage_history` query. The human output gives times relative to now, with the
 local time of each reset; `--json` uses the normal stable CLI envelope and
@@ -49,6 +59,8 @@ reported, and whether it can be used now.
 `--refresh` needs one account, named by email, label or ID, and reuses that
 provider CLI's isolated usage probe. It requests usage, without submitting a paid model turn.
 A busy or failed probe retains the previous observation and reports the reason.
+So does a check in the app, **Try again** included. The check after a sign-in
+shows only what it could read, since earlier figures may be another login's.
 OMP uses its recorded usage and does not support this probe flag. Account IDs
 are distinct from email addresses: two homes can report the same email without
 becoming the same configured account. A changed observed login is reported
@@ -184,7 +196,8 @@ signed in at the same time in separate homes.
 
 To refresh an existing login, choose **Sign in again** in its account menu.
 Local Codex accounts also offer **Sign in again with a code**, which keeps
-the same home and works without an available local browser callback port.
+the same home. **Sign in again** uses a code by itself, and says so, while
+Codex's browser sign-in is busy.
 Finish or close an account's current sign-in terminal before starting another.
 When it finishes, its tab closes and the pane you started it from comes back; if
 you have gone elsewhere meanwhile, the tab stays and says that you're signed in.
@@ -209,8 +222,15 @@ asked for, the ones whose lists leave it out are passed over; an account that
 hasn't listed its models lately is still considered. Choosing an account
 reserves it for that chat until the daemon hosts it, so chats sent
 together spread across accounts instead of all starting on the one that looked
-emptiest. A chat sent in a device window, or to a daemon that predates this
-routing, starts on the account its draft shows.
+emptiest. A first message that names a skill goes to another account only when
+that account has the skill too. For Codex it must be the same file, as when both
+homes link one skills folder; for other providers a skill of the same name is
+enough. A device window's chats are placed the same way, among the device's
+accounts, by the device's daemon. A Claude or Codex chat that names a skill or
+is in a device window stays on the account its draft shows, while that account
+has usage left, if the permissions it starts with aren't known or the other
+account can't keep them. A chat sent to a daemon that predates this routing
+starts on the account its draft shows.
 
 Agents and commands arrive many at a time and nobody watches them, so they also
 spread. An account whose agents, with the subagents they run, will use up its
@@ -361,8 +381,15 @@ work, also prevents it: the message stays unsent, and the chat names
 the subagent to stop first, from its row in the inspector's Agents section or
 its transcript's header. A failed or partially executed turn is never replayed.
 Missing, divergent or unsupported history pauses the switch and preserves the
-unsent message and original saved chat. Omp handles its own account
-rotation. Shell terminals retain their launch homes for their lifetime.
+unsent message and original saved chat. A branched Codex chat takes along a copy
+of the part of each chat it goes on from, also from one Codex archived. A Codex
+chat that went back to an earlier message in Codex, or that Codex compressed or
+archived, stays on its account and says why. So does one the other account keeps
+in a different file. A branch stays if a chat it goes on from went back to an
+earlier message, was compressed, is in a different file on the other account or
+isn't saved whole. At a usage limit a chat that has to stay waits for its own
+account's reset. Omp handles its own account rotation. Shell terminals retain
+their launch homes for their lifetime.
 
 A Claude chat takes along the directory Claude keeps beside its
 transcript too, which holds its subagents, so you can still open them on the

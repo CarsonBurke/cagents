@@ -486,6 +486,8 @@ impl Server {
             usage,
             requests,
             request_readings,
+            binds_requests: true,
+            raw_requests: Default::default(),
             notification_content: Vec::new(),
             prompt_revision,
             native_continuity: continuity,
@@ -1033,12 +1035,13 @@ impl Server {
                     // this helper does not.
                     Err(error) => refuse!(UNSUPPORTED_INPUT, error),
                 };
-                let provider = |run, command, decline_only| {
+                let provider = |run, command, decline_only, by_agent| {
                     let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
                     let command = super::super::super::ActorCommand::RetainedProvider {
                         run,
                         command,
                         decline_only,
+                        by_agent,
                         effects: state.clone(),
                     };
                     (command, run, run.map(|run| (run, state)))
@@ -1067,7 +1070,8 @@ impl Server {
                         run,
                         command,
                         decline_only,
-                    } => provider(run, command, decline_only),
+                        by_agent,
+                    } => provider(run, command, decline_only, by_agent),
                     InputPayload::Mailbox {
                         run, text, steer, ..
                     } => match run {
@@ -1077,6 +1081,7 @@ impl Server {
                         Some(run) => provider(
                             Some(run),
                             super::super::super::handle::mailbox_command(text),
+                            false,
                             false,
                         ),
                         None => (
@@ -1162,26 +1167,20 @@ impl Server {
                 let (after,) = decode!((Option<u64>,));
                 let reset = self.actor.0.cache_reader.epoch();
                 let mut snapshot = self.actor.snapshot(after);
-                if let Some(snapshot) = &mut snapshot
-                    && let Some(loss) = self
-                        .journal
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .continuity_loss()?
-                {
-                    snapshot.error = Some(loss.reason.clone());
-                    snapshot.ready = false;
-                }
-                if let Some(snapshot) = &snapshot {
-                    self.remember_publication(
-                        snapshot.session_id.as_deref(),
-                        &snapshot.native_continuity,
-                    )?;
+                if let Some(snapshot) = &mut snapshot {
+                    self.prepare_snapshot(snapshot)?;
                 }
                 if let (Some(reads), Some(snapshot)) = (&self.reads, &snapshot) {
                     reads.cache_serial_snapshot(snapshot.clone(), reset);
                 }
                 value!(snapshot)
+            }
+            // Not kept for other readers, as a snapshot is: they are shown
+            // the window they share.
+            "newest" => {
+                let mut snapshot = self.actor.newest()?;
+                self.prepare_snapshot(&mut snapshot)?;
+                newest_answer(snapshot)
             }
             "presentation" => {
                 let (id, after) = decode!((crate::model::TerminalId, Option<u64>));
@@ -1199,6 +1198,10 @@ impl Server {
             "find" => {
                 let (request,) = decode!((chat::find::Request,));
                 value!(self.actor.find(&request)?)
+            }
+            chat::asked::METHOD => {
+                let (since,) = decode!((u64,));
+                value!(self.actor.asked(since)?)
             }
             "visible" => {
                 let (visible,) = decode!((bool,));
@@ -1433,22 +1436,25 @@ impl Server {
                 let mut journal = self.journal.lock().unwrap_or_else(|p| p.into_inner());
                 journal.seal_for_retirement()?;
                 let source = published_source(&self.source, confirmed.as_deref(), &continuity);
-                final_snapshot::publish_retirement(RetirementReceipt {
-                    installed: self.installed,
-                    identity: self.identity.clone(),
-                    proof: self.proof.clone(),
-                    source,
-                    previous_sources,
-                    launch_account_scope: self
-                        .actor
-                        .launch_account_scope()
-                        .cloned()
-                        .map_err(str::to_owned),
-                    confirmed_session: confirmed,
-                    paired_holder: self.paired_holder.clone(),
-                    #[cfg(target_os = "macos")]
-                    detached_cleanup_proved: self.actor.detached_cleanup_proved(),
-                })?;
+                final_snapshot::publish_retirement(
+                    RetirementReceipt {
+                        installed: self.installed,
+                        identity: self.identity.clone(),
+                        proof: self.proof.clone(),
+                        source,
+                        previous_sources,
+                        launch_account_scope: self
+                            .actor
+                            .launch_account_scope()
+                            .cloned()
+                            .map_err(str::to_owned),
+                        confirmed_session: confirmed,
+                        paired_holder: self.paired_holder.clone(),
+                        #[cfg(target_os = "macos")]
+                        detached_cleanup_proved: self.actor.detached_cleanup_proved(),
+                    },
+                    &self.source,
+                )?;
                 self.retirement_published = true;
                 if self.installed {
                     journal.allow_retired_cache_removal()?;
@@ -1571,6 +1577,22 @@ impl Server {
             self.actor.stop_observed_detached()?;
         }
         reap_orphans(self.detached, self.actor.detached_cleanup_proved())
+    }
+
+    /// Makes a snapshot of the actor ready to leave this helper: it says that
+    /// continuity was lost, and the alias it names is committed first.
+    fn prepare_snapshot(&self, snapshot: &mut Snapshot) -> Result<(), String> {
+        let loss = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .continuity_loss()?;
+        if let Some(loss) = loss {
+            snapshot.error = Some(loss.reason);
+            snapshot.ready = false;
+        }
+        self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
+        Ok(())
     }
 
     pub(super) fn publish_exit_queue(

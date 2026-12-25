@@ -15,8 +15,9 @@ pub(super) use capacity::open_saved_history;
 mod codex_owners;
 mod commands;
 mod publish;
-mod trust;
+pub(super) mod trust;
 use publish::*;
+pub(in crate::host) use trust::mode_within_limits;
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
@@ -43,8 +44,8 @@ pub(super) use upgrade::record_agent_search_path;
 use upgrade::*;
 pub(super) use upgrade::{
     close_terminal_actor, owns_codex_listener, paired_upgrade_recipe, preflight_for_terminal_close,
-    resolve_upgrade, restore_upgrade, restore_upgrade_with_queue_budget, restored_terminal_source,
-    stop_failed_upgrade_restore, validate_upgrade_environment,
+    replays, resolve_upgrade, restore_upgrade, restore_upgrade_with_queue_budget,
+    restored_terminal_source, stop_failed_upgrade_restore, validate_upgrade_environment,
 };
 pub(super) mod codex_reconnect;
 mod console_relaunch;
@@ -250,6 +251,31 @@ impl Record {
             stream.handle.clone(),
             stream.execution_instance,
         )
+    }
+
+    /// Keeps the clients of `previous` attached to this record, which is about
+    /// to take its place under the same ID and the same host lock: a window
+    /// that asked for nothing goes on showing the conversation. Their notices
+    /// start after `after_generation` of this record's actor.
+    fn carry_subscribers(&self, previous: &Self, after_generation: u64) {
+        // One stream at a time: both have the same lock rank.
+        let (subscribers, observations) = {
+            let previous = previous.stream();
+            (previous.subscribers.clone(), previous.observations.clone())
+        };
+        let mut stream = self.stream();
+        for (client, visible) in subscribers {
+            stream.subscribers.insert(client, visible);
+            stream.observations.insert(
+                client,
+                Observation {
+                    epoch: observations.get(&client).map_or(0, |known| known.epoch),
+                    after_generation,
+                    notified: false,
+                },
+            );
+        }
+        stream.handle.set_visible(stream.any_visible());
     }
 
     /// Only the last visible subscriber leaving changes the actor's visibility.
@@ -3638,6 +3664,15 @@ pub(super) fn settle_fresh_automation(
     };
     if !handle.is_completed() {
         return Err("The automation provider has not confirmed its stop".into());
+    }
+    if handle.awaits_close() {
+        // Its provider exited by itself. Only a close makes the helper publish
+        // the conversation's end, which its retirement and the transcript
+        // below are read from.
+        handle.decide_detached_work(super::agent_execution::detached_work_on_close(
+            host, source.id,
+        ));
+        handle.close_for_resume()?;
     }
     if handle.actor_identity().is_none() {
         // A completed local worker can still own a detached Codex app-server

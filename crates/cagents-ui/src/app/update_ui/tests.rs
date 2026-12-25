@@ -493,6 +493,26 @@ fn a_failure_told_in_the_machinerys_words_is_said_plainly() {
     assert_eq!(failure.notice.message, rolled_back);
 }
 
+/// What an update would lose is in the person's own words, so all of it is
+/// said, whatever they called things and however long it is.
+#[test]
+fn a_refusal_that_names_what_would_be_lost_is_said_in_full() {
+    use crate::app::workspace_model_sync::CLOSE_TO_UPDATE;
+    let refusal = |names: &str| {
+        format!("A window isn't ready. These changes would be lost: {names}. {CLOSE_TO_UPDATE}")
+    };
+    let long = format!("deleting the channel “{}”", "Parser ".repeat(40));
+    for raw in [
+        refusal("naming a channel “Fix daemon socket”"),
+        refusal("naming a channel “keep the checkpoint; window-2: /tmp”"),
+        refusal(&long),
+    ] {
+        let failure = notice::present_update_failure(&failed_job(&raw));
+        assert_eq!(failure.notice.message, format!("Update failed: {raw}"));
+        assert_eq!(failure.record.technical_details, raw);
+    }
+}
+
 /// An update that left an agent without its console names that agent and the
 /// way back, and counts what else wasn't found.
 #[test]
@@ -856,6 +876,34 @@ fn the_update_review_takes_the_keyboard_once_as_it_comes_up() {
         Some(cancel_id()),
         "reopening it from the header opens on Cancel again"
     );
+}
+
+/// An update prepared from outside the window takes its review away. The
+/// window may yet stay, so the pane has the keyboard.
+#[test]
+fn preparing_an_update_gives_back_the_keyboard_its_review_had() {
+    use crate::app::tests::Keyboard;
+    use crate::instance::{UiUpdateAction, UiUpdateRequest};
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let poll = review_ready(&mut app, awaiting_confirmation());
+    let mut window = Keyboard::new(&mut app);
+    let review = window.app.update(poll);
+    window.run_operations(review);
+    assert_eq!(window.focused(), Some(cancel_id()));
+
+    let (response, _answer) = std::sync::mpsc::sync_channel(1);
+    let prepare = window.app.update(Message::UiUpdate(UiUpdateRequest {
+        action: UiUpdateAction::Prepare,
+        response,
+    }));
+    window.run_operations(prepare);
+    assert!(window.app.window_exit.update_prepared);
+    assert!(window.app.update_ui.confirmation.is_none());
+    let pane = crate::settings_widgets::search_id();
+    assert_eq!(window.focused(), Some(pane));
 }
 
 #[test]
@@ -1248,6 +1296,23 @@ fn a_wait_for_background_tasks_says_nothing_is_interrupted_yet() {
     assert!(details.contains("Index — Waits for tasks"), "{details}");
     assert!(
         details.contains("Nothing is interrupted until the background tasks"),
+        "{details}"
+    );
+}
+
+/// The list and the copied details say a crashed chat already stopped, not
+/// that the update restarts it.
+#[test]
+fn a_chat_whose_provider_already_stopped_says_so_in_the_details() {
+    use crate::update::impact::{Disposition, SessionCause};
+
+    let mut chat = session("Code review", Disposition::Resumes);
+    chat.reason = SessionCause::ProviderEnded;
+    let details = preview_details(&daemon_preview(vec![chat]).preview);
+    assert!(
+        details.contains(
+            "Code review — Already stopped\nIts provider already stopped. The saved chat is kept.\n"
+        ),
         "{details}"
     );
 }

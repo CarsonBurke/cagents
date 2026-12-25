@@ -1129,6 +1129,41 @@ fn launched_daemon_that_dies_while_restoring_fails_without_its_allowance() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+/// Whether or not an update was interrupted: opening without its checkpoint
+/// would only meet the full disk again.
+#[test]
+fn a_daemon_that_ends_on_a_full_disk_is_named_for_it_before_any_update() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let exited = || HostedTerminalStartError::HostExited {
+        path: "daemon.sock".into(),
+        status: ExitStatus::from_raw(1 << 8),
+    };
+    let closed = || HostedTerminalStartError::HostProtocol(ControlError::ConnectionClosed);
+    for ended in [exited(), closed()] {
+        let named = name_interrupted_update(name_full_disk(ended, || true), || {
+            panic!("an update was looked for on a full disk")
+        });
+        assert!(
+            matches!(named, HostedTerminalStartError::DiskFull),
+            "{named:?}"
+        );
+        assert!(crate::terminal_ipc::says_disk_is_full(&named.to_string()));
+    }
+    assert!(matches!(
+        name_full_disk(exited(), || false),
+        HostedTerminalStartError::HostExited { .. }
+    ));
+    let slow = HostedTerminalStartError::HostReadyTimeout {
+        path: "daemon.sock".into(),
+        timeout: Duration::from_secs(5),
+    };
+    assert!(matches!(
+        name_full_disk(slow, || true),
+        HostedTerminalStartError::HostReadyTimeout { .. }
+    ));
+}
+
 #[test]
 fn a_daemon_that_ends_over_an_interrupted_update_is_named_for_it() {
     use crate::upgrade::handoff::Store;
@@ -1149,20 +1184,25 @@ fn a_daemon_that_ends_over_an_interrupted_update_is_named_for_it() {
         path: "daemon.sock".into(),
         timeout: Duration::from_secs(5),
     };
-    let named = |error| {
-        matches!(
-            name_interrupted_update(error, || store.holds_interrupted_update()),
-            HostedTerminalStartError::UpdateInterrupted
-        )
+    let named = |error| match name_interrupted_update(error, || update_in_the_way(&store)) {
+        HostedTerminalStartError::UpdateInterrupted => Some("interrupted"),
+        HostedTerminalStartError::UpdateFromAnotherBoot => Some("another boot's"),
+        _ => None,
     };
-    assert!(
-        !named(exited()) && !named(closed()),
-        "no update was running"
-    );
-    for (phase, interrupted) in [("Prepared", true), ("Ready", false), ("Restoring", true)] {
+    assert_eq!(named(exited()), None, "no update was running");
+    assert_eq!(named(closed()), None, "no update was running");
+    let here = crate::daemon::read_boot_id().unwrap();
+    for (boot, phase, expected) in [
+        ("boot", "Prepared", Some("interrupted")),
+        ("boot", "Ready", Some("another boot's")),
+        ("boot", "Restoring", Some("interrupted")),
+        (here.as_str(), "Prepared", Some("interrupted")),
+        (here.as_str(), "Ready", None),
+        (here.as_str(), "Restoring", Some("interrupted")),
+    ] {
         let checkpoint = serde_json::json!({
             "version": 5,
-            "proof": {"host_session_id": "host", "boot_id": "boot", "host_incarnation": "daemon"},
+            "proof": {"host_session_id": "host", "boot_id": boot, "host_incarnation": "daemon"},
             "phase": phase,
         });
         let mut file = std::fs::OpenOptions::new()
@@ -1173,12 +1213,12 @@ fn a_daemon_that_ends_over_an_interrupted_update_is_named_for_it() {
             .open(&store.path)
             .unwrap();
         serde_json::to_writer(&mut file, &checkpoint).unwrap();
-        assert_eq!(named(exited()), interrupted, "{phase}");
-        assert_eq!(named(closed()), interrupted, "{phase}");
-        assert!(!named(slow()), "{phase}");
+        assert_eq!(named(exited()), expected, "{boot} {phase}");
+        assert_eq!(named(closed()), expected, "{boot} {phase}");
+        assert_eq!(named(slow()), None, "{boot} {phase}");
     }
     std::fs::write(&store.path, "damaged").unwrap();
-    assert!(!named(exited()));
+    assert_eq!(named(exited()), None);
 }
 
 fn scope_fixture_lease(root: &Path) -> crate::daemon::lease_handoff::LeaseHandoff {
@@ -1228,6 +1268,30 @@ fn scoped_launch_passes_reserved_lease_through_the_scope_launcher() {
     assert!(command.status().unwrap().success());
 }
 
+/// A command that runs out of memory beside the daemon must not end it, and
+/// systemd before 253 refuses the property, which would leave the daemon
+/// without a scope.
+#[test]
+fn scoped_launch_outlives_a_memory_kill_where_systemd_can_do_that() {
+    for (said, version) in [
+        ("systemd 262 (262.2-1-arch)\n+PAM +AUDIT", Some(262)),
+        ("systemd 252 (252.39-1~deb12u1)", Some(252)),
+        ("systemd 253", Some(253)),
+        ("systemd-run: unknown", None),
+        ("", None),
+    ] {
+        assert_eq!(systemd_version(said), version, "{said:?}");
+    }
+    let stated = daemon_launch_command(
+        Path::new("/opt/cagents/bin/cagentsd"),
+        crate::notifications::Application::Cagents,
+        true,
+    )
+    .get_args()
+    .any(|argument| argument == "--property=OOMPolicy=continue");
+    assert_eq!(stated, scopes_take_oom_policy());
+}
+
 /// systemd before 254 refuses `--expand-environment=no`, which would leave
 /// the daemon without a scope, so it is passed only for a path it protects.
 #[test]
@@ -1254,6 +1318,20 @@ fn scoped_launch_turns_off_expansion_only_for_a_path_it_would_change() {
             .get_args()
             .any(|argument| argument == "--expand-environment=no")
     );
+}
+
+#[test]
+fn a_daemon_does_not_inherit_how_a_window_was_asked_for() {
+    for scoped in [false, true] {
+        let command = daemon_launch_command(
+            Path::new("/opt/cagents/bin/cagentsd"),
+            crate::notifications::Application::Cagents,
+            scoped,
+        );
+        assert!(command.get_envs().any(|(name, value)| name
+            == crate::instance::UI_LAUNCH_FROM_APP_ENV
+            && value.is_none()));
+    }
 }
 
 #[test]

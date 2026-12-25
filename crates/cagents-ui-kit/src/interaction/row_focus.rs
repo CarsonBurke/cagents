@@ -81,6 +81,43 @@ pub(crate) fn passing_control<'a, Message: 'a>(
     .into()
 }
 
+/// Names `control`, such as a checkbox in a row, for [`retain_row_focus`].
+pub(crate) fn marked_control<'a, Message: 'a>(
+    control: impl Into<Element<'a, Message>>,
+    mark: RowMark,
+) -> Element<'a, Message> {
+    super::Effect {
+        content: control.into(),
+        kind: super::Kind::Marked(mark),
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Wraps the content of a row's button, so that the button is the row's stop
+/// in a [`keyboard_list`](super::keyboard_list) and is the control `mark`
+/// names. An operation visits the controls inside a button before the button,
+/// so marking the button itself would name the first of those.
+pub(crate) fn row_content<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    mark: RowMark,
+) -> Element<'a, Message> {
+    super::Effect {
+        content: content.into(),
+        kind: super::Kind::RowContent(mark),
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// What a [`RowMark`] or a [`Passing`] control keeps of a value to know it by.
+pub(crate) fn mark_hash(value: impl std::hash::Hash) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
+}
+
 /// Wraps the scrollable around rows that report a [`RowMark`], and any
 /// [`passing_control`]s that go with them. While `enabled` is false, as under
 /// a dialog, it neither moves the keyboard nor forgets the row that had it, so
