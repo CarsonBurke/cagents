@@ -1384,10 +1384,18 @@ fn parse_from(
                 if payload["item"]["type"] == "FileChange" && !turn.edited(explicit) {
                     continue;
                 }
-                let entry = match payload["item"]["type"].as_str() {
-                    Some("UserMessage") if paginated => said(Role::User, &payload["item"]),
-                    Some("AgentMessage") if paginated => said(Role::Assistant, &payload["item"]),
-                    _ => turn_item(&payload["item"]),
+                let recorded = &payload["item"];
+                let entry = match recorded["type"].as_str() {
+                    Some("UserMessage") if paginated => {
+                        said(Role::User, &recorded["content"], &Value::Null)
+                    }
+                    Some("AgentMessage") if paginated => {
+                        said(Role::Assistant, &recorded["content"], &recorded["phase"])
+                    }
+                    Some("Plan") if paginated => {
+                        said(Role::Assistant, &recorded["text"], &Value::Null)
+                    }
+                    _ => turn_item(recorded),
                 };
                 if let Some(entry) = entry {
                     let id = explicit.map_or_else(line_id, str::to_owned);
@@ -1610,6 +1618,13 @@ impl RawTurn {
             Some("CollabAgentToolCall") => Recorded::CollabAgentToolCall,
             Some("SubAgentActivity") => Recorded::SubAgentActivity,
             Some("McpToolCall") => Recorded::McpToolCall,
+            // These come of one call or of none, whose ID they then have.
+            Some("DynamicToolCall" | "ImageGeneration" | "Extension") => {
+                if let Some(index) = item["id"].as_str().and_then(|id| self.call_ids.get(id)) {
+                    self.calls[*index].represented = true;
+                }
+                return;
+            }
             _ => return,
         };
         // Direct tool items carry their invocation's call_id as their id.
@@ -1681,12 +1696,12 @@ fn message(payload: &Value) -> Option<(Role, ItemContent)> {
     {
         return None;
     }
-    said(role, payload)
+    said(role, &payload["content"], &payload["phase"])
 }
 
 /// The words of a message that a person or the agent is known to have said.
-fn said(role: Role, message: &Value) -> Option<(Role, ItemContent)> {
-    let text = content_text(&message["content"]);
+fn said(role: Role, content: &Value, phase: &Value) -> Option<(Role, ItemContent)> {
+    let text = content_text(content);
     if text.trim().is_empty() {
         return None;
     }
@@ -1695,7 +1710,7 @@ fn said(role: Role, message: &Value) -> Option<(Role, ItemContent)> {
         ItemContent::Text {
             text,
             thinking: false,
-            phase: if message["phase"] == "commentary" {
+            phase: if phase == "commentary" {
                 Phase::Commentary
             } else {
                 Phase::Final
@@ -1741,6 +1756,7 @@ fn agent_message(payload: &Value) -> Option<(Role, ItemContent)> {
 /// A SubAgentActivity item also supersedes the call it records: spawn_agent
 /// for one of kind "started", send_message or followup_task for "interacted"
 /// and interrupt_agent or stop_agent for "interrupted".
+/// A tool of a client's or an extension's supersedes the call it has the ID of.
 /// An McpToolCall supersedes raw names ending in "__" + its tool name,
 /// with or without an mcp__ prefix. RawTurn handles these additional rules.
 /// Every other name, including update_plan and sleep, has no superseding
@@ -1888,8 +1904,9 @@ fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
     let status = || item_status(item);
     let content = match item["type"].as_str()? {
         // In a rollout that isn't paginated, messages are read from the
-        // response items, which also hold the history a fork replays.
-        "UserMessage" | "AgentMessage" => return None,
+        // response items, which also hold the history a fork replays. An
+        // agent's message there has its plan too.
+        "UserMessage" | "AgentMessage" | "Plan" => return None,
         "Reasoning" => return None,
         "CommandExecution" => ItemContent::Command {
             label: String::new(),
@@ -1929,11 +1946,35 @@ fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
         }
         // The `compacted` record that accompanies it carries any summary.
         "ContextCompaction" => return None,
-        "Extension" => ItemContent::Tool {
-            name: item["kind"].as_str().unwrap_or("extension").into(),
-            input: String::new(),
-            output: String::new(),
-            status: status(),
+        // The agent gives the review's result in the message after it.
+        "ExitedReviewMode" => return None,
+        "EnteredReviewMode" => return as_live(item, "enteredReviewMode"),
+        "HookPrompt" => return as_live(item, "hookPrompt"),
+        "FunctionCallOutput" => return as_live(item, "functionCallOutput"),
+        "ImageGeneration" => return as_live(item, "imageGeneration"),
+        "DynamicToolCall" => ItemContent::Tool {
+            name: item["tool"].as_str().unwrap_or("tool").into(),
+            input: super::arguments(&item["arguments"]),
+            output: match item["error"].as_str() {
+                Some(error) => bounded(error),
+                None => bounded(&content_text(&item["content_items"])),
+            },
+            status: if item["success"] == false {
+                ToolStatus::Failed
+            } else {
+                status()
+            },
+        },
+        "Extension" => match item["kind"].as_str().unwrap_or("extension") {
+            "image_gen.generation" => return as_live(item, "imageGeneration"),
+            "clock.sleep" => return as_live(item, "sleep"),
+            "web.search" => return as_live(item, "webSearch"),
+            other => ItemContent::Tool {
+                name: other.into(),
+                input: String::new(),
+                output: String::new(),
+                status: status(),
+            },
         },
         // An item this version does not know still shows that something ran.
         other => ItemContent::Tool {
@@ -1944,6 +1985,28 @@ fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
         },
     };
     Some((Role::Assistant, content))
+}
+
+/// An item as the live chat shows one of type `kind`, which is the same item
+/// but for how Codex spells some of its fields.
+fn as_live(item: &Value, kind: &str) -> Option<(Role, ItemContent)> {
+    let mut item = item.clone();
+    let fields = item.as_object_mut()?;
+    for (recorded, live) in [
+        ("revised_prompt", "revisedPrompt"),
+        ("saved_path", "savedPath"),
+        ("user_facing_hint", "review"),
+    ] {
+        if let Some(value) = fields.remove(recorded) {
+            fields.insert(live.into(), value);
+        }
+    }
+    fields.insert("type".into(), kind.into());
+    let mut shown = super::parse_item(&item, true, "").ok()?.pop()?;
+    if let ItemContent::Tool { output, .. } = &mut shown.content {
+        *output = bounded(output);
+    }
+    Some((shown.role, shown.content))
 }
 
 fn notice(summary: &str, body: &str) -> ItemContent {
@@ -1966,7 +2029,7 @@ fn content_text(content: &Value) -> String {
     let mut labelled = false;
     for part in parts {
         match part["type"].as_str() {
-            Some("Text" | "text" | "input_text" | "output_text") => {
+            Some("Text" | "text" | "input_text" | "inputText" | "output_text") => {
                 let Some(text) = part["text"].as_str() else {
                     continue;
                 };
@@ -1974,7 +2037,8 @@ fn content_text(content: &Value) -> String {
                 texts.push(text.to_owned());
             }
             Some(
-                "Image" | "image" | "LocalImage" | "localImage" | "local_image" | "input_image",
+                "Image" | "image" | "LocalImage" | "localImage" | "local_image" | "input_image"
+                | "inputImage",
             ) => {
                 if !std::mem::take(&mut labelled) {
                     texts.push("[image]".into());
@@ -2623,6 +2687,95 @@ mod tests {
         let shown = serde_json::to_string(&read(&path).unwrap()).unwrap();
         assert!(shown.contains("Fix this login test"));
         assert!(!shown.contains("Continue working toward"), "{shown}");
+    }
+
+    #[test]
+    fn items_of_every_kind_say_what_they_did() {
+        let raw = |name: &str, id: &str| {
+            json!({"type":"response_item","payload":{"type":"function_call","name":name,
+                "call_id":id,"arguments":"{}"}})
+        };
+        let records = [
+            json!({"type":"session_meta","payload":{"id":"thread","history_mode":"paginated"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            completed(json!({"type":"EnteredReviewMode","id":"r1",
+                "target":{"type":"uncommittedChanges"},"user_facing_hint":"current changes"})),
+            completed(json!({"type":"HookPrompt","id":"h1","fragments":[
+                {"text":"Keep to the style guide","hookRunId":"run"}]})),
+            completed(json!({"type":"HookPrompt","id":"h2","fragments":[]})),
+            completed(
+                json!({"type":"FunctionCallOutput","id":"o1","name":"schedule",
+                "namespace":"agent","output":"Check the build"}),
+            ),
+            raw("lookup", "d1"),
+            completed(json!({"type":"DynamicToolCall","id":"d1","tool":"lookup",
+                "arguments":{"key":"A-1"},"status":"completed","success":true,
+                "content_items":[{"type":"inputText","text":"Found it"}]})),
+            completed(json!({"type":"DynamicToolCall","id":"d2","tool":"lookup",
+                "arguments":{},"status":"failed","success":false,"error":"No such key"})),
+            completed(
+                json!({"type":"ImageGeneration","id":"i1","status":"completed",
+                "revised_prompt":"A lighthouse","result":"cG5n","saved_path":"/work/light.png"}),
+            ),
+            completed(
+                json!({"type":"Extension","kind":"image_gen.generation","id":"i2",
+                "status":"completed","revisedPrompt":"A harbour","result":""}),
+            ),
+            raw("sleep", "s1"),
+            completed(json!({"type":"Extension","kind":"clock.sleep","id":"s1",
+                "durationMs":90_000})),
+            completed(
+                json!({"type":"Extension","kind":"web.search","id":"w1","query":"tides",
+                "results":[{"title":"Tide tables","url":"https://example.test/tides"}]}),
+            ),
+            completed(json!({"type":"Plan","id":"p1","text":"Read the test"})),
+            completed(json!({"type":"ExitedReviewMode","id":"r2","review_output":null})),
+            completed(json!({"type":"SomethingNew","id":"n1","status":"completed"})),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        std::fs::write(&path, lines(&records) + "\n").unwrap();
+        let items = read(&path).unwrap();
+        let shown: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let says = match &item.content {
+                    ItemContent::Text { text, .. } => text.clone(),
+                    ItemContent::Tool {
+                        name,
+                        input,
+                        output,
+                        status,
+                    } => {
+                        assert_eq!(*status == ToolStatus::Failed, item.id == "d2");
+                        format!("{name}|{input}|{output}")
+                    }
+                    ItemContent::Image { path, .. } => path.clone(),
+                    ItemContent::WebSearch { query, results } => {
+                        format!("{query}|{}", results[0].title)
+                    }
+                    other => panic!("{other:?}"),
+                };
+                (item.id.as_str(), says)
+            })
+            .collect();
+        let expected = [
+            ("r1", "current changes"),
+            ("h1", "Hook context||Keep to the style guide"),
+            ("o1", "schedule||Check the build"),
+            ("d1", "lookup|{\"key\":\"A-1\"}|Found it"),
+            ("d2", "lookup||No such key"),
+            ("i1", "/work/light.png"),
+            (
+                "i2",
+                "Image generation|A harbour|No displayable image was returned.",
+            ),
+            ("s1", "Wait 1m 30s||"),
+            ("w1", "tides|Tide tables"),
+            ("p1", "Read the test"),
+            ("n1", "SomethingNew||"),
+        ];
+        assert_eq!(shown, expected.map(|(id, says)| (id, says.to_owned())));
     }
 
     #[test]
