@@ -7,7 +7,10 @@ use crate::{
     account::scope::LaunchAccountScope,
     agent::Provider,
     chat::{
-        protocol::{ProcessSpec, codex::IdleResumePolicy},
+        protocol::{
+            ProcessSpec,
+            codex::{IdleResumePolicy, OPENS_DIFFERENTLY},
+        },
         runtime::Handle,
     },
 };
@@ -94,9 +97,11 @@ impl CodexParkedProof {
             .is_some_and(|(model, reasoning)| {
                 self.model_settings() == (model.as_deref(), reasoning.as_deref())
             })
-            || successor.codex_idle_policy().as_ref() != Some(&self.policy)
+            || !successor
+                .codex_idle_policy()
+                .is_some_and(|reopened| self.policy.is_kept_by(&reopened))
         {
-            return Err("Codex did not restore the parked conversation's settings".into());
+            return Err(OPENS_DIFFERENTLY.into());
         }
         Ok(())
     }

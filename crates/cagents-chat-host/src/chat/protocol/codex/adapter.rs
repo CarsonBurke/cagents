@@ -2,8 +2,8 @@ use super::*;
 
 impl Adapter for Codex {
     fn trust_project(&mut self, trust: crate::project_trust::CodexTrust) {
-        // What the launch chose stands, except where it would let the chat do
-        // what the project forbids. A resumed thread keeps its own.
+        // What the launch names stands, except where the project's limits come
+        // first. A resumed thread keeps its own.
         for (setting, value) in &trust.modes {
             if self.start.get(*setting).is_none() {
                 self.start[*setting] = (*value).into();
@@ -641,9 +641,8 @@ impl Adapter for Codex {
                 if self.activity.is_busy() || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }
                 if id.as_ref().is_some_and(|id| !self.branch_points.iter().any(|point| &point.id == id)) { return Err("Choose a completed turn from this conversation".into()); }
                 let mut params = json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true});
-                if let Some(trust) = &self.trust {
-                    params["config"] = trust.configuration().into();
-                }
+                // The branch has the modes of its source, as a resumed one has.
+                self.settle_project(&mut params, false);
                 self.call(&mut step, "thread/fork", params, Pending::Fork)?;
             }
             Command::Answer { request_id, action, answers } => self.answer(request_id, action, answers, &mut step)?,
@@ -809,7 +808,8 @@ impl Codex {
     /// Whether a mode does more than the project's limits.
     pub(super) fn is_beyond_limits(&self, approval: &str, sandbox: &str) -> bool {
         self.trust.as_ref().is_some_and(|trust| {
-            !beyond_limits(trust, &json!(approval), &json!(sandbox)).is_empty()
+            beyond_sandbox(trust, &json!(sandbox))
+                || !beyond_limits(trust, &json!(approval), &json!(sandbox)).is_empty()
         })
     }
 

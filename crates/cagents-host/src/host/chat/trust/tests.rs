@@ -170,8 +170,21 @@ impl Fixture {
         conversation: &str,
         key: &str,
     ) -> (AgentId, RunId, Session) {
+        let started = (Provider::Claude, None, &[] as &[&str]);
+        self.agent_with(registry, origin, conversation, key, started)
+    }
+
+    /// The same for one of a provider, asked to start in a mode if in any, and
+    /// launched with arguments.
+    fn agent_with(
+        &self,
+        registry: &mut Registry,
+        origin: &Origin,
+        conversation: &str,
+        key: &str,
+        (provider, asked, arguments): (Provider, Option<&str>, &[&str]),
+    ) -> (AgentId, RunId, Session) {
         use crate::agent_execution::{Destination, HostedSession, Spec, Submit, Surface};
-        let provider = Provider::Claude;
         let request = Submit {
             name: None,
             destination: Destination::New(Spec {
@@ -184,14 +197,14 @@ impl Fixture {
                 },
                 surface: Surface::Chat,
                 model: None,
-                permission_mode: None,
+                permission_mode: asked.map(str::to_owned),
                 reasoning_effort: None,
             }),
             prompt: "Read the notes".into(),
             idempotency_key: key.into(),
         };
         let accepted = registry.submit_agent(origin, &request, 1).unwrap();
-        let mut session = self.session(provider, Some(conversation), &[]);
+        let mut session = self.session(provider, Some(conversation), arguments);
         session.proof = Some(HostSessionProof {
             host_session_id: HostSessionId::new("project-trust"),
             boot_id: "boot".into(),
@@ -205,6 +218,16 @@ impl Fixture {
             )
             .unwrap();
         (accepted.agent.id, accepted.run.id, session)
+    }
+
+    /// The chat of an agent that another agent started, asked and launched like
+    /// [`Self::agent_with`].
+    fn child(&self, key: &str, started: (Provider, Option<&str>, &[&str])) -> Session {
+        let parent = crate::agent_execution::Lineage(TerminalId::new());
+        let registry = crate::host::agent_execution::registry(&self.host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        self.agent_with(&mut registry, &Origin::Child { parent }, key, key, started)
+            .2
     }
 
     fn start(
@@ -312,6 +335,8 @@ fn a_chat_trusts_its_project_for_its_own_process_only() {
     assert_eq!(fs::read_dir(&fixture.home).unwrap().count(), 0);
 }
 
+const STILL_RUNS: &str = "Its hooks, variables, helpers and other MCP servers still run.";
+
 #[test]
 fn an_untrusted_chat_says_what_is_off() {
     let fixture = Fixture::new();
@@ -331,6 +356,12 @@ fn an_untrusted_chat_says_what_is_off() {
             panic!("the row is not a notice");
         };
         assert!(body.contains(brought), "{provider:?}: {body}");
+        // The others hold these back too.
+        assert_eq!(
+            body.contains(STILL_RUNS),
+            provider == Provider::Claude,
+            "{provider:?}: {body}"
+        );
         // Another computer's window shows this chat too.
         let computer = crate::mobile::host_name()
             .map(|name| format!(" on {name}"))
@@ -340,6 +371,9 @@ fn an_untrusted_chat_says_what_is_off() {
             "{provider:?}: {body}"
         );
     }
+    // Here its other servers don't run.
+    let strict = fixture.start(Provider::Claude, &["--strict-mcp-config"], false, off());
+    assert!(!body(strict.2).contains(STILL_RUNS));
     fs::remove_file(fixture.project.join(".claude/settings.json")).unwrap();
     assert_eq!(
         fixture.start(Provider::Claude, &[], false, off()).2,
@@ -734,6 +768,7 @@ fn a_project_that_is_off_is_left_out_of_every_start() {
             assert_eq!(arguments, restricted);
             let says = body(notice);
             assert!(says.contains("deny and ask rules still apply"), "{says}");
+            assert!(!says.contains(STILL_RUNS), "{says}");
             // One of each option, whatever the chat was saved with.
             let saved = [
                 "--setting-sources",
@@ -782,7 +817,8 @@ fn a_mode_is_given_back_within_what_a_project_that_is_off_allows() {
     let given = |provider, arguments: &[&str], settings: Option<AppSettings>, mode: &str| {
         let session = fixture.session(provider, Some("saved"), arguments);
         let mode = mode.to_owned();
-        mode_within(&fixture.host, &session.launch, settings.as_ref(), mode)
+        let settings = settings.as_ref();
+        mode_within(&fixture.host, &session, &session.launch, settings, mode)
     };
     for (provider, had, left) in [
         (Provider::Claude, "acceptEdits", "plan"),
@@ -797,6 +833,199 @@ fn a_mode_is_given_back_within_what_a_project_that_is_off_allows() {
     let launch = ["--permission-mode", "manual"];
     let mode = given(Provider::Claude, &launch, turned_off(&fixture), "auto");
     assert_eq!(mode, "auto");
+}
+
+/// What a run that answers prompts names; see
+/// [`crate::automations::prompts::read_only_mode`].
+const ANSWERING: [&str; 4] = ["--ask-for-approval", "never", "--sandbox", "read-only"];
+
+/// A run that answers prompts never asks one itself: it starts in its mode in a
+/// project that is off, also where what that forbids can't be told.
+#[test]
+fn a_run_that_answers_prompts_keeps_its_mode_in_a_project_that_is_off() {
+    let fixture = Fixture::new();
+    let mode = crate::automations::prompts::read_only_mode(Provider::Codex).unwrap();
+    let origin = Origin::Automation {
+        id: crate::automations::builtin::PERMISSION_REVIEWER_ID,
+    };
+    let (.., session) = {
+        let registry = crate::host::agent_execution::registry(&fixture.host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        let started = (Provider::Codex, Some(mode), &ANSWERING[..]);
+        fixture.agent_with(&mut registry, &origin, "answering", "a", started)
+    };
+    let says = |settings: Option<AppSettings>| {
+        let kept = mode_within(
+            &fixture.host,
+            &session,
+            &session.launch,
+            settings.as_ref(),
+            mode.into(),
+        );
+        assert_eq!(kept, mode);
+        let says = body(fixture.launch(&session, true, settings).2);
+        assert!(!says.contains("asks before most commands"), "{says}");
+        says
+    };
+    for settings in [turned_off(&fixture), None] {
+        says(settings);
+    }
+
+    let rules = fixture.project.join(".codex/rules");
+    fs::create_dir(&rules).unwrap();
+    fs::write(rules.join("default.rules"), "").unwrap();
+    for settings in [turned_off(&fixture), None] {
+        let says = says(settings);
+        assert!(says.contains("what they forbid doesn’t hold"), "{says}");
+    }
+
+    fs::remove_dir_all(&rules).unwrap();
+    fs::write(fixture.project.join(".codex/config.toml"), "model = ").unwrap();
+    for settings in [turned_off(&fixture), None] {
+        let says = says(settings);
+        assert!(says.contains("can only read files. What else"), "{says}");
+    }
+}
+
+/// What is said of a project that is off is what a chat started there says.
+#[test]
+fn what_is_off_is_told_in_the_words_of_the_chat() {
+    let fixture = Fixture::new();
+    forbid(&fixture);
+    for provider in [Provider::Claude, Provider::Codex, Provider::Muse] {
+        let session = fixture.session(provider, None, &[]);
+        let told = |settings: Option<AppSettings>| {
+            off_notice_with(&fixture.host, &session, settings.as_ref())
+        };
+        for settings in [turned_off(&fixture), None] {
+            let says = body(fixture.start(provider, &[], false, settings.clone()).2);
+            assert_eq!(told(settings), Some(says));
+        }
+        assert_eq!(told(on()), None);
+    }
+}
+
+/// The project's own configuration can have set the mode a provider reported
+/// while it was on. Only one that somebody asked for comes back past what the
+/// project forbids, or past the person's own mode where it forbids nothing.
+#[test]
+fn a_mode_the_project_set_is_held_to_its_limits_once_it_is_off() {
+    let fixture = Fixture::new();
+    let codex = fixture.project.join(".codex");
+    fs::write(
+        codex.join("config.toml"),
+        "sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\n",
+    )
+    .unwrap();
+    let full = "never/danger-full-access";
+    let launch = ["-a", "never", "-s", "danger-full-access"];
+    let stricter = ["-a", "on-request", "-s", "danger-full-access"];
+    let session = |key: &str, launch: &[&str]| fixture.session(Provider::Codex, Some(key), launch);
+    let agent = |key: &str, asked| fixture.child(key, (Provider::Codex, asked, &launch[..]));
+    let sessions = [
+        // The person named no mode for this chat, or named this one.
+        session("chat-without-a-mode", &[]),
+        session("chat-with-a-mode", &launch),
+        // Or a stricter one, which the project's took the place of.
+        session("chat-with-a-stricter-mode", &stricter),
+        // The agent that started this one named no mode, so it got that
+        // agent's own, or named this one.
+        agent("inherited", None),
+        agent("asked", Some(full)),
+    ];
+    let settings = turned_off(&fixture);
+    let given = || {
+        sessions.each_ref().map(|session| {
+            let within = |settings: Option<&AppSettings>| {
+                let launch = &session.launch;
+                mode_within(&fixture.host, session, launch, settings, "yolo".into())
+            };
+            assert_eq!(within(on().as_ref()), "yolo");
+            // The row of the start says the same.
+            let says = body(fixture.launch(session, false, settings.clone()).2);
+            let given = within(settings.as_ref());
+            let asks = says.contains("so Codex asks before most commands");
+            assert_eq!(asks, given.starts_with("untrusted"), "{says}");
+            let held = says.contains("doesn’t start in it");
+            assert_eq!(
+                held,
+                given.ends_with("read-only") || given == "readOnly",
+                "{says}"
+            );
+            given
+        })
+    };
+    assert_eq!(given(), ["readOnly", "yolo", "yolo", "readOnly", "yolo"]);
+    // What its rules forbid can't be told.
+    fs::create_dir(codex.join("rules")).unwrap();
+    fs::write(codex.join("rules/default.rules"), "").unwrap();
+    let stricter = "on-request/danger-full-access";
+    let strictest = "untrusted/read-only";
+    assert_eq!(given(), [strictest, "yolo", stricter, strictest, "yolo"]);
+}
+
+/// The same for Claude Code, whose files don't say more than the mode.
+#[test]
+fn a_claude_mode_the_project_set_goes_no_further_than_the_persons_own() {
+    let fixture = Fixture::new();
+    let file = fixture.project.join(".claude/settings.json");
+    let sets = |mode: &str| {
+        let settings = json!({"permissions": {"defaultMode": mode}});
+        fs::write(&file, settings.to_string()).unwrap();
+    };
+    let launch = ["--permission-mode", "acceptEdits"];
+    let agent = |key: &str, asked| fixture.child(key, (Provider::Claude, asked, &launch[..]));
+    let sessions = [
+        fixture.session(Provider::Claude, Some("chat-without-a-mode"), &[]),
+        fixture.session(Provider::Claude, Some("chat-with-a-mode"), &launch),
+        agent("inherited", None),
+        agent("asked", Some("acceptEdits")),
+    ];
+    let settings = turned_off(&fixture);
+    let given = |settings: Option<&AppSettings>| {
+        sessions.each_ref().map(|session| {
+            let mode = "acceptEdits".into();
+            mode_within(&fixture.host, session, &session.launch, settings, mode)
+        })
+    };
+    let had = ["acceptEdits"; 4];
+    // The mode each is started in.
+    let starts = || {
+        sessions.each_ref().map(|session| {
+            let (arguments, _, notice) = fixture.launch(session, false, settings.clone());
+            let mode = chat::fresh::claude_option(&arguments, "--permission-mode");
+            let held = body(notice).contains("doesn’t start in it");
+            (mode.map(str::to_owned), held)
+        })
+    };
+    let accepts = Some("acceptEdits".to_owned());
+    sets("acceptEdits");
+    let held = ["manual", "acceptEdits", "manual", "acceptEdits"];
+    assert_eq!(given(settings.as_ref()), held);
+    assert_eq!(given(on().as_ref()), had);
+    assert_eq!(
+        starts(),
+        [
+            (None, true),
+            (accepts.clone(), false),
+            (Some("default".into()), true),
+            (accepts.clone(), false),
+        ]
+    );
+    // The person's own allows as much.
+    let own = fixture.home.join(".claude/settings.json");
+    fs::create_dir_all(own.parent().unwrap()).unwrap();
+    fs::copy(&file, &own).unwrap();
+    assert_eq!(given(settings.as_ref()), had);
+    assert!(
+        starts()
+            .iter()
+            .all(|(mode, held)| *mode == accepts && !held)
+    );
+    // The project didn't set what it doesn't allow.
+    fs::remove_file(&own).unwrap();
+    sets("default");
+    assert_eq!(given(settings.as_ref()), had);
 }
 
 /// A no for a project is one for what is nested in it, whatever that is to
@@ -948,20 +1177,19 @@ fn a_project_counts_as_off_where_the_persons_settings_cannot_be_read() {
 }
 
 #[test]
-fn a_claude_chat_does_not_start_where_what_the_project_forbids_cannot_be_read() {
+fn a_claude_chat_starts_where_what_the_project_forbids_cannot_be_read() {
     let fixture = Fixture::new();
     let file = fixture.project.join(".claude/settings.local.json");
     fs::write(&file, "{").unwrap();
-    let start = |settings| {
-        let session = fixture.session(Provider::Claude, None, &[]);
-        let spec = ProcessSpec::from(&session.launch.recipe);
-        fixture.apply(&session, spec, false, settings)
-    };
     for settings in [turned_off(&fixture), None] {
-        let refused = start(settings).unwrap_err();
-        assert!(refused.contains(file.to_str().unwrap()), "{refused}");
+        let (arguments, _, notice) = fixture.start(Provider::Claude, &[], false, settings);
+        // Neither file's rules come back.
+        assert_eq!(arguments[..2], ["--setting-sources", "user"]);
+        assert!(!arguments.concat().contains("Bash"), "{arguments:?}");
+        let says = body(notice);
+        assert!(says.contains(&project_trust::shown(&file)), "{says}");
+        assert!(says.contains("don’t hold in this chat"), "{says}");
     }
-    assert!(start(on()).is_ok() && start(off()).is_ok());
 }
 
 /// The server may be another program's, so the chat only says so.

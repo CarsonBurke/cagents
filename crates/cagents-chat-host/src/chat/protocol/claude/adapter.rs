@@ -5,7 +5,13 @@ const READ_ONLY: &str = "This saved conversation is read-only; no provider was s
 impl Adapter for Claude {
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
         super::super::ProviderMetadata::Claude {
-            prepared_identity: self.prepared_identity.clone(),
+            prepared_identity: self
+                .prepared_identity
+                .clone()
+                .map(|identity| PreparedIdentity {
+                    limits: self.limits.clone(),
+                    ..identity
+                }),
         }
     }
 

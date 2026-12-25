@@ -14981,6 +14981,7 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
         session_id: uuid::Uuid::new_v4().to_string(),
         resumed: true,
         settings: saved.clone(),
+        limits: serde_json::Map::new(),
     };
     let session_id = identity.session_id.clone();
     let mut adapter = Claude {
@@ -15086,6 +15087,7 @@ fn restored_settings_keep_what_a_project_that_is_off_forbids() {
             session_id: uuid::Uuid::new_v4().to_string(),
             resumed: true,
             settings: saved,
+            limits: serde_json::Map::new(),
         }),
         ..Claude::default()
     };

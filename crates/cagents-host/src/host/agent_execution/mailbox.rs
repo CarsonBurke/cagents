@@ -694,6 +694,60 @@ pub(super) fn tell_removed(
     Ok(())
 }
 
+/// Tells whoever can do something about it that the parked conversation of
+/// `recipient` doesn't open for `message`, since it would come back with other
+/// settings: the agent that started it, or else the session that sent the
+/// message, or the person. The message is tried again and again, and they are
+/// told once.
+fn tell_it_stays_shut(
+    registry: &SharedRegistry,
+    message: &Message,
+    recipient: Lineage,
+) -> Result<(), AcceptanceError> {
+    use sha2::{Digest as _, Sha256};
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let agent = registry.lineage_agent(recipient)?;
+    let owner = agent.as_ref().and_then(|agent| match agent.origin {
+        Origin::Child { parent } => Some((parent, agent.id)),
+        _ => None,
+    });
+    let sender = message
+        .from
+        .lineage
+        .filter(|sender| *sender != recipient && message.from.device.is_none());
+    let next = match (owner, sender) {
+        (Some((_, agent)), _) => format!(
+            "Close it with `cagents agent close {agent}` and give the work to another agent."
+        ),
+        (None, Some(_)) => {
+            "The person can close the chat and open it again from Resume. Go on without its answer until then."
+                .into()
+        }
+        (None, None) => "Close the chat and open it again from Resume.".into(),
+    };
+    let mut hash = Sha256::new();
+    hash.update(b"cagents.message-stays-out.v1\0");
+    hash.update(message.id.to_string());
+    let mut id = [0; 16];
+    id.copy_from_slice(&hash.finalize()[..16]);
+    registry.keep_message_once(&Message {
+        id: MessageId::from_uuid(uuid::Builder::from_custom_bytes(id).into_uuid()),
+        from: Party::cagents(),
+        to: Party {
+            lineage: owner.map(|(parent, _)| parent).or(sender),
+            ..Party::user()
+        },
+        reply_to: None,
+        body: format!(
+            "A message for session {} waits: Codex would open its chat with other settings than it had. {next}",
+            message.to.short().unwrap_or_else(|| recipient.to_string()),
+        ),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms: super::now(),
+    })
+}
+
 /// Whether `message`, about to be handed to `session` of `recipient`, is
 /// cagents' own and stays unsaid, since the person stopped that conversation.
 /// Any other message may set it to work again, and what cagents wrote does not
@@ -3112,6 +3166,11 @@ impl Handle {
                 && let Err(error) = super::reopen_parked(host, chat.id, &chat.handle)
             {
                 tracing::warn!(%error, message = %message.id, "cannot reopen a parked conversation for its message");
+                if error.contains(chat::protocol::codex::OPENS_DIFFERENTLY)
+                    && let Err(error) = tell_it_stays_shut(&self.0.registry, message, recipient)
+                {
+                    tracing::warn!(%error, message = %message.id, "nobody was told that a parked conversation stays shut");
+                }
             }
             return Ok(Delivered::Failed);
         }

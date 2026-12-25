@@ -926,12 +926,13 @@ pub(super) fn require_codex_idle_policy(
 ) -> Result<(), ProtocolError> {
     if original
         .codex_idle_policy()
-        .is_some_and(|policy| successor.codex_idle_policy().as_ref() == Some(&policy))
+        .zip(successor.codex_idle_policy())
+        .is_some_and(|(kept, reopened)| kept.is_kept_by(&reopened))
     {
         Ok(())
     } else {
         Err(retryable_unavailable(
-            "The reopened Codex conversation did not confirm its original permissions and service tier. The draft is kept.",
+            chat::protocol::codex::OPENS_DIFFERENTLY,
         ))
     }
 }

@@ -487,6 +487,11 @@ impl Restore {
         self.settings = self.settings.clone().held_to(trust);
     }
 
+    /// Asks for nothing but reading.
+    pub(super) fn only_read(&mut self) {
+        self.settings = self.settings.clone().only_reading();
+    }
+
     /// Whether the goal stays paused after it, as a stop left it.
     pub(super) fn goal_stopped(&self) -> bool {
         self.policy.goal_stopped
@@ -1006,6 +1011,47 @@ mod tests {
                         "sandboxPolicy":{"type":"readOnly"}})
                 );
             }
+        }
+    }
+
+    /// What it has to go on with begins before anything could hold it to them.
+    #[test]
+    fn a_thread_reopened_after_a_crash_only_reads_where_it_goes_on_in_a_project_that_is_off() {
+        let policy = attached("never", "dangerFullAccess")
+            .stopped_continuity()
+            .codex_policy()
+            .unwrap();
+        for (status, sandbox) in [("active", "readOnly"), ("paused", "dangerFullAccess")] {
+            let mut next = adapter();
+            next.attached = false;
+            next.trust = Some(CodexTrust {
+                projects: json!({"/tmp":{"trust_level":"untrusted"}}),
+                saved: Some(Default::default()),
+                ..Default::default()
+            });
+            next.restore = Restore::new(policy.clone(), None, None, Default::default());
+            let mut asked = Step::default();
+            next.attach(None, &mut asked).unwrap();
+            let get = sent(&asked, "thread/goal/get").remove(0);
+            let goal = json!({"goal":{"status":status}});
+            let mut step = next.receive(json!({"id":get["id"],"result":goal})).unwrap();
+            if let Some(list) = sent(&step, "thread/queue/list").first() {
+                let none = json!({"id":list["id"],"result":{"data":[]}});
+                step = next.receive(none).unwrap();
+            }
+            let resume = sent(&step, "thread/resume").remove(0);
+            let (_, named) = SANDBOXES
+                .iter()
+                .find(|(spelled, _)| resume["params"]["sandbox"] == *spelled)
+                .unwrap();
+            assert_eq!(*named, sandbox, "{status}");
+            let reply = attach_reply("never", sandbox);
+            let step = next
+                .receive(json!({"id":resume["id"],"result":reply}))
+                .unwrap();
+            assert!(next.unconfirmed.is_none(), "{status}");
+            let says = Event::Item(crate::project_trust::reads_until_chosen());
+            assert_eq!(step.events.contains(&says), status == "active");
         }
     }
 

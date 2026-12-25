@@ -4292,7 +4292,7 @@ pub(super) fn adapter() -> Codex {
         trust: None,
         without_project: None,
         chose_permissions: false,
-        project_notice: None,
+        project_notices: Vec::new(),
         alias: None,
         cwd: PathBuf::from("/tmp"),
         expected_home: std::fs::canonicalize("/tmp").unwrap(),
@@ -15361,6 +15361,77 @@ fn codex_idle_retirement_waits_for_exact_goal_evidence_and_keeps_session_setting
     assert!(!codex.can_reopen_after_idle_retirement());
 }
 
+/// A parked conversation comes back as it was or in a stricter mode, as one
+/// does whose project was turned off meanwhile.
+#[test]
+fn a_parked_policy_is_kept_by_the_same_or_a_stricter_one() {
+    let policy = |approval: Value, sandbox: Value| IdleResumePolicy {
+        approval,
+        sandbox,
+        service_tier: json!("flex"),
+    };
+    let write = |network: bool, roots: &[&str], slash_tmp: bool| {
+        json!({"type":"workspaceWrite","networkAccess":network,"writableRoots":roots,
+            "excludeTmpdirEnvVar":false,"excludeSlashTmp":slash_tmp})
+    };
+    let read = json!({"type":"readOnly","networkAccess":false});
+    let full = json!({"type":"dangerFullAccess"});
+    let external = json!({"type":"externalSandbox","networkAccess":"restricted"});
+    let ask = json!("on-request");
+    let granular = json!({"granular":{"rules":true}});
+    let narrow = write(false, &[], false);
+    let wide = write(true, &["/shared"], false);
+    let stricter = [
+        // What is asked about, in the same sandbox.
+        (json!("never"), ask.clone(), &narrow, &narrow),
+        (ask.clone(), json!("untrusted"), &narrow, &narrow),
+        (json!("on-failure"), json!("untrusted"), &narrow, &narrow),
+        (granular.clone(), json!("untrusted"), &narrow, &narrow),
+        // The sandbox, by its kind and by each of its settings.
+        (ask.clone(), ask.clone(), &narrow, &read),
+        (json!("never"), json!("untrusted"), &full, &read),
+        (json!("never"), ask.clone(), &full, &wide),
+        (ask.clone(), ask.clone(), &wide, &narrow),
+        (ask.clone(), ask.clone(), &wide, &write(true, &[], false)),
+        (ask.clone(), ask.clone(), &narrow, &write(false, &[], true)),
+    ];
+    for (approval, given, sandbox, reopened) in stricter {
+        let kept = policy(approval, sandbox.clone());
+        let reopened = policy(given, reopened.clone());
+        assert!(kept.is_kept_by(&kept));
+        assert!(kept.is_kept_by(&reopened));
+        // Which is looser the other way around.
+        assert!(!reopened.is_kept_by(&kept));
+        let other_tier = IdleResumePolicy {
+            service_tier: Value::Null,
+            ..reopened
+        };
+        assert!(kept.is_kept_by(&other_tier), "it isn't a permission");
+    }
+    // Neither is stricter than the other.
+    let online = json!({"type":"readOnly","networkAccess":true});
+    for (one, other) in [
+        (
+            policy(granular, read.clone()),
+            policy(ask.clone(), read.clone()),
+        ),
+        (
+            policy(json!("never"), read.clone()),
+            policy(json!("on-failure"), read.clone()),
+        ),
+        (
+            policy(ask.clone(), external),
+            policy(ask.clone(), read.clone()),
+        ),
+        (policy(ask.clone(), full), policy(json!("never"), read)),
+        (policy(ask.clone(), narrow), policy(ask, online)),
+    ] {
+        assert!(one.is_kept_by(&one) && other.is_kept_by(&other));
+        assert!(!one.is_kept_by(&other));
+        assert!(!other.is_kept_by(&one));
+    }
+}
+
 /// A stop that Codex never answers stays pending for a late answer, which must
 /// not keep the idle process for good.
 #[test]
@@ -15973,6 +16044,233 @@ fn a_mode_a_chat_had_goes_no_further_than_the_projects_limits() {
     }
 }
 
+/// Codex gives a resumed thread the sandbox it was saved with, and what the
+/// project allowed in it while it was on.
+#[test]
+fn a_resumed_thread_loses_what_a_project_that_is_off_allowed_its_sandbox() {
+    use crate::project_trust::{CodexTrust, SavedSandbox, kept_from_project, reads_until_chosen};
+    let settings =
+        json!({"web_search": "disabled", "sandbox_workspace_write": {"network_access": false}});
+    let trust = CodexTrust {
+        projects: json!({}),
+        saved: Some(SavedSandbox {
+            mode: Some("workspace-write"),
+            workspace: BTreeMap::from([("networkAccess", false), ("excludeSlashTmp", true)]),
+            profiles: BTreeSet::from(["mine".to_owned()]),
+            folders: BTreeSet::from([PathBuf::from("/own")]),
+        }),
+        settings: settings.as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    let sent = |step: &Step, method: &str| {
+        let mut writes = step.writes.iter();
+        writes.find(|frame| frame["method"] == method).cloned()
+    };
+    let ready = |step: &Step| step.events.contains(&Event::Ready(true));
+    let chat = |thread: Option<&str>, trust: &CodexTrust| {
+        let mut chat = adapter();
+        chat.thread = thread.map(str::to_owned);
+        chat.attached = false;
+        chat.ready = false;
+        chat.trust = Some(trust.clone());
+        chat
+    };
+    // Resumes the thread after the answers to whether anything sets it going.
+    let resumed = |chat: &mut Codex, answers: &[(&str, Value)]| {
+        let mut step = Step::default();
+        chat.attach(None, &mut step).unwrap();
+        for (method, answer) in answers {
+            assert_eq!(sent(&step, "thread/resume"), None);
+            let asked = sent(&step, method).unwrap();
+            assert_eq!(asked["params"]["threadId"], "thread-exact");
+            let mut answer = answer.clone();
+            answer["id"] = asked["id"].clone();
+            step = chat.receive(answer).unwrap();
+        }
+        let resume = sent(&step, "thread/resume").unwrap();
+        let settled = json!({"projects": {}, "web_search": "disabled"});
+        assert_eq!(
+            resume["params"]["config"], settled,
+            "or Codex forgets the saved one"
+        );
+        resume
+    };
+    let opened = |chat: &mut Codex, resume: &Value, sandbox: &Value| {
+        let thread = json!({"id": "thread-exact", "status": {"type": "idle"}});
+        let result = json!({"thread": thread, "approvalPolicy": "never", "sandbox": sandbox});
+        chat.receive(json!({"id": resume["id"], "result": result}))
+            .unwrap()
+    };
+    let nothing = [
+        ("thread/goal/get", json!({"result": {"goal": null}})),
+        ("thread/queue/list", json!({"result": {"data": []}})),
+    ];
+
+    // A new thread is configured with all of it.
+    let mut step = Step::default();
+    chat(None, &trust).attach(None, &mut step).unwrap();
+    let start = sent(&step, "thread/start").unwrap();
+    assert_eq!(
+        start["params"]["config"]["sandbox_workspace_write"],
+        settings["sandbox_workspace_write"]
+    );
+
+    let held = json!({"type": "workspaceWrite", "networkAccess": false, "excludeSlashTmp": true});
+    let online = json!({"type": "workspaceWrite", "networkAccess": true, "excludeSlashTmp": false});
+    // One it names newly has no network unless it says so.
+    let written = json!({"type": "workspaceWrite", "excludeSlashTmp": true});
+    let anything = json!({"type": "dangerFullAccess"});
+    for (had, held) in [(&online, &held), (&anything, &written)] {
+        let mut chat = chat(Some("thread-exact"), &trust);
+        let resume = resumed(&mut chat, &nothing);
+        assert_eq!(resume["params"]["sandbox"], Value::Null);
+        let step = opened(&mut chat, &resume, had);
+        assert!(!ready(&step), "nothing is sent before Codex answered");
+        let update = sent(&step, "thread/settings/update").unwrap();
+        let wanted = json!({"threadId": "thread-exact", "sandboxPolicy": held});
+        assert_eq!(update["params"], wanted);
+        let step = chat
+            .receive(json!({"id": update["id"], "result": {}}))
+            .unwrap();
+        assert!(ready(&step));
+        // A parked chat is compared by what it goes on with.
+        let policy = chat.provider_metadata().codex_idle_policy().unwrap();
+        assert_eq!(policy.sandbox, *held);
+        assert_eq!(policy.approval, "never");
+    }
+    // One that has no more is left alone.
+    let reads = json!({"type": "readOnly", "networkAccess": false});
+    for had in [&held, &reads] {
+        let mut chat = chat(Some("thread-exact"), &trust);
+        let resume = resumed(&mut chat, &nothing);
+        let step = opened(&mut chat, &resume, had);
+        assert!(ready(&step));
+        assert_eq!(sent(&step, "thread/settings/update"), None);
+    }
+
+    // One that goes by a profile of the configuration keeps its rules. Codex's
+    // own profiles are ordinary sandboxes, and an older Codex names none.
+    let folders = ["/work", "/work/below", "/own/notes", "/theirs"];
+    let kept = |step: &Step| {
+        step.events.iter().find_map(|event| match event {
+            Event::Item(item) if item.id == "cagents-project-kept" => Some(item.clone()),
+            _ => None,
+        })
+    };
+    for (profile, had, roots, updated, says) in [
+        (json!({"id": "mine"}), &online, &folders[..3], None, None),
+        (
+            json!({"id": "theirs"}),
+            &online,
+            &folders[..1],
+            None,
+            kept_from_project(Some("theirs"), &[]),
+        ),
+        (
+            json!({"id": ":workspace"}),
+            &online,
+            &folders[..1],
+            Some(&held),
+            None,
+        ),
+        (
+            Value::Null,
+            &online,
+            &folders[..],
+            Some(&held),
+            kept_from_project(None, &["/theirs"]),
+        ),
+        // More than the launch named, the profile doesn't stay.
+        (
+            json!({"id": "theirs"}),
+            &anything,
+            &folders[..1],
+            Some(&written),
+            None,
+        ),
+        // They wait for a mode that writes, whichever it opens in.
+        (
+            Value::Null,
+            &reads,
+            &folders[..],
+            None,
+            kept_from_project(None, &["/theirs"]),
+        ),
+        (
+            Value::Null,
+            &anything,
+            &folders[..],
+            Some(&written),
+            kept_from_project(None, &["/theirs"]),
+        ),
+    ] {
+        let mut chat = chat(Some("thread-exact"), &trust);
+        let resume = resumed(&mut chat, &nothing);
+        let result = json!({
+            "thread": {"id": "thread-exact", "status": {"type": "idle"}},
+            "approvalPolicy": "never",
+            "sandbox": had,
+            "activePermissionProfile": profile,
+            "cwd": "/work",
+            "runtimeWorkspaceRoots": roots,
+        });
+        let step = chat
+            .receive(json!({"id": resume["id"], "result": result}))
+            .unwrap();
+        let update = sent(&step, "thread/settings/update");
+        let update = update.map(|update| update["params"]["sandboxPolicy"].clone());
+        assert_eq!(update.as_ref(), updated, "{profile} {had}");
+        assert_eq!(kept(&step), says, "{profile} {had}");
+    }
+
+    // A thread that goes on by itself does so before it could be held to them.
+    let refused = |code: i64| json!({"error": {"code": code, "message": "no"}});
+    let goal = |status: &str| json!({"result": {"goal": {"status": status}}});
+    let waiting = json!({"result": {"data": [{"id": "message"}]}});
+    let [(goals, none), (queue, empty)] = &nothing;
+    for (answers, goes_on) in [
+        (vec![(*goals, goal("active"))], true),
+        (vec![(*goals, refused(-32000))], true),
+        (vec![(*goals, none.clone()), (*queue, waiting)], true),
+        (
+            vec![(*goals, none.clone()), (*queue, refused(-32603))],
+            true,
+        ),
+        (
+            vec![(*goals, goal("paused")), (*queue, empty.clone())],
+            false,
+        ),
+        // A Codex that has neither.
+        (
+            vec![(*goals, refused(-32600)), (*queue, refused(-32601))],
+            false,
+        ),
+    ] {
+        let mut chat = chat(Some("thread-exact"), &trust);
+        let resume = resumed(&mut chat, &answers);
+        let sandbox = if goes_on {
+            json!("read-only")
+        } else {
+            Value::Null
+        };
+        assert_eq!(resume["params"]["sandbox"], sandbox, "{answers:?}");
+        let result = json!({
+            "thread": {"id": "thread-exact", "status": {"type": "idle"}},
+            "approvalPolicy": "never",
+            "sandbox": reads,
+            "cwd": "/work",
+            "runtimeWorkspaceRoots": folders,
+        });
+        let step = chat
+            .receive(json!({"id": resume["id"], "result": result}))
+            .unwrap();
+        assert!(ready(&step));
+        let says = step.events.contains(&Event::Item(reads_until_chosen()));
+        assert_eq!(says, goes_on, "{answers:?}");
+        assert_eq!(kept(&step), kept_from_project(None, &["/theirs"]));
+    }
+}
+
 /// A thread keeps the modes it had when it is resumed, so the ones a project
 /// that is off sets are set again, before anything is sent to it.
 #[test]
@@ -16060,6 +16358,17 @@ fn a_thread_is_held_to_the_limits_of_a_project_that_is_off() {
     assert_eq!(written(&looser, "thread/settings/update"), None);
     assert!(looser.events.contains(&not_taken));
     // So does one that branches off.
+    let fork = adapter.command(Command::Branch { id: None }).unwrap();
+    let fork = written(&fork, "thread/fork").unwrap();
+    assert_eq!(fork["params"]["config"], config);
+    // It is told nothing for which Codex gives up its source's sandbox.
+    let mut excluding = trust.clone();
+    let excludes = json!({"exclude_slash_tmp": true});
+    excluding
+        .settings
+        .insert("sandbox_workspace_write".into(), excludes);
+    let (mut adapter, _, _) =
+        attached(&excluding, resumed(), json!("untrusted"), json!("readOnly"));
     let fork = adapter.command(Command::Branch { id: None }).unwrap();
     let fork = written(&fork, "thread/fork").unwrap();
     assert_eq!(fork["params"]["config"], config);

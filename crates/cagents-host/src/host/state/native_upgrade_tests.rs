@@ -136,6 +136,7 @@ fn a_holder_ends_with_its_server_and_with_nothing_else() {
                 "server-ends-with-a-goal-and-its-holder",
                 "server-ends-after-its-connection",
                 "server-ends-with-a-choice-unanswered",
+                "server-ends-with-its-project-off",
                 "server-ends-with-its-mode-unknown",
                 "server-hangs-up",
                 "server-hangs-up-idle",
@@ -206,9 +207,10 @@ fn codex_server_fixture(mode: &str) {
             Some(("CAGENTS_UPGRADE_NAMES_MODE", "untrusted"))
         }
         "server-ends-after-its-connection" => Some(("CAGENTS_UPGRADE_DROP_SOCKET", "working")),
-        "server-ends-with-a-choice-unanswered" | "server-hangs-up" | "server-hangs-up-and-ends" => {
-            Some(("CAGENTS_UPGRADE_NAMES_MODE", "dangerFullAccess"))
-        }
+        "server-ends-with-a-choice-unanswered"
+        | "server-ends-with-its-project-off"
+        | "server-hangs-up"
+        | "server-hangs-up-and-ends" => Some(("CAGENTS_UPGRADE_NAMES_MODE", "dangerFullAccess")),
         "server-cannot-be-checked" => Some(("CAGENTS_UPGRADE_DROP_SOCKET", "1")),
         "server-loses-its-launcher" => Some(("CAGENTS_UPGRADE_LAUNCHER", "1")),
         _ => None,
@@ -456,6 +458,24 @@ fn codex_server_fixture(mode: &str) {
             );
             return;
         }
+        // The project's own file can have set the mode while it was on.
+        "server-ends-with-its-project-off" => {
+            assert_eq!(permission_mode, "yolo");
+            let project = root.join("project").canonicalize().unwrap();
+            fs::create_dir(project.join(".codex")).unwrap();
+            fs::write(
+                project.join(".codex/config.toml"),
+                "approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n",
+            )
+            .unwrap();
+            let mut settings = crate::settings::AppSettings::default();
+            settings
+                .project_trust
+                .insert(project.to_str().unwrap().to_owned(), false);
+            let path = crate::instance::settings_path().unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::settings::save(&path, &settings).unwrap();
+        }
         // Nothing can be opened, so nothing says that the server runs on.
         "server-cannot-be-checked" => {
             let mut limit = libc::rlimit {
@@ -663,7 +683,8 @@ fn codex_server_fixture(mode: &str) {
         assert!(prepared.is_none_or(|prepared| prepared.chats.is_empty()));
         super::super::finish_chat_shutdown(&host).unwrap();
         // Codex may open it again in another mode, so nothing begins there
-        // before it has the last one the person chose.
+        // before it has the last one the person chose, or the person's own
+        // where the project that is off allows more.
         let owed = crate::host::model::Registry::at(&model)
             .unwrap()
             .owed_modes()

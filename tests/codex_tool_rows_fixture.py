@@ -456,6 +456,62 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual(resumed["result"]["thread"]["id"], original.thread)
             self.assertEqual(replacement.thread, original.thread)
 
+    def test_a_resume_is_answered_with_the_permissions_it_names(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            home = Path(directory)
+            chosen = {"approvalPolicy": "never", "sandbox": {"type": "workspaceWrite"}}
+            Path(home, "fixture-permissions.json").write_text(json.dumps(chosen))
+            scenario = PEER["Scenario"]()
+
+            def resumed(**named):
+                [reply] = scenario.request({"id": 1, "method": "thread/resume", "params": {
+                    "threadId": scenario.thread, **named}}, str(home))
+                return {key: reply["result"][key] for key in chosen}
+
+            self.assertEqual(resumed(), chosen)
+            held = {**chosen, "sandbox": {"type": "readOnly"}}
+            self.assertEqual(resumed(sandbox="read-only"), held)
+            self.assertEqual(resumed(), held)
+            self.assertEqual(resumed(approvalPolicy="untrusted"),
+                             {**held, "approvalPolicy": "untrusted"})
+
+    def test_a_resume_that_configures_the_sandbox_gives_up_the_saved_one(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            home = Path(directory)
+            saved = {"type": "workspaceWrite", "networkAccess": True}
+            Path(home, "fixture-permissions.json").write_text(
+                json.dumps({"approvalPolicy": "never", "sandbox": saved}))
+            Path(home, "config.toml").write_text('sandbox_mode = "danger-full-access"\n')
+            resume = {"id": 1, "method": "thread/resume"}
+
+            def resumed(**named):
+                scenario = PEER["Scenario"]()
+                params = {"threadId": scenario.thread, **named}
+                [reply] = scenario.request({**resume, "params": params}, str(home))
+                return reply["result"]["approvalPolicy"], reply["result"]["sandbox"]
+
+            own = {"type": "dangerFullAccess"}
+            self.assertEqual(resumed(config={"web_search": "disabled"}), ("never", saved))
+            self.assertEqual(
+                resumed(config={"sandbox_workspace_write": {"exclude_slash_tmp": True}}),
+                ("never", own))
+            Path(home, "fixture-forgets-sandbox").touch()
+            self.assertEqual(resumed(), ("never", own))
+
+    def test_a_permission_set_alone_keeps_the_other(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            home = Path(directory)
+            chosen = {"approvalPolicy": "never", "sandbox": {"type": "workspaceWrite"}}
+            Path(home, "fixture-permissions.json").write_text(json.dumps(chosen))
+            scenario = PEER["Scenario"]()
+            held = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False,
+                    "excludeTmpdirEnvVar": False, "excludeSlashTmp": False}
+            [answer, updated] = scenario.request({"id": 1, "method": "thread/settings/update", "params": {
+                "threadId": scenario.thread, "sandboxPolicy": held}}, str(home))
+            self.assertEqual(answer["result"], {})
+            settings = updated["params"]["threadSettings"]
+            self.assertEqual((settings["approvalPolicy"], settings["sandboxPolicy"]), ("never", held))
+
     def test_a_server_that_resumes_a_thread_in_its_home_replays_the_last_finished_turn(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
             Path(directory, ".cagents-fixture-root").touch()

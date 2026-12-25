@@ -152,6 +152,9 @@
 //!   profile selected now. Where a path was denied before settings that can't be
 //!   read, it asks, unless a mode is saved and only the person started the chat.
 //! - A path denied before settings that can't be read is still denied.
+//! - A project that is off: the mode is within its limits. Where a goal that isn't
+//!   paused or a queued message would go on at once, the chat only reads until a
+//!   mode is set, unless it has a profile.
 //! - A Codex that doesn't answer what it is asked of the chat's goal before the
 //!   resume: after a while as if it had refused that.
 //! - A branch without a record of its own settings, as an older Codex left it, has
@@ -178,8 +181,9 @@ use serde_json::{Value, json};
 use super::confirmed::built_in;
 use super::mode_switch::{NO_MODE, UNKNOWN_PROFILE};
 use super::{
-    Codex, Event, Pending, SANDBOXES, Step, WORKSPACE_WRITE, beyond_limits, chat, permission_mode,
-    permission_settings, rollout, session_notice, string, thread_name,
+    Codex, Event, Pending, SANDBOXES, Step, WORKSPACE_WRITE, beyond_limits, beyond_sandbox, chat,
+    permission_mode, permission_settings, rollout, sandbox_limit, session_notice, string,
+    thread_name,
 };
 use crate::account::handoff::{codex_histories, codex_history};
 use crate::agent::Provider;
@@ -370,24 +374,47 @@ impl ResumeSettings {
     /// The same within the limits of `trust`, those of a project that is off.
     pub(super) fn held_to(mut self, trust: &CodexTrust) -> Self {
         let (_, sandbox) = SANDBOXES[level(&self.sandbox)];
-        let mut limits = beyond_limits(trust, &self.approval, &json!(sandbox));
+        let sandbox = json!(sandbox);
+        let mut limits = beyond_limits(trust, &self.approval, &sandbox);
         if let Some(approval) = limits.remove("approvalPolicy") {
             self.approval = approval;
         }
-        if let Some(sandbox) = limits.remove("sandboxPolicy") {
-            let limit = Self::of_policy(&self.approval, &self.reviewer, &sandbox, &[]);
+        if beyond_sandbox(trust, &sandbox)
+            && let Some(limit) = sandbox_limit(trust)
+        {
+            let limit = json!({"type":limit});
+            let limit = Self::of_policy(&self.approval, &self.reviewer, &limit, &[]);
             self = self.at_most(limit);
         }
         // What a profile in use lets be written is the profile's to say.
-        if level(&self.sandbox) == 1
-            && !self.in_profile
-            && let Some(limits) = trust.settings.get(WORKSPACE_WRITE)
-            && let Some(limits) = limits.as_object()
-        {
-            for (key, value) in limits {
+        if level(&self.sandbox) == 1 && !self.in_profile {
+            let limits = trust.settings.get(WORKSPACE_WRITE);
+            for (key, value) in limits.and_then(Value::as_object).into_iter().flatten() {
                 self.sandbox[key.as_str()] = value.clone();
             }
+            // Network access and temporary folders can have come from the project
+            // while it was on.
+            for (setting, on) in trust.saved.iter().flat_map(|saved| &saved.workspace) {
+                let key = match *setting {
+                    "networkAccess" => "network_access",
+                    "excludeTmpdirEnvVar" => "exclude_tmpdir_env_var",
+                    "excludeSlashTmp" => "exclude_slash_tmp",
+                    _ => continue,
+                };
+                self.sandbox[key] = json!(on);
+            }
         }
+        self
+    }
+
+    /// Whether they name a permission profile, which a sandbox can't stand for.
+    pub(super) fn names_profile(&self) -> bool {
+        self.denies
+    }
+
+    /// The same, but only reading.
+    pub(super) fn only_reading(mut self) -> Self {
+        self.sandbox = json!({"type":"read-only"});
         self
     }
 
@@ -3109,6 +3136,59 @@ mod tests {
                 }
                 assert_eq!(!chat.sent("config/read").is_empty(), goes_on);
             }
+        }
+    }
+
+    /// Whether or not a mode is still to be set.
+    #[test]
+    fn a_goal_goes_on_only_within_the_limits_of_a_project_that_is_off() {
+        use crate::project_trust::{CodexTrust, SavedSandbox, reads_until_chosen};
+        let trust = CodexTrust {
+            projects: json!({}),
+            limits: [("sandbox", "workspace-write")].into(),
+            saved: Some(SavedSandbox {
+                workspace: [("networkAccess", false)].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let reads = |step: &Step| step.events.contains(&Event::Item(reads_until_chosen()));
+        for (had, approval, roots) in [
+            (FULL, "never", &[][..]),
+            (WORKSPACE, "on-request", &["/data"][..]),
+        ] {
+            let chat = || {
+                let mut chat = Chat::of(&[changed(THREAD, approval, had, "null")]);
+                chat.codex.trust_project(trust.clone());
+                chat.connect();
+                chat
+            };
+            // It is paused, and then goes on in no more than the resume named.
+            let mut paused = chat();
+            paused.reply("thread/goal/get", goal("active"));
+            let asked = paused.reply("thread/goal/set", goal("paused"));
+            paused.goes_on(asked, &no_profile());
+            let mut config = workspace(roots, false, true);
+            config["projects"] = json!({});
+            let resume = &paused.last("thread/resume")["params"];
+            assert_eq!(named(resume), json!([approval, "workspace-write", config]));
+            let sandbox = json!({"type":"workspaceWrite","writableRoots":roots});
+            let step = paused.opened("idle", told(approval, sandbox));
+            assert!(!reads(&step));
+            let goes_on = paused.last("thread/goal/set");
+            assert_eq!(goes_on["params"]["status"], "active");
+
+            // One that couldn't be read may go on at once.
+            let mut unread = chat();
+            let asked = unread.refuse("thread/goal/get", -32000, "no");
+            unread.goes_on(asked, &no_profile());
+            assert_eq!(unread.sent("thread/goal/get").len(), 1);
+            let resume = &unread.last("thread/resume")["params"];
+            let only = json!([approval, "read-only", {"projects":{}}]);
+            assert_eq!(named(resume), only);
+            let step = unread.opened("idle", told(approval, json!({"type":"readOnly"})));
+            assert!(reads(&step));
+            assert!(unread.sent("thread/settings/update").is_empty());
         }
     }
 

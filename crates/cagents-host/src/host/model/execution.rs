@@ -2413,6 +2413,29 @@ impl Registry {
         }
     }
 
+    /// The permission mode `agent` was asked to start with. `None` where the
+    /// request named none, so that it got the mode of whoever started it, and
+    /// for a saved command's agent: a command is saved with the mode it got
+    /// that way. The agent's own record has the mode it got in either case.
+    pub(in crate::host) fn agent_asked_mode(
+        &self,
+        agent: AgentId,
+    ) -> Result<Option<String>, String> {
+        self.db
+            .query_row(
+                "SELECT coalesce(json_extract(r.request, '$.destination.New.permission_mode'),
+                                 json_extract(r.request, '$.destination.Saved[0].permission_mode'))
+                 FROM agent_runs r WHERE r.agent = ?1
+                   AND r.rowid = (SELECT min(rowid) FROM agent_runs WHERE agent = ?1)
+                   AND NOT EXISTS(SELECT 1 FROM command_runs c WHERE c.run = r.id)",
+                [agent.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(|error| error.to_string())
+    }
+
     /// An open agent that another agent started in the provider's
     /// `conversation`. Reopened from the provider's history, a conversation has
     /// a session no agent is in. A chat's record names its conversation. A
