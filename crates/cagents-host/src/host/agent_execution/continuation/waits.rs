@@ -152,6 +152,11 @@ impl Followed {
         self.look
     }
 
+    /// The accounts are next looked at in `gap`.
+    pub(super) fn put_off(&mut self, gap: Duration) {
+        self.look = Some(after(now(), gap));
+    }
+
     /// No look has found it where the last attempt left it.
     pub(super) fn unseen(&mut self) {
         self.turn = None;
@@ -355,8 +360,17 @@ impl Continuations {
                 return Stepped::Look(Some(after(now, RETRY)));
             }
         };
+        // One removed or added changes where each of them goes on.
+        let accounts = (!waits.is_empty())
+            .then(|| AccountSelection::installation().ok())
+            .flatten()
+            .map(|accounts| accounts.revision());
         {
             let mut state = self.state();
+            let changed = accounts.is_some_and(|accounts| {
+                let seen = state.accounts.replace(accounts);
+                seen.is_some_and(|seen| seen != accounts)
+            });
             let followed = &mut state.waits;
             followed.retain(|lineage, _| waits.iter().any(|wait| wait.lineage == *lineage));
             for wait in &waits {
@@ -364,6 +378,11 @@ impl Continuations {
                     .entry(wait.lineage)
                     .or_insert_with(|| Followed::found(now))
                     .tend(wait, now);
+            }
+            if changed {
+                for followed in followed.values_mut() {
+                    followed.look = None;
+                }
             }
         }
         // An open question or an update can last, and one that isn't looked at
@@ -548,7 +567,8 @@ impl Continuations {
         now: u64,
     ) -> Result<Result<bool, u64>, String> {
         if let Some(look) = followed.look.filter(|look| now < *look) {
-            return Ok(Err(look));
+            // A change of the account list before then is seen in time.
+            return Ok(Err(look.min(after(now, RECHECK))));
         }
         if followed.pressed {
             return Ok(Ok(wait.waits_for.is_some()));

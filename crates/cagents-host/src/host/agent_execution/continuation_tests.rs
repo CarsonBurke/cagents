@@ -1561,7 +1561,7 @@ fn a_wait_goes_on_where_it_is_once_its_account_is_restored() {
 }
 
 /// It has no other account to go on under, and nothing starts on its own. Its
-/// row says that it doesn't go on.
+/// row says that it doesn't go on, also where the next look was far off.
 #[test]
 fn a_wait_on_a_removed_account_ends_where_no_other_is_allowed() {
     if isolated("host::agent_execution::continuation::tests::a_wait_on_a_removed_account_ends_where_no_other_is_allowed").is_some() {
@@ -1569,9 +1569,12 @@ fn a_wait_on_a_removed_account_ends_where_no_other_is_allowed() {
     }
     let chat = Limited::waiting_over_a_reboot(&[]);
     let removed = chat.accounts.default.registry_key().unwrap();
+    let courier = chat.continuations();
+    for followed in courier.continuations().state().waits.values_mut() {
+        followed.put_off(Duration::from_secs(3600));
+    }
     chat.accounts
         .edit(|registry| registry.record_sign_out_pending(removed));
-    chat.look_now();
     eventually("the wait ending", || {
         chat.scan();
         chat.plan(None) == Some(LimitWaitState::Ended)
