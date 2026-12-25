@@ -765,7 +765,7 @@ pub enum DaemonCommand {
         #[arg(long)]
         no_relaunch_agents: bool,
     },
-    /// Set an interrupted update aside, to start without reopening its chats.
+    /// Set an interrupted update aside, so that cagents starts without it.
     ///
     /// Its checkpoint is archived, and opening a chat continues it. Changes nothing
     /// while an agent left running in a chat is found, and names it.

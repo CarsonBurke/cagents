@@ -101,7 +101,7 @@ pub enum HostedTerminalStartError {
     /// could start a second program on a conversation. Trying again meets the
     /// same refusal.
     #[error(
-        "An update was interrupted while it was reopening your chats, so the background service can't start. Your chats are kept. To start without reopening them, close Cagents and open it again. Or run `{} daemon abandon-upgrade --yes` in a terminal, then open Cagents. Both first look for agents that were left running in your chats, and change nothing if they find one.",
+        "An update was interrupted while it was reopening your chats, so the background service can't start. Your chats are kept. To set the update aside, close Cagents and open it again. Or run `{} daemon abandon-upgrade --yes` in a terminal, then open Cagents. Both first look for agents that were left running in your chats, and change nothing if they find one. You find your chats under Resume chat.",
         crate::upgrade::this_command()
     )]
     UpdateInterrupted,
@@ -109,7 +109,7 @@ pub enum HostedTerminalStartError {
     /// saved, or that it can't show to be this computer's and can't replay.
     /// Trying again meets the same refusal.
     #[error(
-        "The background service can't start. An update of Cagents hadn't finished when this computer restarted, or another computer that uses the same data is still updating. Cagents can't tell which. Your chats are kept. To start without reopening them, first make sure that no other computer that uses this data is running or updating Cagents. Then run `{} daemon abandon-upgrade --yes` in a terminal and open Cagents again.",
+        "The background service can't start. An update of Cagents hadn't finished when this computer restarted, or another computer that uses the same data is still updating. Cagents can't tell which. Your chats are kept. To set the update aside, first make sure that no other computer that uses this data is running or updating Cagents. Then run `{} daemon abandon-upgrade --yes` in a terminal and open Cagents again. You find your chats under Resume chat.",
         crate::upgrade::this_command()
     )]
     UpdateFromAnotherBoot,

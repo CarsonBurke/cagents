@@ -208,7 +208,7 @@ cagents daemon stop --confirm
 | `daemon restart [--check \| --confirm DAEMON]` | Stop the background service and start it again, even when it doesn't answer (see below) |
 | `daemon preflight` | Print a short-lived shutdown capability for `daemon stop --confirm` |
 | `daemon prepare-upgrade --yes` | Save resumable chats and terminals and stop for a full upgrade |
-| `daemon abandon-upgrade --yes` | Set an interrupted update aside, to start without reopening its chats and terminals; refuses if it finds agents left running in chats, or can't tell, unless given `--ignore-running-agents` |
+| `daemon abandon-upgrade --yes` | Set an interrupted update aside, so that cagents starts without it; refuses if it finds agents left running in chats, or can't tell, unless given `--ignore-running-agents` |
 | `daemon protocol-version` | Print this executable's wire protocol version without contacting a daemon |
 | `daemon store-schema` | Print the shared workspace store's schema on disk, or nothing if there is none; refuses while a daemon runs |
 | `daemon downgrade-store SCHEMA` | Convert the shared workspace store back to an older schema for an older release; refuses while a daemon runs |
