@@ -2187,6 +2187,9 @@ pub struct UnsentText {
     /// Pull requests, one for each checkout and branch.
     #[serde(default)]
     pub pull_requests: Vec<UnsentPullRequest>,
+    /// Edited messages of merges, one for each pull request.
+    #[serde(default)]
+    pub merges: Vec<UnsentMerge>,
     /// Answers begun to the questions agents ask in chats.
     #[serde(default)]
     pub answers: Vec<UnsentAnswer>,
@@ -2212,6 +2215,7 @@ impl UnsentText {
             && self.commits.is_empty()
             && self.device_commits.is_empty()
             && self.pull_requests.is_empty()
+            && self.merges.is_empty()
             && self.answers.is_empty()
             && self.automations.is_empty()
             && self.commands.is_empty()
@@ -2273,6 +2277,26 @@ pub struct UnsentAnswer {
     /// Whether it was sent and nothing said that it didn't arrive.
     #[serde(default)]
     pub sent: bool,
+}
+
+/// How a person edited the message of a merge that has not been made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentMerge {
+    pub pull_request: crate::github_identity::PullRequestKey,
+    /// What GitHub would have had the commit say when it was edited. A part
+    /// GitHub has changed since is shown as GitHub has it.
+    pub suggested: cagents_repository::github::merging::MergeMessage,
+    pub message: cagents_repository::github::merging::MergeMessage,
+    /// Other edits of it, still offered, the next one last.
+    #[serde(default)]
+    pub earlier: Vec<MergeEdit>,
+}
+
+/// A merge's message as a person edited it from one GitHub suggested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeEdit {
+    pub suggested: cagents_repository::github::merging::MergeMessage,
+    pub message: cagents_repository::github::merging::MergeMessage,
 }
 
 /// A pull request a person wrote and has not created.
