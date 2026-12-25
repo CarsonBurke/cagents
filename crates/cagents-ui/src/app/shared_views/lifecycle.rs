@@ -1034,6 +1034,10 @@ impl Cagents {
                         if !keeps_chat_start {
                             current.kind = kind.into_owned();
                         }
+                        // The daemon can say so before the terminal itself.
+                        if observed_exit.is_none() {
+                            self.terminal_end_seen(pane.id);
+                        }
                     }
                     // Publishing a locally opened chat can echo its pane
                     // before the provider handshake creates a runtime. Its

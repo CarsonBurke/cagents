@@ -1623,6 +1623,9 @@ impl Cagents {
         self.lifecycle.remove(card);
         self.sidebar_state.clear_agent_activity(card);
         self.set_residency(card, Residency::Hibernated);
+        if !already_ended {
+            self.terminal_end_seen(card);
+        }
         // An install says how it went once its agent has been looked for.
         let installs = matches!(
             self.card_state(card).map(|state| &state.kind),
