@@ -499,8 +499,12 @@ person may. What it does there is its own:
   it as that session's comment. Feedback for a new session starts an agent of
   its own, within its permission mode. It can't send feedback to itself.
 - Its comments on Work items, and the items it queues, carry its session. What
-  leaves no record of its author, such as editing or discarding another's
-  candidate and removing or moving an item in the queue, is in the daemon log.
+  leaves no record of its author is in the daemon log, by ID and with what came
+  of it: editing, promoting or discarding another's candidate, opening its
+  channel, rewording another's comment, removing or giving comments, and moving
+  or removing items in the queue. The log has none of their text.
+- A channel it opens for a candidate has an agent's name, which the person's
+  own replaces.
 - Nothing it does marks a candidate or an item as seen by the person. Only the
   person's window and phone do that.
 - A run the queue starts has its automation's permissions, whoever queued the
