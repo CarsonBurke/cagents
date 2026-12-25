@@ -1353,6 +1353,7 @@ fn registered_input_worker(
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let (commands, receiver) = command_channel(4);
     let (events, received) = crossbeam_channel::unbounded();
@@ -1791,6 +1792,7 @@ while True: time.sleep(1)
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let original = TerminalHandle::spawn(
         session.clone(),

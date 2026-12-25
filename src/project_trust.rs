@@ -29,8 +29,12 @@ use crate::{
     workspace_model::ModelProject,
 };
 
+mod kept;
 mod off;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod payer;
 
+pub use kept::KeptLimits;
 pub use off::{
     Asked, ClaudeOff, joined_server, start_claude_off, start_codex_off, start_off,
     without_servers_around,
@@ -952,6 +956,9 @@ pub struct CodexTrust {
     pub settings: Map<String, Value>,
     /// The project's settings that may limit the chat and couldn't be kept.
     pub left: BTreeSet<String>,
+    /// These without the mode somebody picked for the conversation, where that
+    /// takes the place of some of them. See [`KeptLimits`].
+    pub unpicked: Option<Box<CodexTrust>>,
 }
 
 /// What a project that is off leaves of the sandbox and modes a Codex thread was
@@ -976,6 +983,16 @@ pub struct SavedSandbox {
 }
 
 impl CodexTrust {
+    /// Whether the thread's own configuration trusts its project.
+    pub fn trusts(&self) -> bool {
+        let projects = self.projects.as_object();
+        projects.is_some_and(|projects| {
+            projects
+                .values()
+                .any(|project| project["trust_level"] == "trusted")
+        })
+    }
+
     /// The configuration a thread is started, resumed or forked with.
     pub fn configuration(&self) -> Map<String, Value> {
         let mut configuration = self.settings.clone();

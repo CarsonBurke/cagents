@@ -38,7 +38,7 @@ use std::{
     os::{
         fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
-            fs::{MetadataExt, OpenOptionsExt},
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
             net::{UnixListener, UnixStream},
             process::CommandExt,
         },
@@ -1943,7 +1943,7 @@ impl HeldChild {
 
     #[cfg(target_os = "macos")]
     pub(super) fn foreground_group(&self, master: &PtyMaster) -> Option<libc::pid_t> {
-        use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt};
+        use std::os::unix::ffi::OsStrExt;
 
         // Darwin restricts TIOCGPGRP to the process's own controlling tty.
         // Read the held root's controlling tty instead and match it to the
@@ -2169,8 +2169,8 @@ impl Residence {
         let metadata = match std::fs::symlink_metadata(&socket) {
             Ok(metadata) => metadata,
             Err(error) => {
-                let _ = std::fs::remove_file(&socket);
-                let _ = record.remove_record(&directory);
+                drop(listener);
+                record.remove(&directory);
                 return Err(error.to_string());
             }
         };
@@ -2197,7 +2197,9 @@ impl Residence {
         let path = registry::socket(&self.directory, self.record.terminal);
         match std::fs::symlink_metadata(&path) {
             Ok(metadata)
-                if metadata.dev() == self.socket_device && metadata.ino() == self.socket_inode =>
+                if metadata.file_type().is_socket()
+                    && metadata.dev() == self.socket_device
+                    && metadata.ino() == self.socket_inode =>
             {
                 match std::fs::remove_file(path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -3363,6 +3365,7 @@ fn hand_over_with(
                     execution_environment: recovery.execution_environment.clone(),
                     execution_recipe: recovery.execution_recipe.clone(),
                     archived_history: None,
+                    launched_ceiling: recovery.launched_ceiling.clone(),
                 }
             } else if archive_reference {
                 recovery.clone()
@@ -3511,8 +3514,12 @@ fn hand_over_with(
         // A rollback daemon reads directly but does not publish read offsets.
         history.invalidate();
     }
-    if proposed.is_some() {
-        *recovery = proposed;
+    if let Some(mut proposed) = proposed {
+        // What the terminal was allowed at its start stays as it was noted
+        // then, whatever the daemon taking it over makes of it.
+        let launched = recovery.take().and_then(|held| held.launched_ceiling);
+        proposed.launched_ceiling = launched.or(proposed.launched_ceiling);
+        *recovery = Some(proposed);
     }
     Ok(Some(Handover {
         protective,

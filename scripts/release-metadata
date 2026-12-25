@@ -44,6 +44,8 @@ the next generation (see docs/releasing.md#trust-generations).
         metadata to carry instead under some of those names
 """
 
+from __future__ import annotations
+
 import argparse
 import datetime
 import fcntl
@@ -154,6 +156,26 @@ def products(version: str, names: set[str]) -> dict:
             raise Refused(f"{editor} needs {checksums}")
         found["ceditor"] = {"archive": editor, "checksums": checksums}
     return found
+
+
+def linux_target(version: str, names: set[str]) -> dict | None:
+    """The Linux target, when DIR holds any Linux release asset; it then needs
+    its archive, installer and checksums."""
+    markers = {
+        f"cagents-{version}-{TARGET}.tar.gz", "install.sh", "SHA256SUMS",
+        f"cagents_{version}_amd64.deb",
+        f"cagents-browserless-{version}-{TARGET}.tar.gz", "SHA256SUMS-browserless",
+        f"cagents-browserless_{version}_amd64.deb",
+        f"ceditor-{version}-{TARGET}.tar.gz", "SHA256SUMS-ceditor",
+        *appimage_names(version),
+    }
+    if not (markers & names):
+        return None
+    return {
+        "target": TARGET, "os": "linux", "architecture": "x86_64", "libc": "gnu",
+        "minimum_glibc": "2.35",
+        "products": products(version, names),
+    }
 
 
 def darwin_target(version: str, names: set[str]) -> dict | None:
@@ -270,14 +292,18 @@ def build(directory: Path, version: str, source_commit: str, protocol: int, note
         raise Refused(f"release notes exceed {NOTES_LIMIT} bytes")
     files = payloads(directory)
     names = {path.name for path in files}
-    targets = [{
-        "target": TARGET, "os": "linux", "architecture": "x86_64", "libc": "gnu",
-        "minimum_glibc": "2.35",
-        "products": products(version, names),
-    }]
+    targets = []
+    linux = linux_target(version, names)
+    if linux is not None:
+        targets.append(linux)
     darwin = darwin_target(version, names)
     if darwin is not None:
         targets.append(darwin)
+    if not targets:
+        raise Refused(
+            f"a release needs cagents-{version}-{TARGET}.tar.gz, install.sh and SHA256SUMS"
+            f" (or cagents-{version}-{DARWIN_TARGET}.tar.gz, {DARWIN_INSTALLER} and {DARWIN_CHECKSUMS})"
+        )
     appimage, appimage_alias = appimage_names(version)
     image_names = {appimage, appimage_alias}
     if names & image_names and not image_names <= names:

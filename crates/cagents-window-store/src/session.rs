@@ -17,8 +17,8 @@ use crate::{
     },
     persistence::{
         PriorTerminalTranscript, RestoreWarning, SnapshotBase, StateStore, StoreError,
-        StoredGenerations, TranscriptListing, TranscriptOwners, TranscriptPruneReport,
-        TranscriptRetention,
+        StoredGenerations, TRANSCRIPT_PRUNE_GRACE, TranscriptListing, TranscriptPruneReport,
+        TranscriptRetention, collect_window_transcript_owners,
     },
 };
 
@@ -561,6 +561,7 @@ enum ConversionCheckpoint {
         restorations: Vec<crate::persistence::TerminalPaneRestoration>,
     },
     IdentityReplacement(Box<IdentityReplacement>),
+    ChatReturn(CardId),
     ChatRecovery(Box<ChatRecoveryWrite>),
     RetainedChatCopy {
         copy: Box<crate::persistence::RetainedChatCopy>,
@@ -634,12 +635,16 @@ struct QueueState {
     projects: HashMap<ProjectId, ProjectState>,
     worktrees: HashMap<WorktreeId, WorktreeState>,
     identity_replacements: HashMap<CardId, IdentityReplacement>,
+    chat_returns: HashSet<CardId>,
     /// Conversations shared views re-pointed chat cards to, waiting for the
     /// write that shows them. The writer never takes them on its own: they
     /// are queued ahead of that write under its lock, so the writer can pair
     /// them neither with an older state that still shows the replaced
     /// conversations nor with a state that shows a change queued after them.
     staged_adoptions: Vec<IdentityReplacement>,
+    /// Closed chat or terminal cards whose close must be retracted ahead of
+    /// the write that shows them open as a chat.
+    staged_chat_returns: Vec<CardId>,
     retry_requested: bool,
     checkpoints: Vec<Checkpoint>,
     shutdown: bool,
@@ -736,6 +741,19 @@ impl QueueState {
         }
     }
 
+    fn queue_chat_return(&mut self, card: CardId) {
+        if self.ordered_identities {
+            if let Some(previous) = self.latest.take() {
+                self.conversions
+                    .push_back(ConversionCheckpoint::Snapshot(previous));
+            }
+            self.conversions
+                .push_back(ConversionCheckpoint::ChatReturn(card));
+        } else {
+            self.chat_returns.insert(card);
+        }
+    }
+
     /// Switches the lane to keeping writes in order, behind everything
     /// already offered: the merged replacements, which arrived with the
     /// pending snapshot that shows them, then that snapshot, then the staged
@@ -748,6 +766,10 @@ impl QueueState {
                     replacement,
                 )));
         }
+        for card in std::mem::take(&mut self.chat_returns) {
+            self.conversions
+                .push_back(ConversionCheckpoint::ChatReturn(card));
+        }
         if let Some(previous) = self.latest.take() {
             self.conversions
                 .push_back(ConversionCheckpoint::Snapshot(previous));
@@ -755,10 +777,13 @@ impl QueueState {
         self.admit_staged_adoptions();
     }
 
-    /// Queues the staged adoptions ahead of the write being queued.
+    /// Queues the staged adoptions and returns ahead of the write being queued.
     fn admit_staged_adoptions(&mut self) {
         for adoption in std::mem::take(&mut self.staged_adoptions) {
             self.queue_identity_replacement(adoption);
+        }
+        for card in std::mem::take(&mut self.staged_chat_returns) {
+            self.queue_chat_return(card);
         }
     }
 }
@@ -785,10 +810,6 @@ pub struct SessionRuntime {
     damaged_copy: Option<PathBuf>,
     operation_store: Arc<StateStore>,
 }
-
-/// Recently modified transcripts are left alone by production pruning as
-/// defense-in-depth alongside the before-and-after daemon census.
-const TRANSCRIPT_PRUNE_GRACE: Duration = Duration::from_secs(10);
 
 /// Reclaims terminal transcript files nothing owns any more.
 ///
@@ -864,42 +885,8 @@ impl TranscriptPruner {
         // during the scan is still accounted for, while still letting peer
         // compatibility backfill finish if the daemon cannot answer.
         let resident_before = resident().map_err(SessionError::ResidentTerminalsUnknown);
-        let mut owners = TranscriptOwners {
-            every_window_read: true,
-            ..TranscriptOwners::default()
-        };
-        match window_databases() {
-            Ok(paths) => {
-                for path in paths {
-                    // Its damaged copy can name terminals nothing else does.
-                    if crate::damaged_database::is_kept(&path) {
-                        owners.every_window_read = false;
-                    }
-                    if path == self.database_path {
-                        continue;
-                    }
-                    match crate::persistence::read_claimed_transcript_names_for_pruning(&path) {
-                        Ok(claims) => owners.add_window(claims),
-                        Err(error) => {
-                            tracing::warn!(
-                                database = %path.display(),
-                                %error,
-                                "could not read another window's terminals; \
-                                 keeping every unclaimed transcript"
-                            );
-                            owners.every_window_read = false;
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "could not enumerate window databases; keeping every unclaimed transcript"
-                );
-                owners.every_window_read = false;
-            }
-        }
+        let mut owners =
+            collect_window_transcript_owners(window_databases, Some(&self.database_path));
         let mut resident_names = resident_before?;
         owners.add_window(self.store.claimed_transcript_names()?);
         // Ask again after every window store has been read so a live terminal
@@ -1347,6 +1334,20 @@ impl SessionRuntime {
         }
     }
 
+    /// Records closed chat or terminal cards that something new reopened as a
+    /// chat. Snapshots never reopen an explicit close on their own.
+    ///
+    /// They are staged for the next write of the window's state, which must
+    /// follow: it queues them ahead of itself under its own lock.
+    pub fn stage_chat_returns(&self, cards: impl IntoIterator<Item = CardId>) {
+        let (lock, _) = &*self.queue;
+        if let Ok(mut queue) = lock.lock()
+            && !queue.shutdown
+        {
+            queue.staged_chat_returns.extend(cards);
+        }
+    }
+
     /// Commit an exact account transition once, in order with queued snapshots.
     /// The caller keeps its candidate inactive until this receipt succeeds;
     /// failures are returned without retaining an automatic retry.
@@ -1639,6 +1640,7 @@ struct PendingWrites {
     projects: HashMap<ProjectId, ProjectState>,
     worktrees: HashMap<WorktreeId, WorktreeState>,
     identity_replacements: HashMap<CardId, IdentityReplacement>,
+    chat_returns: HashSet<CardId>,
     workspace_generation: u64,
     card_generations: BTreeMap<CardId, u64>,
     /// Doubles as the set of projects storage holds a row for, which is what
@@ -2199,6 +2201,11 @@ trait SessionStore {
             "This store does not support shared chat identities"
         ))
     }
+    fn retract_chat_close(&self, _card_id: CardId) -> Result<(), StoreError> {
+        Err(invalid_state!(
+            "This store does not support reopening closed chats"
+        ))
+    }
     fn save_workspace(
         &self,
         state: &WorkspaceState,
@@ -2333,6 +2340,10 @@ impl SessionStore for StateStore {
         canonical: &crate::chat::Session,
     ) -> Result<(), StoreError> {
         Self::adopt_chat_identity(self, card_id, expected_id, canonical)
+    }
+
+    fn retract_chat_close(&self, card_id: CardId) -> Result<(), StoreError> {
+        Self::retract_chat_close(self, card_id)
     }
 
     fn save_workspace(
@@ -2473,6 +2484,10 @@ impl SessionStore for Arc<StateStore> {
         canonical: &crate::chat::Session,
     ) -> Result<(), StoreError> {
         StateStore::adopt_chat_identity(self, card_id, expected_id, canonical)
+    }
+
+    fn retract_chat_close(&self, card_id: CardId) -> Result<(), StoreError> {
+        StateStore::retract_chat_close(self, card_id)
     }
     fn save_workspace(
         &self,
@@ -2616,6 +2631,7 @@ impl PendingWrites {
             projects: HashMap::new(),
             worktrees: HashMap::new(),
             identity_replacements: HashMap::new(),
+            chat_returns: HashSet::new(),
             workspace_generation,
             card_generations,
             project_generations,
@@ -2638,6 +2654,7 @@ impl PendingWrites {
             && self.conversions.is_empty()
             && self.projects.is_empty()
             && self.identity_replacements.is_empty()
+            && self.chat_returns.is_empty()
             && self
                 .worktrees
                 .values()
@@ -2712,6 +2729,7 @@ impl PendingWrites {
                 }
                 ConversionCheckpoint::RetainedChatCopy { copy, .. } => Some(copy.workspace),
                 ConversionCheckpoint::IdentityReplacement(_)
+                | ConversionCheckpoint::ChatReturn(_)
                 | ConversionCheckpoint::ChatRecovery(_) => None,
             })
             .or_else(|| self.workspace.as_ref().map(|snapshot| snapshot.id))
@@ -3076,6 +3094,13 @@ impl PendingWrites {
                         }
                     }
                 }
+                ConversionCheckpoint::ChatReturn(card) => {
+                    if let Err(error) = store.retract_chat_close(card) {
+                        self.conversions
+                            .push_front(ConversionCheckpoint::ChatReturn(card));
+                        return Err(error);
+                    }
+                }
                 ConversionCheckpoint::Snapshot(mut snapshot) => {
                     self.translate_chat_rebindings(&mut snapshot);
                     if let Err(error) = self.project_retained_chat_copies(&mut snapshot) {
@@ -3132,7 +3157,8 @@ impl PendingWrites {
             ConversionCheckpoint::RetainedChatCopy { reply, .. } => reply.is_some(),
             ConversionCheckpoint::Snapshot(_)
             | ConversionCheckpoint::PaneAdoptions { .. }
-            | ConversionCheckpoint::IdentityReplacement(_) => false,
+            | ConversionCheckpoint::IdentityReplacement(_)
+            | ConversionCheckpoint::ChatReturn(_) => false,
         })
     }
 
@@ -3192,9 +3218,19 @@ impl PendingWrites {
             }
         }
 
+        // Retracting a close carries no content storage could refuse, so any
+        // failure is retried, ahead of the snapshot that depends on it.
+        for card in std::mem::take(&mut self.chat_returns) {
+            if let Err(error) = store.retract_chat_close(card) {
+                errors.push(error);
+                self.chat_returns.insert(card);
+            }
+        }
+
         // Conversion checkpoints precede the coalesced autosave, and every one
-        // of them follows the unordered replacements.
+        // of them follows the unordered replacements and returns.
         if self.identity_replacements.is_empty()
+            && self.chat_returns.is_empty()
             && let Err(error) = self.flush_checkpoints(store)
         {
             errors.push(error);
@@ -3462,6 +3498,7 @@ fn persistence_loop(
             && state.projects.is_empty()
             && state.worktrees.is_empty()
             && state.identity_replacements.is_empty()
+            && state.chat_returns.is_empty()
             && !state.retry_requested
             && state.checkpoints.is_empty()
             && !state.shutdown
@@ -3490,7 +3527,8 @@ fn persistence_loop(
             || !state.conversions.is_empty()
             || !state.projects.is_empty()
             || !state.worktrees.is_empty()
-            || !state.identity_replacements.is_empty();
+            || !state.identity_replacements.is_empty()
+            || !state.chat_returns.is_empty();
         // Producers preserve their enqueue times. Drain time is not new
         // activity; using it would add a second debounce to a prepared offer.
         let incoming_changes = state
@@ -3516,6 +3554,9 @@ fn persistence_loop(
         for replacement in std::mem::take(&mut state.identity_replacements).into_values() {
             merge_identity_replacement(&mut writes.identity_replacements, replacement);
         }
+        writes
+            .chat_returns
+            .extend(std::mem::take(&mut state.chat_returns));
         let retry_requested = std::mem::take(&mut state.retry_requested);
         let retry_answered_after = retry_requested.then_some(health.revision);
         if retry_requested
@@ -3750,7 +3791,8 @@ fn persistence_loop(
                 .saturating_add(writes.conversions.len())
                 .saturating_add(writes.projects.len())
                 .saturating_add(writes.worktrees.len())
-                .saturating_add(writes.identity_replacements.len());
+                .saturating_add(writes.identity_replacements.len())
+                .saturating_add(writes.chat_returns.len());
             let complete = clean_marker && unsaved == 0 && refused.is_empty();
             let final_flush = crate::diagnostics::Event::FinalFlush {
                 complete,

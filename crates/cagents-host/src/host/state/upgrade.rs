@@ -1346,7 +1346,7 @@ pub(super) fn restore_terminal_execution_authority(
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .adopt_authenticated_agent_session(&retained, &HostedSession::Terminal(successor))?;
+        .adopt_carried_terminal(&retained, successor)?;
     Ok(())
 }
 
@@ -3205,6 +3205,7 @@ pub(super) fn adopt_carried_terminal(
                         execution_environment: None,
                         execution_recipe: None,
                         archived_history: None,
+                        launched_ceiling: None,
                     },
                     false,
                 ))
@@ -3418,6 +3419,7 @@ pub(super) fn checkpoint_relaunch_history(
             execution_environment: None,
             execution_recipe: None,
             archived_history: None,
+            launched_ceiling: None,
         })
 }
 

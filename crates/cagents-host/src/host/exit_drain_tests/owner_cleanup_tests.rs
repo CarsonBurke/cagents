@@ -388,6 +388,11 @@ fn exhausted_cleanup_recovers(name: &str, recovery: Recovery) {
             assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
         }
         Recovery::Retirement => {
+            // Only a terminal that no window shows is retired.
+            assert_eq!(
+                rpc.request(ClientRequest::Detach { terminal_id }).unwrap(),
+                ServerResponse::Detached
+            );
             host.lock()
                 .unwrap()
                 .terminal_retirements

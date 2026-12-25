@@ -876,7 +876,12 @@ fn what_was_left_for_a_gone_chat_without_a_close_time_expires() {
     let target = chat_runtime(&app, card).target;
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     window.save(&mut app);
+    // The process in which the chat started carries its pane too, which would
+    // open again. The next one finds the chat in the window's store.
     window = window.killed(&mut app);
+    let mut app = window.open();
+    window = window.killed(&mut app);
+    assert!(window.carried_cards(chats::PANE).is_empty());
     assert_eq!(window.pictures().len(), 1);
     let before = window
         .carried_json(CarriedKey::Card(card), ATTACHMENTS)

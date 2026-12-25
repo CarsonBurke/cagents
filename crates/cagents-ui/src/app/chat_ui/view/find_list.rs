@@ -173,7 +173,8 @@ impl Runtime {
                         .reduce(f32::max)
                 })
                 .flatten(),
-            time: (width >= TIMED).then(|| design::caption_width_bound("yesterday 00:00")),
+            time: (width >= TIMED && self.find_navigation.whole.listed_timed())
+                .then(|| design::caption_width_bound("yesterday 00:00")),
         }
     }
 
@@ -230,9 +231,9 @@ impl Runtime {
             );
         }
         cells.push(text.width(Length::Fill).into());
-        if let Some(width) = columns.time {
+        if let (Some(width), Some(at)) = (columns.time, at) {
             cells.push(
-                design::caption(at.map(|at| calendar.clock(at)).unwrap_or_default())
+                design::caption(calendar.clock(at))
                     .class(muted)
                     .wrapping(iced::widget::text::Wrapping::None)
                     .width(Length::Fixed(width))

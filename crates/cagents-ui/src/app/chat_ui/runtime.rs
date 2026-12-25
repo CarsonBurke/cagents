@@ -656,14 +656,18 @@ impl Runtime {
     }
 
     /// Adds or takes off quoted lines, as `change` does, as one undoable
-    /// step. Answers whether it did.
+    /// step. Answers whether it did, or they already were as it would have them.
     pub(super) fn change_quotes(
         &mut self,
         change: impl FnOnce(&mut quotes::Composer) -> bool,
     ) -> bool {
+        let held = self.composer.quotes().len();
         let before = self.composer.quotes().into();
         if !change(&mut self.composer) {
             return false;
+        }
+        if self.composer.quotes().len() == held {
+            return true;
         }
         self.composer_undo.record_effect(
             draft_images::Beside::Quotes {
@@ -1579,7 +1583,7 @@ impl Runtime {
 
     /// Once every message of a batch has been answered, where the rest would
     /// go no longer matters.
-    fn end_answered_batch(&mut self) {
+    pub(super) fn end_answered_batch(&mut self) {
         if let Some(batch) = &self.recall_batch
             && !self
                 .recalling
@@ -2171,6 +2175,7 @@ impl Runtime {
             // the old target, and would not find this runtime.
             self.restored_wait = None;
             self.commands.retarget();
+            self.find_navigation.retarget();
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
@@ -2347,6 +2352,7 @@ impl Runtime {
             mode_before_plan: None,
             mode_to_remember: None,
             branch_picker: false,
+            sending_now: None,
             schedule_stops: Vec::new(),
             stopped_turn: None,
             schedule_shown: None,
@@ -2477,6 +2483,7 @@ impl Runtime {
             close_refusal: None,
             resume_failed: false,
             idle_resume: None,
+            stop_on_return: false,
             terminal_handoff_stopped: false,
             start_blocked: None,
             update_wait: UpdateWait::default(),
@@ -3123,6 +3130,16 @@ impl Runtime {
             && !self.closed_elsewhere
             && !self.disconnected
             && (!self.provider_stopped() || self.can_send_after_idle_resume())
+            && self.queued.is_none()
+    }
+
+    /// Whether the turn can be stopped now: whenever the composer is live,
+    /// and while the pane reconnects quietly after a brief disconnect.
+    pub(in crate::app::chat_ui) fn stop_available(&self, transitioning: bool) -> bool {
+        !transitioning
+            && !self.closed_elsewhere
+            && (!self.disconnected || self.reconnects_quietly())
+            && !self.provider_stopped()
             && self.queued.is_none()
     }
 

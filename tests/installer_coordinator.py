@@ -3329,6 +3329,22 @@ esac
         self.assertEqual(os.readlink(self.prefix / 'current'), 'versions/old')
         self.assert_installed(self.install(), 'installed')
 
+    def test_an_ordinary_install_syncs_versions_and_prefix_around_selecting_current(self):
+        self.installed_cli(guarded=True)
+        sync_log = self.directory / 'sync-log'
+        self.executable(
+            self.tools / 'sync',
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{sync_log}"\nexec /usr/bin/sync "$@"\n',
+        )
+        self.assert_installed(self.install(), 'installed')
+        lines = sync_log.read_text().splitlines()
+        self.assertIn(f'-f {self.prefix / "versions"}', lines)
+        self.assertIn(str(self.prefix), lines)
+        self.assertLess(
+            lines.index(f'-f {self.prefix / "versions"}'),
+            lines.index(str(self.prefix)),
+        )
+
     def test_stale_local_stage_candidate_is_reclaimed_when_unused_and_not_current(self):
         self.installed_cli(guarded=True)
         stale = self.prefix / 'versions' / VERSION

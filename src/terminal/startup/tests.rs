@@ -440,6 +440,21 @@ fn reaper_allocation_failure_prevents_daemon_launch() {
     ));
 }
 
+/// A first start on a busy disk took 30 seconds and was reported as failed
+/// while the daemon went on starting.
+#[test]
+fn a_launched_daemon_has_longer_than_an_update_that_can_go_back() {
+    assert_eq!(
+        launched_daemon_timeout(STARTUP_BASE, false),
+        LAUNCHED_DAEMON_TIMEOUT
+    );
+    assert_eq!(launched_daemon_timeout(STARTUP_BASE, true), STARTUP_BASE);
+    let restoring = LAUNCHED_DAEMON_TIMEOUT * 2;
+    for updating in [false, true] {
+        assert_eq!(launched_daemon_timeout(restoring, updating), restoring);
+    }
+}
+
 #[test]
 fn failed_launch_releases_unused_reaper() {
     let (sender, receiver) = mpsc::sync_channel(1);
@@ -1225,6 +1240,29 @@ fn installation(versions: &[(&str, Option<(u16, u16)>)]) -> (tempfile::TempDir, 
     (folder, root)
 }
 
+/// The installer holds the same fence the first time and over a version that
+/// works, which it goes back to.
+#[test]
+fn only_an_installation_with_another_version_can_go_back() {
+    use std::os::unix::fs::symlink;
+
+    let ours = crate::terminal_ipc::PROTOCOL_VERSION;
+    let (_folder, root) = installation(&[
+        ("0.2.20", Some((ours, ours))),
+        ("0.2.21", Some((ours, ours))),
+    ]);
+    let new = root.join("versions/0.2.21/bin/cagents");
+    symlink("versions/0.2.21", root.join("current")).unwrap();
+    assert!(!has_a_way_back(&new));
+    symlink("versions/0.2.20", root.join("previous")).unwrap();
+    assert!(has_a_way_back(&new));
+    // Tried before it is selected.
+    std::fs::remove_file(root.join("previous")).unwrap();
+    std::fs::remove_file(root.join("current")).unwrap();
+    symlink("versions/0.2.20", root.join("current")).unwrap();
+    assert!(has_a_way_back(&new));
+}
+
 #[test]
 fn an_installation_starts_its_selected_version_whichever_one_asks() {
     use std::{fs, os::unix::fs::symlink};
@@ -1390,6 +1428,69 @@ fn the_version_before_starts_only_if_the_selected_one_cannot_run() {
             source: io::Error::from_raw_os_error(libc::EAGAIN),
         }),
         1
+    );
+}
+
+#[test]
+fn fallback_launch_names_the_broken_current_only_when_starting_previous() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path().join("install");
+    std::fs::create_dir_all(prefix.join("versions")).unwrap();
+    for private in [&prefix, &prefix.join("versions")] {
+        std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(
+        prefix.join(".cagents-install-root"),
+        "cagents install root\n",
+    )
+    .unwrap();
+    let install = crate::install::Install::at(&prefix).unwrap();
+    let make_tree = |version: &str| {
+        let bin = prefix.join("versions").join(version).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for program in ["cagents", "cagentsd"] {
+            let path = bin.join(program);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        install.tree(version).unwrap()
+    };
+    let old = make_tree("0.2.20");
+    let new = make_tree("0.2.21");
+    let lock = install.lock().unwrap();
+    install.select(&lock, &old).unwrap();
+    install.keep(&lock, &new).unwrap();
+    drop(lock);
+
+    let cli = old.program("cagents");
+    let old_daemon = old.program("cagentsd");
+    let new_daemon = new.program("cagentsd");
+
+    // Starting `current` itself never marks anything replaced.
+    assert_eq!(replaced_current_for(&cli, &new_daemon, false, None), None);
+    // Starting `previous` without `current` failing never marks anything replaced.
+    assert_eq!(replaced_current_for(&cli, &old_daemon, false, None), None);
+    // Starting `previous` after `current` failed to run names `current`.
+    assert_eq!(
+        replaced_current_for(&cli, &old_daemon, true, None).as_deref(),
+        Some("0.2.21")
+    );
+    // Inherited marker from `start.sh` names `current` when it matches.
+    assert_eq!(
+        replaced_current_for(&cli, &old_daemon, false, Some("0.2.21")).as_deref(),
+        Some("0.2.21")
+    );
+    assert_eq!(
+        replaced_current_for(&cli, &old_daemon, false, Some("0.2.19")),
+        None
+    );
+    // An empty (0-byte) `current/bin/cagentsd` marks `current` replaced.
+    std::fs::write(&new_daemon, "").unwrap();
+    assert_eq!(
+        replaced_current_for(&cli, &old_daemon, false, None).as_deref(),
+        Some("0.2.21")
     );
 }
 

@@ -247,6 +247,23 @@ fn a_press_is_kept_while_nobody_knows_whom_it_is_for() {
     assert_eq!(world.state().targets, [], "it reached everybody there is");
 }
 
+#[test]
+fn a_version_that_can_take_over_in_a_moment_is_not_kept_waiting() {
+    let mut world = World::new();
+    let again = |world: &mut World| world.network.step(&world.host, world.now).again;
+    assert_eq!(again(&mut world), TICK);
+    world.network.press("0.2.21", false, false).unwrap();
+    world.host.lifecycle().set_shutting_down(true);
+    assert_eq!(again(&mut world), HELD_UP_TICK);
+    assert_eq!(world.supervisor().wanted(), None);
+    assert!(world.network.trouble_cell().is_none(), "it is soon over");
+    world.host.lifecycle().set_shutting_down(false);
+    assert_eq!(again(&mut world), TICK);
+    let program = world.trees[1].program("cagentsd");
+    assert_eq!(world.supervisor().wanted(), Some(program));
+    assert_eq!(again(&mut world), TICK, "it is on its way");
+}
+
 /// The version is not at fault, and the next start may do better.
 #[test]
 fn a_press_is_kept_while_nobody_can_start_another_version() {
@@ -519,4 +536,37 @@ fn what_keeps_a_version_away_is_told_to_those_who_wait_for_it() {
     assert_eq!(shown(None, Preparing::FAILED), (true, false));
     // It runs already.
     assert_eq!(shown(Some("0.2.20"), Preparing::OFFLINE), (false, false));
+}
+
+#[test]
+fn a_second_update_during_trial_asks_supervisor_to_keep_now() {
+    let mut world = World::new().goes_on_as(1);
+    world.supervisor().healthy();
+    world.network.press("0.2.22", true, false).unwrap();
+    let shown = world.step();
+    assert_eq!(shown.here.updating, some("0.2.22"));
+    assert!(
+        world.supervisor().keep_requested(),
+        "a wanted newer version during trial must request keep_now instead of stalling 60s"
+    );
+
+    // Once keep finishes and selects 0.2.21, wait_until_selected wakes and proceeds.
+    let install = world.network.install.clone();
+    let tree = world.trees[1].clone();
+    let handle = world.network.handle.clone();
+    let host = Arc::clone(&world.host);
+    let network = Arc::new(Mutex::new(world.network));
+    let selector = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        let lock = install.lock().unwrap();
+        install.keep(&lock, &tree).unwrap();
+        handle.changed().notify();
+    });
+    let selected = wait_until_selected(&host, &network, &host_handle(&network), &|| false);
+    selector.join().unwrap();
+    assert_eq!(selected, Ok(true));
+}
+
+fn host_handle(network: &Mutex<Network>) -> Handle {
+    lock(network).handle.clone()
 }

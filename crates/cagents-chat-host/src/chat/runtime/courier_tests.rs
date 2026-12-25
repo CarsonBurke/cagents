@@ -1365,3 +1365,89 @@ fn a_steer_the_provider_starts_as_it_closes_is_taken_once() {
         .unwrap();
     assert_eq!(fixture.steered_texts(), ["into the turn"]);
 }
+
+#[test]
+fn local_handle_deduplicates_named_courier_prompts_and_rolls_back_on_refusal() {
+    let mut fixture = RequestRaceFixture::new();
+    // A local handle has no surviving remote `Once` actor across restarts.
+    assert_eq!(fixture.handle.surviving_once_actor(), None);
+
+    let answer = fixture
+        .handle
+        .begin_courier_prompt(
+            "first named".into(),
+            CourierEntry::Prompt,
+            None,
+            vec!["message:1".into()],
+            TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(answer.within(TIMEOUT), Some(Ok(())));
+    assert_eq!(fixture.prompt_texts(), ["first named"]);
+    assert_eq!(
+        fixture
+            .handle
+            .already_taken(&["message:1".into(), "message:2".into()])
+            .unwrap(),
+        vec!["message:1".to_owned()]
+    );
+
+    // A duplicate named prompt is refused with `ALREADY_TAKEN` without reaching
+    // the provider a second time.
+    let duplicate = fixture.handle.begin_courier_prompt(
+        "duplicate named".into(),
+        CourierEntry::Prompt,
+        None,
+        vec!["message:1".into()],
+        TIMEOUT,
+    );
+    assert!(
+        matches!(&duplicate, Err(Rejection::Refused(reason)) if reason == ALREADY_TAKEN),
+        "{duplicate:?}"
+    );
+    assert_eq!(fixture.prompt_texts(), ["first named"]);
+
+    // An explicit refusal rolls back its reserved name so a later retry succeeds.
+    fixture.set_state("busy");
+    fixture.set_state("steer-refused");
+    let refused_answer = fixture
+        .handle
+        .begin_courier_prompt(
+            "refused steer".into(),
+            CourierEntry::Steer,
+            None,
+            vec!["message:3".into()],
+            TIMEOUT,
+        )
+        .unwrap();
+    assert!(matches!(
+        refused_answer.within(TIMEOUT),
+        Some(Err(Rejection::Refused(_)))
+    ));
+    assert!(
+        fixture
+            .handle
+            .already_taken(&["message:3".into()])
+            .unwrap()
+            .is_empty()
+    );
+
+    fixture.set_state("steerable");
+    let retried = fixture
+        .handle
+        .begin_courier_prompt(
+            "retried steer".into(),
+            CourierEntry::Steer,
+            None,
+            vec!["message:3".into()],
+            TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(retried.within(TIMEOUT), Some(Ok(())));
+    assert_eq!(fixture.steered_texts(), ["retried steer"]);
+    assert_eq!(
+        fixture.handle.already_taken(&["message:3".into()]).unwrap(),
+        vec!["message:3".to_owned()]
+    );
+    fixture.close();
+}

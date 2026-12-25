@@ -500,6 +500,16 @@ fn require_movable(
             "This conversation stays on the account chosen for it or its project",
         ));
     }
+    // What pays for it can have changed since it was chosen.
+    let accounts = AccountSelection::installation().map_err(unavailable)?;
+    if accounts
+        .bound(&replacement.launch)
+        .is_some_and(|account| accounts.takes_only_chosen_work(&account))
+    {
+        return Err(error(
+            "The other account may bill each use now, so nothing moves there unless you choose it",
+        ));
+    }
     Ok(())
 }
 
@@ -686,9 +696,21 @@ fn start_successor(
                 && !stopping()
                 && let Some(carried) = carried
             {
+                // Codex confirms a thread before it has the mode it was asked
+                // for. Refused only then, that is refused all the same. A
+                // thread that shows its mode goes on without one it doesn't
+                // take.
+                let opening =
+                    source.launch.provider == Provider::Codex && handle.permission_mode().is_none();
                 carried.give(host, id, &handle, TAKES_SETTINGS);
                 #[cfg(test)]
                 given();
+                if opening
+                    && carried.lacks_mode(&handle)
+                    && let Some(failure) = handle.failure()
+                {
+                    return Ok(Err(failure));
+                }
             }
             Ok(confirmed)
         },

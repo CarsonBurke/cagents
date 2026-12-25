@@ -21,6 +21,10 @@ pub(crate) struct Unsent {
     /// Whether its automation would still start it. One that would not is
     /// cancelled when it is dispatched.
     pub current: bool,
+    /// Whether its automation answers permission prompts. A prompt somebody
+    /// waited on is not worth an orphaned run after a crash; the next prompt
+    /// starts a run of its own.
+    pub(crate) answers_prompts: bool,
 }
 
 impl Registry {
@@ -74,14 +78,15 @@ impl Registry {
         {
             return Ok(false);
         }
+        let id = run.id.to_string();
+        tx.execute("DELETE FROM agent_dispatches WHERE run=?1", [&id])
+            .map_err(|error| error.to_string())?;
         tx.execute(
-            "DELETE FROM agent_dispatches WHERE run=?1",
-            [run.id.to_string()],
-        )
-        .map_err(|error| error.to_string())?;
-        tx.execute(
-            "UPDATE agent_runs SET request=CASE WHEN json_valid(request) THEN json_remove(request,'$.pre_launch_claim') ELSE request END WHERE id=?1",
-            [run.id.to_string()],
+            "UPDATE agent_runs
+             SET stop_asked = 0,
+                 request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+             WHERE id = ?1",
+            [&id],
         )
         .map_err(|error| error.to_string())?;
         say(&tx, &mut firing, why)?;
@@ -107,13 +112,15 @@ impl Registry {
         if agent.closed || run.started_ms.is_some() {
             return Ok(None);
         }
+        let automation = read_automation(&self.db, firing.automation)?;
         Ok(Some(Unsent {
             accepted: Accepted {
                 agent,
                 run,
                 created: true,
             },
-            current: still_current(&read_automation(&self.db, firing.automation)?, firing),
+            current: still_current(&automation, firing),
+            answers_prompts: automation.definition.when.answers_prompts(),
         }))
     }
 
@@ -284,7 +291,7 @@ fn unused_agent(db: &Connection, accepted: &Accepted) -> Result<Option<Agent>, S
         .then_some(agent))
 }
 
-fn firing_of(db: &Connection, run: RunId) -> Result<Option<Firing>, String> {
+pub(super) fn firing_of(db: &Connection, run: RunId) -> Result<Option<Firing>, String> {
     db.query_row(
         "SELECT record FROM automation_firings WHERE run_id=?1",
         [run.to_string()],

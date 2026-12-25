@@ -67,7 +67,20 @@ fn in_console(
 ) -> Result<Reply, String> {
     let registry = registry(host)?;
     let agent = registry.lock().unwrap().agent(agent)?;
-    operate_console(host, &registry, &agent, command, operator).map_err(|error| error.to_string())
+    operate_console(
+        host,
+        &Authority::default(),
+        &registry,
+        &agent,
+        command,
+        operator,
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn session_of(host: &SharedHost, agent: AgentId) -> TerminalId {
+    let agent = registry(host).unwrap().lock().unwrap().agent(agent);
+    agent.unwrap().session.unwrap().id()
 }
 
 fn typed_answer(request: &chat::Request, action: &str) -> ConsoleCommand {
@@ -113,6 +126,45 @@ fn an_agent_with_full_access_gives_its_child_any_answer() {
     let [asked]: [chat::Request; 1] = pending(&host, &lead, agent).try_into().unwrap();
     answer(&host, &lead, agent, &asked, "proceed_always").unwrap();
     assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+}
+
+/// An answer that waited is checked against what its giver may do by then.
+#[test]
+fn an_answer_that_waited_counts_only_while_its_givers_permissions_hold() {
+    if isolated("host::agent_execution::tests::person_answers::an_answer_that_waited_counts_only_while_its_givers_permissions_hold").is_some() {
+        return;
+    }
+    let (host, mut request, _path) = fixture();
+    let person = Authority::default();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("bypassPermissions".into());
+    let lead = submit(&host, &person, request).unwrap();
+    assert_eq!(settled(&host, lead.run.id).state, State::Succeeded);
+    let session = session_of(&host, lead.agent.id);
+    let handle = host.lock().unwrap().chats[&session].handle();
+    let lead = agent_authority(&host, lead.agent.id);
+    let rights = |authority: &Authority| AnswerRights {
+        ceiling: caller_ceiling(&host, authority).unwrap(),
+        reaches_any: Answerer::of(&host, authority).unwrap().reaches_any(),
+    };
+    let (before, persons) = (rights(&lead), rights(&person));
+    assert!(before.reaches_any);
+    assert!(before.still_hold(&host, &lead).is_ok());
+    handle
+        .try_command(Command::SetPermissionMode {
+            mode: "acceptEdits".into(),
+        })
+        .map_err(String::from)
+        .unwrap();
+    eventually(
+        || handle.permission_mode().as_deref() == Some("acceptEdits"),
+        "the mode changing",
+    );
+    let refused = before.still_hold(&host, &lead).map_err(String::from);
+    assert_eq!(refused.unwrap_err(), ANSWER_RIGHTS_CHANGED);
+    assert!(persons.still_hold(&host, &person).is_ok());
 }
 
 /// An agent that is asked itself may only refuse what its child asks for.
@@ -350,8 +402,19 @@ fn a_console_approves_a_plan_into_any_mode_it_offers() {
     let agent = accepted.agent.id;
     let [plan]: [chat::Request; 1] = pending(&host, &person, agent).try_into().unwrap();
     assert_eq!(plan.kind, chat::RequestKind::Plan);
+    // The mode chosen last arrives ahead of the one the plan is approved into.
+    let session = session_of(&host, agent);
+    let conversation = {
+        let state = host.lock().unwrap();
+        let session = state.chats[&session].current_session();
+        let named = session.launch.session_id.clone();
+        named.unwrap_or_else(|| session.id.to_string())
+    };
+    owed_modes::owe(&host, &conversation, Some("plan")).unwrap();
     let approve = typed_answer(&plan, "approve:acceptEdits");
     in_console(&host, agent, Operator::Person, approve).unwrap();
+    let given = std::fs::read_to_string(root.join("permission-modes")).unwrap();
+    assert_eq!(given.lines().next(), Some("plan"));
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     assert!(close(&host, &person, agent).unwrap().closed);
 }

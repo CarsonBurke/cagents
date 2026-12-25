@@ -204,6 +204,11 @@ pub(super) fn publish_selection(
             Err(error) => eprintln!("Could not retire the local staging marker: {error}"),
         }
     }
+    if (switched || selected_candidate(&candidate.prefix, &candidate.version_root).is_ok())
+        && let Err(error) = crate::install_guard::retire_staged_owner(&candidate.version_root)
+    {
+        tracing::warn!(%error, "Could not remove the staged owner marker");
+    }
     Ok(selected)
 }
 
@@ -3414,5 +3419,39 @@ exit 1"#,
         fs::remove_file(root.join("bin/cagentsd")).unwrap();
         std::os::unix::fs::symlink("cagents", root.join("bin/cagentsd")).unwrap();
         assert!(stamp(&root).is_err());
+    }
+
+    #[test]
+    fn publish_selection_retires_staged_owner_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let prefix = directory.path().canonicalize().unwrap();
+        fs::write(
+            prefix.join(".cagents-install-root"),
+            "cagents install root\n",
+        )
+        .unwrap();
+        let target = prefix.join("versions/0.2.20");
+        fs::create_dir_all(target.join("bin")).unwrap();
+        for &binary in CORE_PROGRAMS {
+            let program = target.join("bin").join(binary);
+            fs::write(&program, binary).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::os::unix::fs::symlink("versions/0.2.20", prefix.join("current")).unwrap();
+        let marker = target.join(".deferred-owner.json");
+        fs::write(
+            &marker,
+            r#"{"version":1,"owner_version":"0.2.19","daemon_compatible":false,"candidate_protocol":332}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let candidate = locate(&target.join("bin/cagents")).unwrap();
+        assert!(crate::install_guard::waits_for_older_windows(&target));
+        publish_selection(None, &candidate).unwrap();
+        assert!(!marker.exists());
+        assert!(!crate::install_guard::waits_for_older_windows(&target));
     }
 }
