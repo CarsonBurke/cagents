@@ -1117,7 +1117,7 @@ fn provider_word(value: &mut Value) {
     }
 }
 
-fn command_run_state_label(run: &RunSummary) -> &'static str {
+fn command_run_state_label(run: &cagents::commands::RunSummary) -> &'static str {
     use cagents::{agent_execution::State, commands::RunWait};
     match (run.state, run.waits) {
         (State::Accepted, Some(RunWait::Slot)) => "Waiting for an agent slot",
