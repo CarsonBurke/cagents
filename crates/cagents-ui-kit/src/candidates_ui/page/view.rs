@@ -1283,7 +1283,9 @@ impl Page {
                     )
                     .into();
             }
-            Load::Ready(comparison) if comparison.files.is_empty() && bare => {
+            Load::Ready(comparison)
+                if comparison.files.is_empty() && bare && self.comparison_error.is_none() =>
+            {
                 return placeholder("No changes yet")
                     .icon(Icon::Diff.handle())
                     .detail("The branch changes no files against its base.")
@@ -1291,29 +1293,34 @@ impl Page {
             }
             _ => {}
         }
+        let unread = |what: &str, error: &str| -> Vec<Element<'a, Action>> {
+            vec![
+                design::caption(format!("{what}: {}", design::failure_cause(error)))
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .into(),
+                crate::ui_controls::button::secondary("Try again")
+                    .on_press_maybe(
+                        (!self.comparison_reading)
+                            .then_some(Action::RetryRead)
+                            .and_then(|action| self.gated(context, action)),
+                    )
+                    .into(),
+            ]
+        };
+        // What the changes shown say of themselves.
+        let hint = |otherwise: &'static str| -> Vec<Element<'a, Action>> {
+            match &self.comparison_error {
+                _ if self.changes_wait() => {
+                    vec![muted("Newer changes show once you finish this comment").into()]
+                }
+                Some(error) => unread("Newer changes couldn’t be read", error),
+                None => vec![muted(otherwise).into()],
+            }
+        };
         let mut summary: Vec<Element<'a, Action>> = match &self.comparison {
             Load::Idle | Load::Loading => vec![muted("Reading changes…").into()],
-            Load::Failed(error) => vec![
-                design::caption(format!(
-                    "The changes couldn’t be read: {}",
-                    design::failure_cause(error)
-                ))
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .into(),
-                crate::ui_controls::button::secondary("Try again")
-                    .on_press_maybe(self.gated(context, Action::RetryRead))
-                    .into(),
-            ],
-            Load::Ready(comparison) if comparison.files.is_empty() => {
-                vec![
-                    muted(if self.changes_wait() {
-                        "Newer changes show once you finish this comment"
-                    } else {
-                        "No changes yet"
-                    })
-                    .into(),
-                ]
-            }
+            Load::Failed(error) => unread("The changes couldn’t be read", error),
+            Load::Ready(comparison) if comparison.files.is_empty() => hint("No changes yet"),
             Load::Ready(comparison) => {
                 let (added, removed) =
                     comparison
@@ -1325,19 +1332,15 @@ impl Page {
                                 removed + file.removed_lines.unwrap_or_default(),
                             )
                         });
-                vec![
+                let mut said = vec![
                     design::caption(crate::candidates_ui::files(
                         (comparison.files.len() + comparison.omitted) as u64,
                     ))
                     .into(),
                     crate::ui_controls::change_counts(&format!("+{added} −{removed}")),
-                    muted(if self.changes_wait() {
-                        "Newer changes show once you finish this comment"
-                    } else {
-                        "Select a line to comment on it"
-                    })
-                    .into(),
-                ]
+                ];
+                said.extend(hint("Select a line to comment on it"));
+                said
             }
         };
         summary.push(widget::Space::new().width(Length::Fill).into());

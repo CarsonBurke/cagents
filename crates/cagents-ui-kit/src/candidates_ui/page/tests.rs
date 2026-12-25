@@ -406,10 +406,15 @@ fn a_failed_review_goes_with_its_last_comment() {
 #[test]
 fn comments_still_list_when_there_are_no_changes_to_show() {
     for changes in [Ok(compared("b", &[])), Err("the branch is gone".to_owned())] {
-        let mut page = page_showing(&["src/lib.rs"]);
-        page.update(Action::Comment(0, 2), true);
-        write(&mut page, "Rename this");
-        page.update(Action::SaveDraft, true);
+        let mut left = page_showing(&["src/lib.rs"]);
+        left.update(Action::Comment(0, 2), true);
+        write(&mut left, "Rename this");
+        left.update(Action::SaveDraft, true);
+        // Opened again, the page has the comment and reads the changes anew.
+        let candidate = candidate(1, "Fix", 100);
+        let mut page = Page::new(candidate.id, Some(candidate), Vec::new());
+        page.restore(left.unsent().expect("a comment not sent"));
+        page.update(Action::Tab(PageTab::Files), true);
         page.update(Action::Compared(changes), true);
         assert_eq!(page.lines, [Line::Draft(0)]);
         page.update(Action::EditDraft(0), true);
@@ -420,6 +425,57 @@ fn comments_still_list_when_there_are_no_changes_to_show() {
         assert!(page.lines.is_empty());
         assert!(page.unsent().is_none());
     }
+}
+
+/// The changes read last stay to be reviewed when newer ones can't be read,
+/// and those are read again when asked, or in time.
+#[test]
+fn changes_shown_stay_when_newer_ones_cannot_be_read() {
+    let controls = |page: &Page| -> Vec<String> {
+        let facts = crate::candidates_ui::Facts::default();
+        let healthy = crate::daemon_health::State::Responsive;
+        let context = view::Context {
+            facts: &facts,
+            unusable: &[],
+            modal_open: false,
+            now_ms: 1_000,
+            local: true,
+            daemon_health: &healthy,
+            steward: None,
+        };
+        crate::ui_controls::accessibility_probe::control_bounds(page.view(context), 900.0)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    };
+    let offers = |page: &Page, name: &str| controls(page).iter().any(|control| control == name);
+    let failed = || Action::Compared(Err("Git was stopped".into()));
+
+    let mut page = page_showing(&["src/lib.rs"]);
+    let lines = page.lines.clone();
+    assert!(!offers(&page, "Try again"));
+    assert!(reads_changes(&moved_to(&mut page, "b")));
+    assert!(!reads_changes(&page.update(failed(), true)), "not at once");
+    assert_eq!(page.lines, lines);
+    assert_eq!(page.diffs.len(), 1);
+    assert!(offers(&page, "Collapse src/lib.rs"));
+    assert!(offers(&page, "Try again"));
+    // Nor each time the daemon has something new.
+    assert!(!reads_changes(&moved_to(&mut page, "b")));
+
+    assert!(reads_changes(&page.update(Action::RetryRead, true)));
+    page.update(failed(), true);
+    page.age(crate::live_read::retry_wait(1));
+    assert!(reads_changes(&page.load_tab(true, false)));
+    show(&mut page, compared("b", &["src/lib.rs", "src/main.rs"]));
+    assert!(!offers(&page, "Try again"));
+    assert!(offers(&page, "Collapse src/main.rs"));
+
+    // The branch going back to what is shown leaves nothing newer to read.
+    assert!(reads_changes(&moved_to(&mut page, "c")));
+    page.update(failed(), true);
+    moved_to(&mut page, "b");
+    assert!(!offers(&page, "Try again"));
 }
 
 #[test]

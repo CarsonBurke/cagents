@@ -606,6 +606,8 @@ pub struct Page {
     /// As `commits_reading`, for the changes.
     comparison_reading: bool,
     comparison_stale: bool,
+    /// Why newer changes couldn't be read, while the last ones read show.
+    comparison_error: Option<String>,
     comparison_retry: TabRetry,
     diffs: HashMap<usize, Arc<RenderedDiff>>,
     /// The files whose diff is of an older comparison or theme, shown until
@@ -666,6 +668,7 @@ impl Page {
             comparison: Load::Idle,
             comparison_reading: false,
             comparison_stale: false,
+            comparison_error: None,
             comparison_retry: TabRetry::default(),
             diffs: HashMap::new(),
             outdated: HashSet::new(),
@@ -875,6 +878,10 @@ impl Page {
                                 .comparison
                                 .ready()
                                 .is_some_and(|comparison| !comparison.is_at(&tips));
+                        if !self.comparison_reading && !self.comparison_stale {
+                            // The branch is back at the changes shown.
+                            self.comparison_error = None;
+                        }
                         self.load_tab(local, false)
                     }
                     Err(_) => {
@@ -910,18 +917,31 @@ impl Page {
                 // The changes stay as they are, folds, diffs and scroll.
                 self.comparison_reading = false;
                 self.comparison_stale = false;
+                self.comparison_error = None;
                 self.comparison_retry.reset();
                 self.load_tab(local, false)
             }
-            Action::Compared(_) if self.holds_comparison() => {
+            Action::Compared(Ok(_)) if self.holds_comparison() => {
                 self.comparison_reading = false;
                 self.comparison_stale = true;
+                self.comparison_error = None;
+                self.comparison_retry.reset();
+                self.load_tab(local, false)
+            }
+            Action::Compared(Err(error)) if self.comparison.ready().is_some() => {
+                // What is shown stays, and the changes are read again.
+                self.comparison_reading = false;
+                self.comparison_stale = true;
+                self.comparison_error = Some(error);
+                self.comparison_retry
+                    .record_failure(std::time::Instant::now());
                 self.load_tab(local, false)
             }
             Action::Compared(result) => {
                 self.comparison_reading = false;
                 self.comparison = match result {
                     Ok(comparison) => {
+                        self.comparison_error = None;
                         self.comparison_retry.reset();
                         self.keep_folds(&comparison);
                         Load::Ready(comparison)
@@ -929,7 +949,6 @@ impl Page {
                     Err(error) => {
                         self.comparison_retry
                             .record_failure(std::time::Instant::now());
-                        self.diffs.clear();
                         Load::Failed(error)
                     }
                 };
@@ -1560,11 +1579,11 @@ impl Page {
             PageTab::Files if self.holds_comparison() => {}
             PageTab::Files => {
                 let due = match &self.comparison {
-                    Load::Idle => true,
-                    Load::Failed(_) => eager || self.comparison_retry.ready(now),
-                    Load::Loading | Load::Ready(_) => false,
+                    Load::Idle | Load::Failed(_) => true,
+                    Load::Loading => false,
+                    Load::Ready(_) => self.comparison_stale,
                 };
-                if (due || self.comparison_stale) && !self.comparison_reading {
+                if due && !self.comparison_reading && (eager || self.comparison_retry.ready(now)) {
                     self.comparison_reading = true;
                     self.comparison_stale = false;
                     if eager {
