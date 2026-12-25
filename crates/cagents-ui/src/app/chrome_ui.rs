@@ -2282,22 +2282,32 @@ impl Cagents {
             .on_right_click(Message::NativeWindowAction(
                 cosmic::app::Action::ShowWindowMenu,
             ));
-        if let Some(end) = end {
-            header = header.end(end);
-        }
+        let mut has_window_controls = false;
         if window_controls {
             if self.core.window.show_close
                 && let Some(window) = self.core.main_window_id()
             {
                 header = header.on_close(Message::WindowCloseRequested(window));
+                has_window_controls = true;
             }
             if self.core.window.show_maximize && cosmic::config::show_maximize() {
                 header =
                     header.on_maximize(Message::NativeWindowAction(cosmic::app::Action::Maximize));
+                has_window_controls = true;
             }
             if self.core.window.show_minimize && cosmic::config::show_minimize() {
                 header =
                     header.on_minimize(Message::NativeWindowAction(cosmic::app::Action::Minimize));
+                has_window_controls = true;
+            }
+        }
+        if let Some(end) = end {
+            header = header.end(end);
+            if has_window_controls {
+                header = header.end(
+                    Self::workflow_header_divider()
+                        .id(widget::Id::new("chrome.window-controls-divider")),
+                );
             }
         }
         // The header holding the window controls is the rightmost one: its
@@ -2327,10 +2337,18 @@ impl Cagents {
         let count = usize::from(self.core.window.show_close)
             + usize::from(self.core.window.show_maximize && cosmic::config::show_maximize())
             + usize::from(self.core.window.show_minimize && cosmic::config::show_minimize());
+        let header_gap = f32::from(cosmic::theme::spacing().space_xxs);
         let controls = count as f32 * design::WINDOW_CONTROL_SIZE
             // libcosmic's header bar lays the controls out on the
             // desktop's density, so this gap has to follow it too.
-            + count.saturating_sub(1) as f32 * f32::from(cosmic::theme::spacing().space_xxs)
+            + count.saturating_sub(1) as f32 * header_gap
+            + if count > 0 {
+                // Vertical separator between app toolbar controls and OS
+                // window controls, plus the extra `HeaderBar` end-row gap.
+                Self::workflow_header_divider_width() + header_gap
+            } else {
+                0.0
+            }
             + 12.0;
         let update = self.update_control_width();
         // Same predicate `workflow_header` mounts the notice control behind.
@@ -2395,7 +2413,7 @@ impl Cagents {
         2.0 * space::XS + design::BORDER_WIDTH
     }
 
-    fn workflow_header_divider<'a>() -> Element<'a, Message> {
+    fn workflow_header_divider<'a>() -> widget::Container<'a, Message, cosmic::Theme> {
         widget::container(
             widget::container(iced::widget::Space::new())
                 .width(Length::Fixed(design::BORDER_WIDTH))
@@ -2409,7 +2427,6 @@ impl Cagents {
         )
         .padding([0.0, space::XS])
         .center_y(Length::Shrink)
-        .into()
     }
 
     /// The active channel's Git checkout branch when no on-screen pane
@@ -2694,10 +2711,14 @@ impl Cagents {
             |width| Message::ChromeUi(Action::TabsMeasured(width)),
             |width| self.tab_strip(width),
         );
-        let actions = widget::row::with_children(self.workflow_header())
-            .spacing(space::XXS)
-            .align_y(Alignment::Center);
-        let header = self.native_header(tabs, Some(actions.into()), true);
+        let workflow = self.workflow_header();
+        let actions = (!workflow.is_empty()).then(|| {
+            widget::row::with_children(workflow)
+                .spacing(space::XXS)
+                .align_y(Alignment::Center)
+                .into()
+        });
+        let header = self.native_header(tabs, actions, true);
         // Its tips open over the panes, and a browser page draws over what
         // the window draws.
         #[cfg(target_os = "linux")]
@@ -2717,7 +2738,7 @@ impl Cagents {
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         if let Some(branch) = self.channel_branch_caption() {
             items.push(branch);
-            items.push(Self::workflow_header_divider());
+            items.push(Self::workflow_header_divider().into());
         }
         let slots: Vec<Element<'_, Message>> = self
             .slots_add_control()
@@ -2726,10 +2747,10 @@ impl Cagents {
             .collect();
         if !slots.is_empty() {
             items.extend(slots);
-            items.push(Self::workflow_header_divider());
+            items.push(Self::workflow_header_divider().into());
         }
         items.push(self.header_controls());
-        items.push(widget::row::with_children(self.update_control()).into());
+        items.extend(self.update_control());
         items
     }
 

@@ -176,15 +176,19 @@ struct FindKeyboard {
     /// itself as a control first.
     focused: bool,
     place: KeyboardPlace,
+    /// Whether any editable text field in the window (including inside a pane)
+    /// has the keyboard.
+    text_field: bool,
 }
 
 impl FindKeyboard {
     /// The control walked last is a text field.
     fn field(&mut self) {
-        if std::mem::take(&mut self.focused)
-            && let Some(field) = self.within
-        {
-            self.place = field;
+        if std::mem::take(&mut self.focused) {
+            self.text_field = true;
+            if let Some(field) = self.within {
+                self.place = field;
+            }
         }
     }
 }
@@ -422,9 +426,15 @@ struct Sample {
     composing: bool,
     /// Where the keyboard was at the latest press a shortcut may be on.
     keyboard: KeyboardPlace,
+    /// Whether any editable text field in the window had the keyboard at the
+    /// latest press a shortcut may be on.
+    text_field: bool,
     /// Where an overlay that let that press through had the keyboard, until
     /// the content beneath gets it.
     in_overlay: Option<KeyboardPlace>,
+    /// Whether an overlay that let that press through had the keyboard in an
+    /// editable text field, until the content beneath gets it.
+    in_overlay_field: bool,
     /// Whether the latest Escape was pressed on a control outside every pane.
     escaped_outside_panes: bool,
 }
@@ -458,6 +468,7 @@ impl InputTrace {
                 sample.pressed = Some(Instant::now());
                 if may_be_shortcut(press) {
                     sample.keyboard = KeyboardPlace::Pane;
+                    sample.text_field = false;
                 }
                 if is_escape(press) {
                     sample.escaped_outside_panes = false;
@@ -509,6 +520,14 @@ impl InputTrace {
         }
     }
 
+    /// Whether any editable text field in the window (sidebar, inspector,
+    /// overlay, or inside a pane such as Find or a review comment box) had the
+    /// keyboard when `event`, the latest press a shortcut may be on, arrived.
+    #[must_use]
+    pub fn in_text_field(&self, event: &keyboard::Event) -> bool {
+        may_be_shortcut(event) && self.0.get().text_field
+    }
+
     /// Whether the latest Escape was pressed on a control outside every pane,
     /// such as one of the toolbar or the sidebar, though the workspace has a
     /// focused pane all the while. Not when nothing had the keyboard.
@@ -517,17 +536,20 @@ impl InputTrace {
         self.0.get().escaped_outside_panes
     }
 
-    pub(crate) fn set_keyboard(&self, keyboard: KeyboardPlace) {
+    pub(crate) fn set_keyboard(&self, keyboard: KeyboardPlace, text_field: bool) {
         self.0.set(Sample {
             keyboard,
+            text_field,
             in_overlay: None,
+            in_overlay_field: false,
             ..self.0.get()
         });
     }
 
-    fn set_in_overlay(&self, in_overlay: Option<KeyboardPlace>) {
+    fn set_in_overlay(&self, in_overlay: Option<KeyboardPlace>, in_overlay_field: bool) {
         self.0.set(Sample {
             in_overlay,
+            in_overlay_field,
             ..self.0.get()
         });
     }
@@ -628,8 +650,11 @@ impl<Message> Widget<Message, Theme, Renderer> for Observed<'_, Message> {
                 renderer,
                 &mut find,
             );
-            let in_overlay = self.trace.0.get().in_overlay;
-            self.trace.set_keyboard(in_overlay.unwrap_or(find.place));
+            let sample = self.trace.0.get();
+            self.trace.set_keyboard(
+                sample.in_overlay.unwrap_or(find.place),
+                sample.in_overlay_field || find.text_field,
+            );
         }
         // Before the content too, since a field gives the keyboard up on it.
         if matches!(event, Event::Keyboard(press) if is_escape(press)) {
@@ -852,13 +877,17 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for ObservedOverlay<'_,
         if !shortcut {
             return;
         }
-        let nested = self.trace.0.get().in_overlay;
-        let place = nested.or((find.place != KeyboardPlace::Pane).then_some(find.place));
+        let sample = self.trace.0.get();
+        let place = sample
+            .in_overlay
+            .or((find.place != KeyboardPlace::Pane).then_some(find.place));
+        let text_field = sample.in_overlay_field || find.text_field;
         if shell.is_event_captured() {
             // The content beneath never gets it.
-            self.trace.set_keyboard(place.unwrap_or_default());
+            self.trace
+                .set_keyboard(place.unwrap_or_default(), text_field);
         } else {
-            self.trace.set_in_overlay(place);
+            self.trace.set_in_overlay(place, text_field);
         }
     }
 
@@ -1023,6 +1052,95 @@ mod tests {
         // An overlay took this one.
         trace.record(&Event::Keyboard(chord.clone()));
         assert_eq!(trace.keyboard(&chord), KeyboardPlace::Pane);
+    }
+
+    #[test]
+    fn in_text_field_distinguishes_pane_fields_and_editors_from_controls() {
+        use cosmic::iced::advanced::{clipboard, widget::operation::focusable::focus};
+        use cosmic::widget::{button, column, text_input};
+
+        let ids: [Id; 6] = std::array::from_fn(|_| Id::unique());
+        let [
+            side_field,
+            inspector_editor,
+            inspector_button,
+            pane_field,
+            pane_editor,
+            pane_button,
+        ] = &ids;
+        let inspector_content = cosmic::iced::widget::text_editor::Content::new();
+        let pane_content = cosmic::iced::widget::text_editor::Content::new();
+        let field = |id: &Id| text_input("", "text").id(id.clone()).on_input(|_| ());
+        let press = |id: &Id| button::text("Press").id(id.clone()).on_press(());
+        let trace = InputTrace::default();
+        let mut window = observe(
+            column::with_children(vec![
+                sidebar(field(side_field)),
+                field(pane_field).into(),
+                crate::ui_controls::field::editor("Comment", &pane_content)
+                    .id(pane_editor.clone())
+                    .on_action(|_| ())
+                    .into(),
+                press(pane_button).into(),
+                inspector(
+                    "left",
+                    column::with_children(vec![
+                        crate::ui_controls::field::editor("Commit", &inspector_content)
+                            .id(inspector_editor.clone())
+                            .on_action(|_| ())
+                            .into(),
+                        press(inspector_button).into(),
+                    ]),
+                ),
+            ]),
+            &trace,
+        );
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(400.0, 400.0));
+        let mut tree = Tree::new(&window);
+        let node = window.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut send = |id: &Id, event: &keyboard::Event| {
+            window.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut focus::<()>(id.clone()),
+            );
+            window.as_widget_mut().update(
+                &mut tree,
+                &Event::Keyboard(event.clone()),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+            trace.in_text_field(event)
+        };
+        let zoom = pressed("=", keyboard::Modifiers::COMMAND);
+        for (id, expected) in [
+            (side_field, true),
+            (inspector_editor, true),
+            (inspector_button, false),
+            (pane_field, true),
+            (pane_editor, true),
+            (pane_button, false),
+        ] {
+            assert_eq!(send(id, &zoom), expected);
+        }
+        // Non-shortcut typing does not count as a chord in a text field, and
+        // leaves the previous chord's sample intact.
+        assert!(send(pane_editor, &zoom));
+        assert!(!send(
+            pane_editor,
+            &pressed("a", keyboard::Modifiers::empty())
+        ));
+        assert!(trace.in_text_field(&zoom));
     }
 
     /// A press on a divider gives the keyboard back to the field that had it,

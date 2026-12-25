@@ -5,7 +5,7 @@ use crate::app::chat_ui::test_support::{
     click, coded_key, laid_out, mount_focused, mounted_chat, operated, said, texts,
 };
 use crate::app::chat_ui::tests::chat_runtime;
-use crate::app::dialog_ui::tests::key_press;
+use crate::app::dialog_ui::tests::{key_control, key_press};
 use crate::chat::waiting_work::{For, Sender};
 
 mod completion_choices;
@@ -671,6 +671,106 @@ fn the_antigravity_composer_note_offers_to_copy_the_draft_to_a_new_chat() {
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
     assert!(button_bounds(&accessible, "Copy draft to new chat").is_none());
+}
+
+#[test]
+fn the_missing_provider_composer_note_offers_install_or_open_accounts() {
+    use iced::advanced::{Layout, mouse};
+
+    let (runtime, _handle) = frame_cost::live_runtime(&[]);
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(520.0, 800.0));
+    let text = "Claude Code isn't installed on this computer. Install it to start this chat.";
+
+    let mut element = runtime
+        .composer_note_view(
+            Some(ProviderNote {
+                text: text.into(),
+                action: MissingCliAction::Install { installing: false },
+            }),
+            true,
+        )
+        .unwrap();
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let install = button_bounds(&accessible, "Install Claude Code")
+        .expect("local missing-CLI draft note offers Install");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(install)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::AccountUi(crate::app::account_ui::Action::Install(
+                Provider::Claude
+            ))]
+        ),
+        "install button triggers account install: {messages:?}"
+    );
+
+    let mut element = runtime
+        .composer_note_view(
+            Some(ProviderNote {
+                text: text.into(),
+                action: MissingCliAction::Install { installing: true },
+            }),
+            true,
+        )
+        .unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    assert!(
+        button_bounds(&accessible, "Installing…").is_some(),
+        "in-progress install labels the draft note button as Installing…"
+    );
+
+    let mut element = runtime
+        .composer_note_view(
+            Some(ProviderNote {
+                text: "Claude Code isn't installed on fw16. Install it there to start this chat."
+                    .into(),
+                action: MissingCliAction::OpenAccounts,
+            }),
+            true,
+        )
+        .unwrap();
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let accounts = button_bounds(&accessible, "Open Accounts")
+        .expect("remote missing-CLI draft note offers Open Accounts");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(accounts)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::AccountUi(crate::app::account_ui::Action::OpenPane)]
+        ),
+        "accounts button opens Accounts pane: {messages:?}"
+    );
 }
 
 type TextState = iced::advanced::widget::text::State<
@@ -7863,6 +7963,7 @@ fn lay_out_in_transition(
         None,
         true,
         None,
+        MissingCliAction::OpenAccounts,
         false,
         false,
         runtime.send_refusal(true).map(|(_, note)| note),
@@ -18765,6 +18866,18 @@ fn the_new_activity_jump_floats_over_the_transcript_without_taking_a_row() {
     assert!(main.y - (jump.y + jump.height) < 2.0 * LATEST_JUMP_BAND);
     let centre = jump.x + jump.width / 2.0;
     assert!((centre - 300.0).abs() < 1.0, "{jump:?}");
+    let (pressed, _) = key_control(
+        runtime.latest_jump(false).unwrap(),
+        card_control_id(runtime.target.card, LATEST_JUMP),
+        key_press(keyboard::key::Named::Enter),
+    );
+    assert!(
+        matches!(
+            pressed.as_slice(),
+            [Message::ChatUi(Action::JumpToLatest(target))] if *target == runtime.target
+        ),
+        "{pressed:?}"
+    );
     // Disconnected, it stays, unable to act.
     runtime.disconnected = true;
     let (disconnected, _) = strip_scene(&runtime);

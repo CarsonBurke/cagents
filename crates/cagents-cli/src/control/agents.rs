@@ -1694,6 +1694,215 @@ impl Session {
     }
 }
 
+/// Validates a channel's bound linked worktree before starting an agent in it.
+///
+/// When the worktree is gone or no longer belongs to the channel's repository,
+/// refuses rather than silently falling back to the main checkout or cwd.
+/// Keyed retries keep the path so the daemon can match an earlier acceptance,
+/// and remote devices let the target daemon verify its own filesystem.
+fn channel_checkout_directory(
+    channel: &ModelChannel,
+    keyed: bool,
+) -> Result<Option<PathBuf>, AppError> {
+    let Some(checkout) = channel.checkout.as_deref() else {
+        return Ok(None);
+    };
+    if keyed || cagents::device::is_remote() {
+        return Ok(Some(checkout.to_path_buf()));
+    }
+    match cagents::workspace_model::canonical_checkout(&channel.repository, checkout) {
+        Ok(Some(resolved)) => Ok(Some(resolved)),
+        Ok(None) | Err(_) => Err(AppError::new(
+            "target",
+            format!(
+                "The channel's worktree {} is no longer available; pass --directory to start elsewhere",
+                super::format::location(checkout, None)
+            ),
+        )),
+    }
+}
+
+struct SpawnTarget {
+    repository: PathBuf,
+    directory: PathBuf,
+    placement: Option<Placement>,
+    placement_warning: Option<&'static str>,
+    caller: Option<directory::Entry>,
+}
+
+fn resolve_spawn_target(
+    session: &mut Session,
+    repository: Option<PathBuf>,
+    directory: Option<PathBuf>,
+    channel: Option<cagents::control::grammar::Handle<ChannelId>>,
+    worktree: Option<PathBuf>,
+    keyed: bool,
+    current_dir: impl FnOnce() -> Result<PathBuf, AppError>,
+) -> Result<SpawnTarget, AppError> {
+    let absolute = |path: PathBuf, flag: &str| {
+        if cagents::device::is_remote() {
+            if path.is_absolute() {
+                Ok(path)
+            } else {
+                Err(AppError::new(
+                    "target",
+                    format!("remote {flag} must be absolute"),
+                ))
+            }
+        } else {
+            std::path::absolute(path).map_err(|e| AppError::new("target", e))
+        }
+    };
+    // The daemon looks the checkout's view up by its exact path, so a
+    // trailing separator or `.` from the shell must not miss it.
+    let worktree = worktree
+        .map(|path| absolute(path, "--worktree"))
+        .transpose()?
+        .map(|path| path.components().collect::<PathBuf>());
+    let given = directory
+        .map(|path| absolute(path, "working directory"))
+        .transpose()?
+        .or_else(|| worktree.clone());
+    // When placing in a channel without an explicit --directory, read the
+    // channel record first so a channel bound to a linked worktree starts
+    // there instead of silently inheriting the caller's cwd.
+    let (channel, channel_record) = match channel {
+        Some(handle) if given.is_none() => {
+            let (id, record) = super::channels::channel_with_record(session.client()?, handle)?;
+            (Some(id), record)
+        }
+        Some(handle) => (
+            Some(super::channels::channel_id(session.client()?, handle)?),
+            None,
+        ),
+        None => (None, None),
+    };
+    let default_channel_checkout = match &channel_record {
+        Some(record) if repository.is_none() => channel_checkout_directory(record, keyed)?,
+        _ => None,
+    };
+    let here = match (&given, &default_channel_checkout) {
+        (Some(directory), _) | (None, Some(directory)) => directory.clone(),
+        (None, None) => {
+            if cagents::device::is_remote() {
+                cagents::device::home()
+                    .cloned()
+                    .ok_or_else(|| AppError::new("target", "remote HOME is unavailable"))?
+            } else {
+                current_dir()?
+            }
+        }
+    };
+    let (containing, caller) = session.context(Scope::Containing(here.clone()))?;
+    // Keep explicit launch paths byte-for-byte for durable retry, but
+    // compare channel ownership using the daemon's resolved project.
+    let mut channel_repository = containing.clone();
+    let (repository, directory) = match repository {
+        None => {
+            if let Some(checkout) = default_channel_checkout {
+                let record = channel_record
+                    .as_ref()
+                    .expect("checkout came from channel_record");
+                let repository = containing.unwrap_or_else(|| record.repository.clone());
+                channel_repository = Some(repository.clone());
+                (repository, checkout)
+            } else if let Some(repository) = containing {
+                (repository, here)
+            } else if let Some(record) = &channel_record {
+                channel_repository = Some(record.repository.clone());
+                (
+                    record.repository.clone(),
+                    primary_checkout(&record.repository).to_owned(),
+                )
+            } else if given.is_none() && channel.is_some() && !keyed {
+                return Err(AppError::new("target", "The channel is no longer open"));
+            } else {
+                return Err(AppError::new(
+                    "target",
+                    format!(
+                        "No open project contains {}. Open it with `{} project open {}`, or pass --project",
+                        here.display(),
+                        super::format::program(),
+                        super::format::shell_word(&here.to_string_lossy())
+                    ),
+                ));
+            }
+        }
+        Some(project) => {
+            let project = super::project_argument(project)?;
+            let named = session
+                .context(Scope::Project(project.clone()))
+                .and_then(|(named, _)| {
+                    named.ok_or_else(|| {
+                        AppError::new(
+                            "target",
+                            format!("No open project is {}", project.display()),
+                        )
+                    })
+                });
+            channel_repository = named.as_ref().ok().cloned();
+            match given {
+                // A target given in full is sent as given, so retrying
+                // it stays exact even after its directory has moved;
+                // only a directory known to be elsewhere is refused,
+                // including one no open project contains. The daemon
+                // refuses it too; this says so before anything is sent.
+                Some(_) => {
+                    if let Ok(named) = &named {
+                        inside_project(&here, named, containing.as_deref(), keyed)?;
+                    }
+                    let repository = if project.is_absolute() {
+                        project
+                    } else {
+                        named?
+                    };
+                    (repository, here)
+                }
+                // An agent sent to the project this one is working in
+                // works here, as in a worktree; one sent elsewhere works
+                // at the path given for it. A channel bound to a linked
+                // worktree of that same project still starts in its checkout.
+                None => {
+                    let named = named?;
+                    if let Some(record) = channel_record
+                        .as_ref()
+                        .filter(|record| record.repository == named)
+                        && let Some(checkout) = channel_checkout_directory(record, keyed)?
+                    {
+                        (named, checkout)
+                    } else if containing.as_ref() == Some(&named) {
+                        (named, here)
+                    } else {
+                        let directory = if project.is_absolute() {
+                            project
+                        } else {
+                            primary_checkout(&named).to_owned()
+                        };
+                        (named, directory)
+                    }
+                }
+            }
+        }
+    };
+    let owner = channel_repository.as_deref().unwrap_or(&repository);
+    // The daemon refuses a checkout whose view it does not hold.
+    let explicit = channel.map(Placement::Channel).or_else(|| {
+        worktree.map(|path| Placement::Worktree {
+            repository: owner.to_owned(),
+            path,
+        })
+    });
+    let across = session.client()?.places_across_projects();
+    let (placement, placement_warning) = spawn_placement(explicit, caller.as_ref(), owner, across);
+    Ok(SpawnTarget {
+        repository,
+        directory,
+        placement,
+        placement_warning,
+        caller,
+    })
+}
+
 pub(super) fn execute(command: AgentCommand) -> Result<CommandOutput, AppError> {
     if let AgentCommand::Console { agent_id } = command {
         return console::run(agent_id);
@@ -1730,132 +1939,21 @@ pub(super) fn execute_with_context(
             show,
         } => {
             let prompt = read(prompt)?;
-            let absolute = |path: PathBuf, flag: &str| {
-                if cagents::device::is_remote() {
-                    if path.is_absolute() {
-                        Ok(path)
-                    } else {
-                        Err(AppError::new(
-                            "target",
-                            format!("remote {flag} must be absolute"),
-                        ))
-                    }
-                } else {
-                    std::path::absolute(path).map_err(|e| AppError::new("target", e))
-                }
-            };
-            // The daemon looks the checkout's view up by its exact path, so a
-            // trailing separator or `.` from the shell must not miss it.
-            let worktree = worktree
-                .map(|path| absolute(path, "--worktree"))
-                .transpose()?
-                .map(|path| path.components().collect::<PathBuf>());
-            let given = directory
-                .map(|path| absolute(path, "working directory"))
-                .transpose()?
-                .or_else(|| worktree.clone());
-            let here = match &given {
-                Some(directory) => directory.clone(),
-                None => {
-                    if cagents::device::is_remote() {
-                        cagents::device::home()
-                            .cloned()
-                            .ok_or_else(|| AppError::new("target", "remote HOME is unavailable"))?
-                    } else {
-                        std::env::current_dir().map_err(|e| AppError::new("target", e))?
-                    }
-                }
-            };
-            let (containing, caller) = session.context(Scope::Containing(here.clone()))?;
-            // Keep explicit launch paths byte-for-byte for durable retry, but
-            // compare channel ownership using the daemon's resolved project.
-            let mut channel_repository = containing.clone();
-            let (repository, directory) = match repository {
-                None => {
-                    let repository = containing.ok_or_else(|| {
-                        AppError::new(
-                            "target",
-                            format!(
-                                "No open project contains {}. Open it with `{} project open {}`, or pass --project",
-                                here.display(),
-                                super::format::program(),
-                                super::format::shell_word(&here.to_string_lossy())
-                            ),
-                        )
-                    })?;
-                    (repository, here)
-                }
-                Some(project) => {
-                    let project = super::project_argument(project)?;
-                    let named =
-                        session
-                            .context(Scope::Project(project.clone()))
-                            .and_then(|(named, _)| {
-                                named.ok_or_else(|| {
-                                    AppError::new(
-                                        "target",
-                                        format!("No open project is {}", project.display()),
-                                    )
-                                })
-                            });
-                    channel_repository = named.as_ref().ok().cloned();
-                    match given {
-                        // A target given in full is sent as given, so retrying
-                        // it stays exact even after its directory has moved;
-                        // only a directory known to be elsewhere is refused,
-                        // including one no open project contains. The daemon
-                        // refuses it too; this says so before anything is sent.
-                        Some(_) => {
-                            if let Ok(named) = &named {
-                                inside_project(
-                                    &here,
-                                    named,
-                                    containing.as_deref(),
-                                    retry.idempotency_key.is_some(),
-                                )?;
-                            }
-                            let repository = if project.is_absolute() {
-                                project
-                            } else {
-                                named?
-                            };
-                            (repository, here)
-                        }
-                        // An agent sent to the project this one is working in
-                        // works here, as in a worktree; one sent elsewhere works
-                        // at the path given for it.
-                        None => {
-                            let named = named?;
-                            if containing.as_ref() == Some(&named) {
-                                (named, here)
-                            } else {
-                                let directory = if project.is_absolute() {
-                                    project
-                                } else {
-                                    primary_checkout(&named).to_owned()
-                                };
-                                (named, directory)
-                            }
-                        }
-                    }
-                }
-            };
-            let owner = channel_repository.as_deref().unwrap_or(&repository);
-            // The daemon refuses a checkout whose view it does not hold.
-            let channel = channel
-                .map(|channel| super::channels::channel_id(session.client()?, channel))
-                .transpose()?;
-            let explicit = channel
-                .map(cagents::agent_execution::Placement::Channel)
-                .or_else(|| {
-                    worktree.map(|path| cagents::agent_execution::Placement::Worktree {
-                        repository: owner.to_owned(),
-                        path,
-                    })
-                });
-            let across = session.client()?.places_across_projects();
-            let (placement, placement_warning) =
-                spawn_placement(explicit, caller.as_ref(), owner, across);
+            let SpawnTarget {
+                repository,
+                directory,
+                placement,
+                placement_warning,
+                caller,
+            } = resolve_spawn_target(
+                &mut session,
+                repository,
+                directory,
+                channel,
+                worktree,
+                retry.idempotency_key.is_some(),
+                || std::env::current_dir().map_err(|e| AppError::new("target", e)),
+            )?;
             let caller_view = caller.as_ref().and_then(|caller| caller.view_scope.clone());
             // An agent's own mode bounds what it starts, whatever its person
             // set for their new chats.
@@ -2943,8 +3041,9 @@ fn waits_for_slot(start: &cagents::agent_execution::Start, run: &Run) -> bool {
         && run.result.diagnostic.as_deref() == Some(WAITS_FOR_SLOT)
 }
 
-/// What shows and frees the slots a run waits for. An interrupted run
-/// keeps its slot until its owner says so, so waiting frees none of those.
+/// What shows and frees the slots a run waits for. An interrupted run whose
+/// process may still be running keeps its slot until its owner says so, so
+/// waiting frees none of those.
 fn slot_steps(program: &str, summaries: &[Summary]) -> Vec<(String, &'static str)> {
     let mut steps = vec![(
         format!("{program} agent list"),
@@ -2956,7 +3055,7 @@ fn slot_steps(program: &str, summaries: &[Summary]) -> Vec<(String, &'static str
     {
         steps.push((
             format!("{program} agent close --interrupted"),
-            "closes your interrupted agents, which keep their slots until then",
+            "closes your interrupted agents, which can keep slots until then",
         ));
     }
     steps
@@ -3671,12 +3770,25 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
             }
             lines.push(line);
         }
-        for field in &request.fields {
-            let mut line = format!("  --field {}=…", field.id);
-            let id = field.id.trim();
+        for (index, field) in request.fields.iter().enumerate() {
+            let (key, used_label) = displayed_field_key(&request.fields, index, field);
+            // A key beginning with '-' needs '=' so clap does not see another flag.
+            let flag_separator = if key.starts_with('-') { '=' } else { ' ' };
+            let mut line = format!("  --field{flag_separator}{}", field_flag_value(key));
+            let details: [&str; 2] = if used_label {
+                let description = field.description.trim();
+                if description.is_empty() {
+                    [field.id.trim(), ""]
+                } else {
+                    [description, ""]
+                }
+            } else {
+                [field.label.trim(), field.description.trim()]
+            };
+            let shown = key.trim();
             let mut separator = "  ";
-            for text in [field.label.trim(), field.description.trim()] {
-                if !text.is_empty() && text != id {
+            for text in details {
+                if !text.is_empty() && text != shown {
                     line.push_str(separator);
                     line.push_str(text);
                     separator = " ";
@@ -3714,6 +3826,54 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
         "answers it",
     )]));
     printable_lines(&lines.join("\n"))
+}
+
+/// The key `requests` shows for `field`, and whether it came from `field.label`
+/// rather than `field.id`. Prefers a shorter, unambiguous `label` when `id`
+/// needs shell quoting (such as Claude's full-sentence question keys) or
+/// contains `=` (which `--field KEY=VALUE` cannot pass by ID), so the user can
+/// pass `--field Style=…` instead of quoting the whole question.
+fn displayed_field_key<'a>(
+    fields: &[cagents::chat::Field],
+    index: usize,
+    field: &'a cagents::chat::Field,
+) -> (&'a str, bool) {
+    let label = field.label.trim();
+    let prefer_label = field.id.contains('=')
+        || (super::format::shell_word(&field.id) != field.id && label.len() < field.id.len());
+    if prefer_label
+        && !label.is_empty()
+        && !label.contains('=')
+        && !label.chars().any(char::is_control)
+        && label_is_unique_alias(fields, index, label)
+    {
+        (label, true)
+    } else {
+        (&field.id, false)
+    }
+}
+
+fn label_is_unique_alias(fields: &[cagents::chat::Field], index: usize, label: &str) -> bool {
+    let mut matches = 0usize;
+    for (other_index, other) in fields.iter().enumerate() {
+        if other_index != index && other.id.eq_ignore_ascii_case(label) {
+            return false;
+        }
+        if other.label.trim().eq_ignore_ascii_case(label) {
+            matches += 1;
+        }
+    }
+    matches == 1
+}
+
+/// `--field` argument placeholder for `key`, shell-quoted when `key` contains
+/// spaces or shell metacharacters so pasting it into a shell keeps it one word.
+fn field_flag_value(key: &str) -> String {
+    if super::format::shell_word(key) == key {
+        format!("{key}=…")
+    } else {
+        format!("'{}=…'", key.replace('\'', r"'\''"))
+    }
 }
 
 /// Says which prompt was answered, by its title where that is known.
