@@ -2618,6 +2618,22 @@ fn window_is_stale(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) 
         || snapshot.window_has_reset(window, now)
 }
 
+/// When the figure of `window` is from, once it is too old to pass for
+/// current: `updated 40 minutes ago`.
+fn updated(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) -> Option<String> {
+    window_is_stale(snapshot, window, now)
+        .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
+        .flatten()
+        .map(|observed| {
+            format!(
+                "updated {}",
+                crate::ui_controls::Calendar::at_unix_ms(now)
+                    .recent(observed)
+                    .in_sentence()
+            )
+        })
+}
+
 /// One account usage figure: its label and gauge always describe the same
 /// whole percentage, regardless of which display mode the reader chose.
 #[derive(Debug, Clone, PartialEq)]
@@ -2627,14 +2643,12 @@ struct UsageFigure {
 }
 
 fn usage_figure(used: f32, mode: AccountUsageDisplay) -> UsageFigure {
-    // Round toward caution: 42.4% used is shown as 43% used or 57% left.
-    // Float noise must not turn an exact 43% into 44% used. Providers can
-    // report over-cap consumption; only the remaining amount is capped.
-    // Gauge geometry already saturates at full for fractions above one.
-    let used = (used * 100.0 - 0.001).ceil().max(0.0);
+    // Providers can report over-cap consumption; only the remaining amount
+    // is capped. Gauge geometry already saturates at full for fractions
+    // above one.
     let (percent, suffix) = match mode {
-        AccountUsageDisplay::Left => ((100.0 - used).clamp(0.0, 100.0) as u32, "left"),
-        AccountUsageDisplay::Used => (used as u32, "used"),
+        AccountUsageDisplay::Left => (account::percent_left(used), "left"),
+        AccountUsageDisplay::Used => (account::percent_used(used), "used"),
     };
     UsageFigure {
         text: format!("{percent}% {suffix}"),
@@ -2789,16 +2803,19 @@ impl Chip {
 }
 
 /// What an account that is out of usage says wherever it is named: until
-/// when, where that is known. One with a limit of its own names when that
-/// limit resets; an account waits for every limit it has used up.
+/// when, where that is known.
 ///
-/// `shown` is the window its summary leads with.
+/// `shown` is the window its summary leads with, or one the reader chose for
+/// the bar. For a model's own, the time is when that model is back, which
+/// other limits can put off.
 fn out_of_usage(snapshot: &UsageSnapshot, shown: Option<&UsageWindow>, now: Millis) -> String {
     let back = match shown {
-        Some(window) if window.kind == account::WindowKind::Scoped => window.reset_ms(),
-        _ => account::routing::back_at(snapshot, now),
+        Some(window) if window.kind == account::WindowKind::Scoped => {
+            snapshot.model_back_at(window, now)
+        }
+        _ => snapshot.back_at(now),
     };
-    match back.filter(|at| *at > now) {
+    match back {
         Some(at) => format!(
             "Out of usage until {}",
             account::format_local_moment(unix_seconds(at), unix_seconds(now))
@@ -3206,7 +3223,6 @@ fn chip_with_window(
                     }
                 };
             };
-            let stale = window_is_stale(snapshot, window, now);
             let figure = usage_figure(window.used, mode);
             let now_seconds = unix_seconds(now);
             let remaining = window
@@ -3218,17 +3234,7 @@ fn chip_with_window(
                         account::format_remaining(reset - now_seconds)
                     )
                 });
-            let as_of = stale
-                .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
-                .flatten()
-                .map(|observed| {
-                    format!(
-                        "updated {}",
-                        crate::ui_controls::Calendar::at_unix_ms(now)
-                            .recent(observed)
-                            .in_sentence()
-                    )
-                });
+            let as_of = updated(snapshot, window, now);
             // Out of usage already says until when.
             let (text, when) = if is_out(snapshot, Some(window), now) {
                 (out_of_usage(snapshot, Some(window), now), as_of.clone())
@@ -3459,8 +3465,8 @@ fn account_gauge(
     let now_seconds = unix_seconds(now);
     let lead = snapshot.lead_window(now);
     // As the status bar's chip reads it: a provider that says ordinary use is
-    // not allowed, or a limit with no window to show, is limited whatever
-    // the figures say. A window that could lead and has refilled since then
+    // not allowed, or a limit its windows don't show, is limited whatever the
+    // figures say. A window that could lead and has refilled since then
     // may have lifted either.
     let limited = snapshot.limited_beyond(lead, now);
     let old = lead.map_or_else(
@@ -3576,7 +3582,7 @@ fn account_gauge(
             "Usage refilled since last checked".to_owned(),
         ),
     };
-    if limited && lead.is_some() {
+    if lead.is_some() && is_out(snapshot, lead, now) {
         label = format!("{}, {label}", out());
     }
     if stale && lead.is_some() {
@@ -4026,6 +4032,12 @@ impl ProviderChoices {
                 }
                 _ => {}
             }
+            // An old figure says its age, as the status bar's list does.
+            detail.extend(
+                snapshot
+                    .zip(window)
+                    .and_then(|(snapshot, window)| updated(snapshot, window, state.now_ms)),
+            );
             choices.accounts.push(Choice {
                 id: account.id.clone(),
                 label: state.display_name(account),

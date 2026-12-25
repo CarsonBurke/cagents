@@ -38,10 +38,15 @@ cagents account info codex/system --refresh --json
 
 `account list` gives one row per active account, and `--archived` adds the
 archived ones, each marked as such. A row has the account's plan, what is left
-of the window that limits it most, and when that window resets. `account info` gives
-every window, reset inventory and extra usage. Both read account registry
-metadata and the usage observations the selected daemon already has. Neither
-signs in, inspects credential files, starts a provider chat, or probes
+of the window that limits it most, and when that window resets. As in the app,
+that is a window of the whole account; one model's own allowance is shown only
+where the account has no other, since the account still runs every other model
+without it. An account that is out shows the window whose reset gives it usage
+again: the last of the windows it used up, or, where each model has its own
+allowance, that of the first model to be back. An account the provider refused
+while its figures showed some left reads `limited`. `account info` gives every
+window, reset inventory and extra usage. Both read account registry metadata and the usage observations the
+selected daemon already has. Neither signs in, inspects credential files, starts a provider chat, or probes
 providers by default. OMP allowances come from its bounded, read-only
 `usage_history` query. The human output gives times relative to now, with the
 local time of each reset; `--json` uses the normal stable CLI envelope and
@@ -54,6 +59,8 @@ reported, and whether it can be used now.
 `--refresh` needs one account, named by email, label or ID, and reuses that
 provider CLI's isolated usage probe. It requests usage, without submitting a paid model turn.
 A busy or failed probe retains the previous observation and reports the reason.
+So does a check in the app, **Try again** included. The check after a sign-in
+shows only what it could read, since earlier figures may be another login's.
 OMP uses its recorded usage and does not support this probe flag. Account IDs
 are distinct from email addresses: two homes can report the same email without
 becoming the same configured account. A changed observed login is reported
