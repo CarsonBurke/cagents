@@ -618,7 +618,7 @@ impl Acp {
 
     /// Notes that the call `id`, the parent's or a subagent's, will not run:
     /// the reader refused it, or its request was cancelled. A subagent it
-    /// would have started ends as `status`.
+    /// would have started never ran either.
     pub(super) fn declined(&mut self, id: &str, status: ToolStatus, events: &mut Vec<Event>) {
         if !self.subagents.declined(id) {
             self.calls.declined(id);

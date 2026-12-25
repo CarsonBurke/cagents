@@ -758,6 +758,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 return finish_worktree_journal(store, &journal, &payload, created_at, &emit);
             }
         };
+        if let Err(error) = record_boot(&lease) {
+            // Only settling this creation after a restart may need it.
+            tracing::warn!(%error, "could not note when a worktree creation began");
+        }
         journal.lease_identity = match lease_file_identity(&lease) {
             Ok(identity) => Some(identity),
             Err(error) => {
@@ -790,14 +794,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .into());
             }
             if let Some(consent) = &journal.pr_checkout
-                && journal
-                    .existing_branch_oid
-                    .as_deref()
-                    .is_some_and(|oid| oid != consent.expected_head().as_str())
+                && let Some(existing) = &journal.existing_branch_oid
             {
-                return Err(ValidationError::InvalidBranch(
-                        "The existing local branch is not at the reviewed PR commit. Its history was preserved; choose another branch or explicitly open the local work instead".into(),
-                    ).into());
+                self.refuse_branch_past_reviewed_head(
+                    &journal.request,
+                    consent,
+                    existing,
+                    cancellation,
+                )?;
             }
             // The durable identity lease must win over changed repository state:
             // a replay is still a conflict after an earlier attempt made a branch.
@@ -807,7 +811,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         && matches!(&journal.request.base, BaseRevision::RemoteRef(_)))
                     || journal.pr_checkout.as_ref().is_some_and(|consent| {
                         !consent.tracks_remote()
-                            && journal.existing_branch_oid.as_deref() == Some(consent.expected_head().as_str())
                             && matches!(&journal.request.base, BaseRevision::ObjectId(oid) if oid == consent.expected_head().as_str())
                     }))
             {
@@ -843,6 +846,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 })?;
             if let Some(consent) = &journal.pr_checkout {
                 self.fetch_reviewed_pr_creation_head(&journal.request, consent, cancellation)?;
+                if let Some(existing) = &journal.existing_branch_oid
+                    && existing != consent.expected_head().as_str()
+                {
+                    self.refuse_branch_not_behind_reviewed_head(
+                        &journal.request,
+                        consent,
+                        existing,
+                        cancellation,
+                    )?;
+                }
             } else if let BaseRevision::RemoteRef(reference) = &journal.request.base {
                 let base = base_refresh::RemoteBase {
                     reference,
@@ -932,6 +945,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                             ["merge-base", "--is-ancestor", existing.as_str(), oid.as_str()]), cancellation)
                             .map_err(|_| ValidationError::InvalidBranch(
                                 "Local and upstream branches diverged; reconcile them before creating a worktree".into()))?;
+                        self.refuse_branch_in_use(
+                            &journal.request,
+                            &journal.common_dir,
+                            false,
+                            cancellation,
+                        )?;
                     } else {
                         return Err(git_failure(&ahead, output).into());
                     }
@@ -1021,20 +1040,20 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .as_ref()
                 .is_some_and(|existing| existing != &oid)
             {
-                let mut advance = checking_out(self.git_mutation(
-                    &journal.request.destination,
-                    [
-                        // Maintenance would outlive the merge and hold the lease.
-                        "-c",
-                        "maintenance.auto=false",
-                        "-c",
-                        "gc.auto=0",
-                        "merge",
-                        "--ff-only",
-                        "--no-edit",
-                        oid.as_str(),
-                    ],
-                ));
+                // Whoever took the branch since the last look keeps it, and
+                // the worktree just made beside theirs goes.
+                if let Err(error) = self.refuse_branch_in_use(
+                    &journal.request,
+                    &journal.common_dir,
+                    true,
+                    cancellation,
+                ) {
+                    if let Err(kept) = self.undo_worktree_just_made(&journal.request, &lease) {
+                        tracing::warn!(%kept, "could not remove the worktree of a refused creation");
+                    }
+                    return Err(error);
+                }
+                let mut advance = self.advance_command(&journal.request.destination, &oid);
                 advance.inherited_lease = Some(inherited_worktree_lease(&lease)?);
                 self.run_checked(&advance, cancellation)?;
             }
@@ -1243,8 +1262,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         journal.outcome = None;
         let (_lease, alone) = match settlement_lease(journal, lease_grace) {
             Ok((lease, alone)) => {
-                if journal.lease_identity.is_some()
-                    && lease_file_identity(&lease).ok() != journal.lease_identity
+                if journal
+                    .lease_identity
+                    .is_some_and(|recorded| !is_recorded_lease(&lease, recorded))
                 {
                     journal.state = WorktreeOperationState::OutcomeUnknown;
                     journal.detail =
@@ -1392,7 +1412,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 format!("Created with warning: {}", journal.detail)
             };
         } else if residual.registered_worktree.is_none()
-            && residual.destination == DestinationResidualState::Absent
+            // Without a base this creation never came to make a folder either.
+            && (residual.destination == DestinationResidualState::Absent
+                || journal.base_oid.is_none())
             && (!residual.branch_exists || self.branch_holds_nothing_new(journal))
         {
             // Without a base this creation never came to touch the branch.
@@ -1422,6 +1444,119 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             journal.detail = unfinished_detail(journal, &residual);
             journal.outcome = Some(WorktreeCreationOutcome::OutcomeUnknown { failure, residual });
         }
+    }
+
+    /// Moves the branch checked out in `worktree` forward to `oid`. Git
+    /// refuses if that would replace a file it doesn't track, ignored or not.
+    pub(super) fn advance_command(&self, worktree: &Path, oid: &str) -> CommandSpec {
+        checking_out(self.git_mutation(
+            worktree,
+            [
+                // Maintenance would outlive the merge and hold the lease.
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
+                "merge",
+                "--ff-only",
+                "--no-edit",
+                "--no-overwrite-ignore",
+                oid,
+            ],
+        ))
+    }
+
+    /// Refuses a branch that is about to move forward while a worktree has it
+    /// checked out or is rebasing it. The fetch may have taken long enough for
+    /// that to begin since the creation did. Git itself refuses most of these
+    /// when it adds the worktree, but not a branch that a rebase of another
+    /// one moves with it, nor any when it replaces a missing worktree.
+    /// `made` is whether the creation's own worktree has the branch already.
+    pub(super) fn refuse_branch_in_use(
+        &self,
+        request: &CreateWorktreeRequest,
+        common_dir: &Path,
+        made: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<(), RepositoryError> {
+        if rebase_updates_branch(common_dir, &request.branch) {
+            return Err(ValidationError::InvalidBranch(format!(
+                "A rebase that isn't finished moves the branch {} too. Finish or abort the rebase, then try again",
+                request.branch.as_str()
+            ))
+            .into());
+        }
+        for worktree in self.list_worktrees(&request.repository, cancellation)? {
+            let missing = !worktree.path.exists();
+            if (made && worktree.path == request.destination)
+                || (request.replaces_missing
+                    && missing_registration(&worktree, &request.destination))
+            {
+                continue;
+            }
+            // A rebase detaches HEAD and moves its branch when it finishes,
+            // which it can't once the branch has moved.
+            let holds = worktree.branch.as_deref() == Some(request.branch.full_ref().as_str())
+                || (worktree.detached
+                    && !missing
+                    && self
+                        .operation_state(&worktree.path, false, cancellation)?
+                        .is_some_and(|operation| {
+                            operation.kind == OperationKind::Rebase
+                                && operation.subject.as_deref() == Some(request.branch.as_str())
+                        }));
+            if holds {
+                return Err(ValidationError::BranchCheckedOut {
+                    branch: request.branch.as_str().to_owned(),
+                    path: worktree.path,
+                    missing,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the worktree that this creation has just made, unless there is
+    /// anything in it that Git didn't check out, such as what a hook made.
+    /// Without `--force`, Git looks again itself.
+    fn undo_worktree_just_made(
+        &self,
+        request: &CreateWorktreeRequest,
+        lease: &fs::File,
+    ) -> Result<(), RepositoryError> {
+        let cancellation = CancellationToken::new();
+        let found = self.run_checked(
+            &self.git_read(
+                &request.destination,
+                [
+                    "status",
+                    "--porcelain=v2",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignored",
+                ],
+            ),
+            &cancellation,
+        )?;
+        if !found.stdout.is_empty() {
+            return Err(
+                ValidationError::Io("it holds files that Git didn't check out".into()).into(),
+            );
+        }
+        for action in ["unlock", "remove"] {
+            let mut command = self.git_mutation(
+                &request.repository,
+                [
+                    OsString::from("worktree"),
+                    OsString::from(action),
+                    request.destination.as_os_str().to_owned(),
+                ],
+            );
+            command.inherited_lease = Some(inherited_worktree_lease(lease)?);
+            self.run_checked(&command, &cancellation)?;
+        }
+        Ok(())
     }
 
     /// Whether the branch is as it was before this creation or, where there
@@ -1631,6 +1766,59 @@ pub(super) fn lease_file_identity(file: &fs::File) -> io::Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
+/// Notes in a creation's lease file which boot it began in. The file is the
+/// creation's own, and whatever could hold its lock ends with that boot.
+fn record_boot(lease: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let boot = crate::model::current_boot_id()?;
+    lease.write_all_at(format!("{}\n", boot.as_str()).as_bytes(), 0)?;
+    lease.sync_all()
+}
+
+/// Whether the creation with this lease file began before the computer last
+/// started. One that doesn't say so, or not completely, may still run.
+fn is_from_an_earlier_boot(lease: &fs::File) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut bytes = [0_u8; 256];
+    let Ok(length) = lease.read_at(&mut bytes, 0) else {
+        return false;
+    };
+    bytes[..length].strip_suffix(b"\n").is_some_and(|recorded| {
+        !recorded.is_empty()
+            && crate::model::current_boot_id()
+                .is_ok_and(|current| current.as_str().as_bytes() != recorded)
+    })
+}
+
+/// Whether `lease` is the file whose device and inode a creation recorded. The
+/// device tells a file from its copy in another filesystem, which something
+/// may still hold instead. It says nothing once the computer has restarted:
+/// nothing held then is held now, and some filesystems, as Btrfs, get another
+/// device number each time.
+pub(super) fn is_recorded_lease(lease: &fs::File, recorded: (u64, u64)) -> bool {
+    lease_file_identity(lease).is_ok_and(|identity| {
+        identity == recorded || (identity.1 == recorded.1 && is_from_an_earlier_boot(lease))
+    })
+}
+
+/// Whether an unfinished `git rebase --update-refs` in some worktree moves
+/// `branch` along with its own. Git lists those as a reference and two commits,
+/// each on a line, beside the state of the rebase.
+fn rebase_updates_branch(common_dir: &Path, branch: &ValidatedBranchName) -> bool {
+    let reference = branch.full_ref();
+    let linked = fs::read_dir(common_dir.join("worktrees"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path());
+    std::iter::once(common_dir.to_path_buf())
+        .chain(linked)
+        .any(|git_dir| {
+            fs::read_to_string(git_dir.join("rebase-merge/update-refs"))
+                .is_ok_and(|updated| updated.lines().any(|line| line == reference))
+        })
+}
+
 /// Why a creation stopped, to go after what it left. It comes from the
 /// warnings, which every settlement of the journal finds unchanged.
 fn failure_reason(journal: &WorktreeJournal) -> String {
@@ -1656,6 +1844,11 @@ fn unfinished_detail(journal: &WorktreeJournal, residual: &WorktreeResidualState
         format!(
             "The branch {} was left without a worktree. Create the worktree under another name, or choose another destination to use that branch.{reason}",
             request.branch.as_str()
+        )
+    } else if journal.pr_checkout.is_some() {
+        format!(
+            "The worktree at {} wasn't finished. Check the pull request out again to go on with it.{reason}",
+            request.destination.display()
         )
     } else {
         format!(
