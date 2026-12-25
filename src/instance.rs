@@ -97,6 +97,13 @@ const ACTIVATION_SOCKET_FILE: &str = if IS_DEVELOPMENT {
 };
 const ACTIVATION_IO_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_ACTIVATION_LINE_BYTES: usize = 4096;
+/// The longest answer to a [`UiUpdateRequest`] that its updater reads: a line
+/// without its end.
+#[cfg(feature = "ui")]
+pub const MAX_UPDATE_ANSWER_BYTES: usize = MAX_ACTIVATION_LINE_BYTES - 1;
+/// How long a window that is asked about an update has before its listener
+/// answers that it is silent.
+const WINDOW_ANSWER_LIMIT: Duration = Duration::from_secs(30);
 #[cfg(feature = "ui")]
 const PRIVATE_SOCKET_MODE: libc::mode_t = 0o600;
 #[cfg(target_os = "linux")]
@@ -2800,7 +2807,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                     break;
                 }
                 let response = receiver
-                    .recv_timeout(Duration::from_secs(30))
+                    .recv_timeout(WINDOW_ANSWER_LIMIT)
                     .unwrap_or_else(|_| "error: window did not respond".into());
                 let _ = writeln!(&stream, "{response}");
             }

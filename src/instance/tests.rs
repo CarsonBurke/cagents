@@ -2131,6 +2131,19 @@ fn a_window_that_does_not_answer_after_a_refusal_ends_the_asking() {
     );
 }
 
+/// A window that is asked gives up what it names, so none is asked that can't
+/// be heard any more.
+#[test]
+fn no_window_is_asked_once_the_time_is_up() {
+    let windows = AnsweringWindows::new(&[(PRIMARY_WINDOW, &[Some("error: unsaved editor")])]);
+    let mut guard = windows.guard();
+    let late = guard.prepare_windows(Duration::ZERO).unwrap_err();
+    assert_eq!(late.kind(), io::ErrorKind::TimedOut);
+    assert!(guard.prepared.is_empty());
+    drop(guard);
+    assert!(windows.asked().is_empty());
+}
+
 #[test]
 fn source_inspection_veto_cancels_all_prepared_windows_before_commit() {
     let runtime = tempdir().unwrap();
