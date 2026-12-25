@@ -9,7 +9,7 @@ use cagents::{
     control::ControlClient,
     daemon::supervision::TRIAL_ENV,
     model::{LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession},
-    terminal_ipc::any_version::{self, Answer, Ask, Hello, STATUS, STOP, Status, UPDATE},
+    terminal_ipc::any_version::{self, Answer, Ask, Hello, Refused, STATUS, STOP, Status, UPDATE},
 };
 use std::{
     collections::BTreeMap,
@@ -355,7 +355,9 @@ fn another_version_takes_the_place_of_a_running_one() {
         Some(service.supervisor()).filter(|now| *now != supervisor)
     });
     assert_eq!(service.hello().pid, second);
-    assert_eq!(version.linked("current"), Some("versions/two".into()));
+    service.eventually("selected version", || {
+        (version.linked("current") == Some("versions/two".into())).then_some(())
+    });
     assert_eq!(version.linked("previous"), Some("versions/one".into()));
     kill_and_see_it_gone(second);
     service.served_by_another_than(second);
@@ -603,15 +605,16 @@ fn a_service_lets_nobody_take_its_place_while_an_installer_works() {
     let hold = service.fixture.root.path().join("hold");
     let version = Version::that_waits_for(&hold);
 
+    // Before that it refuses because it still starts.
+    service.wait_until_ready();
     installer.lock().unwrap();
     let answer = service.answer(&Ask {
         to: Some(version.tree().to_owned()),
         ..Ask::new(UPDATE)
     });
-    assert!(
-        answer.refused.as_ref().is_some_and(|refused| refused.retry),
-        "{answer:?}"
-    );
+    let refused = answer.refused.unwrap();
+    assert!(refused.retry, "{refused:?}");
+    assert_eq!(refused.reason.as_deref(), Some(Refused::UPDATE));
     installer.unlock().unwrap();
 
     // It begins after the other version was asked for.

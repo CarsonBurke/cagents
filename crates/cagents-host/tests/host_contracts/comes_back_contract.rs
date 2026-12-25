@@ -9,6 +9,7 @@ use cagents::{
         supervision::SUPERVISOR_ENV,
     },
     pinned_process::PinnedProcess,
+    terminal_ipc::StartupState,
 };
 use std::{
     fs,
@@ -128,6 +129,8 @@ impl Service {
             DEFAULT_CLI_ENVIRONMENT.command(fixture.root.path(), crate::cli::cagentsd());
         command
             .env(SUPERVISOR_ENV, "on")
+            // Writes to the log what goes wrong, which nothing else shows.
+            .env("CAGENTS_LOCAL_DEBUG", "1")
             .stdout(Stdio::null())
             .stderr(log);
         command
@@ -153,6 +156,19 @@ impl Service {
                 "no other daemon than {earlier} serves: {}",
                 self.log()
             );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits until the daemon that serves has finished its start. One that ends
+    /// earlier counts as one that can't start.
+    pub fn wait_until_ready(&self) {
+        let deadline = Instant::now() + SOON;
+        while !ControlClient::connect(&self.socket())
+            .and_then(|mut client| client.startup_state())
+            .is_ok_and(|state| state == StartupState::Ready)
+        {
+            assert!(Instant::now() < deadline, "not ready: {}", self.log());
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -318,9 +334,11 @@ fn a_daemon_that_waits_to_come_back_can_be_stopped() {
     // it waits for five seconds.
     let mut serving = service.first.id();
     for _ in 0..3 {
+        service.wait_until_ready();
         kill_and_see_it_gone(serving);
         serving = service.served_by_another_than(serving);
     }
+    service.wait_until_ready();
     kill_and_see_it_gone(serving);
     let deadline = Instant::now() + SOON;
     while service.recorded() != Some(supervisor) {
