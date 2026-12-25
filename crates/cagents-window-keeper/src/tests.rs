@@ -7,10 +7,11 @@ use std::{
     io::{Read, Write},
     os::{fd::OwnedFd, unix::net::UnixStream},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
+    TO_END, TO_END_ASKED, Until,
     protocol::{Arg, Interface as I, event as ev, request as rq},
     proxy::{PACE, Proxy},
     wire::{FIRST_SERVER_ID, Message, Socket},
@@ -968,6 +969,28 @@ fn a_program_that_has_left_can_still_have_closed_its_window() {
     stage.turn();
     assert!(!stage.proxy.stands());
     assert!(stage.heard().contains(&"xdg_toplevel.destroy".into()));
+}
+
+#[test]
+fn a_program_that_closes_its_window_has_time_but_no_more_than_it_was_told() {
+    let now = Instant::now();
+    let mut until = Until::default();
+    until.closes(now);
+    assert_eq!(until.first(), None);
+    until.leaves(now, true, false);
+    assert_eq!(until.first(), Some(now + TO_END));
+    let said = now + Duration::from_secs(1);
+    until.closes(said);
+    assert_eq!(until.first(), Some(said + TO_END_ASKED));
+    // It says so at the end of the time it was given.
+    let mut until = Until {
+        told: Some(now + TO_END_ASKED),
+        ..Until::default()
+    };
+    let late = now + Duration::from_secs(19);
+    until.leaves(late, true, false);
+    until.closes(late);
+    assert_eq!(until.first(), Some(now + TO_END_ASKED));
 }
 
 #[test]
