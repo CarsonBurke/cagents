@@ -1,0 +1,11 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::SearchFiles"
+  },
+  "server": "Str",
+  "containers": {
+    "cagents::terminal::ipc::named::SearchFiles": {
+      "Newtype": "Str"
+    }
+  }
+}

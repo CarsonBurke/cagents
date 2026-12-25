@@ -335,7 +335,15 @@ impl Client {
 
     fn connect_matched_until(socket: &Path, deadline: Instant) -> Result<Self, ControlError> {
         Self::connect_authenticated(socket, deadline, |stream| {
-            ControlClient::from_stream_with_deadline(stream, deadline)
+            let client = ControlClient::from_stream_with_deadline(stream, deadline)?;
+            // An older daemon that takes this build's requests is still the
+            // one being replaced.
+            if client.protocol() != crate::terminal_ipc::PROTOCOL_VERSION {
+                return Err(ControlError::UnsupportedVersion {
+                    actual: client.protocol(),
+                });
+            }
+            Ok(client)
         })
     }
 

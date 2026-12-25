@@ -4411,6 +4411,7 @@ fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
             ChatStream::Proven {
                 stream,
                 run: live.into(),
+                protocol: PROTOCOL_VERSION,
                 capabilities: Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
             },
             source.clone(),
@@ -4478,6 +4479,7 @@ fn parked_codex_restore_existing_and_older_retry_never_prepare() {
             ChatStream::Proven {
                 stream,
                 run: live.into(),
+                protocol: PROTOCOL_VERSION,
                 capabilities: Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
             },
             source,
@@ -10444,4 +10446,50 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
         (today.with(Capability::DeviceIdentity), None)
     );
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), Some(id));
+}
+
+/// A window newer than the daemon greets it once more on the same connection,
+/// in the daemon's protocol, and its codec keeps to that.
+#[test]
+fn a_chat_greets_an_older_daemon_again_in_its_own_protocol() {
+    let next = PROTOCOL_VERSION + 1;
+    let (mut stream, mut server) = UnixStream::pair().unwrap();
+    let daemon = thread::spawn(move || {
+        for version in [next, PROTOCOL_VERSION] {
+            let greeting: ClientEnvelope = ipc::read_frame(&mut server).unwrap().unwrap();
+            assert_eq!(greeting.version, version);
+            let proof = host_proof("older");
+            let message = if version == next {
+                ServerMessage::Error(ipc::ProtocolError::new(
+                    ipc::ProtocolErrorCode::UnsupportedVersion,
+                    "refused",
+                    false,
+                ))
+            } else {
+                ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                }
+            };
+            ipc::write_frame(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(greeting.request_id),
+                    proof,
+                    message,
+                },
+            )
+            .unwrap();
+        }
+    });
+    let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+    codec.speak(next);
+    let (run, _) = connect_handshake(&mut stream, &mut codec, None, CHAT_ATTACH_TIMEOUT)
+        .unwrap_or_else(|_| panic!("the older daemon takes the second greeting"));
+    assert_eq!(run.proof, host_proof("older"));
+    assert_eq!(codec.protocol(), PROTOCOL_VERSION);
+    daemon.join().unwrap();
 }

@@ -336,8 +336,8 @@ A window that receives an explicitly incompatible daemon protocol shows a
 persistent explanation with the required and observed versions. **Restart
 daemon** opens the same ownership-verified confirmation used for an unresponsive
 daemon; it never restarts automatically. Confirmation stops only the pinned
-daemon and starts the selected version, or this window's own when the selected
-one speaks another protocol. Active hosted work can stop, as the confirmation
+daemon and starts the selected version, or this window's own when it shares no
+protocol with the selected one. Active hosted work can stop, as the confirmation
 explains. Connection loss does not erase the mismatch; a compatible reply clears
 it. An undecodable frame does not establish a protocol version. Public
 staged-install routing remains the preferred recovery path; direct daemon startup
@@ -430,23 +430,44 @@ interactive prompt and accepts the default, which interrupts active native
 turns and resumes them; `--wait-for-idle` waits for them to finish instead.
 Saved panes that cannot reconnect reopen stopped, with a reason and a recovery
 action in the review. A changed inventory requires another review.
-Unsaved window work blocks replacement, and failures remain visible in the
-application's update state. A compatible update closes and reopens windows
-without replacing the daemon or recovering sessions.
+Window work that the next process couldn't bring back blocks replacement, and
+failures remain visible in the application's update state. A compatible update
+closes and reopens windows without replacing the daemon or recovering sessions.
 
 Recovery windows first attach saved panes to existing work or display retained
 history, without starting replacement providers. Once startup finishes, new
 terminals and later reconnects use ordinary daemon startup behavior. Initial
 restores already in progress retain their attachment-only intent.
 
-## Older CLIs across an update
+## Older clients across an update
 
-A session carried across an update keeps running the `cagents` CLI it was
-launched with. The daemon still serves that CLI when its protocol is listed as
-an older client: currently protocol 128, the 0.1.3+local.c68275e94 line. Only
+An update replaces the daemon first. Windows, commands that wait, the tool
+servers of running chats and linked computers change over later. From
+`OLDEST_PROTOCOL` (`src/terminal/ipc.rs`) on, the daemon serves each of them in
+full, in the protocol it opened its connection with, including the optional
+requests both know by name. It refuses such a client only the requests that
+prepare it for an update, which belong to the version that installs it.
+
+Going back to an earlier version leaves clients that are newer than the daemon.
+The newer side always speaks the older one's protocol: the daemon refuses the
+first greeting in its own protocol, and the client greets it again in that one
+on the same connection.
+
+What a session starts keeps calling the `cagents` it began with, for as long as
+the session lives. An update can leave the two without a protocol they share, so
+an installed CLI first asks the daemon which protocols it reads. If this CLI
+speaks none of them, the CLI of the version that serves takes its place,
+with the same arguments, input and environment. A session's hooks and its
+scheduling tools do the same. Commands that start, stop, update or describe the
+daemon stay with the CLI they were given to.
+
+A session carried across an update may also keep running a `cagents` CLI from
+before that. The daemon still serves it when its protocol is listed as
+an older client: currently protocols 128, the 0.1.3+local.c68275e94 line, and
+318, release 0.2.19. Only
 a peer running the `cagents` executable is served this way, and not one
-running `cagents daemon bridge`, which relays a remote device's window. An
-older window or daemon is still refused at its handshake, which is how a stale window learns
+running `cagents daemon bridge`, which relays a remote device's window. A
+window or daemon from before the range is still refused at its handshake, which is how a stale window learns
 that an update superseded it. The daemon answers that CLI in its protocol's
 version. It refuses requests to stop, update or hand off the daemon, and requests whose
 reply the CLI couldn't read, such as `automation history`, `automation run` and
@@ -704,6 +725,63 @@ Private production evidence is available through `cagents diagnostics`; it recor
 closed lifecycle and failure categories without terminal commands or working
 directories. Detailed checkpoint and card-recovery tracing requires explicit
 local debug capture; see [private diagnostics](diagnostics.md).
+
+### Trying a version on what is saved
+
+Whether another version can use what is saved here, and whether the one that
+runs could go on after it, is found out on copies before an update is offered:
+
+1. The new version's `cagentsd --try-out DIR` copies the databases, opens the
+   copies as a start would, and reads what a start and the windows read. It also
+   saves a copy of the accounts. The daemon that runs goes on; its files are only
+   read.
+2. The installed version's `cagentsd --try-out DIR --back` then opens what the
+   new one left there, reads it, and tries its own changes on further copies of
+   it.
+
+Three databases in the data directory aren't tried:
+`pull-request-memory.sqlite3`, `update-resume.sqlite3`, and the
+`permission-review.sqlite3` that versions before 0.2.13 left.
+
+`DIR` must be empty, private to it from then on, on a disk with several times
+the room the databases take, and apart from the data directory. It holds:
+
+| Path | What |
+|------|------|
+| `DIR/data` | The copies, laid out as in the data directory, and `accounts.toml` from the settings as the version that tried it last saves it. That file is missing if the new version can't read the accounts |
+| `DIR/run` | Reserved for the runtime directory of a start on the copies |
+| `DIR/try-out.json` | Empty until the new version has tried the copies to the end; then its version, the databases it copied (`stores`), those of them it can't open (`unopened`), and the rows its lists leave out because it can't read them, by table and id (`left_out`) |
+
+`--back` needs that file complete and every database it lists. It refuses a new
+version that can't open a database or read a row which the installed one can,
+and one that leaves either so that the installed one no longer can. What the
+installed version can't read, open or change anyway is no reason, so in doubt
+`--back` looks at a fresh copy of the original. The new version can't tell, so
+it only notes what it can't use itself. The workspace store is the exception:
+nothing starts without it, so both refuse if they can't open it.
+
+Later versions may add fields to the file, which older ones ignore, but never
+change or drop one. A file without `unopened` says that all were opened.
+
+Neither deletes the copies: whoever asked deletes `DIR`, also when no answer
+came. They keep the standard input open while they wait, since both end at once
+when it closes. Neither changes anything outside `DIR`, though reading a
+database that nobody has open can leave an empty `-wal` and a `-shm` file beside
+it. Each prints one line of JSON within three minutes, and exits with 0 if it
+can and with 1 if it can't:
+
+```json
+{"ok":true,"store":{"before":73,"after":73}}
+{"ok":false,"reason":"cagents 0.2.21 can't open candidates, which cagents 0.2.20 can.","passing":false}
+```
+
+`passing` says that the version isn't at fault, as with a full or failing disk
+or a `DIR` that isn't empty, so that it is worth trying again soon. `store` is
+the shared workspace store's number before and after. An installed version can
+take a store back only if the number stayed. A damaged database counts against
+no version. Each copy is checked for damage before it is opened: a damaged one
+is left out, and if it is the workspace store, the answer is a passing no. No
+answer, log or file here holds what a person saved, other than the copies.
 
 ### Failure and rollback
 

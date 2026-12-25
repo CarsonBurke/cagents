@@ -230,8 +230,13 @@ impl Install {
 
     /// Waits a moment for whoever else changes this installation.
     pub fn lock(&self) -> Result<Lock> {
+        self.lock_within(LOCK_PATIENCE)
+    }
+
+    /// [`Install::lock`] for a change that can't be put off as easily.
+    pub fn lock_within(&self, patience: Duration) -> Result<Lock> {
         let path = self.prefix.join(LOCK);
-        let deadline = Instant::now() + LOCK_PATIENCE;
+        let deadline = Instant::now() + patience;
         loop {
             let file = OpenOptions::new()
                 .read(true)
@@ -443,13 +448,17 @@ impl Tree {
         self.list.as_ref().map(|list| list.protocol)
     }
 
+    /// The protocols its service answers; versions without a list don't say.
+    pub fn protocols(&self) -> Option<std::ops::RangeInclusive<u32>> {
+        self.list
+            .as_ref()
+            .map(|list| list.oldest_protocol.unwrap_or(list.protocol)..=list.protocol)
+    }
+
     /// Whether its service answers a program that speaks `protocol`; not
     /// known of a version without a list.
     pub fn serves(&self, protocol: u32) -> Option<bool> {
-        self.list.as_ref().map(|list| {
-            let oldest = list.oldest_protocol.unwrap_or(list.protocol);
-            (oldest..=list.protocol).contains(&protocol)
-        })
+        self.protocols().map(|served| served.contains(&protocol))
     }
 
     pub fn list(&self) -> Option<&FileList> {

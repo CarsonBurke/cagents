@@ -92,7 +92,7 @@ pub(super) fn send_upgrade_chat(
             ));
         }
         let request = NamedEnvelope::new(
-            PROTOCOL_VERSION,
+            codec.protocol(),
             request_id,
             proof.clone(),
             ResolveExistingChat::CAPABILITY,
@@ -104,7 +104,7 @@ pub(super) fn send_upgrade_chat(
         codec.write(
             stream,
             &ClientEnvelope {
-                version: PROTOCOL_VERSION,
+                version: codec.protocol(),
                 request_id,
                 proof: Some(proof.clone()),
                 request: ClientRequest::ResolveUpgradeChat { source },
@@ -384,38 +384,58 @@ pub(super) fn connect_handshake(
     if remote.is_some() || local.is_some() {
         capabilities = capabilities.with(Capability::DeviceIdentity);
     }
-    let connect = ClientEnvelope {
-        version: PROTOCOL_VERSION,
-        request_id: 1,
-        proof: None,
-        request: ClientRequest::Connect {
-            expected_host: expected.cloned(),
-            resume: Vec::new(),
-        },
-    };
     let expected_id = remote.as_ref().and_then(|remote| remote.expected_id());
-    codec
-        .write(
-            &mut DeadlineWriter::new(stream, Instant::now() + CHAT_IO_TIMEOUT),
-            &capabilities.with_device_id(connect, expected_id),
-        )
-        .map_err(|e| e.to_string())?;
     let mut answered = Capabilities::default();
     let (mut device_id, mut turn) = (None, None);
-    let response = receive_handshake_decoding(stream, codec, 1, expected, timeout, |bytes| {
-        let hello = Hello::<ServerEnvelope>::decode(bytes)?;
-        if remote.is_some()
-            && let Err(error) = hello.capabilities
-        {
-            return Err(error.into());
+    let response = loop {
+        let connect = ClientEnvelope {
+            version: codec.protocol(),
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: expected.cloned(),
+                resume: Vec::new(),
+            },
+        };
+        codec
+            .write(
+                &mut DeadlineWriter::new(stream, Instant::now() + CHAT_IO_TIMEOUT),
+                &capabilities.with_device_id(connect, expected_id),
+            )
+            .map_err(|e| e.to_string())?;
+        #[cfg(feature = "ui")]
+        let health_request = crate::daemon_health::begin();
+        let answer = read_answer(stream, codec, timeout, |bytes| {
+            let hello = Hello::decode_answer(bytes)?;
+            if remote.is_some()
+                && let Err(error) = hello.capabilities
+            {
+                return Err(error.into());
+            }
+            answered = hello.capabilities.ok().flatten().unwrap_or_default();
+            turn = hello.turn;
+            device_id = hello
+                .device_id
+                .filter(|_| answered.contains(Capability::DeviceIdentity));
+            Ok(hello.envelope)
+        })?;
+        match Greeting::of(&answer, codec.protocol(), 1) {
+            Greeting::Answered(protocol) => codec.speak(protocol),
+            Greeting::Again(protocol) => {
+                codec.speak(protocol);
+                continue;
+            }
         }
-        answered = hello.capabilities.ok().flatten().unwrap_or_default();
-        turn = hello.turn;
-        device_id = hello
-            .device_id
-            .filter(|_| answered.contains(Capability::DeviceIdentity));
-        Ok(hello.envelope)
-    })?;
+        break accept_answer(
+            stream,
+            answer,
+            codec.protocol(),
+            1,
+            expected,
+            #[cfg(feature = "ui")]
+            health_request,
+        )?;
+    };
     match response {
         ServerResponse::Connected { proof, .. } => {
             if let Some(remote) = remote {
@@ -462,9 +482,11 @@ pub(super) fn chat_handshake(
         }
         ChatStream::Proven {
             stream,
+            protocol,
             run,
             capabilities,
         } => {
+            codec.speak(protocol);
             if intent == Intent::OpenHistory
                 && !capabilities.contains(ipc::named::ChatOpenHistory::CAPABILITY)
             {
@@ -508,7 +530,9 @@ pub(super) fn read_named_chat_reply<R: ipc::named::Operation>(
         Frame::Named(reply)
             if reply.capability() == Some(R::CAPABILITY) && reply.request_id == request_id =>
         {
-            let response = response(reply.decode_payload()?);
+            // A payload reads the same whatever protocol the connection speaks.
+            let payload = ipc::decoding_from(PROTOCOL_VERSION, || reply.decode_payload())?;
+            let response = response(payload);
             Ok(ServerEnvelope {
                 version: reply.version,
                 request_id: Some(reply.request_id),
@@ -556,6 +580,26 @@ pub(super) fn receive_handshake_decoding(
 ) -> Result<ServerResponse, HandshakeError> {
     #[cfg(feature = "ui")]
     let health_request = crate::daemon_health::begin();
+    let answer = read_answer(stream, codec, timeout, decode)?;
+    accept_answer(
+        stream,
+        answer,
+        codec.protocol(),
+        request_id,
+        proof,
+        #[cfg(feature = "ui")]
+        health_request,
+    )
+}
+
+fn read_answer(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    timeout: Duration,
+    decode: impl FnOnce(&[u8]) -> Result<ServerEnvelope, ipc::FrameError>,
+) -> Result<ServerEnvelope, HandshakeError> {
+    #[cfg(feature = "ui")]
+    let health_request = crate::daemon_health::begin();
     let frame = codec.read_decoding(
         &mut DeadlineReader::new(stream, Instant::now() + timeout),
         decode,
@@ -571,7 +615,7 @@ pub(super) fn receive_handshake_decoding(
         Ok(None) => crate::daemon_health::disconnected(stream, health_request),
         _ => {}
     }
-    let envelope: ServerEnvelope = frame
+    frame
         .map_err(|error| {
             let unanswered = frame_timed_out(&error);
             let message = frame_read_error(error, timeout);
@@ -581,14 +625,24 @@ pub(super) fn receive_handshake_decoding(
                 HandshakeError::Transport(message)
             }
         })?
-        .ok_or("Daemon disconnected")?;
-    match validate_reply(&envelope, PROTOCOL_VERSION, request_id) {
+        .ok_or_else(|| "Daemon disconnected".into())
+}
+
+fn accept_answer(
+    stream: &UnixStream,
+    envelope: ServerEnvelope,
+    protocol: u16,
+    request_id: u64,
+    proof: Option<&HostSessionProof>,
+    #[cfg(feature = "ui")] health_request: crate::daemon_health::Request,
+) -> Result<ServerResponse, HandshakeError> {
+    match validate_reply(&envelope, protocol, request_id) {
         Ok(()) => {}
         Err(ReplyError::UnsupportedVersion { actual }) => {
             #[cfg(feature = "ui")]
             crate::daemon_health::incompatible_stream(stream, actual, health_request);
             #[cfg(not(feature = "ui"))]
-            let _ = actual;
+            let _ = (stream, actual);
             return Err("Daemon version mismatch; use matched cagents executables".into());
         }
         Err(ReplyError::RequestIdMismatch { .. }) => {
@@ -770,7 +824,7 @@ pub(super) fn restore(
                             inventory_deadline.min(Instant::now() + CHAT_IO_TIMEOUT),
                         ),
                         &ClientEnvelope {
-                            version: PROTOCOL_VERSION,
+                            version: codec.protocol(),
                             request_id,
                             proof: Some(proof.clone()),
                             request,
@@ -819,7 +873,7 @@ pub(super) fn restore(
                     .write(
                         stream,
                         &ClientEnvelope {
-                            version: PROTOCOL_VERSION,
+                            version: codec.protocol(),
                             request_id,
                             proof: Some(proof.clone()),
                             request: prepare_resume_request(hosted.clone(), resume_origin, false),
@@ -1013,7 +1067,7 @@ pub(super) fn startup_request(
         .write(
             stream,
             &ClientEnvelope {
-                version: PROTOCOL_VERSION,
+                version: codec.protocol(),
                 request_id,
                 proof: Some(proof.clone()),
                 request,
