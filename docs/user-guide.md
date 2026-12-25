@@ -959,7 +959,8 @@ cagents work comments remove 3f2a
 
 A comment on a branch goes with it into its pull request, and stays listed after
 both are finished and off the board. One on a worktree without a branch stays
-with that worktree. Agents can read your comments, and only you can write them.
+with that worktree. Agents can read the comments. Those with Full approvals can
+write them too, and the list then names the agent's session.
 
 ### Who holds a card
 
@@ -1156,6 +1157,11 @@ gives the row a title and description of its own and a page to read them on.
 Until it has a pull request, press the branches button to list it. A worktree
 or chat whose work was filed links to that page. A selection of filed
 work can be dismissed together.
+
+An agent with Full approvals can review and settle filed work as you can: send
+feedback to the agent that wrote it or to a new chat, change its description,
+link its pull request, or discard it. The page shows its feedback as that
+agent's comment, and the work still counts as new to you.
 
 Candidates are on by default. To remove them, turn off **Candidates**
 under **Settings → Projects → Work**. The view, its button, links, palette
@@ -1667,7 +1673,9 @@ run. Finished items stay listed for 30 days.
 
 Turning the automation off, or changing it, leaves what waits in the queue. Like
 others that something starts, it can't be run by hand, and only you can set one
-up or change the queue.
+up. Agents with Full approvals can also change the queue, and one that queues an
+item is named with it in `cagents work steward`. Its run works with the
+automation's permissions, whoever queued it.
 
 ```sh
 cagents work steward                                # the queue, in order
