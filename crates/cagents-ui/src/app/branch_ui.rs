@@ -874,16 +874,10 @@ impl Cagents {
         let Some(source) = self.source_control_at(&runtime.descriptor.worktree) else {
             return Task::none();
         };
-        let changed = [
-            ChangeArea::Conflict,
-            ChangeArea::Unstaged,
-            ChangeArea::Untracked,
-            ChangeArea::Staged,
-        ]
-        .into_iter()
-        .find_map(|area| {
-            let row = source.group(area)?.listed().next()?;
-            Some((ReviewScope::Changes(area), ReviewEntry::from(&row.entry)))
+        let changed = source.review_groups().find_map(|group| {
+            let row = group.listed().next()?;
+            let scope = ReviewScope::Changes(group.area);
+            Some((scope, ReviewEntry::from(&row.entry)))
         });
         let first = changed.or_else(|| {
             let row = self.listed_branch(source)?.listed().next()?;

@@ -688,6 +688,19 @@ impl SourceControlModel {
         self.groups.iter().find(|group| group.area == area)
     }
 
+    /// The groups in the order a review goes through them: what isn't staged
+    /// yet, then what is.
+    pub fn review_groups(&self) -> impl Iterator<Item = &ChangeGroup> {
+        [
+            ChangeArea::Conflict,
+            ChangeArea::Unstaged,
+            ChangeArea::Untracked,
+            ChangeArea::Staged,
+        ]
+        .into_iter()
+        .filter_map(|area| self.group(area))
+    }
+
     /// Goes back from the open commit to the history. Its files are kept
     /// while a pane is `reading` one of them.
     pub fn close_commit(&mut self, reading: bool) {

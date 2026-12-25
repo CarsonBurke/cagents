@@ -11513,6 +11513,34 @@ mod repository_clone_navigation {
         assert_eq!(position(&app, card), "2 of 2 on branch");
     }
 
+    /// Review changes opens a file that Next goes on from, not one staged
+    /// already, which Next stops at.
+    #[tokio::test]
+    async fn a_review_goes_on_from_the_file_it_opens() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        for name in ["current.txt", "other.txt", "added.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        git(&fixture, &["add", "current.txt"]);
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let source = app.source_control_model(&key).unwrap();
+        let digest = app.changes_digest_for(first, source).unwrap();
+        let (area, path) = digest.first.unwrap();
+        let task = open_change(&mut app, &key, &path.display(), area);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_eq!(
+            runtime(&app, card).selected_path(),
+            Some(Path::new("added.txt"))
+        );
+    }
+
     /// A diff steps through its own worktree's files while the panel shows
     /// another's, whose changes it takes over once it is worked in.
     #[tokio::test]

@@ -35,24 +35,23 @@ pub(super) struct ChangedIndex(std::sync::OnceLock<HashMap<PathBuf, Changed>>);
 
 #[derive(Clone, Copy)]
 struct Changed {
-    /// The first row naming the path, as the groups list them: its group
-    /// and its place in it.
+    /// Where a review first comes to the path: its group, as
+    /// [`SourceControlModel::review_groups`] has them, and its place there.
     first: (usize, usize),
     added: u64,
     removed: u64,
 }
 
 impl ChangedIndex {
-    fn of(&self, groups: &[ChangeGroup]) -> &HashMap<PathBuf, Changed> {
+    fn of(&self, source: &SourceControlModel) -> &HashMap<PathBuf, Changed> {
         self.0.get_or_init(|| {
             let mut index = HashMap::<PathBuf, Changed>::new();
-            for (group_index, group) in groups.iter().enumerate() {
+            for (group_index, group) in source.review_groups().enumerate() {
                 // A change whose diff shows a link, or a link's own type
                 // unknown, isn't what an edit written through the link
                 // changed, so it isn't credited to one.
                 let credited = group
-                    .rows
-                    .iter()
+                    .listed()
                     .enumerate()
                     .filter(|(_, row)| row.entry.link == Some(false));
                 for (row_index, row) in credited {
@@ -178,7 +177,7 @@ pub struct ChangesDigest {
     /// `None` when no conversation's edits were given to compare with.
     pub chat: Option<ChatShare>,
     /// The change a review opens on: the first this conversation made, else
-    /// the first the list shows.
+    /// the first of all, as [`SourceControlModel::review_groups`] has them.
     pub first: Option<(ChangeArea, RepoPath)>,
     pub next: NextStep,
     /// Where the branch stands whatever is uncommitted: push, publish, up
@@ -402,36 +401,34 @@ fn digest_of(
         return None;
     }
     let totals = source.totals;
-    // A review starts at what this conversation changed, else at the
-    // first change listed.
-    let mut chat_first = None;
+    let mut chat_first: Option<((usize, usize), &PathBuf)> = None;
     let chat = edited.map(|edited| {
-        let changed = source.changed.of(&source.groups);
+        let changed = source.changed.of(source);
         let mut share = ChatShare::default();
         for path in edited {
             if let Some(change) = changed.get(path) {
                 share.files += 1;
                 share.added += change.added;
                 share.removed += change.removed;
-                chat_first = Some(chat_first.map_or(change.first, |first: (usize, usize)| {
-                    first.min(change.first)
-                }));
+                if chat_first.is_none_or(|(first, _)| change.first < first) {
+                    chat_first = Some((change.first, path));
+                }
             }
         }
         share
     });
-    let chat_first = chat_first.map(|(group, row)| {
-        let entry = &source.groups[group].rows[row].entry;
-        (entry.area, entry.path.clone())
-    });
-    let first = chat_first.or_else(|| {
-        source.groups.iter().find_map(|group| {
-            group
-                .rows
-                .first()
-                .map(|row| (row.entry.area, row.entry.path.clone()))
+    let first = chat_first
+        .and_then(|((group, _), path)| {
+            let area = source.review_groups().nth(group)?.area;
+            Some((area, RepoPath::parse(path).ok()?))
         })
-    });
+        .or_else(|| {
+            let entry = &source
+                .review_groups()
+                .find_map(|group| group.listed().next())?
+                .entry;
+            Some((entry.area, entry.path.clone()))
+        });
     Some(ChangesDigest {
         key: source.key.clone(),
         files: totals.files,
@@ -829,6 +826,38 @@ mod tests {
             Some((ChangeArea::Unstaged, repo_path("src/actual"))),
             "Review opens the change the edit made, not the link's"
         );
+    }
+
+    /// A review starts where Next leads through the most: what isn't staged
+    /// yet comes before what is, and files in the order the panel lists them.
+    #[test]
+    fn a_review_opens_the_first_change_as_the_list_shows_it() {
+        let mut snapshot = snapshot();
+        let modified =
+            |path: &str, area| changed(repo_path(path), area, ChangeKind::Modified, Some((1, 0)));
+        snapshot.status.entries = vec![
+            modified("a.rs", ChangeArea::Staged),
+            modified("README.md", ChangeArea::Unstaged),
+            modified("app.rs", ChangeArea::Unstaged),
+            modified("src/step10.rs", ChangeArea::Unstaged),
+            modified("src/step2.rs", ChangeArea::Unstaged),
+        ];
+        let source = SourceControlModel::ready(main_key(), &snapshot);
+        for (edited, first) in [
+            (None, "src/step2.rs"),
+            (Some(vec!["a.rs", "README.md", "app.rs"]), "app.rs"),
+            (Some(vec!["src/step10.rs", "src/step2.rs"]), "src/step2.rs"),
+            (Some(vec!["elsewhere.rs"]), "src/step2.rs"),
+        ] {
+            let edited: Option<HashSet<_>> =
+                edited.map(|paths| paths.into_iter().map(PathBuf::from).collect());
+            let digest = digest_of(&source, edited.as_ref()).expect("digest");
+            assert_eq!(
+                digest.first,
+                Some((ChangeArea::Unstaged, repo_path(first))),
+                "{edited:?}"
+            );
+        }
     }
 
     #[test]
