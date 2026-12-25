@@ -25,6 +25,8 @@ mod popup;
 mod surface;
 
 pub use popup::PageWindow;
+#[cfg(test)]
+pub(crate) use tests::HostedPage;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -2205,16 +2207,12 @@ impl Client {
                 }
                 None => released.push((pool, buffer)),
             },
-            // A page's address the host had to cut short isn't one to show,
-            // save or reopen; the pane keeps the last whole one.
-            Event::Address { url, .. } if wire::clipped(&url, wire::MAX_URL) => {
-                tracing::debug!(bytes = url.len(), "ignored a clipped page address");
-            }
+            // The page is there now, so its address always replaces the last.
             Event::Address { url, .. } => {
-                if let Ok(url) = Url::parse(&url) {
-                    card.history.address(&mut card.restore, url.clone());
-                    card.events.semantic(BrowserEvent::UrlChanged(url));
-                }
+                let url = navigation::reported(&url, card.history.held(&card.restore))
+                    .unwrap_or_else(navigation::unavailable);
+                card.history.address(&mut card.restore, url.clone());
+                card.events.semantic(BrowserEvent::UrlChanged(url));
             }
             Event::Title { title, .. } => {
                 card.events.semantic(BrowserEvent::TitleChanged(title));
@@ -2379,7 +2377,7 @@ impl Client {
                 opened,
                 ..
             } => {
-                let url = url.and_then(|url| Url::parse(&url).ok());
+                let url = url.and_then(|url| navigation::reported(&url, None));
                 let window = opened.and_then(|opened| self.windows.handle(opened.pane));
                 card.events
                     .semantic(BrowserEvent::Delegate(DelegateRequest::NewWindow {
@@ -2663,7 +2661,11 @@ impl Client {
             && let Err(error) = host.flush()
         {
             tracing::warn!(%error, "could not send to the browser host");
-            self.host_gone(HOST_GONE.to_owned());
+            // One that couldn't start says why before it exits.
+            self.read_host();
+            if self.host.is_some() {
+                self.host_gone(HOST_GONE.to_owned());
+            }
         }
     }
 
@@ -3239,6 +3241,239 @@ mod tests {
         (client, teardown_rx)
     }
 
+    /// A pane on a page, served as the window's panes are, whose host says
+    /// what a test gives it.
+    pub(crate) struct HostedPage {
+        client: Client,
+        _teardown: Receiver<()>,
+    }
+
+    impl HostedPage {
+        pub(crate) const PANE: PaneId = PaneId(1);
+
+        /// A pane that reopens on `url`.
+        pub(crate) fn open(url: &str) -> Self {
+            let (mut client, teardown) = test_client_with_card(Self::PANE, true);
+            let card = &mut client.cards[0];
+            card.restore.url = Url::parse(url).unwrap();
+            card.restore.history = vec![card.restore.url.clone()];
+            card.history.open(&mut card.restore);
+            Self {
+                client,
+                _teardown: teardown,
+            }
+        }
+
+        /// What the window is told once the host sends `event`, cut to fit
+        /// one message as the host cuts it.
+        pub(crate) fn host_sends(&mut self, event: Event) -> Vec<BrowserEvent> {
+            self.client.host_event(event.bounded(), Vec::new());
+            let events = &self.client.cards[0].events;
+            std::iter::from_fn(|| events.try_recv().ok()).collect()
+        }
+
+        pub(crate) fn address(url: &str) -> Event {
+            Event::Address {
+                pane: Self::PANE,
+                url: url.to_owned(),
+            }
+        }
+
+        pub(crate) fn document() -> Event {
+            Event::Document {
+                pane: Self::PANE,
+                arrival: wire::Arrival::Other,
+            }
+        }
+
+        pub(crate) fn history(urls: &[&str], current: usize) -> Event {
+            Event::History {
+                pane: Self::PANE,
+                entries: urls.iter().map(|url| (*url).to_owned()).collect(),
+                current,
+                first: 0,
+            }
+        }
+
+        /// The address the pane shows and reopens on, which its history
+        /// agrees with.
+        fn shown(&self) -> &str {
+            let restore = &self.client.cards[0].restore;
+            assert_eq!(restore.history[restore.history_index], restore.url);
+            restore.url.as_str()
+        }
+    }
+
+    const FIRST: &str = "https://example.test/";
+
+    /// `start`, made longer than the host passes whole.
+    fn long(start: &str) -> String {
+        format!("{start}{}", "a".repeat(wire::MAX_URL))
+    }
+
+    /// The last address the window is told among `events`.
+    fn told(events: &[BrowserEvent]) -> Option<&str> {
+        events.iter().rev().find_map(|event| match event {
+            BrowserEvent::UrlChanged(url) => Some(url.as_str()),
+            _ => None,
+        })
+    }
+
+    /// A pane on [`FIRST`] whose page is followed by the one at `url`: the
+    /// pane once the host said so, whichever of the page's address and its
+    /// history it said first.
+    fn followed(url: &str) -> [HostedPage; 2] {
+        let address = || HostedPage::address(url);
+        let history = || HostedPage::history(&[FIRST, url], 1);
+        [
+            [address(), HostedPage::document(), history()],
+            [HostedPage::document(), history(), address()],
+        ]
+        .map(|events| {
+            let mut page = HostedPage::open(FIRST);
+            page.host_sends(HostedPage::address(FIRST));
+            page.host_sends(HostedPage::history(&[FIRST], 0));
+            let mut last = None;
+            for event in events {
+                if let Some(url) = told(&page.host_sends(event)) {
+                    last = Some(url.to_owned());
+                }
+            }
+            assert_eq!(
+                last.as_deref(),
+                Some(page.client.cards[0].restore.url.as_str())
+            );
+            // Once more when it has loaded.
+            page.host_sends(history());
+            page
+        })
+    }
+
+    #[test]
+    fn a_page_with_a_very_long_address_shows_its_site() {
+        for (start, site) in [
+            ("https://other.example/?q=", "https://other.example/"),
+            ("http://other.example:8080/#", "http://other.example:8080/"),
+            ("https://name:pass@other.example/", "https://other.example/"),
+        ] {
+            for page in followed(&long(start)) {
+                assert_eq!(page.shown(), site, "{start}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_whose_site_cannot_be_told_shows_none() {
+        for url in [
+            // Its host is past what the host process passes.
+            format!("{}@other.example/", long("https://name:")),
+            long("data:text/html,"),
+            // Not an address the window can read.
+            "https://exa mple/".to_owned(),
+        ] {
+            for page in followed(&url) {
+                assert_eq!(page.shown(), "about:blank", "{url:.40}");
+            }
+        }
+        // One that starts as the pane's own does, but not as far as the host.
+        let name = long("https://name:");
+        let mut page = HostedPage::open(&format!("{name}@example.test/"));
+        page.host_sends(HostedPage::address(&format!("{name}@other.example/")));
+        assert_eq!(page.client.cards[0].restore.url.as_str(), "about:blank");
+    }
+
+    #[test]
+    fn a_long_address_the_pane_opened_stays_whole_and_returns_whole() {
+        for opened in [long("https://example.test/?q="), long("data:text/html,")] {
+            let mut page = HostedPage::open(&opened);
+            page.host_sends(HostedPage::address(&opened));
+            page.host_sends(HostedPage::document());
+            page.host_sends(HostedPage::history(&[&opened], 0));
+            assert_eq!(page.shown(), opened);
+
+            let next = "https://other.example/";
+            page.host_sends(HostedPage::address(next));
+            page.host_sends(HostedPage::history(&[&opened, next], 1));
+            assert_eq!(page.shown(), next);
+            // The page's own script goes back.
+            page.host_sends(HostedPage::address(&opened));
+            page.host_sends(HostedPage::history(&[&opened, next], 0));
+            assert_eq!(page.shown(), opened);
+        }
+    }
+
+    #[test]
+    fn a_long_typed_address_stays_whole_when_the_page_left_renames_itself() {
+        let typed = long("https://other.example/?q=");
+        let renamed = "https://example.test/#renamed";
+        let address = || HostedPage::address(&typed);
+        let history = || HostedPage::history(&[renamed, &typed], 1);
+        for events in [
+            [address(), HostedPage::document(), history()],
+            [HostedPage::document(), history(), address()],
+        ] {
+            let mut page = HostedPage::open(FIRST);
+            page.host_sends(HostedPage::address(FIRST));
+            page.host_sends(HostedPage::history(&[FIRST], 0));
+            let card = &mut page.client.cards[0];
+            let load = Url::parse(&typed).unwrap();
+            assert!(card.history.navigate(&mut card.restore, load));
+            // The page still shown takes another address before the load ends.
+            page.host_sends(HostedPage::address(renamed));
+            page.host_sends(HostedPage::history(&[renamed], 0));
+            for event in events {
+                page.host_sends(event);
+            }
+            page.host_sends(history());
+            assert_eq!(page.shown(), typed);
+        }
+    }
+
+    #[test]
+    fn a_window_opened_at_a_very_long_address_is_asked_for_at_its_site() {
+        for (url, asked) in [
+            (
+                long("https://other.example/?q="),
+                Some("https://other.example/"),
+            ),
+            (long("https://name:"), None),
+        ] {
+            let mut page = HostedPage::open(FIRST);
+            let events = page.host_sends(Event::Popup {
+                pane: HostedPage::PANE,
+                url: Some(url),
+                background: false,
+                opened: None,
+            });
+            let [BrowserEvent::Delegate(DelegateRequest::NewWindow { url, .. })] = &events[..]
+            else {
+                panic!("expected one window, got {} events", events.len());
+            };
+            assert_eq!(url.as_ref().map(Url::as_str), asked);
+        }
+    }
+
+    #[test]
+    fn a_web_page_with_a_very_long_address_offers_no_file_from_its_menu() {
+        let mut page = HostedPage::open("file:///home/page.html");
+        page.host_sends(HostedPage::address(&long("https://other.example/?q=")));
+        let events = page.host_sends(Event::ContextMenu {
+            pane: HostedPage::PANE,
+            id: 1,
+            x: 0,
+            y: 0,
+            link: Some("file:///home/other.html".into()),
+            image: None,
+            selection: false,
+            editable: false,
+            edit: wire::EditFlags::default(),
+        });
+        let [BrowserEvent::ContextMenu(menu)] = &events[..] else {
+            panic!("expected one menu, got {} events", events.len());
+        };
+        assert_eq!(menu.link, None);
+    }
+
     #[test]
     fn closing_a_card_with_active_download_retires_pane_releases_teardown_and_routes_updates() {
         let pane = PaneId(10);
@@ -3553,6 +3788,47 @@ mod tests {
         assert_eq!(lost.id, fourth);
         assert_eq!(lost.update, DownloadUpdate::RetryUnavailable);
         assert!(client.pending_retries.is_empty());
+    }
+
+    #[test]
+    fn a_host_that_closed_before_a_request_still_says_why_it_did_not_start() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let (mut host, peer) = host::Host::fixture();
+        host.ready = false;
+        host.send(Request::Ping { serial: 1 });
+        client.host = Some(host);
+        client.flush();
+        peer.send(
+            &Event::Failed {
+                pane: None,
+                message: "the profile is in use".into(),
+            },
+            &[],
+        )
+        .unwrap();
+        // Closed for good, also while a program another test starts still has a
+        // copy of it.
+        peer.shutdown().unwrap();
+        drop(peer);
+
+        client
+            .host
+            .as_mut()
+            .unwrap()
+            .send(Request::Ping { serial: 2 });
+        client.flush();
+        assert!(client.host.is_none());
+        let reason =
+            std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).find_map(|event| {
+                match event {
+                    BrowserEvent::Crashed { reason, .. } => Some(reason),
+                    _ => None,
+                }
+            });
+        assert_eq!(
+            reason.as_deref(),
+            Some("The browser couldn't start: the profile is in use")
+        );
     }
 
     /// A page and the window it opened, both off screen, and what the host is

@@ -177,6 +177,7 @@ fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf),
             crate::agent::claude_transcript(&original, &source.launch.recipe.working_directory, id)?
         }
         Provider::Codex => crate::agent::codex_rollout(&original, id)
+            .and_then(|path| in_one_file(&path).map(|()| path))
             .map_err(|error| format!("{error}; the conversation stays on its original account"))?,
         Provider::Omp => return Err("Omp manages its own account rotation".into()),
         Provider::Muse => return Err("Muse uses its system sign-in".into()),
@@ -189,6 +190,24 @@ fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf),
         .map_err(|_| "The transcript escapes the original account home")?;
     let destination = target.join(relative);
     Ok((path, destination))
+}
+
+/// Refuses a Codex rollout that is one of several its conversation is in: a
+/// copy of it would lack what the others hold.
+fn in_one_file(rollout: &Path) -> Result<(), String> {
+    let began_again = rollout
+        .file_stem()
+        .and_then(|stem| crate::agent::codex::rollout_ids(stem.to_str()?))
+        .is_some_and(|(_, own)| own.is_some());
+    let continues = open_transcript(rollout)
+        .map(crate::agent::CodexRolloutHead::read)
+        .map_err(|error| error.to_string())?
+        .history_base
+        .is_some();
+    if began_again || continues {
+        return Err("Codex keeps this conversation in several files".into());
+    }
+    Ok(())
 }
 
 fn open_transcript(path: &Path) -> io::Result<fs::File> {
@@ -693,6 +712,28 @@ mod tests {
         fs::remove_file(&target).unwrap();
         std::os::unix::fs::symlink(&source, &target).unwrap();
         assert!(copy_transcript(&source, &target).is_err());
+    }
+
+    #[test]
+    fn a_codex_conversation_in_several_files_is_not_copied_in_part() {
+        let id = uuid::Uuid::new_v4();
+        let directory = tempfile::tempdir().unwrap();
+        let rollout = directory
+            .path()
+            .join(format!("rollout-2026-11-27T10-00-00-{id}.jsonl"));
+        fs::write(&rollout, "").unwrap();
+        in_one_file(&rollout).unwrap();
+        // Codex began this one when the person went back to an earlier message.
+        let own = uuid::Uuid::new_v4();
+        let later = rollout.with_file_name(format!("rollout-2026-11-27T11-00-00-{id}_{own}.jsonl"));
+        fs::write(&later, "").unwrap();
+        assert!(in_one_file(&later).unwrap_err().contains("several files"));
+        // A fork has a name like any other, and says what it continues.
+        let base = serde_json::json!({"type":"session_meta","payload":{"id":id,"history_base":
+            {"thread_id":own,"end_ordinal_exclusive":2,"end_byte_offset":9}}});
+        fs::write(&rollout, format!("{base}\n")).unwrap();
+        let refused = in_one_file(&rollout).unwrap_err();
+        assert!(refused.contains("several files"), "{refused}");
     }
 
     #[test]

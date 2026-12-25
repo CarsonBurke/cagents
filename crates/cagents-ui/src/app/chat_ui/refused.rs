@@ -170,6 +170,11 @@ impl IdleResumeAction {
         match self {
             Self::Submit { .. } => Some(NOT_SENT),
             Self::PermissionMode { .. } => Some("the permissions didn't change"),
+            // The picker reads them by itself in a chat that runs, but only a
+            // press starts one for them.
+            Self::Command(Command::RefreshPermissions) => {
+                Some("the permission settings weren't loaded")
+            }
             Self::Command(command) => command_undone(command),
         }
     }
@@ -232,7 +237,7 @@ impl Cagents {
             }) => Some(Refusal::new("A new chat was still starting", ONCE_READY)),
             Some(Phase::Closing { .. }) => Some(Refusal::lasting("This chat is closing")),
             Some(Phase::Returning { .. }) => {
-                Some(Refusal::lasting("This chat was going back to its terminal"))
+                Some(Refusal::lasting("This chat was opening in a terminal"))
             }
             Some(Phase::Starting(attempt)) if attempt.recovery.is_some() => Some(Refusal::new(
                 "This chat was still moving to another account",
@@ -613,6 +618,11 @@ mod tests {
         drop(app.handle_chat_ui(Action::Interrupt(target)));
         assert_eq!(status(&app), chat::TURN_STOPPING);
         assert_eq!(standing(&app), Standing::Stopping, "as the pane says");
+        let counted = |app: &mut Cagents| {
+            app.refresh_sidebar_channels();
+            app.sidebar_state.card_attention(card).description()
+        };
+        assert_eq!(counted(&mut app), "1 agent stopping", "as its row says");
         settle(&mut app, card, Ok(()));
         assert_eq!(status(&app), chat::TURN_STOPPING);
         assert_eq!(
@@ -626,6 +636,7 @@ mod tests {
             snapshot.turn_generation = 5;
         });
         assert_ne!(status(&app), chat::TURN_STOPPING);
+        assert_eq!(counted(&mut app), "1 agent working");
         // An agent started again counts from the beginning, and its turn with
         // the same number was never told to stop.
         publish(&mut app, target, &handle, |snapshot| snapshot.busy = false);
