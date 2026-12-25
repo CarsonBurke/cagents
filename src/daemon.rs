@@ -79,8 +79,10 @@ use crate::{instance, terminal_ipc::SOCKET_FILE_NAME};
 /// How the daemon exits when only a newer release can use the saved projects and
 /// chats. Its reason goes to a standard error nobody reads.
 pub const NEWER_STORE_EXIT: u8 = 3;
-/// The process that starts the daemon again when it ends unasked. Tools find
-/// the daemon by its process name, so this has another one.
+/// The process that starts the daemon again when it ends unasked, as its name
+/// and its first argument. Tools find the daemon by its process name, so this
+/// has another one. It stays the same in every version, since an update finds
+/// the supervisor of an older or newer one by it.
 pub const SUPERVISOR_NAME: &std::ffi::CStr = c"cagents-keeper";
 
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;

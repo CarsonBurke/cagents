@@ -31,6 +31,7 @@ use std::{
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::{
+            ffi::OsStrExt,
             fs::MetadataExt,
             net::{UnixListener, UnixStream},
             process::CommandExt,
@@ -684,7 +685,7 @@ fn stay_supervised(serving: &Serving, kept: &Kept, channel: Option<Channel>) -> 
         Some(channel) => (channel, None),
         None => {
             let (channel, child) = Channel::start(
-                "cagents-keeper".as_ref(),
+                OsStr::from_bytes(SUPERVISOR_NAME.to_bytes()),
                 &[SUPERVISE.to_owned()],
                 Ends::ByItself,
             )?;

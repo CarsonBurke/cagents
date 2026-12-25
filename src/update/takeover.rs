@@ -502,9 +502,13 @@ impl Takeover<'_> {
             if let Some(lease) = lease {
                 return Ok(lease);
             }
-            if Instant::now() >= deadline {
+            let patience = deadline.saturating_duration_since(Instant::now());
+            if patience.is_zero() {
                 return Err(invalid("Another background service is running"));
             }
+            // The one that ended may have started another supervisor right
+            // before, which would keep the lease for it.
+            crate::daemon::for_good::end_supervisors(&self.paths, patience)?;
             thread::sleep(Duration::from_millis(25));
         }
     }
