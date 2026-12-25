@@ -282,8 +282,9 @@ pub enum HostError {
     /// Another runtime directory's daemon serves this instance's saved data.
     #[error("{0}")]
     StateInUse(crate::instance::state_claim::StateInUse),
-    /// The saved data holds an update's checkpoint from another boot, and
-    /// nothing shows that the boot was this computer's.
+    /// The saved data holds an update's checkpoint from another boot that
+    /// another computer saved, or that can't be replayed any more and isn't
+    /// shown to be this computer's.
     #[error("{}", crate::terminal::HostedTerminalStartError::UpdateFromAnotherBoot)]
     UpdateFromAnotherBoot,
 }
@@ -1997,9 +1998,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("admission released", None);
     crate::diagnostics::record(crate::diagnostics::Event::Ready);
-    // No checkpoint from an earlier boot is left, so the claim needs to name
-    // only this one. Until here, a start that ended passed the earlier on.
-    if let Some(claim) = &saved_state_claim
+    // Restore has settled what an earlier boot left, so the claim needs to name
+    // only this one. Until here, a start that ended passed the earlier on, and
+    // one whose restore failed or was cut short still must.
+    let failed = matches!(
+        host.startup_state(),
+        crate::terminal_ipc::StartupState::Retained { .. }
+    );
+    if !failed
+        && !crate::daemon::termination_requested()
+        && let Some(claim) = &saved_state_claim
         && let Err(error) = claim.serving()
     {
         tracing::warn!(%error, "could not record that this daemon serves the saved data; if this computer restarts during the next update, cagents may refuse to start");

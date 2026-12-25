@@ -3,7 +3,7 @@ use super::{
     HostError, agent_execution, chat, model,
     state::{self, SharedHost},
 };
-use crate::instance::state_claim::StateClaim;
+use crate::instance::state_claim::{BootComputer, StateClaim};
 use crate::upgrade::{
     handoff::{Carried, EndedByReboot, Store},
     recovery::{self, verified::ready},
@@ -16,25 +16,49 @@ use std::collections::BTreeSet;
 /// the checkpoint recorded. Returns whether there was such a checkpoint. A
 /// failure to set it aside is an error, as going on would lose that record.
 ///
-/// Only `claim` can show that the boot was this computer's. A checkpoint of
-/// one it can't vouch for may belong to an update at work on another computer
-/// that shares the data, so this daemon must not serve over it.
+/// Only `claim` can show that the boot was this computer's. One that another
+/// computer ran refuses this start, as that computer's update may be at work.
+/// Where nothing recorded the computer, as with every claim of version 0.2.19,
+/// restore decides from the checkpoint alone.
 pub(super) fn set_aside_ended_by_reboot(
     host: &SharedHost,
     claim: Option<&StateClaim>,
+) -> Result<bool, HostError> {
+    let daemon = crate::process::current_executable()?;
+    set_aside_ended_by_reboot_with(host, claim, &daemon)
+}
+
+fn set_aside_ended_by_reboot_with(
+    host: &SharedHost,
+    claim: Option<&StateClaim>,
+    daemon: &std::path::Path,
 ) -> Result<bool, HostError> {
     let failed = |error: String| HostError::Io(std::io::Error::other(error));
     let Some(store) = Store::existing().map_err(failed)? else {
         return Ok(false);
     };
     let boot = host.proof().boot_id.clone();
-    let was_here = |boot: &_| claim.is_some_and(|claim| claim.earlier_boot_was_here(boot));
-    let ended = store.archive_ended_by_reboot(&boot, was_here).map_err(|error| {
+    let ran_on =
+        |boot: &_| claim.map_or(BootComputer::Unknown, |claim| claim.computer_of_boot(boot));
+    // An error is no proof that the update finished.
+    let settled = || {
+        matches!(
+            recovery::classify_retained_prepared(&store.path, daemon),
+            Ok(Some(_))
+        )
+    };
+    let ended = store.archive_ended_by_reboot(&boot, ran_on, settled).map_err(|error| {
         failed(format!("This computer restarted during an update, and its checkpoint could not be set aside: {error}"))
     })?;
     let (source, archive) = match ended {
         EndedByReboot::No => return Ok(false),
-        EndedByReboot::Unproven => return Err(HostError::UpdateFromAnotherBoot),
+        EndedByReboot::LeftForRestore => return Ok(false),
+        EndedByReboot::AnotherComputers => return Err(HostError::UpdateFromAnotherBoot),
+        EndedByReboot::Finished { archive } => {
+            tracing::info!(archive = %archive.display(),
+                "set aside the checkpoint of an update that finished before this computer restarted");
+            return Ok(false);
+        }
         EndedByReboot::SetAside { source, archive } => (source, archive),
     };
     tracing::warn!(archive = %archive.display(),
@@ -1027,6 +1051,34 @@ mod tests {
         );
     }
 
+    /// An installation in `root` with one accepted update: its daemon, the
+    /// update's job and the request it recorded.
+    fn install_fixture(root: &std::path::Path) -> (std::path::PathBuf, String, Vec<u8>) {
+        use std::os::unix::fs::PermissionsExt;
+        let prefix = root.join("install");
+        let bin = prefix.join("versions/0.1.3+local.settled/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            prefix.join(".cagents-install-root"),
+            b"cagents install root",
+        )
+        .unwrap();
+        for binary in ["cagents", "cagents-ui", "cagentsd"] {
+            fs::write(bin.join(binary), b"private matched binary").unwrap();
+        }
+        let daemon_binary = bin.join("cagentsd");
+        let updates = prefix.join(".update");
+        crate::secure_file::prepare_private_directory(&updates).unwrap();
+        let job = uuid::Uuid::new_v4().to_string();
+        let request =
+            serde_json::to_vec(&serde_json::json!({"Installed":{"root":bin.parent().unwrap()}}))
+                .unwrap();
+        let request_path = updates.join(format!("{job}.request"));
+        fs::write(&request_path, &request).unwrap();
+        fs::set_permissions(&request_path, fs::Permissions::from_mode(0o600)).unwrap();
+        (daemon_binary, job, request)
+    }
+
     fn settled_restart_case(provider_kind: crate::agent::Provider, case: SettledCase) {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1215,27 +1267,7 @@ mod tests {
             .unwrap();
         let checkpoint = fs::read(&store.path).unwrap();
         let checkpoint_hash = hash(&checkpoint);
-        let prefix = root.join("install");
-        let bin = prefix.join("versions/0.1.3+local.settled/bin");
-        fs::create_dir_all(&bin).unwrap();
-        fs::write(
-            prefix.join(".cagents-install-root"),
-            b"cagents install root",
-        )
-        .unwrap();
-        for binary in ["cagents", "cagents-ui", "cagentsd"] {
-            fs::write(bin.join(binary), b"private matched binary").unwrap();
-        }
-        let daemon_binary = bin.join("cagentsd");
-        let updates = prefix.join(".update");
-        crate::secure_file::prepare_private_directory(&updates).unwrap();
-        let job = uuid::Uuid::new_v4().to_string();
-        let request =
-            serde_json::to_vec(&serde_json::json!({"Installed":{"root":bin.parent().unwrap()}}))
-                .unwrap();
-        let request_path = updates.join(format!("{job}.request"));
-        fs::write(&request_path, &request).unwrap();
-        fs::set_permissions(&request_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (daemon_binary, job, request) = install_fixture(&root);
         let reviewed = crate::update::impact::DaemonImpact {
             capability: crate::terminal_ipc::ShutdownCapability {
                 proof: proof("source"),
@@ -1900,9 +1932,102 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// A claim on this fixture's data as this computer's earlier boot left it.
     #[cfg(target_os = "linux")]
-    fn claim_after_reboot(runtime: &std::path::Path) -> StateClaim {
+    fn show_cards(
+        registry: &mut super::super::model::Registry,
+        root: &std::path::Path,
+        cards: Vec<crate::model::CardKind>,
+    ) {
+        use crate::workspace_model::{
+            ModelEdit,
+            views::{Pane, Scope},
+        };
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: root.to_owned(),
+                name: "reboot".into(),
+                kind: Default::default(),
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Worktree {
+                    repository: root.to_owned(),
+                    path: root.to_owned(),
+                },
+                closed: Vec::new(),
+                panes: cards
+                    .into_iter()
+                    .map(|kind| Pane {
+                        id: crate::model::CardId::new(),
+                        title: "Session".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 0.5,
+                        scope: Some(root.to_owned()),
+                        kind,
+                    })
+                    .collect(),
+            })
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cards(host: &SharedHost) -> Vec<crate::model::CardKind> {
+        host.lock()
+            .unwrap()
+            .read_model()
+            .unwrap()
+            .views
+            .into_iter()
+            .flat_map(|view| view.panes)
+            .map(|pane| pane.kind)
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shell_terminal(
+        root: &std::path::Path,
+        source: &HostSessionProof,
+    ) -> crate::model::TerminalSession {
+        crate::model::TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: TerminalId::new(),
+            launch: LaunchRecipe::shell(root.to_owned()).unwrap(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: crate::model::TerminalContinuity::DetachedSameBoot {
+                host_session_id: source.host_session_id.clone(),
+                boot_id: source.boot_id.clone(),
+                host_incarnation: source.host_incarnation.clone(),
+            },
+        }
+    }
+
+    /// `terminal` as it was after a new conversation started in it.
+    #[cfg(target_os = "linux")]
+    fn with_new_hint(terminal: &crate::model::TerminalSession) -> crate::model::TerminalSession {
+        let mut hinted = terminal.clone();
+        hinted.resume_hint = crate::model::agent_recovery::hint_from_launch(&LaunchRecipe {
+            program: "claude".into(),
+            arguments: vec!["--resume".into(), uuid::Uuid::new_v4().to_string()],
+            ..terminal.launch.clone()
+        });
+        assert!(hinted.resume_hint.is_some());
+        hinted
+    }
+
+    /// How restore refuses a Prepared checkpoint whose update didn't finish.
+    #[cfg(target_os = "linux")]
+    const NOT_SETTLED: &str = "no matching settled recovery record";
+
+    /// A claim on this fixture's data as an earlier boot of `computer`, or of
+    /// this one, left it.
+    #[cfg(target_os = "linux")]
+    fn claim_after_reboot(runtime: &std::path::Path, computer: Option<&str>) -> StateClaim {
         use crate::instance::state_claim;
         let claim =
             || state_claim::claim_daemon_state(&runtime.join("cagentsd.lock"), "session").unwrap();
@@ -1911,6 +2036,9 @@ mod tests {
         let mut record: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         record["boot"] = "earlier-boot".into();
+        if let Some(computer) = computer {
+            record["computer"] = computer.into();
+        }
         fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
         claim()
     }
@@ -1924,12 +2052,8 @@ mod tests {
         use crate::{
             agent::Provider,
             chat::NativeContinuity,
-            model::{CardId, CardKind, TerminalContinuity, TerminalSession},
+            model::CardKind,
             upgrade::handoff::{Carried, Chat, Checkpoint, Phase, Store},
-            workspace_model::{
-                ModelEdit,
-                views::{Pane, Scope},
-            },
         };
         if !super::super::state::tests::upgrade_fixture_in_fresh_process() {
             return;
@@ -1977,26 +2101,8 @@ mod tests {
             let (shown_launch, moved_on_launch) = (named(&shown), named(&moved_on));
             let mut other = moved_on.clone();
             other.proof = None;
-            let terminal = TerminalSession {
-                owned_codex_listener: None,
-                recovery_origin: None,
-                predecessor: None,
-                id: TerminalId::new(),
-                launch: LaunchRecipe::shell(root.clone()).unwrap(),
-                transcript_path: None,
-                resume_hint: None,
-                continuity: TerminalContinuity::DetachedSameBoot {
-                    host_session_id: old.host_session_id.clone(),
-                    boot_id: old.boot_id.clone(),
-                    host_incarnation: old.host_incarnation.clone(),
-                },
-            };
-            let mut hinted = terminal.clone();
-            hinted.resume_hint = crate::model::agent_recovery::hint_from_launch(&LaunchRecipe {
-                arguments: vec!["--resume".into(), uuid::Uuid::new_v4().to_string()],
-                ..shown.launch.recipe.clone()
-            });
-            assert!(hinted.resume_hint.is_some());
+            let terminal = shell_terminal(&root, &old);
+            let hinted = with_new_hint(&terminal);
             let mut checkpoint = Checkpoint::new(
                 old.clone(),
                 Vec::new(),
@@ -2022,51 +2128,39 @@ mod tests {
 
             let mut registry =
                 super::super::model::Registry::at(&root.join("model.sqlite3")).unwrap();
-            registry
-                .apply(&ModelEdit::OpenProject {
-                    repository: root.clone(),
-                    name: "reboot".into(),
-                    kind: Default::default(),
-                })
-                .unwrap();
-            let pane = |kind| Pane {
-                id: CardId::new(),
-                title: "Session".into(),
-                user_title: None,
-                agent_title: None,
-                pending_terminal_start: false,
-                width_fraction: 0.5,
-                scope: Some(root.clone()),
-                kind,
-            };
-            registry
-                .apply(&ModelEdit::SeedView {
-                    scope: Scope::Worktree {
-                        repository: root.clone(),
-                        path: root.clone(),
-                    },
-                    closed: Vec::new(),
-                    panes: vec![
-                        pane(CardKind::Terminal(terminal)),
-                        pane(CardKind::Chat(shown.clone())),
-                        pane(CardKind::Chat(other.clone())),
-                    ],
-                })
-                .unwrap();
+            show_cards(
+                &mut registry,
+                &root,
+                vec![
+                    CardKind::Terminal(terminal),
+                    CardKind::Chat(shown.clone()),
+                    CardKind::Chat(other.clone()),
+                ],
+            );
             let mut state = state::HostState::new(proof("this-boot", "successor"));
             state.install_model(registry);
             let host = Arc::new(state::HostLock::new(state));
 
             let left = std::fs::read(&store.path).unwrap();
+            assert!(!set_aside_ended_by_reboot(&host, None).unwrap());
+            if phase == Phase::Prepared {
+                let refusal = restore_settled(&host).unwrap_err();
+                assert!(refusal.contains(NOT_SETTLED), "{refusal}");
+            }
+            let claim = claim_after_reboot(runtime.path(), Some("another computer"));
             assert!(
                 matches!(
-                    set_aside_ended_by_reboot(&host, None),
+                    set_aside_ended_by_reboot(&host, Some(&claim)),
                     Err(HostError::UpdateFromAnotherBoot)
                 ),
-                "{phase:?}: nothing shows whose the boot was"
+                "{phase:?}"
             );
+            drop(claim);
             assert_eq!(std::fs::read(&store.path).unwrap(), left);
-            let claim = claim_after_reboot(runtime.path());
+            assert!(store.set_aside().is_empty());
+            assert!(host.lock().unwrap().chats.is_empty());
+            assert!(host.lock().unwrap().terminals.is_empty());
+            let claim = claim_after_reboot(runtime.path(), None);
             assert!(
                 set_aside_ended_by_reboot(&host, Some(&claim)).unwrap(),
                 "{phase:?}"
@@ -2083,17 +2177,6 @@ mod tests {
                 archived + 1,
                 "{phase:?}"
             );
-            let panes = || {
-                host.lock()
-                    .unwrap()
-                    .read_model()
-                    .unwrap()
-                    .views
-                    .into_iter()
-                    .flat_map(|view| view.panes)
-                    .map(|pane| pane.kind)
-                    .collect::<Vec<_>>()
-            };
             let mut learned = shown.clone();
             learned.launch = shown_launch;
             let expected = vec![
@@ -2101,7 +2184,7 @@ mod tests {
                 CardKind::Chat(learned),
                 CardKind::Chat(other),
             ];
-            assert_eq!(panes(), expected, "{phase:?}");
+            assert_eq!(cards(&host), expected, "{phase:?}");
             let told = store.unattached().unwrap();
             assert!(!told.iter().any(|told| told.id == shown.id), "{phase:?}");
             let told: Vec<_> = told.iter().filter(|told| told.id == moved_on.id).collect();
@@ -2113,7 +2196,128 @@ mod tests {
             claim.serving().unwrap();
             assert!(!set_aside_ended_by_reboot(&host, None).unwrap());
             super::super::save_abandoned_identities(&host);
-            assert_eq!(panes(), expected, "{phase:?}");
+            assert_eq!(cards(&host), expected, "{phase:?}");
+        }
+    }
+
+    /// A finished update can leave its Prepared checkpoint behind, and cards
+    /// move on after it. A later reboot has cost them nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reboot_after_a_settled_update_changes_and_reports_nothing() {
+        use crate::{
+            model::CardKind,
+            upgrade::handoff::{Carried, Checkpoint, Store},
+        };
+        use std::os::unix::fs::PermissionsExt;
+        if !super::super::state::tests::upgrade_fixture_in_fresh_process() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let proof = |boot: &str, name: &str| HostSessionProof {
+            host_session_id: HostSessionId::new(name),
+            boot_id: BootId::new(boot),
+            host_incarnation: HostIncarnation::new(name),
+        };
+        let old = proof("earlier-boot", "source");
+        let terminal = shell_terminal(&root, &old);
+        let (recorded, newer) = (with_new_hint(&terminal), with_new_hint(&terminal));
+        let store = Store::discover().unwrap();
+        store
+            .save(&Checkpoint::new(
+                old.clone(),
+                Vec::new(),
+                vec![Carried {
+                    source: recorded,
+                    previous_sources: Vec::new(),
+                    relaunches: Vec::new(),
+                    options: Default::default(),
+                }],
+                Vec::new(),
+            ))
+            .unwrap();
+        let checkpoint = fs::read(&store.path).unwrap();
+        let checkpoint_hash = sha256_hex(&checkpoint);
+        let (daemon, job, request) = install_fixture(&root);
+        let reviewed = crate::update::impact::DaemonImpact {
+            capability: crate::terminal_ipc::ShutdownCapability {
+                proof: old.clone(),
+                token: "reviewed-before-prepare".into(),
+                inventory_generation: 1,
+                live_terminals: 1,
+                background_subagents: 0,
+                background_identity: String::new(),
+                expires_at_unix_ms: 100,
+            },
+            policy: crate::update::impact::Policy::WhenIdle,
+            sessions: Vec::new(),
+            blockers: Vec::new(),
+        };
+        let settled = serde_json::json!({
+            "version": 2,
+            "job": job,
+            "request_identity": sha256_hex(&serde_json::to_vec(&reviewed).unwrap()),
+            "job_request_hash": sha256_hex(&request),
+            "reviewed": reviewed,
+            "source": old,
+            "checkpoint_hash": checkpoint_hash,
+            "census": recovery::Census {
+                terminals: vec![terminal.clone()],
+                ..Default::default()
+            },
+            "adopted_terminals": [],
+            "adopted_chats": [],
+            "paused_terminals": [terminal.id],
+            "paused_chats": [],
+            "settled": true,
+            "successor": proof("earlier-boot", "first-recovery"),
+            "target": daemon,
+            "target_hash": sha256_hex(&fs::read(&daemon).unwrap()),
+        });
+        let outcome = store
+            .path
+            .with_file_name(format!("daemon-upgrade.recovery.{checkpoint_hash}.json"));
+        fs::write(&outcome, serde_json::to_vec(&settled).unwrap()).unwrap();
+        fs::set_permissions(&outcome, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let start = |database: &str| {
+            let mut registry = super::super::model::Registry::at(&root.join(database)).unwrap();
+            show_cards(
+                &mut registry,
+                &root,
+                vec![CardKind::Terminal(newer.clone())],
+            );
+            let mut state = state::HostState::new(proof("this-boot", database));
+            state.install_model(registry);
+            Arc::new(state::HostLock::new(state))
+        };
+        let set_aside = |host: &SharedHost, computer: Option<&str>| {
+            let claim = claim_after_reboot(&root, computer);
+            set_aside_ended_by_reboot_with(host, Some(&claim), &daemon).unwrap()
+        };
+
+        // Restore settles it where the claim names no computer or another one.
+        let unknown = start("unknown");
+        assert!(!set_aside_ended_by_reboot_with(&unknown, None, &daemon).unwrap());
+        assert!(restore_settled_from(&unknown, &store.path, &daemon).unwrap());
+        let another = start("another");
+        assert!(!set_aside(&another, Some("another computer")));
+        assert!(restore_settled_from(&another, &store.path, &daemon).unwrap());
+        assert_eq!(fs::read(&store.path).unwrap(), checkpoint);
+
+        let here = start("here");
+        assert!(!set_aside(&here, None));
+        assert!(!store.path.exists());
+        assert!(!restore_settled_from(&here, &store.path, &daemon).unwrap());
+        assert_eq!(store.abandoned_checkpoints().unwrap().count(), 1);
+        assert_eq!(here.lock().unwrap().update_ended_by_reboot, None);
+
+        for host in [unknown, another, here] {
+            super::super::save_abandoned_identities(&host);
+            assert_eq!(cards(&host), [CardKind::Terminal(newer.clone())]);
+            assert!(store.set_aside().is_empty());
+            assert!(store.unattached().unwrap().is_empty());
         }
     }
 
@@ -2126,12 +2330,8 @@ mod tests {
         use crate::{
             agent::Provider,
             chat::NativeContinuity,
-            model::{CardId, CardKind},
+            model::CardKind,
             upgrade::handoff::{Chat, Checkpoint, Store},
-            workspace_model::{
-                ModelEdit,
-                views::{Pane, Scope},
-            },
         };
         use std::os::unix::fs::PermissionsExt;
         if !super::super::state::tests::upgrade_fixture_in_fresh_process() {
@@ -2173,32 +2373,7 @@ mod tests {
             Arc::new(state::HostLock::new(state))
         };
         let mut registry = super::super::model::Registry::at(&database).unwrap();
-        registry
-            .apply(&ModelEdit::OpenProject {
-                repository: root.clone(),
-                name: "reboot".into(),
-                kind: Default::default(),
-            })
-            .unwrap();
-        registry
-            .apply(&ModelEdit::SeedView {
-                scope: Scope::Worktree {
-                    repository: root.clone(),
-                    path: root.clone(),
-                },
-                closed: Vec::new(),
-                panes: vec![Pane {
-                    id: CardId::new(),
-                    title: "Session".into(),
-                    user_title: None,
-                    agent_title: None,
-                    pending_terminal_start: false,
-                    width_fraction: 0.5,
-                    scope: Some(root.clone()),
-                    kind: CardKind::Chat(shown.clone()),
-                }],
-            })
-            .unwrap();
+        show_cards(&mut registry, &root, vec![CardKind::Chat(shown.clone())]);
         drop(registry);
         let store = Store::discover().unwrap();
         let conversation = || uuid::Uuid::new_v4().to_string();
@@ -2218,19 +2393,9 @@ mod tests {
             checkpoint.saved_at_ms = saved_at_ms;
             store.save(&checkpoint).unwrap();
         };
-        let named = |host: &SharedHost| {
-            host.lock()
-                .unwrap()
-                .read_model()
-                .unwrap()
-                .views
-                .into_iter()
-                .flat_map(|view| view.panes)
-                .find_map(|pane| match pane.kind {
-                    CardKind::Chat(chat) => Some(chat.launch.session_id),
-                    _ => None,
-                })
-                .unwrap()
+        let named = |host: &SharedHost| match cards(host).as_slice() {
+            [CardKind::Chat(chat)] => chat.launch.session_id.clone(),
+            other => panic!("{other:?}"),
         };
 
         // Two archives no reboot made: an earlier version's, and a later one.
@@ -2242,7 +2407,7 @@ mod tests {
         save(Some(2), &newest);
 
         // This start ends between setting the checkpoint aside and saving.
-        let claim = claim_after_reboot(&root);
+        let claim = claim_after_reboot(&root, None);
         assert!(set_aside_ended_by_reboot(&start(), Some(&claim)).unwrap());
         assert_eq!(store.set_aside(), [old.clone()]);
 

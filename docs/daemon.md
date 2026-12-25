@@ -157,7 +157,8 @@ use alone and appears nowhere else, and the boot and computer that served the
 data before. A start that fails, a refused daemon and offline maintenance pass
 that earlier entry on; a daemon drops it once it serves. It is how a later start
 tells its own computer's restart from another computer that shares the data
-directory.
+directory. A daemon whose restore failed keeps the entry, though it may stay up
+for the sessions it already holds.
 
 A window claims its own saved window the same way, so a window in another
 session cannot open it twice; a new window there takes the next free one.
@@ -600,12 +601,17 @@ ended until all of that is saved and reported, so a start that ends in between
 leaves the rest to the next. `cagents daemon status` names each chat whose ID
 could not be saved, until the next daemon start.
 
+The checkpoint of an update that had finished is archived the same way, but not
+listed, as cards have moved on since. The recovery record beside it shows that.
+
 The daemon does this only when its claim on the saved data shows that this
-computer ran the boot that saved the checkpoint. Otherwise another computer that
-shares the data could still be updating, so the daemon changes nothing and
-refuses to start. That includes a reboot during an update when nothing recorded
-the computer: before a version that records it had claimed the data, or after an
-unreadable claim was moved aside.
+computer ran the boot that saved the checkpoint. If the claim shows another
+computer, that one could still be updating, so the daemon refuses to start
+unless the update is recorded as finished. A Linux computer whose hostname
+changed counts as another one. If nothing recorded the computer, because a
+version that doesn't record it had the data last or an unreadable claim was
+moved aside, restore decides from the checkpoint alone, as it does without a
+reboot.
 
 Cleanup reads the archives too, for the sessions they name. One that this
 version can't decode is skipped with a warning, once per daemon. While it is

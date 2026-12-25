@@ -1,4 +1,5 @@
 use super::*;
+use crate::instance::state_claim::BootComputer;
 use crate::model::{HostIncarnation, HostSessionId, TerminalContinuity, TerminalId};
 use handoff::{AbandonedArchive, Carried, Checkpoint, EndedByReboot, Phase, Store, Terminal};
 
@@ -2602,9 +2603,16 @@ fn abandoning_again_keeps_both_checkpoints() {
     );
 }
 
+/// What a start in the boot `later` does on the computer that saved the
+/// checkpoint, whose update hadn't finished.
+fn restart_here(store: &Store, later: &BootId) -> Result<EndedByReboot, String> {
+    store.archive_ended_by_reboot(later, |_| BootComputer::This, || false)
+}
+
 /// Nothing an update left running outlives a reboot, so no phase of its
 /// checkpoint may hold back the next start. Within its boot, each still does,
-/// and so does one that another computer's boot may have saved.
+/// another computer's refuses the start, and one of an unknown computer is
+/// left for restore to decide.
 #[test]
 fn a_checkpoint_from_an_earlier_boot_is_set_aside_whatever_its_phase() {
     use std::os::unix::fs::PermissionsExt;
@@ -2613,10 +2621,7 @@ fn a_checkpoint_from_an_earlier_boot_is_set_aside_whatever_its_phase() {
         for preserve_carried in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let store = Store::open(directory.path()).unwrap();
-            assert_eq!(
-                store.archive_ended_by_reboot(&later, |_| true),
-                Ok(EndedByReboot::No)
-            );
+            assert_eq!(restart_here(&store, &later), Ok(EndedByReboot::No));
             let mut saved = checkpoint(directory.path());
             saved.phase = phase;
             saved.preserve_carried = preserve_carried;
@@ -2624,23 +2629,48 @@ fn a_checkpoint_from_an_earlier_boot_is_set_aside_whatever_its_phase() {
             let evidence = fs::read(&store.path).unwrap();
 
             assert_eq!(
-                store.archive_ended_by_reboot(&saved.proof.boot_id, |_| true),
+                restart_here(&store, &saved.proof.boot_id),
                 Ok(EndedByReboot::No)
             );
-            for _try in 0..2 {
+            for (ran_on, settled, left) in [
+                (BootComputer::Unknown, false, EndedByReboot::LeftForRestore),
+                (BootComputer::Unknown, true, EndedByReboot::LeftForRestore),
+                (
+                    BootComputer::Another,
+                    false,
+                    EndedByReboot::AnotherComputers,
+                ),
+                (
+                    BootComputer::Another,
+                    true,
+                    // Only a Prepared checkpoint is ever settled.
+                    if phase == Phase::Prepared {
+                        EndedByReboot::LeftForRestore
+                    } else {
+                        EndedByReboot::AnotherComputers
+                    },
+                ),
+            ] {
                 assert_eq!(
-                    store.archive_ended_by_reboot(&later, |_| false),
-                    Ok(EndedByReboot::Unproven)
+                    store.archive_ended_by_reboot(&later, |_| ran_on, || settled),
+                    Ok(left)
                 );
                 assert_eq!(fs::read(&store.path).unwrap(), evidence);
                 assert!(store.set_aside().is_empty());
                 assert_eq!(store.abandoned_checkpoints().unwrap().count(), 0);
             }
 
-            let Ok(EndedByReboot::SetAside { source, archive }) =
-                store.archive_ended_by_reboot(&later, |boot| *boot == saved.proof.boot_id)
-            else {
-                panic!("a checkpoint this computer saved is set aside");
+            let ended = store.archive_ended_by_reboot(
+                &later,
+                |boot| {
+                    assert_eq!(*boot, saved.proof.boot_id);
+                    BootComputer::This
+                },
+                || false,
+            );
+            let (source, archive) = match ended {
+                Ok(EndedByReboot::SetAside { source, archive }) => (source, archive),
+                other => panic!("a checkpoint this computer saved is set aside: {other:?}"),
             };
             assert_eq!(source, saved.proof);
             assert_eq!(fs::read(archive).unwrap(), evidence);
@@ -2664,7 +2694,7 @@ fn a_checkpoint_from_an_earlier_boot_is_set_aside_whatever_its_phase() {
     assert!(store.load().is_err());
     assert!(
         matches!(
-            store.archive_ended_by_reboot(&later, |_| true),
+            restart_here(&store, &later),
             Ok(EndedByReboot::SetAside { .. })
         ),
         "a reboot ended the writers of a checkpoint whose sessions can't be read"
@@ -2673,7 +2703,7 @@ fn a_checkpoint_from_an_earlier_boot_is_set_aside_whatever_its_phase() {
     damaged["proof"] = serde_json::Value::Null;
     write(&damaged);
     assert_eq!(
-        store.archive_ended_by_reboot(&later, |_| true),
+        restart_here(&store, &later),
         Ok(EndedByReboot::No),
         "a checkpoint of an unknown boot is left for restore to refuse"
     );
@@ -2685,6 +2715,31 @@ fn read_archive(archive: Result<AbandonedArchive, String>) -> Checkpoint {
         Ok(AbandonedArchive::Read(checkpoint)) => *checkpoint,
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_settled_checkpoint_from_an_earlier_boot_is_archived_without_a_note() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let saved = checkpoint(directory.path());
+    assert_eq!(saved.phase, Phase::Prepared);
+    store.save(&saved).unwrap();
+    let evidence = fs::read(&store.path).unwrap();
+    let ended = store.archive_ended_by_reboot(
+        &BootId::new("later"),
+        |_| BootComputer::This,
+        || {
+            assert!(store.path.exists(), "asked before the file moves");
+            true
+        },
+    );
+    let archive = match ended {
+        Ok(EndedByReboot::Finished { archive }) => archive,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(fs::read(archive).unwrap(), evidence);
+    assert!(!store.path.exists());
+    assert!(store.set_aside().is_empty());
 }
 
 fn ended_update(directory: &Path, session: &str) -> handoff::Checkpoint {
@@ -2708,7 +2763,7 @@ fn an_update_a_reboot_ended_stays_noted_until_it_is_saved() {
 
     // The archive fails: nothing is lost, and the next start tries again.
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o500)).unwrap();
-    let refused = store.archive_ended_by_reboot(&later, |_| true);
+    let refused = restart_here(&store, &later);
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     // Root writes anywhere.
     if crate::daemon::current_uid() != 0 {
@@ -2716,7 +2771,7 @@ fn an_update_a_reboot_ended_stays_noted_until_it_is_saved() {
         assert!(store.path.exists());
         assert!(!marker.exists());
         assert!(matches!(
-            store.archive_ended_by_reboot(&later, |_| true),
+            restart_here(&store, &later),
             Ok(EndedByReboot::SetAside { .. })
         ));
     }
@@ -2724,7 +2779,7 @@ fn an_update_a_reboot_ended_stays_noted_until_it_is_saved() {
     // This start ends before it saves anything, and another update follows.
     let second = ended_update(directory.path(), "second");
     store.save(&second).unwrap();
-    store.archive_ended_by_reboot(&later, |_| true).unwrap();
+    restart_here(&store, &later).unwrap();
     let reopened = Store::open(directory.path()).unwrap();
     assert_eq!(
         reopened.set_aside(),
@@ -2758,7 +2813,7 @@ fn an_unreadable_note_of_ended_updates_is_kept_beside_and_never_stops_a_start() 
         let ended = ended_update(directory.path(), &format!("ended-{index}"));
         store.save(&ended).unwrap();
         assert!(matches!(
-            store.archive_ended_by_reboot(&BootId::new("later"), |_| true),
+            restart_here(&store, &BootId::new("later")),
             Ok(EndedByReboot::SetAside { .. })
         ));
         assert_eq!(store.set_aside(), [ended.proof]);

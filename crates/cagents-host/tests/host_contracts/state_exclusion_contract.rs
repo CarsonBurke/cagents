@@ -22,6 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cagents::upgrade::handoff::Phase;
+
 const STARTUP: Duration = Duration::from_secs(30);
 
 /// Private roots shared by both daemons, except for their runtime
@@ -308,10 +310,19 @@ impl Claim {
     fn write(&self, record: &serde_json::Value) {
         fs::write(&self.0, serde_json::to_vec(record).unwrap()).unwrap();
     }
+
+    fn wait_until_it_names_only_the_holder(&self) {
+        let deadline = Instant::now() + STARTUP;
+        while self.read().get("earlier").is_some() {
+            assert!(Instant::now() < deadline, "the claim names an earlier boot");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
-/// Leaves the checkpoint of an update that another boot never finished.
-fn save_checkpoint_of_another_boot(instance: &Instance) -> PathBuf {
+/// Leaves the checkpoint of an update that another boot never finished. It
+/// names no session, so a replay has nothing to start.
+fn save_checkpoint_of_another_boot(instance: &Instance, phase: Phase) -> PathBuf {
     use cagents::{
         model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
         upgrade::handoff::{Checkpoint, Store},
@@ -323,13 +334,15 @@ fn save_checkpoint_of_another_boot(instance: &Instance) -> PathBuf {
         boot_id: BootId::new("earlier-boot"),
         host_incarnation: HostIncarnation::new("source"),
     };
-    store
-        .save(&Checkpoint::new(proof, Vec::new(), Vec::new(), Vec::new()))
-        .unwrap();
+    let mut checkpoint = Checkpoint::new(proof, Vec::new(), Vec::new(), Vec::new());
+    checkpoint.phase = phase;
+    store.save(&checkpoint).unwrap();
     store.path.clone()
 }
 
-const NOT_SHOWN: &str = "Cagents can't tell which, so it changed nothing.";
+const NOT_SHOWN: &str = "Cagents can't tell which. Your chats are kept.";
+/// How restore refuses a Prepared checkpoint whose update didn't finish.
+const NOT_SETTLED: &str = "Prepared checkpoint has no matching settled recovery record";
 
 #[test]
 fn an_update_from_another_boot_is_set_aside_only_on_the_computer_shown_to_have_run_it() {
@@ -340,11 +353,17 @@ fn an_update_from_another_boot_is_set_aside_only_on_the_computer_shown_to_have_r
     let this_computer = served["computer"].clone();
     assert!(this_computer.is_string(), "this computer has an identity");
     served["boot"] = "earlier-boot".into();
-    let checkpoint = save_checkpoint_of_another_boot(&instance);
-    let saved = fs::read(&checkpoint).unwrap();
 
-    // An earlier version names no computer.
-    for computer in [None, Some("another computer")] {
+    // An earlier version names no computer, and leaves restore to decide.
+    let another = Some("another computer");
+    for (computer, phase, refusal) in [
+        (another, Phase::Ready, NOT_SHOWN),
+        (another, Phase::Restoring, NOT_SHOWN),
+        (another, Phase::Prepared, NOT_SHOWN),
+        (None, Phase::Prepared, NOT_SETTLED),
+    ] {
+        let checkpoint = save_checkpoint_of_another_boot(&instance, phase);
+        let saved = fs::read(&checkpoint).unwrap();
         let mut left = served.clone();
         match computer {
             Some(computer) => left["computer"] = computer.into(),
@@ -353,7 +372,10 @@ fn an_update_from_another_boot_is_set_aside_only_on_the_computer_shown_to_have_r
         claim.write(&left);
         for attempt in 0..2 {
             let stderr = refused(&instance, "run-a");
-            assert!(stderr.contains(NOT_SHOWN), "{computer:?}: {stderr}");
+            assert!(
+                stderr.contains(refusal),
+                "{computer:?}, {phase:?}: {stderr}"
+            );
             assert_eq!(fs::read(&checkpoint).unwrap(), saved);
             let earlier = &claim.read()["earlier"];
             assert_eq!(earlier["boot"], "earlier-boot", "attempt {attempt}");
@@ -361,7 +383,9 @@ fn an_update_from_another_boot_is_set_aside_only_on_the_computer_shown_to_have_r
         }
     }
 
-    // The computer that ran the update starts after the other's refusals.
+    // The computer that ran the update starts after the refusals.
+    let checkpoint = save_checkpoint_of_another_boot(&instance, Phase::Prepared);
+    let saved = fs::read(&checkpoint).unwrap();
     let mut record = claim.read();
     record["earlier"]["computer"] = this_computer;
     claim.write(&record);
@@ -370,11 +394,27 @@ fn an_update_from_another_boot_is_set_aside_only_on_the_computer_shown_to_have_r
     let archive = checkpoint.with_file_name("daemon-upgrade.abandoned.json");
     assert_eq!(fs::read(archive).unwrap(), saved);
     // Now that it serves, only its own boot counts.
-    let deadline = Instant::now() + STARTUP;
-    while claim.read().get("earlier").is_some() {
-        assert!(Instant::now() < deadline, "the claim still names it");
-        thread::sleep(Duration::from_millis(20));
-    }
+    claim.wait_until_it_names_only_the_holder();
+    stop(daemon);
+}
+
+#[test]
+fn an_update_that_can_be_replayed_is_after_a_claim_that_names_no_computer() {
+    let instance = Instance::new();
+    stop(instance.start("run-a"));
+    let claim = Claim::of(&instance);
+    let mut left = claim.read();
+    left["boot"] = "earlier-boot".into();
+    left.as_object_mut().unwrap().remove("computer");
+    claim.write(&left);
+    let checkpoint = save_checkpoint_of_another_boot(&instance, Phase::Ready);
+
+    let daemon = instance.start("run-a");
+    // It serves only once restore is done.
+    claim.wait_until_it_names_only_the_holder();
+    assert!(!checkpoint.exists(), "restore consumed it");
+    let archive = checkpoint.with_file_name("daemon-upgrade.abandoned.json");
+    assert!(!archive.exists());
     stop(daemon);
 }
 
@@ -394,11 +434,11 @@ fn moving_an_unreadable_claim_aside_frees_the_data_but_shows_nothing_of_an_updat
         assert_eq!(fs::read(&claim.0).unwrap(), cut);
     }
 
-    let checkpoint = save_checkpoint_of_another_boot(&instance);
+    let checkpoint = save_checkpoint_of_another_boot(&instance, Phase::Prepared);
     let saved = fs::read(&checkpoint).unwrap();
     fs::rename(&claim.0, instance.path("moved-aside")).unwrap();
     let stderr = refused(&instance, "run-a");
-    assert!(stderr.contains(NOT_SHOWN), "{stderr}");
+    assert!(stderr.contains(NOT_SETTLED), "{stderr}");
     assert_eq!(fs::read(&checkpoint).unwrap(), saved);
 
     fs::remove_file(&checkpoint).unwrap();

@@ -1465,6 +1465,8 @@ pub mod handoff {
     use crate::chat;
     use crate::digest::sha256_hex;
     use crate::fs_safety;
+    #[cfg(any(feature = "host", test))]
+    use crate::instance::state_claim::BootComputer;
     use crate::terminal_ipc::TerminalSpawnOptions;
     use serde::{Deserialize, Serialize};
     use std::io::{self, Write};
@@ -1624,9 +1626,15 @@ pub mod handoff {
             source: HostSessionProof,
             archive: PathBuf,
         },
-        /// Another boot saved it, and nothing shows that it was this
-        /// computer's. It was left where it is.
-        Unproven,
+        /// An update that finished before the reboot. Cards have moved on since
+        /// its checkpoint, so this archive is like any older one.
+        Finished { archive: PathBuf },
+        /// Left where it is for restore to replay, settle or refuse, as nothing
+        /// shows whose boot saved it. Another computer's that is settled is
+        /// left there, too.
+        LeftForRestore,
+        /// Another computer saved it, and its update may be at work.
+        AnotherComputers,
     }
 
     impl Checkpoint {
@@ -2653,7 +2661,8 @@ pub mod handoff {
         }
 
         /// Whether another boot than the current one saved the checkpoint. A
-        /// daemon that can't show it was this computer's refuses to start.
+        /// daemon refuses to start over one that another computer saved, or
+        /// whose replay the reboot made impossible.
         pub(crate) fn holds_update_from_another_boot(&self) -> Result<bool, String> {
             let Some(checkpoint) = self.checkpoint_status()? else {
                 return Ok(false);
@@ -3029,17 +3038,20 @@ pub mod handoff {
         /// to decide.
         ///
         /// Another computer that shares this data runs another boot too, and
-        /// its update may be at work. `was_here` says whether this computer ran
-        /// the boot it is given. A checkpoint that can't say which boot saved
-        /// it stays for restore to refuse.
+        /// its update may be at work, so that holds only where `ran_on` shows
+        /// that this computer ran the boot it is given. A checkpoint that can't
+        /// say which boot saved it stays for restore to refuse. `settled` says
+        /// whether the update of the Prepared checkpoint here is recorded as
+        /// finished; it is asked before the file moves.
         #[cfg(any(feature = "host", test))]
         pub fn archive_ended_by_reboot(
             &self,
             boot: &crate::model::BootId,
-            was_here: impl FnOnce(&crate::model::BootId) -> bool,
+            ran_on: impl FnOnce(&crate::model::BootId) -> BootComputer,
+            settled: impl FnOnce() -> bool,
         ) -> Result<EndedByReboot, String> {
-            let source = match self.checkpoint_status() {
-                Ok(Some(checkpoint)) => checkpoint.proof,
+            let (source, phase) = match self.checkpoint_status() {
+                Ok(Some(checkpoint)) => (checkpoint.proof, checkpoint.phase),
                 Ok(None) => return Ok(EndedByReboot::No),
                 Err(error) => {
                     tracing::warn!(%error, "cannot tell which boot saved the upgrade checkpoint");
@@ -3049,8 +3061,21 @@ pub mod handoff {
             if source.boot_id == *boot {
                 return Ok(EndedByReboot::No);
             }
-            if !was_here(&source.boot_id) {
-                return Ok(EndedByReboot::Unproven);
+            let ran_on = ran_on(&source.boot_id);
+            let settled = ran_on != BootComputer::Unknown && phase == Phase::Prepared && settled();
+            match (ran_on, settled) {
+                (BootComputer::This, true) => {
+                    return self
+                        .archive()
+                        .map(|archive| EndedByReboot::Finished { archive });
+                }
+                (BootComputer::This, false) => {}
+                // Its record alone shows that the update finished, whichever
+                // computer reads it.
+                (BootComputer::Another, true) | (BootComputer::Unknown, _) => {
+                    return Ok(EndedByReboot::LeftForRestore);
+                }
+                (BootComputer::Another, false) => return Ok(EndedByReboot::AnotherComputers),
             }
             // First, so that a start that ends right after the archive still
             // leaves a later one to save what only the archive records.

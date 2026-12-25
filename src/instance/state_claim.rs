@@ -286,6 +286,16 @@ pub fn state_in_use<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<
     None
 }
 
+/// Which computer ran a boot, as far as the claims on this data show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootComputer {
+    This,
+    /// A Linux computer whose hostname changed counts as another one, too.
+    Another,
+    /// As after a version that didn't record its computer.
+    Unknown,
+}
+
 /// A held claim. It is released when dropped; drop it before the runtime lock
 /// it records, so that nobody finds the claim held by a runtime lock that is
 /// already free.
@@ -299,18 +309,24 @@ pub struct StateClaim {
 }
 
 impl StateClaim {
-    /// Whether this computer ran `boot`, as far as the claims on this data can
-    /// show. Computers can share a data directory, so another boot than the
-    /// current one needn't be an earlier one of this computer. False when it
-    /// can't be told, as after a version that didn't record its computer.
-    pub fn earlier_boot_was_here(&self, boot: &crate::model::BootId) -> bool {
-        Computer::this().is_some_and(|this| self.earlier_boot_was_on(&this, boot.as_str()))
+    /// Which computer ran `boot`. Computers can share a data directory, so
+    /// another boot than the current one needn't be an earlier one of this
+    /// computer.
+    pub fn computer_of_boot(&self, boot: &crate::model::BootId) -> BootComputer {
+        self.computer_of(Computer::this().as_ref(), boot.as_str())
     }
 
-    fn earlier_boot_was_on(&self, computer: &Computer, boot: &str) -> bool {
-        self.earlier.as_ref().is_some_and(|earlier| {
-            earlier.boot == boot && earlier.computer.as_ref() == Some(computer)
-        })
+    fn computer_of(&self, this: Option<&Computer>, boot: &str) -> BootComputer {
+        let earlier = self
+            .earlier
+            .as_ref()
+            .filter(|earlier| earlier.boot == boot)
+            .and_then(|earlier| earlier.computer.as_ref());
+        match (this, earlier) {
+            (Some(this), Some(earlier)) if this == earlier => BootComputer::This,
+            (Some(_), Some(_)) => BootComputer::Another,
+            _ => BootComputer::Unknown,
+        }
     }
 
     /// The holder now serves the data: it has settled what an earlier daemon
@@ -1452,8 +1468,12 @@ mod tests {
         }
     }
 
+    fn ran(claim: &StateClaim, computer: &str, boot: &str) -> BootComputer {
+        claim.computer_of(Some(&Computer::from_identity(computer)), boot)
+    }
+
     fn shows(claim: &StateClaim, computer: &str, boot: &str) -> bool {
-        claim.earlier_boot_was_on(&Computer::from_identity(computer), boot)
+        ran(claim, computer, boot) == BootComputer::This
     }
 
     #[test]
@@ -1470,7 +1490,8 @@ mod tests {
 
         // Only the boot it is asked about counts, and only until one serves.
         let claim = starts.start("a", "three");
-        assert!(!shows(&claim, "a", "two") && !shows(&claim, "b", "one"));
+        assert_eq!(ran(&claim, "a", "two"), BootComputer::Unknown);
+        assert_eq!(ran(&claim, "b", "one"), BootComputer::Another);
         claim.serving().unwrap();
         assert_eq!(read_path(&starts.path).unwrap().unwrap().earlier, None);
         drop(claim);
@@ -1484,7 +1505,7 @@ mod tests {
         starts.start("a", "one").serving().unwrap();
         for boot in ["b-one", "b-one", "b-two"] {
             let claim = starts.start("b", boot);
-            assert!(!shows(&claim, "b", "one"), "it was another computer's boot");
+            assert_eq!(ran(&claim, "b", "one"), BootComputer::Another);
             assert!(shows(&claim, "a", "one"));
         }
         assert!(shows(&starts.start("a", "two"), "a", "one"));
@@ -1498,7 +1519,9 @@ mod tests {
         starts.version_0_2_19_starts("two");
         let claim = starts.start("a", "three");
         assert_eq!(claim.earlier.as_ref().unwrap().computer, None);
-        assert!(!shows(&claim, "a", "two") && !shows(&claim, "a", "one"));
+        for boot in ["one", "two"] {
+            assert_eq!(ran(&claim, "a", boot), BootComputer::Unknown);
+        }
         claim.serving().unwrap();
         drop(claim);
 
@@ -1518,7 +1541,12 @@ mod tests {
             .claim(Claimant::Daemon, None, "one")
             .serving()
             .unwrap();
-        assert!(!shows(&starts.start("a", "two"), "a", "one"));
+        let claim = starts.start("a", "two");
+        assert_eq!(ran(&claim, "a", "one"), BootComputer::Unknown);
+        drop(claim);
+        starts.start("a", "two").serving().unwrap();
+        let claim = starts.start("a", "three");
+        assert_eq!(claim.computer_of(None, "two"), BootComputer::Unknown);
     }
 
     #[test]
