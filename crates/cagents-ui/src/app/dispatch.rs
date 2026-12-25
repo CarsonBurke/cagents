@@ -1784,6 +1784,16 @@ impl Cagents {
                 self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
+            Message::DiscardUnsentChangesAndClose(generation) => {
+                if generation != self.dialogs.automation_close_generation {
+                    return Task::none();
+                }
+                let Some(window) = self.dialogs.transient_work_close.take() else {
+                    return Task::none();
+                };
+                self.give_up_unsent_changes();
+                cosmic::task::message(Message::WindowCloseRequested(window))
+            }
             Message::ReturnToDeviceBeforeClose => {
                 if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {
                     return Task::none();

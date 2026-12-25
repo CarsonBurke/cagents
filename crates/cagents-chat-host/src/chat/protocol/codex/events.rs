@@ -1316,7 +1316,16 @@ impl Codex {
                         )?;
                     }
                 }
-                Pending::Other | Pending::PermissionMode => {
+                Pending::PermissionMode { mode } => {
+                    // The report may have come first. With another choice
+                    // still unreported, the mode shown may not be the last.
+                    if self.mode_unreported.is_some()
+                        || self.permission_mode.as_deref() != Some(mode.as_str())
+                    {
+                        self.mode_unreported = Some((mode, std::time::Instant::now()));
+                    }
+                }
+                Pending::Other => {
                     if result["thread"].is_object() {
                         // This reply was not a fenced read of thread activity.
                         self.thread_state(&result["thread"], true, false, &mut step)?;

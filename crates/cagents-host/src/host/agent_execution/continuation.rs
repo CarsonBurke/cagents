@@ -133,6 +133,8 @@ pub(in crate::host) const SETTINGS_ON_THE_WAY: &str =
 /// Why a permission mode is refused that a later start wouldn't know of.
 const MODE_NOT_SAVED: &str =
     "The permission mode could not be saved, so it stays as it was. Choose it again.";
+/// Why a send stays on the account whose usage is out.
+const SWITCH_MODE_NOT_SAVED: &str = "The permission mode of this chat could not be saved, so the chat stays on its account. Send again to try once more.";
 
 #[derive(Default)]
 pub(in crate::host) struct Continuations {
@@ -1258,6 +1260,35 @@ impl Kept {
         }
         commands
     }
+
+    /// Gives the process in `handle` these settings once it is ready, and
+    /// waits until it shows them. False, giving it none, where they are no
+    /// longer `current` by then.
+    fn give(
+        &self,
+        handle: &runtime::Handle,
+        ready: Duration,
+        confirm: Duration,
+        current: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let shown = until(ready, handle, |snapshot| snapshot.ready)
+            .ok_or("its provider did not become ready")?;
+        let commands = self.commands(&Self::of(&shown));
+        if !commands.is_empty() {
+            // Its provider can have taken long to start.
+            if !current()? {
+                return Ok(false);
+            }
+            for command in commands {
+                handle.try_command(command).map_err(String::from)?;
+            }
+            until(confirm, handle, |snapshot| {
+                self.commands(&Self::of(snapshot)).is_empty()
+            })
+            .ok_or("its provider did not confirm the settings the conversation had")?;
+        }
+        Ok(true)
+    }
 }
 
 impl<'a> Attempt<'a> {
@@ -1987,6 +2018,8 @@ impl<'a> Attempt<'a> {
                 until: Instant::now() + PATIENCE,
                 withdrawn: &withdrawn,
                 chosen: self.begin.pick.is_some(),
+                // This attempt gives them back before it asks it anything.
+                keeps_settings: false,
             }),
             // As for any conversation the daemon opens by itself. The original's
             // names the account it leaves.
@@ -2074,23 +2107,7 @@ impl<'a> Attempt<'a> {
     /// read. The permission mode, which this attempt holds, is still owed
     /// until something begins a turn there.
     fn restore(&self, handle: &runtime::Handle, kept: &Kept) -> Result<bool, String> {
-        let ready = until(READY, handle, |snapshot| snapshot.ready)
-            .ok_or("its provider did not become ready")?;
-        let commands = kept.commands(&Kept::of(&ready));
-        if !commands.is_empty() {
-            // Its provider can have taken long to start.
-            if !self.is_current()? {
-                return Ok(false);
-            }
-            for command in commands {
-                handle.try_command(command).map_err(String::from)?;
-            }
-            until(CONFIRM, handle, |snapshot| {
-                kept.commands(&Kept::of(snapshot)).is_empty()
-            })
-            .ok_or("its provider did not confirm the settings the conversation had")?;
-        }
-        Ok(true)
+        kept.give(handle, READY, CONFIRM, || self.is_current())
     }
 
     /// `session` has the mode in `kept` and is about to begin a turn, in which
@@ -2986,6 +3003,121 @@ pub(in crate::host) fn switched(host: &SharedHost, chat: TerminalId, successor: 
     }
 }
 
+/// The settings of a conversation the person moves to another account
+/// themselves, which its process there is to have too. That one starts in the
+/// permission mode the conversation was launched with, which can allow more
+/// than the one it has now. So the mode is owed from before the original
+/// closes, and no message begins a turn there without it. Nobody chooses
+/// another until this is dropped.
+pub(in crate::host) struct Carried {
+    held: owed_modes::Held,
+    kept: Kept,
+    /// The mode it was owed before.
+    before: Option<String>,
+}
+
+impl Carried {
+    /// Takes the settings of `source`, which runs in `original` and hasn't
+    /// been asked to close. A refusal leaves everything as it was.
+    pub(in crate::host) fn take(
+        host: &SharedHost,
+        source: &chat::Session,
+        original: &runtime::Handle,
+    ) -> Result<Self, ProtocolError> {
+        let refused =
+            |message: &str| ProtocolError::new(ProtocolErrorCode::NotAdmitted, message, true);
+        let modes = host.services().owed_modes();
+        let conversation = conversation_of(source);
+        let held = modes
+            .hold(&conversation, CONFIRM)
+            .ok_or_else(|| refused(super::CHANGING_ACCOUNTS))?;
+        let snapshot = original
+            .snapshot(None)
+            .ok_or_else(|| refused(super::CHANGING_ACCOUNTS))?;
+        let mut carried = Self {
+            held,
+            kept: Kept::of(&snapshot),
+            before: modes.get(&conversation),
+        };
+        let owed = carried.last_chosen(host, source.id).and_then(|chosen| {
+            if chosen.is_some() {
+                carried.kept.permission_mode = chosen;
+            }
+            if carried.kept.permission_mode.is_none() {
+                return Ok(());
+            }
+            carried.owe(host, carried.kept.permission_mode.as_deref())
+        });
+        if let Err(error) = owed {
+            tracing::warn!(chat = %source.id, %error, "a conversation keeps its account: its permission mode could not be saved");
+            carried.stays(host);
+            return Err(refused(SWITCH_MODE_NOT_SAVED));
+        }
+        Ok(carried)
+    }
+
+    /// The mode the person chose that the original doesn't have, or may not
+    /// have confirmed yet.
+    fn last_chosen(&self, host: &SharedHost, chat: TerminalId) -> Result<Option<String>, String> {
+        if self.before.is_some() {
+            return Ok(self.before.clone());
+        }
+        let Some(registry) = host.services().execution_registry() else {
+            return Ok(None);
+        };
+        let wait = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .limit_wait_of(chat)?;
+        Ok(wait
+            .filter(|wait| wait.mode_chosen)
+            .and_then(|wait| wait.kept.permission_mode))
+    }
+
+    fn owe(&self, host: &SharedHost, mode: Option<&str>) -> Result<(), String> {
+        self.held.owe(mode);
+        match host.services().execution_registry() {
+            Some(registry) => self
+                .held
+                .save(&mut registry.lock().unwrap_or_else(|p| p.into_inner())),
+            None => Ok(()),
+        }
+    }
+
+    /// The original goes on as it was.
+    pub(in crate::host) fn stays(self, host: &SharedHost) {
+        if let Err(error) = self.owe(host, self.before.as_deref()) {
+            // The courier's next pass saves it.
+            tracing::warn!(%error, "cannot save which permission mode a conversation is owed");
+        }
+    }
+
+    /// Gives the process in `handle` the settings, as far as its provider
+    /// takes them within `patience`. A mode it doesn't take stays owed, and
+    /// the window says which setting to look at.
+    pub(in crate::host) fn give(&self, handle: &runtime::Handle, patience: Duration) {
+        let by = Instant::now() + patience;
+        let left = |most: Duration| most.min(by.saturating_duration_since(Instant::now()));
+        let model = Kept {
+            permission_mode: None,
+            ..self.kept.clone()
+        };
+        let mode = Kept {
+            permission_mode: self.kept.permission_mode.clone(),
+            ..Kept::default()
+        };
+        // Apart, since the account may not offer the model.
+        for kept in [model, mode] {
+            if kept.commands(&Kept::default()).is_empty() {
+                continue;
+            }
+            if let Err(error) = kept.give(handle, left(READY), left(CONFIRM), || Ok(true)) {
+                tracing::warn!(%error, "a conversation doesn't have a setting it had on its last account");
+            }
+        }
+    }
+}
+
 /// Closes `session`, where a conversation arrived that was closed on its way.
 /// Returns whether it is closed.
 fn close_arrived(host: &SharedHost, session: &chat::Session) -> bool {
@@ -3196,8 +3328,10 @@ pub(super) fn owed_mode(
     }
     // It may change from here on. The courier saves that, since the caller
     // can hold the registry.
-    if moving.is_none_or(|moving| !moving.carries(chat)) {
-        modes.note(&conversation, None);
+    if !handle.is_completed()
+        && moving.is_none_or(|moving| !moving.carries(chat))
+        && modes.given(&conversation, &mode)
+    {
         drop(state);
         if let Some(courier) = &courier {
             courier.wake();
