@@ -2001,3 +2001,59 @@ fn stepping_from_a_match_in_a_quote_folds_it() {
     }
     assert!(landed.contains(&true) && landed.contains(&false));
 }
+
+/// Opening a subagent and coming back each search what is shown then, though
+/// nothing else happens in the chat.
+#[test]
+fn find_counts_the_matches_of_the_subagent_opened_and_of_the_chat_come_back_to() {
+    preparation::retirement_barrier();
+    let (mut app, target, handle) = runtime("unrelated");
+    // More than is searched in place.
+    let messages = |count: usize| -> Vec<_> {
+        let snapshot = handle.snapshot();
+        (0..count)
+            .map(|index| {
+                let mut item = (*snapshot.items[0]).clone();
+                item.id = format!("item-{index}");
+                if let ItemContent::Text { text, .. } = &mut item.content {
+                    *text = format!("needle {index}");
+                }
+                Arc::new(item)
+            })
+            .collect()
+    };
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items = messages(20);
+    snapshot.subagents = vec![chat::Subagent {
+        id: "child".into(),
+        kind: "reviewer".into(),
+        description: "Scoped child".into(),
+        status: chat::ToolStatus::Succeeded,
+        model: None,
+        waiting: false,
+        detail: String::new(),
+        background: true,
+        items: messages(30),
+    }];
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.find_count(), "1 of 20");
+
+    for (selected, found) in [(Some("child"), "30 matches"), (None, "20 matches")] {
+        // The search before this one gives up its slot as it is dropped.
+        preparation::retirement_barrier();
+        let shown = app.handle_chat_ui(Action::SelectSubagent(target, selected.map(str::to_owned)));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.find_count(), "Searching…");
+        // Only what choosing the row asked for goes on.
+        let reply = raw_reply(shown);
+        drop(app.handle_chat_ui(reply));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.find_count(), found, "{selected:?}");
+    }
+}

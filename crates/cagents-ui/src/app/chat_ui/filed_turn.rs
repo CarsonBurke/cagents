@@ -76,18 +76,26 @@ impl Runtime {
                 (find_navigation::canonical(id) == item).then(|| (index, id.to_owned()))
             })
     }
-
-    /// Has the conversation itself shown, and nothing else on its way there.
-    fn make_way_for_turn(&mut self) {
-        if self.selected_subagent.is_some() {
-            self.select_subagent(None);
-        }
-        self.find_navigation.cancel();
-        self.scroll_memory.cancel_history_wheel();
-    }
 }
 
 impl Cagents {
+    /// Has the conversation itself shown, and nothing else on its way there.
+    fn make_way_for_turn(&mut self, target: Target) -> Task<Message> {
+        let shown = if self
+            .chat_runtime(target)
+            .is_some_and(|runtime| runtime.selected_subagent.is_some())
+        {
+            self.show_subagent(target, None)
+        } else {
+            Task::none()
+        };
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.find_navigation.cancel();
+            runtime.scroll_memory.cancel_history_wheel();
+        }
+        shown
+    }
+
     /// Opens `session` and goes to its transcript item `item`, the turn in
     /// which it filed a candidate.
     pub(in crate::app) fn open_filed_turn(
@@ -175,10 +183,12 @@ impl Cagents {
         }
         let target = runtime.target;
         if let Some((index, id)) = runtime.loaded_place(&wish.item) {
-            runtime.make_way_for_turn();
+            let shown = self.make_way_for_turn(target);
             // It lands on the item, not on the line of a fold holding it.
-            runtime.open_fold_holding(&id);
-            return self.seek_history(target, index, Some(0.0));
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                runtime.open_fold_holding(&id);
+            }
+            return Task::batch([shown, self.seek_history(target, index, Some(0.0))]);
         }
         let Some(answer) = answer else {
             // The window may still be on its way there.
@@ -191,11 +201,12 @@ impl Cagents {
         match answer {
             Ok(Some(found)) => match (found.known, found.earlier) {
                 (Some(index), _) => {
-                    runtime.make_way_for_turn();
-                    wish.moves = Some(runtime.find_navigation.moves());
+                    let shown = self.make_way_for_turn(target);
+                    wish.moves =
+                        (self.chat_runtime(target)).map(|runtime| runtime.find_navigation.moves());
                     let seek = self.seek_history(target, index, Some(0.0));
                     // Once it is loaded, a fold holding it can be opened.
-                    Task::batch([seek, self.await_filed_turn(wish)])
+                    Task::batch([shown, seek, self.await_filed_turn(wish)])
                 }
                 (None, Earlier::Loading) => self.await_filed_turn(wish),
                 (None, Earlier::None | Earlier::Failed | Earlier::NeedsResume) => {
