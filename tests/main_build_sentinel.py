@@ -532,7 +532,7 @@ if Path('warning-' + lane).exists():
 
     def test_an_issue_body_with_every_lane_failing_stays_under_githubs_limit(self):
         # Little enough that every lane's longest excerpt doesn't fit.
-        limit = patch.object(sentinel, "ISSUE_BODY_LIMIT", 36_000)
+        limit = patch.object(sentinel, "ISSUE_BODY_LIMIT", 28_000)
         limit.start()
         self.addCleanup(limit.stop)
         long = {lane: f"error: {lane} ```fenced```\n" * 2000 for lane in sentinel.CHECKS}
@@ -596,14 +596,14 @@ if Path('warning-' + lane).exists():
             self.assertEqual(entry[2][-2:], ['--message-format', 'json'])
             self.assertEqual(entry[3], 'fw16')
 
-    def test_commit_before_the_dictation_helper_skips_only_its_lane(self):
+    def test_commit_before_the_transcript_crate_skips_only_its_lane(self):
         self.tick()
-        self.command("git", "-C", str(self.origin), "rm", "-q", "crates/cagents-dictate/Cargo.toml")
-        earlier = self.commit("before the dictation helper")
+        self.command("git", "-C", str(self.origin), "rm", "-q", "crates/cagents-ui-transcript/Cargo.toml")
+        earlier = self.commit("before the transcript crate")
         self.now += 120
         self.tick()
         self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == earlier],
-                         ["daemon", "ui", "cef", "transcript"])
+                         ["daemon", "ui"])
 
     def test_failure_is_reported_and_closed_issue_reopened_then_recovery_reported(self):
         self.tick()
@@ -3021,6 +3021,28 @@ for name in BINS:
         self.assertEqual(set(verdict["lanes"]), set(sentinel.TEST_LANES))
         self.assertEqual(verdict["lanes"]["cli"], {"status": 0, "seconds": 0, "github": True})
         self.assertNotIn("github", verdict["lanes"]["host"])
+
+    def test_a_pre_transition_commit_credits_only_the_lanes_its_workflow_ran(self):
+        self.github_tests(*sentinel.TEST_LANES)
+        workflow = self.origin / ".github/workflows/rust.yml"
+        workflow.parent.mkdir(parents=True, exist_ok=True)
+        workflow.write_text("jobs:\n  lane:\n    strategy:\n      matrix:\n        lane: [cli, editor, ui, host]\n")
+        before = self.commit("before dictate and cef moved to GitHub")
+        workflow.write_text("jobs:\n  lane:\n    strategy:\n      matrix:\n        lane: [cli, editor, ui, host, dictate, cef]\n")
+        after = self.commit("after dictate and cef moved to GitHub")
+        self.rust_runs = {before: {"number": 1, "result": "success"}, after: {"number": 2, "result": "success"}}
+
+        old_verdict = sentinel.require_tests(self.repo, self.state, before)
+        self.assertTrue(old_verdict["passed"])
+        self.assertEqual([lane for sha, lane in self.recorded_tests() if sha == before], ["dictate", "cef"])
+        self.assertTrue(old_verdict["lanes"]["cli"]["github"])
+        self.assertNotIn("github", old_verdict["lanes"]["dictate"])
+        self.assertNotIn("github", old_verdict["lanes"]["cef"])
+
+        new_verdict = sentinel.require_tests(self.repo, self.state, after)
+        self.assertTrue(new_verdict["passed"])
+        self.assertEqual([lane for sha, lane in self.recorded_tests() if sha == after], [])
+        self.assertTrue(all(entry.get("github") for entry in new_verdict["lanes"].values()))
 
     def test_a_requested_commit_github_did_not_pass_runs_every_lane_here(self):
         self.github_tests("cli", "ui")
