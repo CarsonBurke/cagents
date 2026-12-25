@@ -4,7 +4,7 @@
 use super::*;
 use crate::digest::sha256_hex;
 use crate::terminal_ipc::UpgradeRelaunch;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
 
 pub(crate) type TerminalHistories = BTreeMap<crate::model::TerminalId, Reference>;
 
@@ -51,7 +51,7 @@ impl Store {
             .ok_or_else(|| "The terminal lineage store is missing".into())
     }
 
-    fn create_terminal_history_store(&self, lasts: Lasts) -> Result<Self, String> {
+    fn create_terminal_history_store(&self) -> Result<Self, String> {
         let created = fs_safety::create_directory_beneath(&self.root, Path::new(DIRECTORY), 0o700)
             .map_err(|error| error.to_string())?;
         if let fs_safety::DirectoryCreation::Unverified { reason, .. } = &created {
@@ -59,9 +59,7 @@ impl Store {
                 "Upgrade lineage directory could not be verified: {reason}"
             ));
         }
-        let archive = Self::from_private_root(created.into_directory())?;
-        self.sync_for(lasts)?;
-        Ok(archive)
+        Self::from_private_root(created.into_directory())
     }
 
     /// For a checkpoint, which refers to this past a restart of the computer.
@@ -91,67 +89,88 @@ impl Store {
         relaunches: &[UpgradeRelaunch],
         lasts: Lasts,
     ) -> Result<Reference, String> {
-        let archive = self.create_terminal_history_store(lasts)?;
         Ok(Reference {
-            sources: archive.write_history(sources, lasts)?,
-            relaunches: archive.write_history(relaunches, lasts)?,
+            sources: self.archive_history(sources, lasts)?,
+            relaunches: self.archive_history(relaunches, lasts)?,
         })
     }
 
-    fn write_history<T: Serialize>(
+    fn archive_history<T: Serialize>(
         &self,
         entries: &[T],
         lasts: Lasts,
     ) -> Result<Option<String>, String> {
-        let mut prior = None;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let archive = self.create_terminal_history_store()?;
+        let mut pages: Vec<String> = Vec::with_capacity(entries.len());
         for entry in entries {
-            prior = Some(self.append_history(prior, entry, lasts)?);
+            pages.push(archive.append_history(pages.last().cloned(), entry)?);
         }
-        if prior.is_some() {
-            self.sync_for(lasts)?;
+        if lasts == Lasts::Always {
+            self.keep_pages(&archive, &pages)?;
         }
-        Ok(prior)
+        Ok(pages.pop())
+    }
+
+    /// Brings pages to the disk, whoever wrote them. One that is there, with
+    /// its name, becomes read-only: each checkpoint names every page of every
+    /// terminal again, and waits only for those that aren't.
+    fn keep_pages(&self, archive: &Self, pages: &[String]) -> Result<(), String> {
+        let open = |page: &str| {
+            archive
+                .open_evidence(page)?
+                .ok_or_else(|| "An upgrade lineage page disappeared".to_owned())
+        };
+        let mut kept = Vec::new();
+        for page in pages {
+            let file = open(page)?;
+            let metadata = file.metadata().map_err(|error| error.to_string())?;
+            if !metadata.permissions().readonly() {
+                file.sync_all().map_err(|error| error.to_string())?;
+                kept.push(page);
+            }
+        }
+        if kept.is_empty() {
+            return Ok(());
+        }
+        archive.sync()?;
+        self.sync()?;
+        for page in kept {
+            // One that stays writable is only flushed again.
+            let _ = open(page)?.set_permissions(std::fs::Permissions::from_mode(0o400));
+        }
+        Ok(())
     }
 
     fn append_history<T: Serialize>(
         &self,
         prior: Option<String>,
         entry: &T,
-        lasts: Lasts,
     ) -> Result<String, String> {
         let link = Link { prior, entry };
         let bytes = encode_bounded(&link, "One upgrade lineage page exceeds its byte limit")?;
         let digest = sha256_hex(&bytes);
         match self.read_named(&digest)? {
-            Some(saved) if saved == bytes => self.keep_lineage_page(&digest, lasts)?,
+            Some(saved) if saved == bytes => {}
             // Its name says what belongs in it. A power cut can leave a page
             // that nothing lasting referred to empty or cut short.
-            Some(_) => self.publish_named(&digest, &bytes, fs_safety::rename_within, lasts)?,
-            None => self.publish_lineage_page(&digest, &bytes, lasts)?,
+            Some(_) => {
+                self.publish_named(&digest, &bytes, fs_safety::rename_within, Lasts::ThisBoot)?
+            }
+            None => self.publish_lineage_page(&digest, &bytes)?,
         }
         Ok(digest)
     }
 
-    fn publish_lineage_page(&self, name: &str, bytes: &[u8], lasts: Lasts) -> Result<(), String> {
-        if let Err(error) = self.publish_named(name, bytes, fs_safety::rename_new_within, lasts) {
-            if self.read_named(name)?.as_deref() != Some(bytes) {
-                return Err(error);
-            }
-            self.keep_lineage_page(name, lasts)?;
-            self.sync_for(lasts)?;
+    fn publish_lineage_page(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let published =
+            self.publish_named(name, bytes, fs_safety::rename_new_within, Lasts::ThisBoot);
+        if published.is_err() && self.read_named(name)?.as_deref() == Some(bytes) {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    /// Whoever wrote the page already there need not have waited for the disk.
-    fn keep_lineage_page(&self, name: &str, lasts: Lasts) -> Result<(), String> {
-        if lasts == Lasts::Always {
-            fs_safety::open_beneath(&self.root, Path::new(name))
-                .map_err(|error| error.to_string())?
-                .sync_all()
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
+        published
     }
 
     #[cfg(feature = "host")]
@@ -161,10 +180,10 @@ impl Store {
         owner: [u8; 32],
         history: &Option<Reference>,
     ) -> Result<(), String> {
-        let archive = self.create_terminal_history_store(Lasts::ThisBoot)?;
+        let archive = self.create_terminal_history_store()?;
         let name = holder_binding_name(record, owner)?;
         let bytes = serde_json::to_vec(history).map_err(|error| error.to_string())?;
-        archive.publish_lineage_page(&name, &bytes, Lasts::ThisBoot)
+        archive.publish_lineage_page(&name, &bytes)
     }
 
     #[cfg(feature = "host")]
@@ -191,8 +210,8 @@ impl Store {
         prior: &Reference,
         source: &TerminalSession,
     ) -> Result<Reference, String> {
-        let archive = self.create_terminal_history_store(Lasts::ThisBoot)?;
-        let sources = archive.append_history(prior.sources.clone(), source, Lasts::ThisBoot)?;
+        let archive = self.create_terminal_history_store()?;
+        let sources = archive.append_history(prior.sources.clone(), source)?;
         Ok(Reference {
             sources: Some(sources),
             relaunches: prior.relaunches.clone(),
@@ -283,8 +302,7 @@ impl Store {
         &self,
         sources: &[chat::Session],
     ) -> Result<Option<String>, String> {
-        self.create_terminal_history_store(Lasts::Always)?
-            .write_history(sources, Lasts::Always)
+        self.archive_history(sources, Lasts::Always)
     }
 
     pub(crate) fn read_recovery_chats(&self, head: String) -> Result<Vec<chat::Session>, String> {
@@ -297,8 +315,8 @@ impl Store {
         head: Option<String>,
         source: &chat::Session,
     ) -> Result<String, String> {
-        self.create_terminal_history_store(Lasts::ThisBoot)?
-            .append_history(head, source, Lasts::ThisBoot)
+        self.create_terminal_history_store()?
+            .append_history(head, source)
     }
 
     #[cfg(feature = "host")]
@@ -378,8 +396,7 @@ impl Store {
         &self,
         aliases: &[ChatSource],
     ) -> Result<Option<String>, String> {
-        self.create_terminal_history_store(Lasts::Always)?
-            .write_history(aliases, Lasts::Always)
+        self.archive_history(aliases, Lasts::Always)
     }
 
     pub(crate) fn read_chat_aliases(&self, head: String) -> Result<Vec<ChatSource>, String> {
@@ -474,7 +491,6 @@ mod tests {
     use crate::digest::sha256_hex;
     use crate::model::{BootId, HostIncarnation, HostSessionId, TerminalContinuity, TerminalId};
     use crate::terminal_ipc::{TerminalDescriptor, TerminalLineage, TerminalLineageEvidence};
-    use std::os::unix::fs::PermissionsExt;
 
     fn proof(generation: usize) -> HostSessionProof {
         HostSessionProof {
@@ -501,6 +517,33 @@ mod tests {
         }
     }
 
+    /// The pages of a holder's record wait for no disk. A checkpoint's do, and
+    /// then are read-only, which spares the next checkpoint the same wait.
+    #[test]
+    fn a_checkpoint_keeps_the_pages_a_holder_wrote() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let shell = LaunchRecipe::shell(directory.path().into()).unwrap();
+        let id = TerminalId::new();
+        let sources = [0, 1].map(|generation| source(id, &proof(generation), &shell));
+        let modes = || {
+            std::fs::read_dir(directory.path().join(DIRECTORY))
+                .unwrap()
+                .map(|page| page.unwrap().metadata().unwrap().permissions().mode() & 0o777)
+                .collect::<Vec<_>>()
+        };
+        let held = store.archive_holder_history(&sources[..1], &[]).unwrap();
+        assert_eq!(modes(), [0o600]);
+        let saved = store.archive_terminal_history(&sources, &[]).unwrap();
+        assert_eq!(modes(), [0o400; 2]);
+        assert_eq!(
+            store.archive_terminal_history(&sources, &[]).unwrap(),
+            saved
+        );
+        assert_eq!(store.read_terminal_history(&saved).unwrap().0, sources);
+        assert_eq!(store.read_terminal_history(&held).unwrap().0, sources[..1]);
+    }
+
     #[test]
     fn pages_that_a_power_cut_left_empty_are_written_again() {
         let directory = crate::test_fixture::tempdir().unwrap();
@@ -518,7 +561,13 @@ mod tests {
 
         let saved = store.archive_terminal_history(&sources, &[]).unwrap();
         assert_eq!(saved, held);
-        assert_eq!(store.read_terminal_history(&saved).unwrap().0, sources);
+        assert_eq!(store.read_terminal_history(&held).unwrap().0, sources);
+        assert_eq!(
+            std::fs::read_dir(directory.path().join(DIRECTORY))
+                .unwrap()
+                .count(),
+            2
+        );
     }
 
     #[test]

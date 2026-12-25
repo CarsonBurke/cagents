@@ -2405,7 +2405,6 @@ pub mod handoff {
         /// to it. They see it as soon as it is in place, also when whoever
         /// wrote it is killed, so nobody waits for the disk. A service that
         /// takes over many terminals and chats would, several times for each.
-        #[cfg(any(feature = "host", test))]
         ThisBoot,
         /// Past a power cut.
         Always,
@@ -2916,7 +2915,6 @@ pub mod handoff {
 
         fn sync_for(&self, lasts: Lasts) -> Result<(), String> {
             match lasts {
-                #[cfg(any(feature = "host", test))]
                 Lasts::ThisBoot => Ok(()),
                 Lasts::Always => self.sync(),
             }
@@ -3532,14 +3530,19 @@ pub mod handoff {
             let claim = "recovery.json";
             let evidence = br#"{"settled":false}"#;
             store
-                .publish_named(claim, evidence, |root, temporary, destination| {
-                    assert!(store.read_named(claim).unwrap().is_none());
-                    assert_eq!(
-                        std::fs::read(directory.path().join(temporary)).unwrap(),
-                        evidence
-                    );
-                    fs_safety::rename_new_within(root, temporary, destination)
-                })
+                .publish_named(
+                    claim,
+                    evidence,
+                    |root, temporary, destination| {
+                        assert!(store.read_named(claim).unwrap().is_none());
+                        assert_eq!(
+                            std::fs::read(directory.path().join(temporary)).unwrap(),
+                            evidence
+                        );
+                        fs_safety::rename_new_within(root, temporary, destination)
+                    },
+                    Lasts::Always,
+                )
                 .unwrap();
             assert!(store.create_named(claim, br#"{"settled":true}"#).is_err());
             assert_eq!(store.read_named(claim).unwrap().unwrap(), evidence);
