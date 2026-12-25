@@ -1698,6 +1698,9 @@ enum PublicationSource {
 
 pub(in crate::host) struct ClientPeer {
     pid: Option<u32>,
+    /// That process by its identity, for a peer in one of the daemon's
+    /// terminals or providers.
+    process: Option<crate::daemon::holder_registry::Process>,
     requires_session_authority: bool,
     /// Whether the kernel proved this peer runs outside OS confinement on Linux.
     unconfined: bool,
@@ -1751,6 +1754,7 @@ impl SharedClientStanding {
         &self,
         client: ClientId,
         pid: Option<u32>,
+        process: Option<crate::daemon::holder_registry::Process>,
         requires_session_authority: bool,
         unconfined: bool,
         presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
@@ -1759,6 +1763,7 @@ impl SharedClientStanding {
             client,
             ClientPeer {
                 pid,
+                process,
                 requires_session_authority,
                 unconfined,
                 presenter,
@@ -1805,6 +1810,16 @@ impl SharedClientStanding {
         self.lock().peers.get(&client).and_then(|peer| peer.pid)
     }
 
+    pub(in crate::host) fn peer_process(
+        &self,
+        client: ClientId,
+    ) -> Option<crate::daemon::holder_registry::Process> {
+        self.lock()
+            .peers
+            .get(&client)
+            .and_then(|peer| peer.process.clone())
+    }
+
     pub(in crate::host) fn requires_session_authority(&self, client: ClientId) -> bool {
         self.lock()
             .peers
@@ -1829,6 +1844,7 @@ impl SharedClientStanding {
                 client,
                 ClientPeer {
                     pid: None,
+                    process: None,
                     requires_session_authority: false,
                     unconfined,
                     presenter: None,
@@ -2486,6 +2502,7 @@ impl HostState {
             self.client_standing.record_peer(
                 client,
                 pid,
+                None,
                 requires_session_authority,
                 false,
                 presenter,
