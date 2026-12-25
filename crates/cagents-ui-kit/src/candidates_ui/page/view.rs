@@ -583,16 +583,18 @@ impl Page {
         .spacing(space::S)
         .estimate(TIMELINE_ESTIMATE);
         let scroll = crate::interaction::overflow_fade_y(
-            crate::ui_controls::keep_in_place_from_end(
-                widget::scrollable(widget::container(timeline).padding(
-                    design::with_vertical_rail(Padding::from([space::M, space::L])),
-                ))
-                .anchor_bottom()
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill),
+            crate::text_selection::drag_scroll_from_end(
+                crate::ui_controls::keep_in_place_from_end(
+                    widget::scrollable(widget::container(timeline).padding(
+                        design::with_vertical_rail(Padding::from([space::M, space::L])),
+                    ))
+                    .anchor_bottom()
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                ),
             ),
             design::base,
         );

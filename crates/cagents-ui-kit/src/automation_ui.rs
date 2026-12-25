@@ -5367,12 +5367,14 @@ impl State {
             || cosmic::iced::widget::scrollable::Direction::Vertical(crate::design::scrollbar());
         let content: Element<'_, Action> = if scrolls {
             crate::interaction::overflow_fade_y(
-                widget::scrollable(content.padding(crate::design::with_vertical_rail(
-                    cosmic::iced::Padding::from(space::L),
-                )))
-                .direction(vertical())
-                .height(Length::Fill)
-                .width(Length::Fill),
+                crate::text_selection::drag_scroll(
+                    widget::scrollable(content.padding(crate::design::with_vertical_rail(
+                        cosmic::iced::Padding::from(space::L),
+                    )))
+                    .direction(vertical())
+                    .height(Length::Fill)
+                    .width(Length::Fill),
+                ),
                 crate::design::base,
             )
         } else {

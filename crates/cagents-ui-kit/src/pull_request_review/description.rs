@@ -240,7 +240,7 @@ impl State {
         .width(Length::Fill)
         .height(Length::Fill);
         widget::column::with_capacity(2)
-            .push(page)
+            .push(crate::text_selection::drag_scroll(page))
             .push_maybe(answer)
             .height(Length::Fill)
             .into()
@@ -598,6 +598,57 @@ mod tests {
             state.take_effects().as_slice(),
             [Effect::OpenUrl(url)] if url.as_str() == "https://example.com/a"
         ));
+    }
+
+    #[test]
+    fn a_drag_held_past_the_descriptions_edge_scrolls_it_until_it_ends() {
+        use crate::text_selection::drag_scroll::probe::{Dragging, HEIGHT};
+        use cosmic::iced::{Event, Point, window};
+
+        let paragraphs = |range: std::ops::Range<usize>| -> String {
+            range.map(|i| format!("Paragraph {i}.\n\n")).collect()
+        };
+        let wide = "wide ".repeat(200);
+        let mut state = opened();
+        state.describe_now(&format!(
+            "{}```\n{wide}\n```\n\n{}",
+            paragraphs(0..30),
+            paragraphs(30..90)
+        ));
+        let page = || state.description_page(None, 900.0);
+        let mut drag = Dragging::new();
+        let inside = Point::new(60.0, 60.0);
+        let below = Point::new(60.0, HEIGHT + 80.0);
+        let above = Point::new(60.0, -80.0);
+
+        drag.settle(page, inside);
+        let moved = cosmic::iced::mouse::Event::CursorMoved { position: below };
+        drag.send(page(), Event::Mouse(moved), below);
+        let still = drag.redraw(page(), below);
+        assert!(!still.again && still.page == 0.0, "nothing is dragged");
+
+        drag.hold(page, inside, below);
+        let end = drag.settle(page, below);
+        assert!(end.page > 600.0, "it scrolled {}", end.page);
+        assert!(!end.inside, "the wide code stays where it is");
+        drag.release(page(), below);
+        assert!(drag.selected().contains("Paragraph 89."));
+        assert!(drag.selected().contains("Paragraph 30."));
+
+        // Held above, it goes back until the button or the window is let go.
+        for unfocused in [false, true] {
+            drag.hold(page, inside, above);
+            let before = drag.redraw(page(), above).page;
+            let reached = drag.redraw(page(), above).page;
+            assert!(0.0 < reached && reached < before, "{reached} of {before}");
+            if unfocused {
+                let left = Event::Window(window::Event::Unfocused);
+                drag.send(page(), left, above);
+            } else {
+                drag.release(page(), above);
+            }
+            assert_eq!(drag.settle(page, above).page, reached);
+        }
     }
 
     #[test]

@@ -633,3 +633,38 @@ fn the_changes_stay_in_place_while_they_are_read_again() {
     in_place(shown(&page, None));
     assert!(page.outdated.is_empty());
 }
+
+/// A conversation is anchored to its end, so that is where a drag up it starts.
+#[test]
+fn a_drag_held_above_the_conversation_scrolls_back_to_where_its_text_starts() {
+    use crate::text_selection::drag_scroll::probe::{Dragging, HEIGHT};
+    use cosmic::iced::Point;
+
+    let mut candidate = candidate(1, "Fix", 100);
+    candidate.description = (0..90).map(|i| format!("Paragraph {i}.\n\n")).collect();
+    let page = Page::new(candidate.id, Some(candidate), Vec::new());
+    let facts = crate::candidates_ui::Facts::default();
+    let healthy = crate::daemon_health::State::Responsive;
+    let shown = || {
+        page.view(view::Context {
+            facts: &facts,
+            unusable: &[],
+            modal_open: false,
+            now_ms: 1_000,
+            local: true,
+            daemon_health: &healthy,
+            steward: None,
+        })
+    };
+    let mut drag = Dragging::new();
+    let inside = Point::new(200.0, HEIGHT / 2.0);
+    let above = Point::new(200.0, -80.0);
+
+    let end = drag.settle(shown, inside).page;
+    assert!(end > 600.0, "it starts at its end, {end} down");
+    drag.hold(shown, inside, above);
+    let start = drag.settle(shown, above).page;
+    assert!(start < 60.0, "it stopped {start} down");
+    drag.release(shown(), above);
+    assert!(drag.selected().starts_with("Paragraph 0."));
+}

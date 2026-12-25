@@ -458,7 +458,7 @@ impl Runtime {
             .into(),
             State::Answered {
                 markdown, fences, ..
-            } => widget::container(
+            } => widget::container(crate::text_selection::drag_scroll(
                 widget::scrollable(
                     crate::code_fence::view(
                         markdown,
@@ -473,7 +473,7 @@ impl Runtime {
                 // A link at its edge keeps all of its outline.
                 .overhang(design::BORDER_WIDTH)
                 .width(Length::Fill),
-            )
+            ))
             .max_height(ANSWER_HEIGHT)
             .into(),
             State::Failed(reason) | State::Lost(reason) | State::Unconfirmed(reason) => {

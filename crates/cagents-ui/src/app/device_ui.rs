@@ -4580,7 +4580,7 @@ impl Cagents {
                     &cosmic::theme::active(),
                     self.settings.editor_font_size(),
                 );
-                widget::container(
+                widget::container(crate::text_selection::drag_scroll(
                     widget::scrollable(
                         widget::container(
                             crate::code_fence::view(&preview.items, settings, &preview.fences)
@@ -4594,7 +4594,7 @@ impl Cagents {
                     ))
                     .width(Length::Fill)
                     .height(Length::Fill),
-                )
+                ))
                 .class(design::surface(None, [design::RADIUS_S; 4], true))
                 .width(Length::Fill)
                 .height(Length::Fill)

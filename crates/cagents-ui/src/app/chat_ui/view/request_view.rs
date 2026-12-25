@@ -513,15 +513,17 @@ impl<'a> RequestCard<'a> {
         .map(move |uri| action(Action::OpenSharedUrl(target, uri.as_str().into())));
         crate::interaction::more_below_until_read(
             widget::container(crate::interaction::overflow_fade_y(
-                widget::scrollable(
-                    widget::container(plan)
-                        .max_width(design::READABLE_MEASURE)
-                        .padding([step::GAP_S as u16, step::GAP_M as u16]),
-                )
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .height(Length::Shrink),
+                crate::text_selection::drag_scroll(
+                    widget::scrollable(
+                        widget::container(plan)
+                            .max_width(design::READABLE_MEASURE)
+                            .padding([step::GAP_S as u16, step::GAP_M as u16]),
+                    )
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .height(Length::Shrink),
+                ),
                 design::base,
             ))
             .class(design::surface(
@@ -1102,15 +1104,17 @@ impl Runtime {
         }
         let several = cards.len() > 1;
         let cards = crate::interaction::overflow_fade_y(
-            widget::scrollable(
-                widget::column::with_children(cards)
-                    .spacing(step::GAP_M)
-                    .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-            )
-            .direction(iced::widget::scrollable::Direction::Vertical(
-                design::scrollbar(),
-            ))
-            .height(Length::Shrink),
+            crate::text_selection::drag_scroll(
+                widget::scrollable(
+                    widget::column::with_children(cards)
+                        .spacing(step::GAP_M)
+                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                )
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    design::scrollbar(),
+                ))
+                .height(Length::Shrink),
+            ),
             design::base,
         );
         // Around what scrolls: a card inside can't tell that the pane is cut
