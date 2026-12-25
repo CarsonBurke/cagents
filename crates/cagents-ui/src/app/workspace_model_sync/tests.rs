@@ -9604,11 +9604,13 @@ fn a_refused_checkout_says_what_is_there_and_why_a_retry_cannot_start() {
     assert_eq!(held.absence, Absence::Unverified);
 
     let registry = std::mem::replace(&mut app.workspace_model.identity, NO_REGISTRY);
-    app.status = None;
     drop(app.update(Message::MissingCheckout(Action::RetrySharing(id))));
     assert!(!app.missing_checkout(id).expect("still held").retrying);
     assert_eq!(
-        app.status.as_ref().map(|notice| notice.message.clone()),
+        app.notices
+            .entries
+            .back()
+            .map(|entry| entry.notice.message.clone()),
         Some(
             "Can't reach the background service. Retry sharing once it's connected again."
                 .to_owned()
