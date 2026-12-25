@@ -1531,11 +1531,10 @@ impl LocalHandle {
     ) -> Result<Option<super::super::FileChangeReply>, String> {
         self.0.cache_reader.file_query(command)
     }
-    /// Whether a provider is still there to give earlier messages.
+    /// Whether the actor still gives earlier messages: from its provider, or
+    /// from the saved conversation it reads.
     fn live(&self) -> bool {
-        !self.0.history_only
-            && !self.0.completed.load(Ordering::Acquire)
-            && !self.0.stop.load(Ordering::Acquire)
+        !self.0.completed.load(Ordering::Acquire) && !self.0.stop.load(Ordering::Acquire)
     }
     /// Finds text in the cached conversation, off the actor and its store.
     /// A search that comes to the oldest cached item has the provider's
