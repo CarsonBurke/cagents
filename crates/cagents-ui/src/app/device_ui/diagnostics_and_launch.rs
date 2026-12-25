@@ -334,7 +334,7 @@ impl State {
                         _ => self
                             .unconfirmed_save
                             .as_ref()
-                            .and_then(|save| save.submissions.iter().next().copied()),
+                            .and_then(|save| save.submissions.last().copied()),
                     }
                     .map(unsaved::Saving::Version),
                 },

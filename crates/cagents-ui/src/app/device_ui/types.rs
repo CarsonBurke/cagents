@@ -525,7 +525,8 @@ impl Panel {
 pub(super) struct UnconfirmedFileSave {
     pub(super) root: PathBuf,
     pub(super) path: PathBuf,
-    pub(super) submissions: HashSet<blake3::Hash>,
+    /// What was sent to be saved, the last one last.
+    pub(super) submissions: Vec<blake3::Hash>,
 }
 
 #[derive(Default)]

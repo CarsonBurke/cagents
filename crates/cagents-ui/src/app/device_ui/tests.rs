@@ -5629,7 +5629,7 @@ fn verification_can_recognize_a_prior_save_that_published_while_a_retry_was_wait
 
     assert_eq!(
         app.device_ui.unconfirmed_save.as_ref().unwrap().submissions,
-        HashSet::from([blake3::hash(b"unsaved draft")])
+        [blake3::hash(b"unsaved draft")]
     );
 
     drop(app.update_device(Action::Save));

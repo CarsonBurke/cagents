@@ -1447,3 +1447,33 @@ async fn edits_left_of_a_devices_file_come_back_over_that_file() {
     assert_eq!(asked_about(&runtime), Some("back\n"));
     assert_eq!(device.file("gone.txt"), "back\n");
 }
+
+/// They are there also where the first read lost the device, as when a window
+/// comes back before the network does.
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_left_of_a_devices_file_wait_for_the_link() {
+    if test_support::isolated_test(
+        "repository_widget::device_host::tests::edits_left_of_a_devices_file_wait_for_the_link",
+    ) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    unsaved::keep_in(copies.path().to_owned());
+    unsaved::leave_for_test(
+        copies.path(),
+        &place(Some(DEVICE), "notes.md"),
+        "first\n",
+        "mine\n",
+    );
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]).watching();
+    let (mut runtime, card) = device_pane(&device);
+    device.state().drop_at_connect = true;
+    open(&mut runtime, card, "notes.md").await;
+    assert!(matches!(&runtime.document, DocumentState::Failed { .. }));
+
+    device.state().unreachable = false;
+    hear(&mut runtime, card).await;
+    assert_eq!(text(&runtime), "mine\n");
+    assert!(runtime.is_dirty());
+    assert_eq!(asked_about(&runtime), None);
+}
