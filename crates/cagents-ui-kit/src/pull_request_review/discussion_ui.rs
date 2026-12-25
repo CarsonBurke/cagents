@@ -306,6 +306,7 @@ const UNREAD: &str =
 /// help, and the reason, which is beside the button, says what does.
 const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are at the top of the pull request's page.";
 const SAVING: &str = "Your review draft is still being saved. Try again in a moment.";
+const EARLY: &str = "What you wrote on a pull request before it loaded isn't saved. Open that pull request again, then send it or clear it.";
 const CHECKING_OUT: &str = "This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files. If they're hidden, press Show review files first.";
 
 pub(super) struct DiscussionState {
@@ -332,6 +333,9 @@ pub(super) struct DiscussionState {
     summary: text_editor::Content<cosmic::Renderer>,
     /// The comment box beneath the description.
     comment: text_editor::Content<cosmic::Renderer>,
+    /// What was typed there before the pull request had loaded, and with it
+    /// the text kept from last time, which this then joins.
+    early: text_editor::Content<cosmic::Renderer>,
     /// Why the comment box's last comment wasn't posted.
     comment_error: Option<String>,
     /// What is in the comment box is on its way to a chat.
@@ -389,6 +393,7 @@ impl Default for DiscussionState {
             submit_error: None,
             summary: text_editor::Content::new(),
             comment: text_editor::Content::new(),
+            early: text_editor::Content::new(),
             comment_error: None,
             asking: false,
             event: ReviewEvent::Comment,
@@ -420,6 +425,7 @@ impl DiscussionState {
             composer: self.composer.take(),
             summary: std::mem::take(&mut self.summary),
             comment: std::mem::take(&mut self.comment),
+            early: std::mem::take(&mut self.early),
             event: self.event,
             review_open: self.review_open,
             drafts_saved: self.drafts_saved,
@@ -456,6 +462,11 @@ impl DiscussionState {
         self.composer.is_some()
             || !self.summary.text().is_empty()
             || !self.comment.text().is_empty()
+    }
+
+    /// Whether anything was typed before the pull request had loaded.
+    pub(super) fn has_early_text(&self) -> bool {
+        !self.early.text().trim().is_empty()
     }
 
     /// Whether there is anything a save of the draft would keep.
@@ -661,6 +672,10 @@ impl State {
             })
         {
             Some(self.unsaved_draft())
+        } else if self.discussion.has_early_text()
+            || (self.parked_discussions.iter()).any(|(_, discussion)| discussion.has_early_text())
+        {
+            Some(EARLY)
         } else {
             None
         }
@@ -987,6 +1002,17 @@ impl State {
     }
 
     pub(super) fn update_discussion(&mut self, action: Action) -> ActionTask {
+        // Nothing can be saved before the pull request has loaded, so what is
+        // typed until then is no draft yet.
+        let action = match action {
+            Action::CommentBox(action) if !self.can_write_comment() => {
+                if self.load != LoadState::Ready {
+                    self.discussion.early.perform(action);
+                }
+                return ActionTask::none();
+            }
+            action => action,
+        };
         let text_edit = matches!(&action, Action::Composer(action) | Action::Summary(action) | Action::CommentBox(action) if action.is_edit());
         self.discussion.revision = self.discussion.revision.wrapping_add(1);
         if matches!(
@@ -1272,9 +1298,7 @@ impl State {
             Action::Summary(action) if !self.holds(cache::Sent::Summary) => {
                 self.discussion.summary.perform(action)
             }
-            Action::CommentBox(action) if self.can_write_comment() => {
-                self.discussion.comment.perform(action)
-            }
+            Action::CommentBox(action) => self.discussion.comment.perform(action),
             Action::AskAgent => {
                 if !self.discussion.asking
                     && !self.holds(cache::Sent::Comment)
@@ -1766,12 +1790,49 @@ impl State {
 
     /// Whether nothing is written in the comment box.
     pub fn answer_is_empty(&self) -> bool {
-        self.discussion.comment.is_empty()
+        self.box_content().is_empty()
     }
 
     /// Whether nothing worth sending is written in it.
     pub(super) fn answer_is_blank(&self) -> bool {
-        self.discussion.comment.text().trim().is_empty()
+        self.box_content().text().trim().is_empty()
+    }
+
+    /// What the comment box shows.
+    fn box_content(&self) -> &text_editor::Content<cosmic::Renderer> {
+        let DiscussionState { comment, early, .. } = &self.discussion;
+        if self.load == LoadState::Ready || (early.is_empty() && !comment.is_empty()) {
+            comment
+        } else {
+            early
+        }
+    }
+
+    /// Whether what the comment box shows can go to an agent, which needs
+    /// nothing GitHub has yet to answer.
+    pub(super) fn can_send_answer(&self) -> bool {
+        !self.is_handing_over()
+            && (self.can_write_comment()
+                || (self.load != LoadState::Ready && self.discussion.has_early_text()))
+    }
+
+    /// Has what was typed before the pull request loaded go on from the text
+    /// kept from last time, once the box can keep it.
+    pub(super) fn keep_early_text(&mut self) {
+        if !self.can_write_comment() || !self.discussion.has_early_text() {
+            return;
+        }
+        let early = std::mem::take(&mut self.discussion.early);
+        let written = self.discussion.comment.text();
+        let comment = if written.trim().is_empty() {
+            early
+        } else {
+            let mut comment =
+                text_editor::Content::with_text(&format!("{written}\n\n{}", early.text()));
+            comment.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            comment
+        };
+        self.set_comment(comment);
     }
 
     pub(super) fn written_comment(&self) -> String {
@@ -1791,6 +1852,9 @@ impl State {
 
     /// Empties the comment box.
     pub(super) fn take_comment(&mut self) -> String {
+        if self.load != LoadState::Ready {
+            return std::mem::take(&mut self.discussion.early).text();
+        }
         let text = self.discussion.comment.text();
         self.set_comment(text_editor::Content::new());
         text
@@ -1823,7 +1887,7 @@ impl State {
     /// What the comment box holds.
     #[cfg(any(test, feature = "test-support"))]
     pub fn answer_text(&self) -> String {
-        self.discussion.comment.text()
+        self.box_content().text()
     }
 
     /// Whether the popover that submits a review is open.
@@ -1831,7 +1895,7 @@ impl State {
         self.discussion.review_open
     }
 
-    /// Whether the comment box takes text: not while what is in it is, or may
+    /// Whether the comment box keeps what is written there: not while what is in it is, or may
     /// have been, posted, nor before the text kept from last time is back in it.
     pub(super) fn can_write_comment(&self) -> bool {
         self.load == LoadState::Ready && !self.holds(cache::Sent::Comment)
@@ -1847,18 +1911,21 @@ impl State {
         let target = self.target.as_ref()?;
         let ask = (!self.holds(cache::Sent::Comment) && !self.discussion.asking)
             .then_some(Action::AskAgent);
-        let editor = crate::ui_controls::field::editor("Comment", &self.discussion.comment)
+        let content = if answering.list.is_some() {
+            self.box_content()
+        } else {
+            &self.discussion.comment
+        };
+        let editor = crate::ui_controls::field::editor("Comment", content)
             .id(id)
             .placeholder(match answering.list {
-                Some(_) if self.load == LoadState::Loading => "Loading…",
                 Some(_) => "Say what its agent should change, or press Enter to go on",
                 None => "Write a comment, or what an agent should do",
             })
             .height(COMMENT_BOX_HEIGHT);
         let editor: Element<'_, Action> = match answering.list {
-            // The keys that go on through a list don't wait for the pull
-            // request to load, and a box with no action can't have the
-            // keyboard. It takes text only once it can keep it.
+            // Nothing in going through a list waits for the pull request to
+            // load: neither its keys nor what is typed.
             Some(enter_sends) => {
                 self.triage_keys(editor.on_action(Action::CommentBox), enter_sends)
             }

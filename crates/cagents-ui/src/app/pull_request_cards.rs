@@ -383,6 +383,7 @@ impl Cagents {
         let (returns, empties) = match &action {
             pull_request_review::Action::Discussion(action) => {
                 use pull_request_review::discussion_ui::Action as Discussion;
+                let action = unfenced(action);
                 (
                     matches!(action, Discussion::ToggleSteward),
                     matches!(
@@ -775,6 +776,16 @@ impl Cagents {
     }
 }
 
+/// What a control of the page asks for, without the revision it was drawn at.
+fn unfenced(
+    mut action: &pull_request_review::discussion_ui::Action,
+) -> &pull_request_review::discussion_ui::Action {
+    while let pull_request_review::discussion_ui::Action::Fenced { action: inner, .. } = action {
+        action = inner;
+    }
+    action
+}
+
 /// Whether the person is looking at the pull request as they do this, unlike
 /// a read that comes back or a refresh.
 fn attends(action: &pull_request_review::Action) -> bool {
@@ -785,12 +796,8 @@ fn attends(action: &pull_request_review::Action) -> bool {
         }
         Action::Description(action) => return !action.is_completion(),
         Action::Discussion(action) => {
-            let mut action = action;
-            while let Discussion::Fenced { action: inner, .. } = action {
-                action = inner;
-            }
             return !matches!(
-                action,
+                unfenced(action),
                 Discussion::Loaded { .. }
                     | Discussion::Finished { .. }
                     | Discussion::Reanchored { .. }
@@ -1170,7 +1177,8 @@ mod tests {
         // So does Enter in the box beneath, once with what was written there
         // on its way to an agent. It comes back if it didn't arrive.
         let answer = |app: &mut Cagents, action| {
-            let action = Action::Discussion(action);
+            // As the drawn box says it.
+            let action = pane(app, card).review.review_action(action);
             drop(app.update(Message::PullRequestReview { card, action }));
         };
         let load = |app: &mut Cagents, number| {
@@ -1211,6 +1219,14 @@ mod tests {
         answer(&mut app, Discussion::TurnPage { forward: true });
         assert_eq!(pane(&app, card).review.answer_text(), "Split this");
         assert_eq!(app.candidates_ui.unsent_comments().len(), 1);
+
+        // Taken out of the box, or sent again from there, it stays away.
+        let select = text_editor::Action::SelectAll;
+        answer(&mut app, Discussion::CommentBox(select));
+        let delete = text_editor::Action::Edit(text_editor::Edit::Delete);
+        answer(&mut app, Discussion::CommentBox(delete));
+        assert_eq!(pane(&app, card).review.answer_text(), "");
+        assert!(app.candidates_ui.unsent_comments().is_empty());
         assert_eq!(step(&mut app, true), (Some(9), None));
 
         // One opened from anywhere else is no longer one of the candidates.

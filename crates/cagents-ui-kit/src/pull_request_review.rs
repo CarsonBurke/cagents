@@ -1845,6 +1845,7 @@ impl State {
 
     pub fn update(&mut self, action: Action) -> ActionTask {
         let task = self.update_inner(action);
+        self.keep_early_text();
         let generation = self.generation;
         let authority_revision = self.authority_revision;
         let reveal = self
@@ -2864,7 +2865,7 @@ impl State {
             .is_none()
             .then_some(description::Landing::LastFile);
         let discussion = std::mem::take(&mut self.discussion);
-        if discussion.has_local_work()
+        if (discussion.has_local_work() || discussion.has_early_text())
             && let Some(target) = self.target.clone()
         {
             self.parked_discussions

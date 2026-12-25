@@ -1779,7 +1779,13 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
         };
-        let answer = pane.review.answer_id()?.clone();
+        // Going through the candidates, the box takes text from the start.
+        let answer = if pane.from_candidates.is_some() {
+            pane.review.triage_id()
+        } else {
+            pane.review.answer_id()
+        };
+        let answer = answer?.clone();
         // One typed right after a word, before the box has the keyboard, is
         // part of it.
         if text.trim().is_empty() && pane.review.answer_is_empty() {

@@ -94,10 +94,7 @@ impl State {
             Discussion::Send => {
                 if self.answer_is_blank() {
                     Triage::GoOn { forward: true }
-                } else if let Some(target) = self
-                    .target
-                    .clone()
-                    .filter(|_| self.can_write_comment() && !self.is_handing_over())
+                } else if let Some(target) = self.target.clone().filter(|_| self.can_send_answer())
                 {
                     Triage::Send(AgentAsk {
                         target,
@@ -149,7 +146,7 @@ impl State {
     ) -> Element<'a, Discussion> {
         let send = tooltip(
             crate::ui_controls::button::primary("Send").on_press_maybe(
-                (!self.answer_is_blank() && self.can_write_comment()).then_some(Discussion::Send),
+                (!self.answer_is_blank() && self.can_send_answer()).then_some(Discussion::Send),
             ),
             RichTip::new("Sends this to the agent that made it, and goes to the next one")
                 .shortcut(if enter_sends { "Enter" } else { SEND_KEYS }),
@@ -187,7 +184,8 @@ impl State {
                     .push(said(format!("This wasn’t sent: {why}")))
                     .push(tooltip(
                         button("Put in a chat").on_press_maybe(
-                            (!self.is_handing_over()).then_some(Discussion::AskAgent),
+                            (self.can_write_comment() && !self.is_handing_over())
+                                .then_some(Discussion::AskAgent),
                         ),
                         "Puts this in a chat with an agent, where you send it",
                     ))
@@ -284,9 +282,15 @@ mod tests {
     use crate::candidates::steward::Request;
     use cosmic::iced::{keyboard::key::NativeCode, widget::text_editor};
 
-    fn open() -> State {
+    fn opening() -> State {
         let mut state = test_support::state().0.with_descriptions(true);
         drop(state.update(Action::Open(test_support::target(1))));
+        drop(state.take_effects());
+        state
+    }
+
+    fn open() -> State {
+        let mut state = opening();
         test_support::finish_load(&mut state, test_support::loaded(Vec::new(), Vec::new()));
         drop(state.take_effects());
         state
@@ -319,6 +323,39 @@ mod tests {
         };
         assert_eq!(ask.text, "Split this");
         assert_eq!(state.answer_text(), "");
+    }
+
+    /// The person begins to write as the pull request opens. None of that is
+    /// lost, sent or not, and it keeps them from nothing.
+    #[test]
+    fn what_is_typed_before_the_pull_request_loads_is_kept_and_can_be_sent() {
+        let mut state = opening();
+        write(&mut state, "Split this");
+        assert!(!state.waits_for_draft());
+        let effects = send(&mut state, Discussion::Send);
+        let [Effect::Triage(Triage::Send(ask))] = &effects[..] else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(ask.text, "Split this");
+        assert_eq!(
+            send(&mut state, Discussion::Send),
+            [Effect::Triage(Triage::GoOn { forward: true })]
+        );
+
+        // Another opened meanwhile leaves it where it was written.
+        write(&mut state, "Rename it");
+        drop(state.update(Action::Open(test_support::target(2))));
+        assert_eq!(state.answer_text(), "");
+        assert!(state.restart_blocker().is_some());
+        drop(state.update(Action::Open(test_support::target(1))));
+        assert_eq!(state.answer_text(), "Rename it");
+
+        // It goes on from what was kept there from last time.
+        let mut before = open();
+        write(&mut before, "From last time");
+        state.restore_drafts(before.local_drafts(), None);
+        test_support::finish_load(&mut state, test_support::loaded(Vec::new(), Vec::new()));
+        assert_eq!(state.answer_text(), "From last time\n\nRename it");
     }
 
     #[test]
@@ -391,8 +428,7 @@ mod tests {
 
     #[test]
     fn the_keys_work_before_the_pull_request_has_loaded_and_from_a_file() {
-        let mut state = test_support::state().0.with_descriptions(true);
-        drop(state.update(Action::Open(test_support::target(1))));
+        let mut state = opening();
         assert!(state.answer_id().is_none());
         assert!(state.triage_id().is_some());
         let none = Modifiers::empty();

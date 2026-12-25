@@ -154,6 +154,24 @@ impl Cagents {
         Some(self.handle_pull_request_review(card, action))
     }
 
+    /// What a key on the tab of `card` does while the candidate it opened has
+    /// no page yet, and so no box to have the keyboard.
+    pub(super) fn candidate_tab_key(
+        &self,
+        card: CardId,
+        event: &keyboard::Event,
+    ) -> Option<ReviewAction> {
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+            return None;
+        };
+        pane.from_candidates?;
+        if pane.review.triage_id().is_some() || pane.review.target().is_some() {
+            return None;
+        }
+        pane.review
+            .triage_key(event, self.settings.chat_enter_sends)
+    }
+
     /// How `pane`'s comment box answers the pull request it shows.
     pub(super) fn answering(&self, pane: &PullRequestPane) -> Answering<'_> {
         let kept = pane.review.target().and_then(|target| {
