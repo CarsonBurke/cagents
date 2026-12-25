@@ -1385,7 +1385,9 @@ that its own first command turned down sends none.
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory. If it exits with zero, the prompt is sent; any other exit skips the
 run. If it runs out of time, the run fails. If cagents stops while the command runs,
-the run is recorded as interrupted and isn't sent again. At most four such
+the run is recorded as interrupted and isn't sent again; where it can't tell whether
+the command has ended, the automation is paused until the computer restarts. On
+macOS such a command can't run yet, so the run fails. At most four such
 commands run at once; a scheduled run that is due meanwhile waits up to 15 minutes.
 
 A run that finds too many agents at work isn't failed. It reads

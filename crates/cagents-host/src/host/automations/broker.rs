@@ -24,7 +24,7 @@ use crate::{
     automations::{Automation, Firing, FiringState, SessionMode, StartProblem, Trigger},
     host::{
         agent_execution::{self, continuation::Routed},
-        model::{AccountRoute, AutomationsChanged, Claimed, SlotRetry},
+        model::{AccountRoute, AutomationsChanged, Claimed, Registry, SlotRetry},
         state::{HostLock, SharedHost},
     },
 };
@@ -72,8 +72,9 @@ struct Inner {
     root: PathBuf,
     wake: Wake,
     workers: Mutex<BTreeMap<Uuid, Worker>>,
-    // A manual claim becomes durable before its precheck owner can be
-    // published. Only this daemon's exact in-flight launches defer recovery.
+    // A claim made off the scheduler thread becomes durable before its
+    // precheck owner can be published. Only this daemon's exact in-flight
+    // launches defer recovery.
     launching: Mutex<BTreeSet<Uuid>>,
     // One lazy startup census catches receipts left after a committed result
     // followed by daemon loss. Each wake visits at most 32 entries.
@@ -419,38 +420,11 @@ impl Handle {
         prompts: u32,
         input: &str,
     ) -> Result<Firing, String> {
-        let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
-        if agent_execution::mailbox::defers_for_update(&host) {
-            return Err(agent_execution::NEW_WORK_HELD.into());
-        }
-        // The scheduler closes an agent that outlived its reuse time when it
-        // wakes; a prompt can arrive first, as after the computer sleeps.
-        self.retire_expired_reuse(&host, Some(id));
-        let routed = self.route(&host, id, None);
-        let claim = self
-            .0
-            .registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .claim_automation_routed(
-                id,
-                execution_revision,
-                None,
-                Trigger::PermissionPrompts {
-                    request: Uuid::new_v4(),
-                    prompts,
-                },
-                None,
-                false,
-                Some(input),
-                &routed.route,
-                service::now()?,
-            )?;
-        routed.accepted(claim.accepted.as_ref());
-        let firing = claim.firing.id;
-        let result = self.launch(&host, claim);
-        self.wake();
-        result?;
+        let trigger = Trigger::PermissionPrompts {
+            request: Uuid::new_v4(),
+            prompts,
+        };
+        let firing = self.fire_on_event(id, execution_revision, trigger, input, None)?;
         self.0
             .registry
             .lock()
@@ -469,6 +443,7 @@ impl Handle {
     ) -> Result<(), String> {
         let trigger = merge.trigger(Uuid::new_v4());
         self.fire_on_event(id, execution_revision, trigger, &merge.input(), None)
+            .map(drop)
     }
 
     /// Starts a run of `id`, an automation that works through the steward
@@ -489,9 +464,11 @@ impl Handle {
         };
         let input = serde_json::to_string(work).map_err(|error| error.to_string())?;
         self.fire_on_event(id, execution_revision, trigger, &input, Some(&work.project))
+            .map(drop)
     }
 
-    /// `project` is where the run works, if not in the automation's own.
+    /// Starts a run and returns its firing. `project` is where it works, if
+    /// not in the automation's own.
     fn fire_on_event(
         &self,
         id: Uuid,
@@ -499,19 +476,36 @@ impl Handle {
         trigger: Trigger,
         input: &str,
         project: Option<&Path>,
-    ) -> Result<(), String> {
+    ) -> Result<Uuid, String> {
         let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
         if agent_execution::mailbox::defers_for_update(&host) {
             return Err(agent_execution::NEW_WORK_HELD.into());
         }
+        // The scheduler closes an agent that outlived its reuse time when it
+        // wakes; an event can arrive first, as after the computer sleeps.
         self.retire_expired_reuse(&host, Some(id));
         let routed = self.route(&host, id, project);
-        let claim = self
-            .0
-            .registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .claim_automation_routed(
+        let (claim, launching) =
+            self.claim_on_event(id, execution_revision, trigger, input, &routed.route)?;
+        routed.accepted(claim.accepted.as_ref());
+        let firing = claim.firing.id;
+        let result = self.launch(&host, claim);
+        drop(launching);
+        self.wake();
+        result.map(|()| firing)
+    }
+
+    fn claim_on_event(
+        &self,
+        id: Uuid,
+        execution_revision: u64,
+        trigger: Trigger,
+        input: &str,
+        route: &AccountRoute,
+    ) -> Result<(Claimed, Option<PendingLaunch<'_>>), String> {
+        let now = service::now()?;
+        self.claim_off_schedule(|registry| {
+            registry.claim_automation_routed(
                 id,
                 execution_revision,
                 None,
@@ -519,13 +513,10 @@ impl Handle {
                 None,
                 false,
                 Some(input),
-                &routed.route,
-                service::now()?,
-            )?;
-        routed.accepted(claim.accepted.as_ref());
-        let result = self.launch(&host, claim);
-        self.wake();
-        result
+                route,
+                now,
+            )
+        })
     }
 
     /// Stops the idle agents that outlived their automation's reuse time,
@@ -633,18 +624,30 @@ impl Handle {
         route: &AccountRoute,
         now: u64,
     ) -> Result<(Claimed, Option<PendingLaunch<'_>>), String> {
+        self.claim_off_schedule(|registry| {
+            registry.claim_automation_routed(
+                id,
+                revision,
+                None,
+                Trigger::Manual { request },
+                next,
+                confirmed,
+                None,
+                route,
+                now,
+            )
+        })
+    }
+
+    /// Makes a claim on a thread other than the scheduler's, whose tick can
+    /// run before the claim is launched. The caller holds the returned launch
+    /// until then.
+    fn claim_off_schedule(
+        &self,
+        claim: impl FnOnce(&mut Registry) -> Result<Claimed, String>,
+    ) -> Result<(Claimed, Option<PendingLaunch<'_>>), String> {
         let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-        let claim = registry.claim_automation_routed(
-            id,
-            revision,
-            None,
-            Trigger::Manual { request },
-            next,
-            confirmed,
-            None,
-            route,
-            now,
-        )?;
+        let claim = claim(&mut registry)?;
         // Publish before releasing the registry census lock. A tick that sees
         // this newly committed firing must also see its launch custody. No
         // registry or launching lock is held over validation or process I/O.
