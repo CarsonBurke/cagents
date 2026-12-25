@@ -1513,11 +1513,12 @@ impl<'a> Attempt<'a> {
                 })
                 .or_else(|| accounts.back(current.as_ref()?, model, effort))
                 .filter(|at| *at > accounts.now());
-            let mut left = with_registry(self.host, |registry| {
-                registry.accounts_left(self.wait.lineage, accounts.now())
-            })?;
-            left.extend(current.as_ref().map(Account::id));
-            left.extend(barred.iter().map(Account::id));
+            let apart: BTreeSet<_> = current.iter().chain(&barred).map(Account::id).collect();
+            let again = self.begin.pressed || accounts.now() >= self.begin.not_before;
+            let mut left = self
+                .wait
+                .still_out(self.host, &accounts, again, model, effort)?;
+            left.extend(apart.iter().cloned());
             // The account to go on under, and whether only an old reading says
             // it has room, which counts for work that runs `unattended`.
             let pick = |unattended| {
@@ -1563,7 +1564,7 @@ impl<'a> Attempt<'a> {
             if refreshed.is_none() {
                 let since = since.filter(|_| unread.is_none());
                 let elsewhere = (!own)
-                    .then(|| accounts.prepare_refresh_elsewhere(self.host, provider, &left, since))
+                    .then(|| accounts.prepare_refresh_elsewhere(self.host, provider, &apart, since))
                     .flatten();
                 let here = current
                     .as_ref()
@@ -2152,6 +2153,15 @@ impl<'a> Attempt<'a> {
         }
     }
 
+    /// Whether the account it is about to be asked on is one it left before
+    /// that was due back.
+    fn is_back_early(&self) -> Result<bool, String> {
+        let left = with_registry(self.host, |registry| {
+            registry.accounts_left(self.wait.lineage, now())
+        })?;
+        Ok(self.wait.on.as_ref().is_some_and(|on| left.contains(on)))
+    }
+
     /// Sends `prompt` to the conversation once it has the settings it had,
     /// unless the person has ended it or written first. It is asked `here`,
     /// in the process this attempt found or opened with those settings, or in
@@ -2176,6 +2186,7 @@ impl<'a> Attempt<'a> {
         } else if !self.is_as_read(&handle, kept)? {
             return Ok(After::Look);
         }
+        let refused_before = here || self.is_back_early()?;
         // An update that began meanwhile waits for this move to end.
         mailbox::with_open_control(self.host, || {
             if self.ended() || self.wrote() || handle.turn_generation() != turn {
@@ -2195,7 +2206,8 @@ impl<'a> Attempt<'a> {
                 }
                 // The courier sends it, as it does any run in the queue.
                 self.mode_given(started, kept);
-                self.continuations.asked(self.wait.lineage, here);
+                self.continuations
+                    .asked(self.wait.lineage, refused_before);
                 let sent = with_registry(self.host, |registry| {
                     registry.carry_on_held_run(run, started.id, &prompt)
                 })?;
@@ -2209,7 +2221,8 @@ impl<'a> Attempt<'a> {
                 return Ok(After::Look);
             }
             self.mode_given(started, kept);
-            self.continuations.asked(self.wait.lineage, here);
+            self.continuations
+                .asked(self.wait.lineage, refused_before);
             let sent = super::submit_work(Some(self.host), started.id, &handle, || {
                 handle.try_courier_prompt(prompt, runtime::CourierEntry::Prompt)
             });

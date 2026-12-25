@@ -737,6 +737,48 @@ impl Limited {
         std::fs::write(self.root.join("initialize-release"), "").unwrap();
     }
 
+    /// The conversation moved to the second account, which ran out as well.
+    fn waiting_on_the_second() -> (Self, TerminalId) {
+        let chat = Self::new();
+        chat.run_out();
+        let successor = chat.assert_moved();
+        eventually("the conversation being asked to go on", || {
+            chat.prompts().len() == 2
+        });
+        let handle = chat.handle(successor);
+        eventually("the work ending", || handle.is_idle());
+        chat.accounts
+            .keep(&chat.accounts.other, UsageStatus::Limited, 1.0);
+        chat.show(successor);
+        chat.prompt(successor, "USAGE_LIMIT");
+        eventually("the second account running out", || ran_out(&handle));
+        eventually("the wait for an account", || {
+            chat.scan();
+            chat.wait().is_some_and(|wait| wait.waits_for.is_some())
+        });
+        assert_eq!(chat.prompts().len(), 3);
+        (chat, successor)
+    }
+
+    /// The first account has room before its reset, and the conversation is
+    /// asked there. Returns the process that has it.
+    fn returns_to_the_first(&self, left: TerminalId) -> TerminalId {
+        self.account_is_back();
+        eventually("the conversation being asked on the first again", || {
+            self.scan();
+            self.prompts().len() == 4
+        });
+        assert!(self.prompts()[3].contains("Continued on Personal. "));
+        let running = self.running();
+        let [(back, home)] = running.as_slice() else {
+            panic!("one process runs the conversation: {running:?}");
+        };
+        assert_ne!(*back, left);
+        let first = self.accounts.default.resolved_home().unwrap();
+        assert_eq!(home, first.to_str().unwrap());
+        *back
+    }
+
     /// Shows the window the process the conversation moved to, as its pane
     /// does once that names it. A test can learn the name before the process
     /// is published, which the daemon refuses as something to ask again.
@@ -802,7 +844,7 @@ fn a_limited_conversation_goes_on_under_an_account_with_room_once() {
 
     chat.accounts
         .keep(&chat.accounts.other, UsageStatus::Limited, 1.0);
-    // Even where the first is thought to have room again.
+    // Even where a reading from before this stop shows the first with room.
     chat.accounts
         .keep(&chat.accounts.default, UsageStatus::Ok, 0.0);
     chat.show(successor);
@@ -953,6 +995,50 @@ fn a_conversation_waits_while_every_account_is_out() {
         chat.scan();
         chat.wait().is_none()
     });
+}
+
+/// The first account can be back before the reset it gave, such as once the
+/// person used a reset they had.
+#[test]
+fn a_conversation_goes_back_to_an_account_that_has_room_before_its_reset() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_goes_back_to_an_account_that_has_room_before_its_reset").is_some() {
+        return;
+    }
+    let (chat, second) = Limited::waiting_on_the_second();
+    let back = chat.returns_to_the_first(second);
+    let handle = chat.handle(back);
+    eventually("the work ending", || handle.is_idle());
+}
+
+/// Two accounts that show room and refuse the work all the same don't pass it
+/// back and forth.
+#[test]
+fn a_conversation_two_accounts_refuse_does_not_go_between_them() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_two_accounts_refuse_does_not_go_between_them").is_some() {
+        return;
+    }
+    let (chat, second) = Limited::waiting_on_the_second();
+    let stopped = chat.wait().unwrap().stopped_ms;
+    std::fs::write(chat.root.join("out-of-usage"), "").unwrap();
+    let first = chat.returns_to_the_first(second);
+    eventually("the new stop being followed", || {
+        chat.scan();
+        chat.wait()
+            .is_some_and(|wait| wait.stopped_ms > stopped && wait.waits_for.is_some())
+    });
+    let other = &chat.accounts.other;
+    chat.accounts
+        .reported(other, UsageStatus::Ok, 0.05, 0.0, now() + 1);
+    for _ in 0..3 {
+        chat.look_now();
+        chat.scan();
+    }
+    eventually("the last look ending", || {
+        !chat.continuations().continuations().moving()
+    });
+    assert_eq!(chat.prompts().len(), 4);
+    let running: Vec<_> = chat.running().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(running, [first]);
 }
 
 /// An archived account takes no new work, but what was stopped on it goes on

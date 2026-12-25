@@ -1416,14 +1416,14 @@ impl AccountSelection {
         self.refresh_of(host, provider, known)
     }
 
-    /// Provider reads that could show an account outside `left` to have room
+    /// Provider reads that could show an account outside `apart` to have room
     /// for a conversation that can't go on where it is. Where they were read
     /// at `since`, only of those with a reset after it.
     pub(in crate::host) fn prepare_refresh_elsewhere(
         &self,
         host: &SharedHost,
         provider: Provider,
-        left: &BTreeSet<AccountId>,
+        apart: &BTreeSet<AccountId>,
         since: Option<u64>,
     ) -> Option<RoutingRefresh> {
         let reset = |account: &Account| {
@@ -1442,7 +1442,7 @@ impl AccountSelection {
             .registry
             .accounts(self.homes.as_ref())
             .into_iter()
-            .filter(|account| left.contains(&account.id()) || !reset(account))
+            .filter(|account| apart.contains(&account.id()) || !reset(account))
             .filter_map(|account| account.cache_key())
             .collect();
         self.refresh_of(host, provider, known)

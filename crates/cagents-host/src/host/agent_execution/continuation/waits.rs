@@ -41,7 +41,10 @@ use crate::{
     },
     update::in_flight::ResumePoint,
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 /// How long after its reset an account is asked for more, since the provider
 /// may take a moment to act on it.
@@ -187,8 +190,8 @@ impl State {
 }
 
 impl Continuations {
-    /// The conversation is about to be asked to go on, `here` under the
-    /// account that stopped it.
+    /// The conversation is about to be asked to go on, `here` under an account
+    /// that has stopped it.
     pub(super) fn asked(&self, lineage: Lineage, here: bool) {
         let at = now();
         let mut state = self.state();
@@ -1182,9 +1185,38 @@ fn went_on(wait: &LimitWait, launch: &Launch, snapshot: Option<&Snapshot>) -> Op
     }
 }
 
+impl LimitWait {
+    /// The accounts the conversation left that can't take it back yet. One
+    /// that shows room since this stop can, before the reset it gave, where
+    /// one that refused the conversation may be asked `again`.
+    pub(super) fn still_out(
+        &self,
+        host: &SharedHost,
+        accounts: &AccountSelection,
+        again: bool,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<BTreeSet<AccountId>, String> {
+        let mut left = with_registry(host, |registry| {
+            registry.accounts_left(self.lineage, accounts.now())
+        })?;
+        // Its usage doesn't tell whether another cause has passed.
+        if again && self.waits_for_usage() {
+            let provider = self.session.launch.provider;
+            left.retain(|id| {
+                !accounts.account(provider, id).is_some_and(|account| {
+                    accounts.has_room(&account, self.stopped_ms, model, effort)
+                })
+            });
+        }
+        Ok(left)
+    }
+}
+
 /// Whether what is known of the accounts now lets `wait` go on before what it
-/// waits for, on its own one only where that is `here` to be asked, or says
-/// when that is where it wasn't known.
+/// waits for, on its own one and on those it left only where one that refused
+/// it is `here` to be asked, or says when its own is back where that wasn't
+/// known.
 fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<bool, String> {
     let Some(waits) = &wait.waits_for else {
         return Ok(true);
@@ -1219,9 +1251,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     if others.is_empty() {
         return Ok(false);
     }
-    let mut left = with_registry(host, |registry| {
-        registry.accounts_left(wait.lineage, accounts.now())
-    })?;
+    let mut left = wait.still_out(host, &accounts, here, model, effort)?;
     left.insert(on.clone());
     left.extend(barred.iter().map(Account::id));
     // Close to the reset, an agent isn't moved by an old reading alone.
