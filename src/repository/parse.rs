@@ -1130,9 +1130,9 @@ pub(super) const SYMLINK_MODE: u32 = 0o120_000;
 #[doc(hidden)]
 pub struct IndexEntry {
     pub mode: u32,
-    pub(super) oid: Oid,
+    pub oid: Oid,
     /// 0 for a merged path, 1/2/3 for base/ours/theirs of a conflict.
-    pub(super) stage: u8,
+    pub stage: u8,
     pub path: RepoPath,
 }
 
