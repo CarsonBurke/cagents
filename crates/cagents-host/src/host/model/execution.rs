@@ -489,12 +489,17 @@ pub(super) fn downgrade_update_suspensions(tx: &Transaction<'_>) -> Result<(), S
 /// What a run an update stopped says once it has ended.
 pub(crate) const STOPPED_FOR_UPDATE: &str =
     "Stopped by a cagents update. Prompts queued behind it are sent after the update, in order";
-/// The same, when nothing that follows is the update's to promise: its owner
-/// interrupted it too, or the agent closed.
+/// The same, when nothing that follows is the update's to promise: someone
+/// ended it as it waited to go on after the update, or the agent closed.
 pub(crate) const STOPPED_FOR_UPDATE_BRIEF: &str = "Stopped by a cagents update";
 /// The same, when the daemon stopped before the provider reported the end of
 /// the turn, so nothing confirms how far it got.
 pub(crate) const STOPPED_FOR_UPDATE_UNCONFIRMED: &str = "Stopped by a cagents update before its provider confirmed the end of the turn, so its effects may be incomplete. Prompts queued behind it are sent after the update, in order";
+/// What a run says that someone stopped just before an update did, or as it
+/// did: it would have ended without the update.
+pub(crate) const STOPPED_ON_REQUEST_AT_UPDATE: &str = "Stopped on request as cagents was updating";
+/// The same, when nothing confirms how far the turn got.
+pub(crate) const STOPPED_ON_REQUEST_AT_UPDATE_UNCONFIRMED: &str = "Stopped on request as cagents was updating, before its provider confirmed the end of the turn, so its effects may be incomplete";
 /// What a run whose turn went on through an update says: the turn may have
 /// finished, but nothing recorded how.
 pub(crate) const CARRIED_THROUGH_UPDATE: &str = "Its turn went on through a cagents update, which could not record how it ended; the conversation shows its result. Prompts queued behind it are sent after the update, in order";
@@ -3776,7 +3781,16 @@ impl Registry {
                         suspended.filter(|_| end == ProcessEnd::Stopped)
                     {
                         changed = true;
-                        run.result.diagnostic = Some(suspension.unconfirmed().into());
+                        run.result.diagnostic = Some(
+                            if suspension == UpdateSuspension::Stopped
+                                && continuation_forgone(&tx, run.id)?
+                            {
+                                STOPPED_ON_REQUEST_AT_UPDATE_UNCONFIRMED
+                            } else {
+                                suspension.unconfirmed()
+                            }
+                            .into(),
+                        );
                     } else if end == ProcessEnd::Stopped {
                         changed = true;
                         run.result.diagnostic = Some("The agent's process stopped before this prompt finished, so its effects may be incomplete. It was not resent; inspect the conversation before sending more work.".into());
@@ -4801,8 +4815,12 @@ fn apply_run_update(
             }
             // What follows an update's stop is not for it to promise once
             // the agent closes, or its owner interrupted it and withdrew
-            // their own queue.
-            let stopped = if settler == Settler::Close || forgone {
+            // their own queue. One that waited to go on was stopped by the
+            // update alone, whoever ended the wait.
+            let on_request = forgone && !carrying_on;
+            let stopped = if on_request {
+                STOPPED_ON_REQUEST_AT_UPDATE
+            } else if settler == Settler::Close || forgone {
                 STOPPED_FOR_UPDATE_BRIEF
             } else {
                 STOPPED_FOR_UPDATE
@@ -4844,7 +4862,14 @@ fn apply_run_update(
                     if reported
                         && (suspension == Some(UpdateSuspension::Stopped) || carrying_on) =>
                 {
-                    result.diagnostic = Some(STOPPED_FOR_UPDATE_UNCONFIRMED.into());
+                    result.diagnostic = Some(
+                        if on_request {
+                            STOPPED_ON_REQUEST_AT_UPDATE_UNCONFIRMED
+                        } else {
+                            STOPPED_FOR_UPDATE_UNCONFIRMED
+                        }
+                        .into(),
+                    );
                     (State::Cancelled, result)
                 }
                 // A run that could not carry on the turn an update stopped

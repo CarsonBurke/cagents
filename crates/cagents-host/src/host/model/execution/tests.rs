@@ -6302,16 +6302,17 @@ fn a_turn_an_update_stopped_ends_as_stopped_where_it_cannot_carry_on() {
                     stopping: true
                 }
             );
-            // The update's mark stays, so the run still ends as the
-            // update's, but nothing carries it on.
+            // The update's mark stays, so the run still ends without an
+            // unexplained loss, but nothing carries it on and it says that
+            // someone stopped it.
             assert_eq!(
                 update_suspension(&registry.db, head.run.id).unwrap(),
                 Some(UpdateSuspension::Stopped)
             );
             Some(if interrupted {
-                STOPPED_FOR_UPDATE_UNCONFIRMED
+                STOPPED_ON_REQUEST_AT_UPDATE_UNCONFIRMED
             } else {
-                STOPPED_FOR_UPDATE_BRIEF
+                STOPPED_ON_REQUEST_AT_UPDATE
             })
         } else {
             registry
@@ -6501,7 +6502,7 @@ fn a_continuation_lost_before_it_started_is_sent_again() {
 /// A run a dispatcher already claimed to carry on its turn is that
 /// dispatcher's to end: forgoing it tells the dispatcher to send nothing.
 /// A daemon lost while its owner's interrupt stopped a turn the update
-/// stopped too still settles that run as the update's.
+/// stopped too still settles that run, as the stop someone asked for.
 #[test]
 fn forgoing_a_claimed_or_lost_continuation_keeps_the_queue_going() {
     let (mut registry, _directory, spawn) = fixture();
@@ -6572,7 +6573,7 @@ fn forgoing_a_claimed_or_lost_continuation_keeps_the_queue_going() {
     assert_eq!(ended.state, State::Cancelled, "{ended:?}");
     assert_eq!(
         ended.result.diagnostic.as_deref(),
-        Some(STOPPED_FOR_UPDATE_UNCONFIRMED)
+        Some(STOPPED_ON_REQUEST_AT_UPDATE_UNCONFIRMED)
     );
     assert!(!registry.agent_has_unverified_run(head.agent.id).unwrap());
     assert!(registry.agent_run_is_queued(queued).unwrap());
