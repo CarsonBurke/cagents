@@ -453,10 +453,20 @@ fn a_projects_folder_is_shown_where_its_name_does_not_say_it() {
         [Some(API.into()), Some(SHOP.into()), docs.clone()]
     );
     let other = "/elsewhere/acme-api";
-    add_project(&mut app, "acme-api", other);
+    let namesake = add_project(&mut app, "acme-api", other);
     assert_eq!(
         shown(&app, ""),
         [Some(API.into()), None, docs.clone(), Some(other.into())]
+    );
+    // Names that differ only in case are as hard to tell apart.
+    let cased = "/elsewhere/Acme-API";
+    app.sidebar_model
+        .projects
+        .retain(|project| project.id != namesake);
+    add_project(&mut app, "Acme-API", cased);
+    assert_eq!(
+        shown(&app, ""),
+        [Some(API.into()), None, docs.clone(), Some(cased.into())]
     );
     app.sidebar_model
         .projects

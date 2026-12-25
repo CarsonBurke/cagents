@@ -144,7 +144,11 @@ impl ScopeRow {
             && Path::new(detail)
                 .file_name()
                 .is_some_and(|folder| folder == self.label.as_str())
-            && rows.iter().filter(|row| row.label == self.label).count() == 1
+            && rows
+                .iter()
+                .filter(|row| row.label.to_lowercase() == name)
+                .count()
+                == 1
             && query
                 .to_lowercase()
                 .split_whitespace()
