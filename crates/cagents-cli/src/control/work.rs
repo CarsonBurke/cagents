@@ -666,6 +666,12 @@ fn remove(
     } else {
         Keep::Nothing
     };
+    if let Some(stops) = undo_lost_stops(&plan, judgement.as_ref(), keep) {
+        return Err(AppError::new(
+            "work_removal_refused",
+            format!("{described}\n\n{stops}"),
+        ));
+    }
     plan.permits(keep, arguments.delete_branch)
         .map_err(|reason| {
             AppError::new("work_removal_refused", format!("{described}\n\n{reason}"))
@@ -712,6 +718,22 @@ fn remove(
         human: removed_human(&removed, &plan.inspection.verdict, judgement.as_ref()),
         data: json!({ "plan": plan, "judgement": judgement, "removed": removed }),
     })
+}
+
+/// What to do where the daemon would refuse with `keep`, as discarded files that
+/// Undo could still put back would go. Neither `--yes` nor `--snapshot` helps
+/// then, so neither is suggested.
+fn undo_lost_stops(
+    plan: &RemovalPlan,
+    judgement: Option<&Judgement>,
+    keep: Keep,
+) -> Option<&'static str> {
+    (keep != Keep::Discard
+        && !matches!(plan.inspection.verdict, Verdict::Blocked(_))
+        && judgement?.discarded.is_some())
+    .then_some(
+        "To keep files discarded there, put them back with Undo first. Pass --discard --yes to remove the worktree without them and without anything unsaved in it",
+    )
 }
 
 /// A removal's failed request. Without an answer it may still be running.

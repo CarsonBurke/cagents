@@ -1040,6 +1040,27 @@ fn a_plan_says_what_speaks_for_the_branch() {
     );
     assert_eq!(said(&plan, None), [UNJUDGED]);
 
+    // The daemon refuses these until the files are discarded for good.
+    let unsaved = Verdict::Unsaved {
+        uncommitted: true,
+        unreachable: false,
+        beyond_snapshot: false,
+    };
+    for verdict in [Verdict::Landed, unsaved] {
+        plan.inspection.verdict = verdict;
+        for keep in [Keep::Nothing, Keep::Snapshot] {
+            let stops = undo_lost_stops(&plan, Some(&judgement), keep).unwrap();
+            assert!(stops.contains("--discard --yes"), "{stops}");
+        }
+        assert_eq!(
+            undo_lost_stops(&plan, Some(&judgement), Keep::Discard),
+            None
+        );
+        let none = Judgement::default();
+        assert_eq!(undo_lost_stops(&plan, Some(&none), Keep::Nothing), None);
+    }
+    plan.inspection.verdict = Verdict::Landed;
+
     // The default branch, landed on its own remote, always stays.
     plan.inspection.branch = Some("main".into());
     plan.inspection.landed_in = Some("refs/remotes/origin/main".into());
