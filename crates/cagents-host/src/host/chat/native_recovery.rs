@@ -648,7 +648,7 @@ fn restore_authenticated(
     let execution_console = recovery.execution_console.clone();
     let paired_holder = recovery.paired_holder.clone();
     let expected_thread = recovery.confirmed_thread.clone();
-    let boot = record.boot.clone();
+    let boot = &record.boot;
     let server_process = recovery
         .server_process
         .clone()
@@ -898,7 +898,7 @@ fn restore_authenticated(
         execution_instance,
         automation_owned,
         &AdoptedAttentionIdentity {
-            boot: &boot,
+            boot,
             server: &server_process,
             thread: expected_thread.as_deref(),
         },
@@ -952,11 +952,11 @@ fn reconcile_adopted_attention(
         return;
     };
     let notifications = host.services().notifications();
-    let stream = stream_arc.lock();
+    let mut stream = stream_arc.lock();
     if stream.execution_instance != instance || stream.attention_observed {
         return;
     }
-    let (activity, leading_request_id, content) = stream.handle.attention_state();
+    let (activity, leading_request_id, content, generation) = stream.handle.attention_state();
     if activity.waits_on_user() {
         if !automation_owned && let Some(notifications) = notifications {
             let key = match leading_request_id {
@@ -974,6 +974,7 @@ fn reconcile_adopted_attention(
             );
             event.content = content;
             notifications.record(event);
+            stream.reconciled_waiting_generation = Some(generation);
             host.services().sandbox_approvals().provider_waiting(id);
             host.watchers().mobile_sessions_changed();
         }
@@ -2012,5 +2013,118 @@ mod tests {
         let unknown_instance = insert_chat(&host, &unknown_source, Handle::fixture_ended_remote());
         reconcile_adopted_attention(&host, unknown_source.id, unknown_instance, false, &identity);
         assert!(!bridge.waiting_clear_pending(unknown_source.id));
+
+        // 7. Reverse-interleaving race: if `reconcile_adopted_attention`
+        // acquires `stream_arc.lock()` and records `Waiting` at generation G
+        // before an in-flight `Update::AttentionContext` for generation <= G
+        // finishes its ownership lookup, that duplicate callback is skipped,
+        // while a later prompt at generation G + 1 still publishes normally.
+        let race_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let race_request = crate::chat::Request {
+            kind: crate::chat::RequestKind::Approval,
+            id: "codex-req-race".into(),
+            title: "Approve command".into(),
+            description: "echo race".into(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            subject: None,
+        };
+        let race_handle = Handle::fixture_asking_remote(vec![race_request.clone()]);
+        let (_, _, _, reconciled_gen) = race_handle.attention_state();
+        let race_instance = insert_chat(&host, &race_source, race_handle);
+        reconcile_adopted_attention(&host, race_source.id, race_instance, false, &identity);
+        assert_eq!(
+            host.chat_presentation()
+                .stream(race_source.id)
+                .unwrap()
+                .lock()
+                .reconciled_waiting_generation,
+            Some(reconciled_gen)
+        );
+
+        // In-flight live callback for the same generation `reconciled_gen`
+        // must be skipped (neither overwriting the queued adopted notice nor
+        // emitting a second notice after flush).
+        let in_flight = || Update::AttentionContext {
+            evidence: Evidence {
+                key: format!("in-flight-turn:waiting:{reconciled_gen}"),
+                kind: Kind::Waiting,
+            },
+            content: Some(Content {
+                conversation: "Race chat".into(),
+                preview: "Stale duplicate".into(),
+                request: Some(RequestType::Approval),
+            }),
+        };
+        changed_owned(
+            &Arc::downgrade(&host),
+            race_source.id,
+            race_instance,
+            in_flight(),
+        );
+        assert!(
+            host.chat_presentation()
+                .stream(race_source.id)
+                .unwrap()
+                .lock()
+                .attention_observed
+        );
+        let recorded = bridge.flush_direct_events().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].event.evidence.key,
+            format!("adopted-waiting:{}", race_request.id)
+        );
+        assert!(
+            recorded[0]
+                .event
+                .content
+                .as_ref()
+                .unwrap()
+                .preview
+                .contains("echo race")
+        );
+        changed_owned(
+            &Arc::downgrade(&host),
+            race_source.id,
+            race_instance,
+            in_flight(),
+        );
+        assert!(bridge.flush_direct_events().unwrap().is_empty());
+
+        // A genuinely newer prompt at `reconciled_gen + 1` still publishes.
+        let next_gen = reconciled_gen + 1;
+        changed_owned(
+            &Arc::downgrade(&host),
+            race_source.id,
+            race_instance,
+            Update::AttentionContext {
+                evidence: Evidence {
+                    key: format!("next-turn:waiting:{next_gen}"),
+                    kind: Kind::Waiting,
+                },
+                content: Some(Content {
+                    conversation: "Race chat".into(),
+                    preview: "Next prompt".into(),
+                    request: Some(RequestType::Approval),
+                }),
+            },
+        );
+        let later = bridge.flush_direct_events().unwrap();
+        assert_eq!(later.len(), 1);
+        assert_eq!(
+            later[0].event.evidence.key,
+            format!("next-turn:waiting:{next_gen}")
+        );
+        assert_eq!(
+            later[0].event.content.as_ref().unwrap().preview,
+            "Next prompt"
+        );
     }
 }

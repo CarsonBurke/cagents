@@ -67,6 +67,10 @@ pub(in crate::host) struct ChatStream {
     /// settling activity callback for this stream, so post-adoption
     /// reconciliation does not duplicate or overwrite it.
     pub(in crate::host) attention_observed: bool,
+    /// Resident generation at which post-adoption reconciliation recorded a
+    /// `Waiting` notice, so an in-flight live `Waiting` callback for the same
+    /// or an older generation does not duplicate or overwrite it.
+    pub(in crate::host) reconciled_waiting_generation: Option<u64>,
 }
 
 impl ChatStream {
@@ -90,6 +94,7 @@ impl ChatStream {
             mode_known: false,
             starts_unnoted: false,
             attention_observed: false,
+            reconciled_waiting_generation: None,
         }
     }
 

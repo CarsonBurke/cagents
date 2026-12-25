@@ -1679,14 +1679,16 @@ impl Handle {
             }
         }
     }
-    /// Current activity, leading pending request ID, and waiting notification
-    /// content sampled atomically under one resident-state lock.
+    /// Current activity, leading pending request ID, waiting notification
+    /// content, and resident generation sampled atomically under one
+    /// resident-state lock.
     pub fn attention_state(
         &self,
     ) -> (
         crate::agent::ActivityState,
         Option<String>,
         Option<crate::notifications::Content>,
+        u64,
     ) {
         match &self.0 {
             Owner::Local(local) => local.attention_state(),
@@ -1703,7 +1705,7 @@ impl Handle {
                 } else {
                     None
                 };
-                (activity, leading_request_id, content)
+                (activity, leading_request_id, content, state.generation)
             }
         }
     }

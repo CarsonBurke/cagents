@@ -1000,6 +1000,16 @@ fn changed_for_instance(
         }
         if let Update::Attention(evidence) | Update::AttentionContext { evidence, .. } = &update {
             stream.attention_observed = true;
+            if evidence.kind == crate::notifications::Kind::Waiting
+                && let Some(reconciled) = stream.reconciled_waiting_generation
+                && evidence
+                    .key
+                    .rsplit_once(":waiting:")
+                    .and_then(|(_, generation)| generation.parse::<u64>().ok())
+                    .is_some_and(|generation| generation <= reconciled)
+            {
+                return;
+            }
             if evidence.kind == crate::notifications::Kind::Failed {
                 super::unfinished::failed(&host, &stream.current_session());
             }
