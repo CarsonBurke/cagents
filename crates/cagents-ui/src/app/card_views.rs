@@ -259,14 +259,13 @@ impl Cagents {
         toggle: Element<'a, Message>,
     ) -> Element<'a, Message> {
         let modal_open = self.modal_is_open();
-        let sections = review.description_control(modal_open);
         let start: Element<'a, pull_request_review::Action> = if collapsed {
             let preparing = self.preparing_pr_checkouts.contains_key(&id);
-            review.header_with(sections, modal_open, preparing)
+            review.header_with(true, modal_open, preparing)
         } else {
             widget::row::with_capacity(2)
                 .push(design::heading("Description").width(Length::Fill))
-                .push_maybe(sections)
+                .push_maybe(review.description_control(modal_open))
                 .align_y(Alignment::Center)
                 .padding(Padding::ZERO.left(design::TOOLBAR_INSET))
                 .into()

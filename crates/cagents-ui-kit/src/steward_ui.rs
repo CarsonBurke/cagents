@@ -21,7 +21,7 @@ use crate::{
     work::{Item, ItemKey, PullRequestState},
 };
 
-const MENU_WIDTH: f32 = 280.0;
+pub(crate) const MENU_WIDTH: f32 = 280.0;
 
 /// What the person asked for, which the application carries out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,11 +334,21 @@ pub fn state_text<'a, Message: 'a>(
     )
 }
 
-/// The choices as a popover shows them.
+/// The choices as a popover of their own.
 pub fn popover_choices<'a, Message: Clone + 'static>(
     choices: Vec<Choice>,
     message: impl Fn(Command) -> Message,
 ) -> Element<'a, Message> {
+    pointer_moves_focus(
+        widget::column::with_children(popover_rows(choices, message)).width(MENU_WIDTH),
+    )
+}
+
+/// The choices as rows of a popover that may hold others.
+pub(crate) fn popover_rows<'a, Message: Clone + 'static>(
+    choices: Vec<Choice>,
+    message: impl Fn(Command) -> Message,
+) -> Vec<Element<'a, Message>> {
     let mut items = Vec::with_capacity(choices.len() + 1);
     for choice in choices {
         if choice.divided {
@@ -359,7 +369,7 @@ pub fn popover_choices<'a, Message: Clone + 'static>(
                 .into(),
         });
     }
-    pointer_moves_focus(widget::column::with_children(items).width(MENU_WIDTH))
+    items
 }
 
 /// A choice as the native menu takes one. Choices are told apart by where

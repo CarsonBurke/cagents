@@ -914,8 +914,8 @@ scripts/native-evidence cli project open '{fixture}/home/project'
 Open **Pull requests in project** from the Worktrees pane and select
 **Key the response cache by locale**. The review opens on its description, whose
 sections hold a list, a table and code, and should load its two changed files
-from a fresh fetch and show the review controls. **Check out pull request**
-offers the existing `.worktrees/cache-key` checkout. Use the regular cached
+from a fresh fetch and show the review controls. **Check out pull request**,
+in the header's **…** menu, offers the existing `.worktrees/cache-key` checkout. Use the regular cached
 fixture below for a read-only review with a draft. The forge enables fresh
 review reads per pull request through its `fixtureReviewFiles` array. To supply
 canonical casing for another repository, put its `OWNER/NAME` in

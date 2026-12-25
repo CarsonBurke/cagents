@@ -70,13 +70,13 @@ struct QuestionIds {
     /// That popover, where the keyboard goes with it.
     review_popup: widget::Id,
     /// The existing-checkout offer's answers, asked beneath the summary
-    /// while the review popover may ask its own, and Check out pull
-    /// request, which asks it.
+    /// while the review popover may ask its own.
     offer_dismiss: widget::Id,
     offer_confirm: widget::Id,
-    checkout: widget::Id,
-    /// Steward, which opens its menu.
-    steward: widget::Id,
+    /// The header's menu, whose Check out pull request asks for that offer,
+    /// and what the menu shows.
+    more: widget::Id,
+    more_content: widget::Id,
 }
 
 impl Default for QuestionIds {
@@ -93,8 +93,8 @@ impl Default for QuestionIds {
             review_popup: widget::Id::unique(),
             offer_dismiss: widget::Id::unique(),
             offer_confirm: widget::Id::unique(),
-            checkout: widget::Id::unique(),
-            steward: widget::Id::unique(),
+            more: widget::Id::unique(),
+            more_content: widget::Id::unique(),
         }
     }
 }
@@ -108,6 +108,7 @@ pub mod discussion;
 pub mod discussion_ui;
 pub mod file_pages;
 mod merging;
+mod more_menu;
 pub mod request_ui;
 mod stewarding;
 mod viewed;
@@ -377,10 +378,10 @@ pub enum Action {
     Description(crate::github_markdown::Action),
     /// Asks about merging the open pull request.
     Merge(crate::github::merging::Asked),
-    /// Opens or closes what the steward queue offers for it.
-    StewardMenu(bool),
+    /// Opens or closes the header's menu.
+    MoreMenu(bool),
     /// Escape closed that menu: focus goes back to what opened it.
-    DismissStewardMenu(widget::Id),
+    DismissMoreMenu(widget::Id),
     Steward(crate::steward_ui::Command),
     /// Opens every section of a description, or folds them.
     SetDescriptionsOpen(bool),
@@ -884,9 +885,9 @@ pub struct State {
     merges: bool,
     /// The steward queue, where the shell has one.
     steward: crate::steward_ui::Shared,
-    /// The review whose steward menu is open, by its generation, so that
+    /// The review whose header's menu is open, by its generation, so that
     /// turning to another pull request closes it.
-    steward_menu: Option<u64>,
+    more_menu: Option<u64>,
     /// What was last asked of the steward queue here.
     steward_asked: Option<crate::steward_ui::Command>,
     parked_discussions: Vec<(ReviewTarget, discussion_ui::DiscussionState)>,
@@ -1232,7 +1233,7 @@ impl State {
             existing_checkout: checkout_ui::Confirmation::default(),
             merges: false,
             steward: None,
-            steward_menu: None,
+            more_menu: None,
             steward_asked: None,
             parked_discussions: Vec::new(),
             api,
@@ -2257,16 +2258,13 @@ impl State {
                 self.effects.push(Effect::Merge(asked));
                 ActionTask::none()
             }
-            Action::StewardMenu(open) => {
-                self.show_steward_menu(open);
-                ActionTask::none()
-            }
-            Action::DismissStewardMenu(opener) => {
-                self.show_steward_menu(false);
+            Action::MoreMenu(open) => self.show_more_menu(open),
+            Action::DismissMoreMenu(opener) => {
+                self.more_menu = None;
                 crate::ui_controls::return_focus(opener)
             }
             Action::Steward(command) => {
-                self.show_steward_menu(false);
+                self.more_menu = None;
                 self.notice = None;
                 self.steward_asked = Some(command.clone());
                 self.effects.push(Effect::Steward(command));
@@ -2275,7 +2273,7 @@ impl State {
             Action::SetDescriptionsOpen(open) => {
                 self.set_descriptions_open(open);
                 self.effects.push(Effect::DescriptionsOpen(open));
-                ActionTask::none()
+                self.leave_more_menu()
             }
             Action::SelectFile(path) => {
                 self.select_file(path);
@@ -2424,7 +2422,7 @@ impl State {
                         head_repository: target.pull_request.head_repository_key(),
                     }));
                 }
-                ActionTask::none()
+                self.leave_more_menu()
             }
             Action::ExistingCheckout(action) => self.update_existing_checkout(action),
             Action::DismissNotice => {
@@ -3543,27 +3541,22 @@ impl State {
         next.copied()
     }
 
-    /// Whether the pull request is being read, which may bring another version
-    /// of it.
-    fn is_reading(&self) -> bool {
-        self.opening.is_some() || self.refreshing || self.load == LoadState::Loading
-    }
-
-    /// The header row: which pull request is under review and the controls
-    /// that act on it as a whole. It keeps the height of the toolbar beside
-    /// it, so the title, which needs more room than a toolbar row has, reads
-    /// in [`Self::summary`] beneath it instead of being elided to a few
-    /// letters between the controls. While the pull request is being looked
-    /// up, only its number shows here, and it can be closed or opened on
-    /// GitHub.
+    /// The header row: what became of the pull request under review, and the
+    /// controls that act on it as a whole. It keeps the height of the toolbar
+    /// beside it, so the number and title, which need more room than a
+    /// toolbar row has, read together in [`Self::summary`] beneath it instead
+    /// of being elided to a few letters between the controls. While the pull
+    /// request is being looked up, its number shows here, and it can be
+    /// closed or opened on GitHub.
     pub fn header<'a>(&'a self, modal_open: bool, preparing_checkout: bool) -> Element<'a, Action> {
-        self.header_with(None, modal_open, preparing_checkout)
+        self.header_with(false, modal_open, preparing_checkout)
     }
 
-    /// [`Self::header`] with `first` ahead of its controls.
+    /// [`Self::header`], whose menu also has [`Self::description_control`]
+    /// where `with_sections`.
     pub fn header_with<'a>(
         &'a self,
-        first: Option<Element<'a, Action>>,
+        with_sections: bool,
         modal_open: bool,
         preparing_checkout: bool,
     ) -> Element<'a, Action> {
@@ -3580,6 +3573,15 @@ impl State {
         let tone = design::Tone::Themed(
             state.map_or(design::muted_icon_color, WorktreePullRequestState::tone),
         );
+        let tip = format!(
+            "{kind} #{number} in {}/{}",
+            repository.owner, repository.name
+        );
+        let named = if pull_request.is_some() {
+            kind
+        } else {
+            format!("#{number}")
+        };
         let identity = crate::interaction::tooltip(
             widget::row::with_children(vec![
                 widget::icon::icon(icon.handle())
@@ -3590,46 +3592,29 @@ impl State {
                         }
                     })))
                     .into(),
-                design::heading(format!("#{number}"))
-                    .wrapping(iced::widget::text::Wrapping::None)
+                crate::ui_controls::FadeText::heading(named)
+                    .width(Length::Fill)
                     .into(),
             ])
             .spacing(space::S)
-            .align_y(Alignment::Center),
-            format!(
-                "{kind} #{number} in {}/{}",
-                repository.owner, repository.name
-            ),
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            tip,
         );
-        let busy = self.is_reading();
         // The review reads itself again on its own, so there is no control
         // for it, only this spinner while a read runs. It has a permanent
         // slot: mounting it only while busy would move the named controls
         // after it by an index, and iced reconciles named children by the
         // index their name held last frame.
-        let activity: Element<'_, Action> = widget::container(if busy {
+        let activity: Element<'_, Action> = widget::container(if self.is_reading() {
             crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
         } else {
             widget::Space::new().into()
         })
         .center(Length::Fixed(ROW_ICON_WIDTH))
         .into();
-        let mut checkout = icon_button(Icon::Branch, "Check out pull request").on_press_maybe(
-            (!modal_open
-                && !busy
-                && !preparing_checkout
-                && !self.existing_checkout.busy()
-                && self.context.is_some()
-                && self.range.is_some())
-            .then(|| self.fenced(Action::Checkout)),
-        );
-        if !modal_open && busy {
-            checkout = checkout.disabled_reason(CHECKOUT_WAITS);
-        }
-        let mut controls: Vec<Element<'_, Action>> = first.into_iter().collect();
-        controls.extend(self.steward_control(modal_open));
-        controls.extend([
-            checkout.id(self.question_ids.checkout.clone()).into(),
+        let controls = crate::ui_controls::toolbar_actions(vec![
+            self.more_control(with_sections, modal_open, preparing_checkout),
             icon_button(Icon::PopOut, "Open on GitHub")
                 .on_press_maybe(
                     pull_request
@@ -3645,23 +3630,23 @@ impl State {
                 .on_press_maybe((!modal_open).then_some(Action::Close))
                 .into(),
         ]);
-        let controls = crate::ui_controls::toolbar_actions(controls);
-        widget::row::with_children(vec![
-            identity,
-            widget::Space::new().width(Length::Fill).into(),
-            activity,
-            controls,
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center)
-        .padding(Padding::from([0.0, space::M]))
-        .height(design::HEADER_CONTENT_HEIGHT)
-        .width(Length::Fill)
-        .into()
+        widget::row::with_children(vec![identity, activity, controls])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .padding(Padding::from([0.0, space::M]))
+            .height(design::HEADER_CONTENT_HEIGHT)
+            .width(Length::Fill)
+            .into()
     }
 
-    /// What is under review, in full: the title given the room to wrap, who
-    /// proposes merging which branch into which, and the review entry point.
+    /// Whether the pull request is being looked up or read.
+    fn is_reading(&self) -> bool {
+        self.opening.is_some() || self.refreshing || self.load == LoadState::Loading
+    }
+
+    /// What is under review, in full: the number and title given the room to
+    /// wrap, who proposes merging which branch into which, and the review
+    /// entry point.
     pub fn summary<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
         let Some(target) = &self.target else {
             return widget::container(design::caption("Loading pull request"))
@@ -3670,11 +3655,12 @@ impl State {
                 .into();
         };
         let pull_request = &target.pull_request;
+        let name = format!("#{} {}", pull_request.number, pull_request.title);
         let title = crate::interaction::tooltip(
-            crate::ui_controls::FadeText::heading(pull_request.title.as_str())
+            crate::ui_controls::FadeText::heading(name.clone())
                 .lines(SUMMARY_TITLE_LINES)
                 .width(Length::Fill),
-            pull_request.title.as_str(),
+            name,
         );
         let branches = format!(
             "{} ← {}",

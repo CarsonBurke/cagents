@@ -1886,39 +1886,25 @@ impl State {
     }
 
     /// The pull request's review entry point. Submission is disclosed on
-    /// demand: a quiet button until comments are pending, then a primary
-    /// one that carries their count, like a forge's "Finish your review".
+    /// demand. It is the main action while Merge isn't, and always once
+    /// comments are pending, whose count it then carries, like a forge's
+    /// "Finish your review".
     pub fn review_control(&self, modal_open: bool) -> Element<'_, super::Action> {
         let pending = self.pending_count();
         let available = !modal_open && self.has_discussion_authority();
-        let mut label: Vec<Element<'_, Action>> = vec![
-            design::body(if pending == 0 {
-                "Review"
-            } else {
-                "Finish review"
-            })
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
-        ];
-        if pending > 0 {
-            label.push(crate::ui_controls::count_badge(
-                pending.to_string(),
-                crate::ui_controls::CountTone::OnAccent,
-            ));
-        }
-        let button = button::custom(
-            widget::row::with_children(label)
-                .spacing(6)
-                .align_y(Alignment::Center),
-        )
-        .class(if pending > 0 {
-            cosmic::theme::Button::Suggested
+        let button = if pending > 0 {
+            crate::ui_controls::button::primary("Finish review")
+                .count(pending)
+                .name(match pending {
+                    1 => "Finish review, 1 pending comment".to_owned(),
+                    count => format!("Finish review, {count} pending comments"),
+                })
+        } else if self.is_unsettled() && !self.merging_leads() {
+            crate::ui_controls::button::primary("Review")
         } else {
-            cosmic::theme::Button::Standard
-        })
-        .padding([3, 10])
+            crate::ui_controls::button::secondary("Review")
+        }
         .id(self.question_ids.review.clone())
-        .selected(self.discussion.review_open)
         .on_press_maybe(available.then_some(Action::ToggleReview));
         let tip = if !self.has_discussion_authority() {
             "Reviewing needs this pull request loaded from GitHub"

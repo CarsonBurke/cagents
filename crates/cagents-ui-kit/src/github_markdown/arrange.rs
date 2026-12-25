@@ -18,7 +18,8 @@ const LONGEST_LINE: usize = 240;
 const SHORT: usize = 240;
 const SHORTEST_PARAGRAPH: usize = 60;
 
-/// Headings that only announce what any description says.
+/// Headings that only announce what any description says: what it changes,
+/// which a reviewer reads first, so their sections start open.
 const ANNOUNCEMENTS: [&str; 13] = [
     "change",
     "changes",
@@ -64,8 +65,7 @@ pub(super) fn arrange(read: Read) -> Document {
         // Over what is left of its section, the heading stays.
         if items.is_empty() {
             let (heading, _) = sections.remove(index);
-            label = Some(heading)
-                .filter(|heading| !ANNOUNCEMENTS.contains(&heading.to_lowercase().as_str()));
+            label = Some(heading).filter(|heading| !announces_the_change(heading));
         }
     }
 
@@ -77,6 +77,7 @@ pub(super) fn arrange(read: Read) -> Document {
             let line = first_line(&under).unwrap_or_default();
             let whole = is_short(&under);
             let pictured = under.iter().any(|item| is_pictured(item, &read.tables));
+            let main = announces_the_change(&label);
             let start = items.len();
             items.extend(under);
             Section {
@@ -84,6 +85,7 @@ pub(super) fn arrange(read: Read) -> Document {
                 line,
                 whole,
                 pictured,
+                main,
                 items: start..items.len(),
             }
         })
@@ -99,6 +101,10 @@ pub(super) fn arrange(read: Read) -> Document {
         },
         pictures: read.pictures,
     }
+}
+
+fn announces_the_change(heading: &str) -> bool {
+    ANNOUNCEMENTS.contains(&heading.to_lowercase().as_str())
 }
 
 /// The last of `items` that a text opens with: the first that says something,

@@ -1186,6 +1186,15 @@ mod tests {
         let (mut app, _) = pull_request_test_app(&[7]);
         app.settings_path = Some(directory.path().join("settings.toml"));
         app.settings_write_blocked = false;
+        // Beside the files, where the description has a toolbar of its own.
+        let open_review = |app: &mut Cagents| {
+            let card = open_review(app);
+            let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
+                panic!("a pull request pane");
+            };
+            pane.file_panel_collapsed = Some(false);
+            card
+        };
         let (chosen, other) = (open_review(&mut app), open_review(&mut app));
         assert!(offers(&app, chosen, "Expand all sections"));
         let saves = app.settings_persistence.save_generation;

@@ -79,7 +79,16 @@ struct Section {
     whole: bool,
     /// Whether it holds a picture that is shown.
     pictured: bool,
+    /// Whether its heading says it holds what the text is about.
+    main: bool,
     items: Range<usize>,
+}
+
+impl Section {
+    /// Whether it is open until it is folded by hand.
+    fn starts_open(&self) -> bool {
+        self.pictured || self.main
+    }
 }
 
 #[derive(Debug)]
@@ -361,10 +370,10 @@ impl Article {
         self.open = open;
         self.turned.clear();
         if !open {
-            let pictured = self.outline.sections.iter().enumerate();
+            let sections = self.outline.sections.iter().enumerate();
             self.turned.extend(
-                pictured
-                    .filter(|(_, section)| section.pictured)
+                sections
+                    .filter(|(_, section)| section.starts_open())
                     .map(|(index, _)| (index, false)),
             );
         }
@@ -383,7 +392,7 @@ impl Article {
                     .outline
                     .sections
                     .get(index)
-                    .is_some_and(|section| section.pictured)
+                    .is_some_and(Section::starts_open)
         })
     }
 
@@ -509,6 +518,22 @@ ship it
         assert!(!article.is_open(), "one was folded by hand");
         article.set_open(false);
         assert!(open_sections(&article).is_empty());
+    }
+
+    #[test]
+    fn what_changes_starts_open_and_the_rest_folded() {
+        let mut article = article(false);
+        let code = "```sh\nmise run test\n```";
+        article.show_now(
+            &format!("Opens it.\n\n## What changes\n\n{code}\n\n## Testing\n\n{code}"),
+            None,
+        );
+        assert_eq!(open_sections(&article), ["What changes"]);
+        turn(&mut article, "What changes");
+        assert!(open_sections(&article).is_empty(), "it folds by hand");
+        article.set_open(true);
+        article.set_open(false);
+        assert!(open_sections(&article).is_empty(), "and with the rest");
     }
 
     #[test]
