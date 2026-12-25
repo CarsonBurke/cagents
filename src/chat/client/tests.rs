@@ -7976,6 +7976,7 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
         retry: false,
         known: None,
         words: false,
+        message: None,
     }
 }
 
@@ -8123,9 +8124,9 @@ fn find_is_answered_on_the_chats_own_connection() {
     let request = find_request(&client);
     let first = client.ask_find(&request).unwrap().unwrap();
     let second = client.ask_find(&request).unwrap().unwrap();
-    assert_eq!(first.wait(), Ok(Some(found)));
+    assert_eq!(first.wait(FIND_TIMEOUT), Ok(Some(found)));
     assert_eq!(
-        second.wait(),
+        second.wait(FIND_TIMEOUT),
         Err("The transcript could not be read".to_owned())
     );
     assert!(client.inner.find_pending.lock().unwrap().is_empty());
@@ -8187,7 +8188,7 @@ fn a_search_asked_before_the_daemon_hears_the_chat_is_shown_goes_out_behind_that
     )
     .unwrap();
     assert_eq!(
-        asked.wait(),
+        asked.wait(FIND_TIMEOUT),
         Err("The transcript could not be read".to_owned())
     );
     assert!(client.inner.wire.lock().unwrap().waiting_finds.is_empty());

@@ -9,7 +9,6 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -67,8 +66,6 @@ const REVIEW_COMMENT_FIELDS: &str = "id author{login} body createdAt url viewerD
 const REVIEW_THREAD_FIELDS: &str = "id path line originalLine startLine originalStartLine diffSide startDiffSide isOutdated isResolved isCollapsed viewerCanResolve viewerCanUnresolve comments(first:50){nodes{id author{login} body createdAt url viewerDidAuthor viewerCanUpdate viewerCanDelete commentState:state} pageInfo{hasNextPage endCursor}}";
 /// How many pages of changed files one listing reads before reporting truncation.
 const FILE_PAGE_LIMIT: usize = 30;
-const PR_CHECK_FIELDS: &str =
-    "bucket,completedAt,description,event,link,name,startedAt,state,workflow";
 
 /// How many `gh` processes may be in flight across the whole process.
 ///
@@ -76,54 +73,13 @@ const PR_CHECK_FIELDS: &str =
 /// bound alone would still multiply by the project count. This ceiling is above
 /// the one-`gh`-per-project the serial code reached, so it bounds the burst
 /// without making a many-project refresh slower than it used to be. Every
-/// invocation takes a permit, not only the checks fetch: a review pane's
-/// file-by-file mutations and the sidebar's refresh share one budget.
+/// invocation takes a permit: a review pane's file-by-file mutations and the
+/// sidebar's refresh share one budget.
 const GH_PROCESS_CONCURRENCY: usize = 12;
-
-/// How long a completed checks result may be reused.
-///
-/// Check runs belong to the head commit rather than to the pull request record,
-/// so re-running a workflow or a late external status changes the checks without
-/// changing `updatedAt`. Identity and version alone would therefore pin a green
-/// result indefinitely; the expiry bounds how long a stale one can survive.
-const CHECKS_CACHE_TTL: Duration = Duration::from_secs(30);
-
-/// Completed check results, keyed by pull request identity and version.
-///
-/// The cache is process-wide because a [`GitHubService`] is constructed per
-/// refresh, so an instance-local cache would never see a second lookup.
-static CHECKS_CACHE: LazyLock<Mutex<HashMap<ChecksCacheKey, CachedChecks>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static CHECKS_FLIGHTS: LazyLock<Mutex<HashMap<ChecksCacheKey, Arc<CheckPermits>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Permits shared by every `gh` invocation; see [`GH_PROCESS_CONCURRENCY`].
 static GH_PERMITS: LazyLock<CheckPermits> =
     LazyLock::new(|| CheckPermits::new(GH_PROCESS_CONCURRENCY));
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ChecksCacheKey {
-    pull_request: PullRequestKey,
-    /// `gh` reports this for every pull request it lists, and it changes whenever
-    /// the pull request record does, so it is the version half of the key.
-    updated_at: String,
-    head_oid: String,
-}
-
-#[derive(Debug, Clone)]
-struct CachedChecks {
-    ttl: Duration,
-    fetched_at: Instant,
-    checks: Vec<PullRequestCheck>,
-}
-
-/// A panic elsewhere must not disable the cache, and the guarded map holds no
-/// invariant that a panic could leave broken.
-fn lock_checks_cache() -> MutexGuard<'static, HashMap<ChecksCacheKey, CachedChecks>> {
-    CHECKS_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 /// A blocking counting semaphore whose waits wake on capacity or cancellation.
 /// Both signals share a bounded channel, while availability and waiter order
@@ -599,15 +555,6 @@ impl PullRequestCheck {
             _ => None,
         }
     }
-}
-
-/// Read-only inspector data. A failed section remains an error, never an empty
-/// successful section; callers can still display the independently loaded data.
-#[derive(Debug, Clone)]
-pub struct PullRequestInspection {
-    pub pull_request: PullRequest,
-    pub checks: Result<Vec<PullRequestCheck>, String>,
-    pub conversation: Result<PullRequestConversation, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1546,11 +1493,6 @@ pub enum GitHubError {
     },
     #[error("gh returned no active account for {0}")]
     NoActiveAccount(String),
-    #[error("pull request checks are pending")]
-    ChecksPending {
-        checks: Vec<PullRequestCheck>,
-        process: ProcessOutput,
-    },
     #[error("{0}")]
     Inspection(String),
 }
@@ -2064,18 +2006,6 @@ impl<E: ProcessExecutor> GitHubService<E> {
         ])
     }
 
-    pub fn checks_command(&self, key: &PullRequestKey) -> CommandSpec {
-        self.gh_command([
-            OsString::from("pr"),
-            OsString::from("checks"),
-            key.number.to_string().into(),
-            OsString::from("-R"),
-            key.repository.gh_selector().into(),
-            OsString::from("--json"),
-            PR_CHECK_FIELDS.into(),
-        ])
-    }
-
     pub fn create_command(
         &self,
         request: &CreatePullRequestRequest,
@@ -2229,51 +2159,6 @@ impl<E: ProcessExecutor> GitHubService<E> {
         }
         record_discovered_pull_requests(&key.repository, [&pull_request], cancellation);
         Ok(pull_request)
-    }
-
-    pub fn invalidate_checks(repository: &GitHubRepoKey, number: u64) {
-        lock_checks_cache().retain(|key, _| {
-            key.pull_request.repository != *repository || key.pull_request.number != number
-        });
-        if let Some(root) = polling::shared_root() {
-            let _ = repo_cache::invalidate_checks(&root, repository, number, polling::now());
-        }
-    }
-
-    pub fn inspect_pull_request(
-        &self,
-        repository: &GitHubRepoKey,
-        pull_request: PullRequest,
-        cancellation: &CancellationToken,
-    ) -> Result<PullRequestInspection, GitHubError> {
-        let key = PullRequestKey::new(repository.clone(), pull_request.number)?;
-        let (checks, conversation) = thread::scope(|scope| {
-            let checks =
-                scope.spawn(|| self.cached_checks(repository, &pull_request, cancellation));
-            let conversation = self
-                .conversation(&key, cancellation)
-                .map_err(|error| error.reported_detail());
-            (
-                checks
-                    .join()
-                    .unwrap_or_else(|_| Err("Checks worker failed.".into())),
-                conversation,
-            )
-        });
-        // Do not attach checks fetched across a remote HEAD transition.
-        let latest = self.view(&key, cancellation)?;
-        if latest.head_ref_oid != pull_request.head_ref_oid
-            || latest.head_ref_name != pull_request.head_ref_name
-        {
-            return Err(GitHubError::Inspection(
-                "The pull request head changed while loading. Try again.".into(),
-            ));
-        }
-        Ok(PullRequestInspection {
-            pull_request: latest,
-            checks,
-            conversation,
-        })
     }
 
     fn graphql_command(
@@ -2545,166 +2430,6 @@ impl<E: ProcessExecutor> GitHubService<E> {
             }
         }
         Ok(result)
-    }
-
-    pub fn checks(
-        &self,
-        key: &PullRequestKey,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<PullRequestCheck>, GitHubError> {
-        self.with_transport_scope(&key.repository.authority(), "graphql", || {
-            if let Some(limit) = polling::rate_limit(&key.repository.authority()) {
-                return Err(GitHubError::RateLimited { limit });
-            }
-            let result = (|| {
-                key.validate()?;
-                let command = self.checks_command(key);
-                let output = self.execute(&command, cancellation)?;
-                match output.exit_code {
-                    Some(8) => {
-                        let checks = attach_process(parse_json(&output.stdout), &output)?;
-                        Err(GitHubError::ChecksPending {
-                            checks,
-                            process: output,
-                        })
-                    }
-                    _ if output.success => attach_process(parse_json(&output.stdout), &output),
-                    // gh uses exit 1 both for failed checks and operational errors.
-                    // Only a structured checks array is evidence of the former.
-                    Some(1) if !output.stdout.is_empty() => {
-                        attach_process(parse_json(&output.stdout), &output)
-                    }
-                    Some(1)
-                        if std::str::from_utf8(&output.stderr).is_ok_and(|stderr| {
-                            let message = stderr.trim();
-                            message.starts_with("no checks reported on the '")
-                                && message.ends_with("' branch")
-                                && !message.contains('\n')
-                        }) =>
-                    {
-                        Ok(Vec::new())
-                    }
-                    Some(4) => Err(GitHubError::AuthenticationRequired {
-                        host: key.repository.host.clone(),
-                        failure: Box::new(output.require_success(&self.gh).unwrap_err()),
-                    }),
-                    _ => Err(output.require_success(&self.gh).unwrap_err().into()),
-                }
-            })();
-            match &result {
-                Err(GitHubError::ChecksPending { .. }) => {}
-                Err(error) => polling::failed(&key.repository.authority(), error),
-                Ok(_) => polling::succeeded(&key.repository.authority()),
-            }
-            result
-        })
-    }
-
-    /// Inspector refreshes share a versioned cache and a per-key in-flight lock.
-    /// Failed/cancelled results are never cached. Expiry covers rerun workflows
-    /// that change checks without changing updatedAt or the head commit.
-    fn cached_checks(
-        &self,
-        repository: &GitHubRepoKey,
-        pr: &PullRequest,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<PullRequestCheck>, String> {
-        if cancellation.is_cancelled() {
-            return Err("Checks request cancelled.".into());
-        }
-        let key = ChecksCacheKey {
-            pull_request: PullRequestKey {
-                repository: repository.clone(),
-                number: pr.number,
-            },
-            updated_at: pr.updated_at.clone(),
-            head_oid: pr.head_ref_oid.clone(),
-        };
-        let flight = {
-            let mut flights = CHECKS_FLIGHTS
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            flights.retain(|_, flight| Arc::strong_count(flight) > 1);
-            flights
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(CheckPermits::new(1)))
-                .clone()
-        };
-        let _flight = flight
-            .acquire(cancellation)
-            .ok_or_else(|| "Checks request cancelled.".to_owned())?;
-        {
-            let now = Instant::now();
-            let mut cache = lock_checks_cache();
-            cache.retain(|cached_key, entry| {
-                now.duration_since(entry.fetched_at) < entry.ttl
-                    && (cached_key.pull_request != key.pull_request || cached_key == &key)
-            });
-            if let Some(entry) = cache.get(&key) {
-                return Ok(entry.checks.clone());
-            }
-        }
-        let shared_checks_key = (!cancellation.is_cancelled())
-            .then(|| {
-                let root = polling::shared_root()?;
-                let credential = crate::github_status::credential_fingerprint().ok()?;
-                let fp = repo_cache::checks_fingerprint(
-                    &credential,
-                    &key.pull_request,
-                    &key.updated_at,
-                    &key.head_oid,
-                );
-                Some((root, fp))
-            })
-            .flatten();
-        if let Some((root, disk_key)) = &shared_checks_key {
-            let now_unix = polling::now();
-            if let Some(cached) = repo_cache::lookup_checks(root, disk_key, now_unix) {
-                let remaining = Duration::from_secs(cached.expires_at.saturating_sub(now_unix));
-                lock_checks_cache().insert(
-                    key,
-                    CachedChecks {
-                        fetched_at: Instant::now(),
-                        ttl: remaining.min(CHECKS_CACHE_TTL),
-                        checks: cached.checks.clone(),
-                    },
-                );
-                return Ok(cached.checks);
-            }
-        }
-        let (checks, ttl) = match self.checks(&key.pull_request, cancellation) {
-            Ok(checks) => (checks, CHECKS_CACHE_TTL),
-            Err(GitHubError::ChecksPending { checks, .. }) => (checks, Duration::from_secs(2)),
-            Err(error) => return Err(error.reported_detail()),
-        };
-        if !cancellation.is_cancelled() {
-            let pr_number = key.pull_request.number;
-            lock_checks_cache().insert(
-                key,
-                CachedChecks {
-                    fetched_at: Instant::now(),
-                    ttl,
-                    checks: checks.clone(),
-                },
-            );
-            if let Some((root, disk_key)) = shared_checks_key {
-                let now_unix = polling::now();
-                let _ = repo_cache::record_checks(
-                    &root,
-                    disk_key,
-                    repo_cache::CachedPrChecks {
-                        recorded_at: now_unix,
-                        expires_at: now_unix.saturating_add(ttl.as_secs().max(1)),
-                        pull_request_key: Some(repo_cache::pull_request_identity_fingerprint(
-                            repository, pr_number,
-                        )),
-                        checks: checks.clone(),
-                    },
-                    now_unix,
-                );
-            }
-        }
-        Ok(checks)
     }
 
     pub fn create(

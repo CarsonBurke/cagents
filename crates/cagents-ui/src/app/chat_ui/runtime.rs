@@ -1889,6 +1889,7 @@ impl Runtime {
             self.opening_attachment = None;
             self.reopening_queue_source = None;
             self.deferred_hold = false;
+            self.own_message = None;
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
@@ -2188,6 +2189,7 @@ impl Runtime {
             scroll: view::Scroll::default(),
             history_estimate: Default::default(),
             sought: None,
+            own_message: None,
             window_held: false,
             deferred_hold: false,
             awaits_answer: None,
@@ -2238,6 +2240,7 @@ impl Runtime {
         self.scroll = view::Scroll::default();
         self.history_estimate.take();
         self.sought = None;
+        self.own_message = None;
         self.window_held = false;
         self.deferred_hold = false;
         self.observed_scroll.borrow_mut().clear();
@@ -3974,6 +3977,7 @@ impl Runtime {
     /// in place of the one shown: what choosing a subagent's row changes in
     /// the chat itself, apart from resuming history navigation.
     pub(in crate::app) fn select_subagent(&mut self, selected: Option<String>) {
+        self.find_navigation.reader_moved();
         self.find_navigation.cancel_all();
         if selected != self.selected_subagent {
             self.page_previews.clear_sight();

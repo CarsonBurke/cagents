@@ -187,6 +187,7 @@ mod edits;
 mod failed_reply;
 mod failure;
 mod file_suggestions;
+mod filed_turn;
 mod find_navigation;
 mod flow_layout;
 #[cfg(test)]
@@ -208,6 +209,9 @@ mod new_defaults;
 use new_chat_scope::carry_project_unchosen;
 pub use new_chat_scope::{DeviceWindow, ScopeKind};
 mod opening_name;
+mod own_messages;
+pub(in crate::app) use own_messages::own_message_key;
+use own_messages::own_message_modifiers;
 mod page_previews;
 mod pending_admission;
 #[cfg(test)]
@@ -1315,6 +1319,8 @@ pub(super) struct State {
     copied_images: Option<draft_images::Copied>,
     /// Dictation: the helper, the pane listening, and the model download.
     pub(super) dictation: dictation::Shared,
+    /// The turn that filed a candidate, while the reader is on the way to it.
+    filed_turn: filed_turn::State,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1395,6 +1401,7 @@ impl Default for State {
             rejected_draft_models: HashMap::new(),
             copied_images: None,
             dictation: dictation::Shared::default(),
+            filed_turn: filed_turn::State::default(),
         }
     }
 }
@@ -4774,6 +4781,8 @@ pub(super) struct Runtime {
     /// The conversation index the window was last moved to, while the
     /// reader is still in the unloaded history around it.
     sought: Option<u64>,
+    /// The message of their own the reader is on the way to.
+    own_message: Option<own_messages::Going>,
     /// The conversation's window was last told to stay with the reader
     /// rather than follow its newest items: by a seek, which holds it, and
     /// until a refresh, which follows them again.

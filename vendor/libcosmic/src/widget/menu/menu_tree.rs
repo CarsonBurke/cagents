@@ -92,6 +92,15 @@ impl<Message: Clone + 'static> MenuTree<Message> {
         self.width.unwrap_or(240)
     }
 
+    /// Adds how many items this menu holds to `counts`, then the same for each
+    /// menu inside it, depth first.
+    pub fn child_counts(&self, counts: &mut Vec<usize>) {
+        counts.push(self.children.len());
+        for child in &self.children {
+            child.child_counts(counts);
+        }
+    }
+
     pub(crate) fn keyboard_selectable(&self) -> bool {
         self.keyboard_action.is_some() || !self.children.is_empty()
     }

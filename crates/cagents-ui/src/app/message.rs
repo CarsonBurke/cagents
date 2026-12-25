@@ -784,8 +784,11 @@ pub enum Message {
         generation: u64,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
+    /// Opens the page of a pull request that was just created, once no dialog
+    /// is in the way.
+    OpenCreatedPullRequest(Url),
     RestorePullRequestDialog {
-        dialog: PullRequestDialog,
+        dialog: Box<PullRequestDialog>,
         generation: u64,
     },
     CancelDialog,
