@@ -1,0 +1,569 @@
+#!/usr/bin/python3
+"""Make and check what an installed cagents fetches to update.
+
+Instead of a platform's whole archive, an update fetches only the files it
+lacks. From 0.2.20 a release carries, beside each cagents-V-TARGET.tar.gz:
+
+  cagents-V-TARGET.files.json  every file of the archive with its mode, size,
+                               SHA-256 and part, and where its bytes are
+  cagents-V-TARGET.pieces      those bytes, compressed file by file and laid
+                               end to end, to be read by byte ranges
+
+A piece is one zstd frame of a whole file; equal files share one. Both assets
+are made from the finished archive and covered by the signed metadata like any
+other. See docs/releasing.md#file-lists-and-pieces.
+
+  make --source-commit SHA --protocol N --output DIR [--older DIR] ARCHIVE...
+        write both files for each ARCHIVE
+  check --source-commit SHA --protocol N --files DIR [--older DIR] ARCHIVE...
+        read both files back and require exactly what each ARCHIVE holds: every
+        piece must give its file
+
+Releases carry no patches yet, so nothing passes --older. Its DIR holds the
+archives of up to two older releases for each platform, as
+scripts/fetch-older-releases leaves them. `make` then adds patches: zstd frames
+made with the older release's file as their prefix, kept where they are clearly
+smaller than the piece. `check` applies every patch, and refuses a list with
+patches it has no older file for.
+
+The same archives and the same zstd version always give the same files.
+"""
+
+import argparse
+import concurrent.futures
+import gzip
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zlib
+from pathlib import Path
+from typing import BinaryIO, Callable, NamedTuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import script_loader
+
+release = script_loader.load_sibling(__file__, "release_metadata", "release-metadata")
+Refused = release.Refused
+
+SCHEMA = 1
+ARCHIVE = re.compile(rf"cagents-(.+)-({release.TARGET}|{release.DARWIN_TARGET})\.tar\.gz")
+MODES = (0o644, 0o755)
+# One component of a file's path: plain, and never `.` or `..`.
+COMPONENT = re.compile(r"(?!\.\.?$)[A-Za-z0-9._][A-Za-z0-9._+-]*")
+# A number in a tar header.
+OCTAL = re.compile(rb"[0-7]+[ \0]+")
+# An installed tree keeps its file list under this name.
+RESERVED = ".cagents-files.json"
+# More than an archive could hold for any good reason; it stops a tiny one
+# that unpacks without end.
+UNPACKED_LIMIT = 4 << 30
+# GitHub takes only smaller release assets.
+ASSET_LIMIT = 2 << 30
+LEVEL = 19
+# A patch reaches back over the whole older file, so its window grows with the
+# files. This is the largest one an installed cagents reads.
+WINDOW_LOG = 30
+OLDER_RELEASES = 2
+
+BROWSER = ("bin/browser/", "share/doc/cagents/CEF-CREDITS.html")
+DESKTOP = ("bin/cagents-ui", "bin/.cagents-ui-lease-v1", "bin/ceditor", "bin/cagents-dictate",
+           "share/applications/", "share/icons/", "share/metainfo/", "Cagents.app/")
+
+
+class File(NamedTuple):
+    mode: int
+    size: int
+    sha256: str
+
+
+class Patch(NamedTuple):
+    older: str
+    newer: str
+
+
+def part_of(path: str) -> str:
+    """What an installation without a window, or without the browser, may leave
+    out. A file named nowhere is in every installation."""
+    if path.startswith(BROWSER):
+        return "browser"
+    return "desktop" if path.startswith(DESKTOP) else "base"
+
+
+def archive_identity(archive: Path) -> tuple[str, str]:
+    """The version and target an archive is named for."""
+    match = ARCHIVE.fullmatch(archive.name)
+    if match is None or release.version_key(match.group(1)) is None:
+        raise Refused(f"not a cagents archive's name: {archive.name}")
+    return match.group(1), match.group(2)
+
+
+def copy_and_hash(source: BinaryIO, output: BinaryIO | None, size: int) -> str:
+    hasher = hashlib.sha256()
+    while size:
+        chunk = source.read(min(size, 1 << 20))
+        if not chunk:
+            raise EOFError("a file ends early")
+        size -= len(chunk)
+        hasher.update(chunk)
+        if output is not None:
+            output.write(chunk)
+    return hasher.hexdigest()
+
+
+def store_file(source: BinaryIO, size: int, store: Path, keep: Callable[[str], bool]) -> str:
+    """Hash SOURCE, and leave it in STORE under its hash when KEEP wants it."""
+    incoming = store / "incoming"
+    with incoming.open("wb") as output:
+        sha256 = copy_and_hash(source, output, size)
+    if keep(sha256):
+        incoming.rename(store / sha256)
+    return sha256
+
+
+def read_archive(archive: Path, store: Path, keep: Callable[[str, str], bool]) -> dict[str, File]:
+    """Every file of ARCHIVE by its path in the version's folder. Files whose
+    path and SHA-256 KEEP wants are left in STORE under their hash, the only
+    names this writes. Anything but plainly named files and folders with
+    ordinary modes is refused, whichever release the archive is from."""
+    root = f"cagents-{archive_identity(archive)[0]}"
+    files: dict[str, File] = {}
+    folders: set[str] = set()
+    seen = {RESERVED}
+    unpacked = 0
+
+    def refuse(reason: str):
+        raise Refused(f"{archive.name}: {reason}")
+
+    try:
+        with gzip.open(archive) as stream:
+            while (block := stream.read(tarfile.BLOCKSIZE)).strip(b"\0"):
+                member = tarfile.TarInfo.frombuf(block, "utf-8", "surrogateescape")
+                name = member.name
+                # One ordinary header for each member, which every program
+                # reads alike. Long names, extended headers, sparse files and
+                # odd numbers can give another one other names, modes or
+                # content than Python.
+                if (block[156:157] not in (tarfile.REGTYPE, tarfile.DIRTYPE) or any(block[345:])
+                        or not OCTAL.fullmatch(block[100:108]) or not OCTAL.fullmatch(block[124:136])
+                        or member.isdir() and member.size):
+                    refuse(f"{name!r} is not a plain file or folder")
+                if not folders:
+                    if name != root or not member.isdir():
+                        refuse(f"begins with {name!r}, not the folder {root}")
+                    path = ""
+                else:
+                    top, _, path = name.partition("/")
+                    if top != root or not all(COMPONENT.fullmatch(part) for part in path.split("/")):
+                        refuse(f"unsafe name {name!r}")
+                    if path.rpartition("/")[0] not in folders:
+                        refuse(f"{path} is not in a folder of the archive")
+                # A Mac's disk may not tell apart names that differ in case only.
+                if path.casefold() in seen:
+                    refuse(f"duplicate or reserved name {path!r}")
+                seen.add(path.casefold())
+                if member.isdir():
+                    if member.mode != 0o755:
+                        refuse(f"folder {path!r} has mode {member.mode:o}")
+                    folders.add(path)
+                    continue
+                if member.mode not in MODES:
+                    refuse(f"{path} has mode {member.mode:o}")
+                unpacked += member.size
+                if unpacked > UNPACKED_LIMIT:
+                    refuse(f"unpacks to more than {UNPACKED_LIMIT} bytes")
+                sha256 = store_file(stream, member.size, store, lambda found: keep(path, found))
+                files[path] = File(member.mode, member.size, sha256)
+                stream.read(-member.size % tarfile.BLOCKSIZE)
+            # Two empty blocks end an archive. Reading on makes gzip compare
+            # its checksum too.
+            end = len(block)
+            while chunk := stream.read(1 << 20):
+                if chunk.strip(b"\0"):
+                    refuse("has data after its end")
+                end += len(chunk)
+            if end < 2 * tarfile.BLOCKSIZE:
+                refuse("ends early")
+    except (tarfile.TarError, OSError, EOFError, zlib.error) as error:
+        raise Refused(f"cannot read {archive.name}: {error}") from error
+    empty = folders - {""} - {path[:slash.start()] for path in files for slash in re.finditer("/", path)}
+    if empty or not files:
+        refuse(f"has folders without files: {', '.join(sorted(empty)) or root}")
+    return files
+
+
+def older_archives(directory: Path | None, version: str, target: str) -> list[Path]:
+    """The archives to make TARGET's patches from, newest first."""
+    if directory is None:
+        return []
+    found = []
+    for path in directory.iterdir():
+        older, older_target = archive_identity(path)
+        if release.version_key(older) >= release.version_key(version):
+            raise Refused(f"{path.name} is not older than {version}")
+        if older_target == target:
+            found.append((release.version_key(older), path))
+    if len(found) > OLDER_RELEASES:
+        raise Refused(f"patches are made from {OLDER_RELEASES} older releases, not {len(found)}")
+    return [path for _, path in sorted(found, reverse=True)]
+
+
+def read_older_archives(directory: Path | None, archive: Path, store: Path,
+                        keep: Callable[[str, str], bool]) -> dict[str, dict[str, File]]:
+    """The files of each older release by its version, newest first. One that
+    cannot be read is left out: a release does not depend on its patches."""
+    releases = {}
+    for previous in older_archives(directory, *archive_identity(archive)):
+        try:
+            releases[archive_identity(previous)[0]] = read_archive(previous, store, keep)
+        except Refused as error:
+            print(f"no patches from {previous.name}: {error}", file=sys.stderr)
+    return releases
+
+
+def zstd(*arguments: object, **options) -> subprocess.Popen:
+    # Its own environment variables could change the level or thread count.
+    return subprocess.Popen(["zstd", "-q", *map(str, arguments)], stdin=subprocess.DEVNULL,
+                            env={"PATH": os.environ.get("PATH", os.defpath)}, **options)
+
+
+def patch_options(older: Path) -> list[str]:
+    return [f"--long={WINDOW_LOG}", f"--patch-from={older}"]
+
+
+def compress(source: Path, output: Path, older: Path | None = None) -> None:
+    # One thread for each file: with more, zstd cuts a large file into jobs,
+    # which makes patches larger.
+    options = [] if older is None else patch_options(older)
+    with zstd(f"-{LEVEL}", "--single-thread", *options, "-o", output, source) as process:
+        pass
+    if process.returncode:
+        raise Refused(f"zstd cannot compress {source.name}")
+
+
+def decompressed_digest(frame: Path, size: int, older: Path | None = None) -> str:
+    """The SHA-256 of what FRAME gives, reading no more than SIZE bytes of it."""
+    options = [] if older is None else patch_options(older)
+    with zstd("-d", "-c", *options, frame, stdout=subprocess.PIPE) as process:
+        try:
+            sha256 = copy_and_hash(process.stdout, None, size)
+            extra = process.stdout.read(1)
+        except EOFError:
+            sha256, extra = "", b""
+        if extra:
+            process.kill()
+    if process.returncode or extra or not sha256:
+        raise Refused(f"zstd cannot give {size} bytes from {frame.name}")
+    return sha256
+
+
+def check_frame(path: Path, size: int) -> None:
+    """Require PATH to be exactly one zstd frame (RFC 8878) that states SIZE
+    and whose window an installed cagents reads."""
+    def refuse(reason: str):
+        raise Refused(f"{path.name} {reason}")
+
+    with path.open("rb") as file:
+        def number(length: int) -> int:
+            data = file.read(length)
+            if len(data) != length:
+                refuse("ends inside its zstd frame")
+            return int.from_bytes(data, "little")
+
+        if number(4) != 0xFD2FB528:
+            refuse("is not a zstd frame")
+        descriptor = number(1)
+        single_segment = descriptor >> 5 & 1
+        window = None
+        if not single_segment:
+            byte = number(1)
+            window = (1 << (10 + (byte >> 3))) // 8 * (8 + (byte & 7))
+        if descriptor & 0b1011:
+            refuse("needs a dictionary or a newer zstd format")
+        width = (single_segment, 2, 4, 8)[descriptor >> 6]
+        content = number(width) + (256 if width == 2 else 0) if width else None
+        if content != size:
+            refuse(f"states {content} bytes, not {size}")
+        if (content if window is None else window) > 1 << WINDOW_LOG:
+            refuse(f"needs a window above 2^{WINDOW_LOG} bytes")
+        last = 0
+        while not last:
+            block = number(3)
+            last, kind, length = block & 1, block >> 1 & 3, block >> 3
+            if kind == 3:
+                refuse("has a reserved zstd block")
+            file.seek(1 if kind == 1 else length, os.SEEK_CUR)
+        if descriptor & 4:
+            number(4)
+        if file.tell() != path.stat().st_size:
+            refuse("is not exactly one zstd frame")
+
+
+def scratch() -> tempfile.TemporaryDirectory:
+    return tempfile.TemporaryDirectory(prefix="cagents-release-files-", dir=os.environ.get("TMPDIR") or "/var/tmp")
+
+
+def in_parallel(jobs: int, work: list[tuple]) -> None:
+    """Run each (function, *arguments) of WORK, JOBS at a time; the first
+    failure stops what has not started."""
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        futures = [pool.submit(*item) for item in work]
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+
+
+def encode(document: dict) -> bytes:
+    """One file to a line, so that a list can be read and compared."""
+    files = ",\n".join(json.dumps(entry, separators=(",", ":")) for entry in document["files"])
+    header = json.dumps(document | {"files": []}, separators=(",", ":"))
+    return f"{header.removesuffix(']}')}\n{files}\n]}}\n".encode()
+
+
+def describe(archive: Path, source_commit: str, protocol: int, pieces: dict, files: list[dict]) -> dict:
+    version, target = archive_identity(archive)
+    _, name = release.file_list_names(version, target)
+    return {"schema": SCHEMA, "product": "cagents", "version": version, "target": target,
+            "source_commit": source_commit, "protocol": protocol,
+            "pieces": {"name": name, **pieces}, "files": files}
+
+
+def describe_file(path: str, file: File, piece: dict, patches: list[dict]) -> dict:
+    return {"path": path, "mode": file.mode, "size": file.size, "sha256": file.sha256, "part": part_of(path),
+            "piece": piece} | ({"patches": patches} if patches else {})
+
+
+def worthwhile(patch_size: int, piece_size: int) -> bool:
+    return patch_size * 4 < piece_size * 3
+
+
+def write_pieces(output: BinaryIO, files: dict[str, File], sources: dict[str, list[str]],
+                 store: Path) -> tuple[dict, list[dict]]:
+    """Lay the compressed pieces and worthwhile patches of FILES end to end."""
+    whole = hashlib.sha256()
+    offset = 0
+
+    def append(frame: Path) -> dict:
+        nonlocal offset
+        size = frame.stat().st_size
+        hasher = hashlib.sha256()
+        with frame.open("rb") as source:
+            while chunk := source.read(1 << 20):
+                hasher.update(chunk)
+                whole.update(chunk)
+                output.write(chunk)
+        offset += size
+        return {"offset": offset - size, "size": size, "sha256": hasher.hexdigest()}
+
+    written: dict[str, tuple[dict, list[dict]]] = {}
+    entries = []
+    for path, file in sorted(files.items()):
+        if file.sha256 not in written:
+            piece = append(store / f"{file.sha256}.piece")
+            patches = []
+            for older in sources.get(file.sha256, ()):
+                frame = store / f"{older}-{file.sha256}.patch"
+                if worthwhile(frame.stat().st_size, piece["size"]):
+                    patches.append({"from": older, **append(frame)})
+            written[file.sha256] = piece, patches
+        entries.append(describe_file(path, file, *written[file.sha256]))
+    if offset >= ASSET_LIMIT:
+        raise Refused(f"the pieces are {offset} bytes; GitHub takes less than {ASSET_LIMIT} in one asset")
+    return {"size": offset, "sha256": whole.hexdigest()}, entries
+
+
+def megabytes(size: int) -> str:
+    return f"{size / 1e6:.1f} MB"
+
+
+def summarize(document: dict, older: dict[str, dict[str, File]]) -> None:
+    entries = document["files"]
+    print(f"{document['target']}: {len(entries)} files, {megabytes(document['pieces']['size'])}")
+    for version, files in older.items():
+        held = {file.sha256 for file in files.values()}
+        pieces = patched = 0
+        changed = {entry["sha256"]: entry for entry in entries if entry["sha256"] not in held}
+        for entry in changed.values():
+            size = entry["piece"]["size"]
+            pieces += size
+            patched += min([size, *(patch["size"] for patch in entry.get("patches", ()) if patch["from"] in held)])
+        print(f"  from {version}: {len(changed)} changed files, {megabytes(pieces)} as pieces,"
+              f" {megabytes(patched)} with patches")
+
+
+def make(archives: list[Path], older: Path | None, output: Path, source_commit: str, protocol: int,
+         jobs: int) -> None:
+    print(subprocess.run(["zstd", "--version"], check=True, text=True, stdout=subprocess.PIPE).stdout.strip())
+    with scratch() as directory:
+        store = Path(directory)
+        contents, history = {}, {}
+        # What to make patches from: an archive's own older releases only, by
+        # the SHA-256 of its new file, the newest release's file first.
+        sources: dict[Path, dict[str, list[str]]] = {}
+        for archive in archives:
+            files = contents[archive] = read_archive(archive, store, lambda path, sha256: True)
+            sources[archive] = {}
+
+            def changed(path: str, sha256: str) -> bool:
+                return path in files and files[path].sha256 != sha256
+            history[archive] = read_older_archives(older, archive, store, changed)
+            for old_files in history[archive].values():
+                for path, file in sorted(files.items()):
+                    old = old_files.get(path)
+                    if old is None or old.sha256 == file.sha256 or not old.size or not file.size:
+                        continue
+                    known = sources[archive].setdefault(file.sha256, [])
+                    if old.sha256 not in known:
+                        known.append(old.sha256)
+        sizes = {file.sha256: file.size for files in contents.values() for file in files.values()}
+        # The largest first, so that no thread is left with one at the end.
+        # A patch takes about twice as long as the piece.
+        work = [(size, compress, store / sha256, store / f"{sha256}.piece") for sha256, size in sizes.items()]
+        work += [(2 * sizes[newer], compress, store / newer, store / f"{old}-{newer}.patch", store / old)
+                 for old, newer in {Patch(old, newer) for changes in sources.values()
+                                    for newer, olds in changes.items() for old in olds}]
+        in_parallel(jobs, [item[1:] for item in sorted(work, key=lambda item: item[0], reverse=True)])
+        for archive, files in contents.items():
+            list_name, pieces_name = release.file_list_names(*archive_identity(archive))
+            with (output / pieces_name).open("xb") as file:
+                pieces, entries = write_pieces(file, files, sources[archive], store)
+            document = describe(archive, source_commit, protocol, pieces, entries)
+            with (output / list_name).open("xb") as file:
+                file.write(encode(document))
+            summarize(document, history[archive])
+
+
+def split_pieces(path: Path, slices: list[tuple[int, int, str]], store: Path) -> dict:
+    """Write each slice of the pieces to STORE under its offset. The slices
+    must cover the file exactly, in order."""
+    whole = hashlib.sha256()
+    position = 0
+    with path.open("rb") as file:
+        for offset, size, sha256 in slices:
+            if offset != position or size <= 0:
+                raise Refused(f"{path.name} has a gap, an overlap or an empty piece at {position}")
+            hasher = hashlib.sha256()
+            with (store / f"frame-{offset}").open("wb") as output:
+                while position < offset + size:
+                    chunk = file.read(min(offset + size - position, 1 << 20))
+                    if not chunk:
+                        raise Refused(f"{path.name} ends before the piece at {offset} does")
+                    position += len(chunk)
+                    hasher.update(chunk)
+                    whole.update(chunk)
+                    output.write(chunk)
+            if hasher.hexdigest() != sha256:
+                raise Refused(f"{path.name}: the piece at {offset} has another SHA-256")
+        if file.read(1):
+            raise Refused(f"{path.name} has bytes after its last piece")
+    return {"size": position, "sha256": whole.hexdigest()}
+
+
+def read_slice(value: object, *extra: str) -> tuple[int, int, str]:
+    if not isinstance(value, dict) or list(value) != [*extra, "offset", "size", "sha256"] \
+            or type(value["offset"]) is not int or type(value["size"]) is not int \
+            or not all(isinstance(value[name], str) for name in (*extra, "sha256")):
+        raise Refused(f"not a piece: {value!r}")
+    return value["offset"], value["size"], value["sha256"]
+
+
+def check_archive(archive: Path, older: Path | None, files_dir: Path, source_commit: str, protocol: int,
+                  jobs: int) -> None:
+    version, target = archive_identity(archive)
+    list_path, pieces_path = (files_dir / name for name in release.file_list_names(version, target))
+    for path in (list_path, pieces_path):
+        if path.is_symlink() or not path.is_file():
+            raise Refused(f"there is no regular {path.name}")
+    raw = release.read_metadata_bytes(list_path)
+    try:
+        listed = json.loads(raw)["files"]
+        by_path = {entry["path"]: (entry["piece"], entry.get("patches", [])) for entry in listed}
+        slices = {read_slice(piece) for piece, _ in by_path.values()}
+        slices |= {read_slice(patch, "from") for _, patches in by_path.values() for patch in patches}
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+        raise Refused(f"{list_path.name} is not a file list: {error!r}") from None
+    with scratch() as directory:
+        store = Path(directory)
+        files = read_archive(archive, store, lambda path, sha256: False)
+        release.require_inventory(set(by_path), set(files), list_path.name)
+        pieces = split_pieces(pieces_path, sorted(slices), store)
+        # What the archive and these pieces must be described as, to the byte.
+        expected = describe(archive, source_commit, protocol, pieces,
+                            [describe_file(path, file, *by_path[path]) for path, file in sorted(files.items())])
+        if raw != encode(expected):
+            raise Refused(f"{list_path.name} does not describe {archive.name} and its pieces")
+        sizes: dict[str, int] = {}
+        frames: dict[str, tuple[dict, list[dict]]] = {}
+        wanted: dict[Patch, int] = {}
+        for path, file in files.items():
+            piece, patches = by_path[path]
+            if frames.setdefault(file.sha256, (piece, patches)) != (piece, patches):
+                raise Refused(f"{list_path.name}: {path} does not share the piece of an equal file")
+            sizes[file.sha256] = file.size
+            if len({patch["from"] for patch in patches} - {file.sha256}) != len(patches):
+                raise Refused(f"{list_path.name}: {path} has two patches from one file, or one from itself")
+            for patch in patches:
+                if not worthwhile(patch["size"], piece["size"]):
+                    raise Refused(f"{list_path.name}: {path} has a patch that saves too little")
+                wanted[Patch(patch["from"], file.sha256)] = patch["offset"]
+        sources = {patch.older for patch in wanted}
+        old_releases = read_older_archives(older, archive, store, lambda path, sha256: sha256 in sources)
+        if missing := sources - {file.sha256 for old in old_releases.values() for file in old.values()}:
+            raise Refused(f"{list_path.name} has patches from files no older archive here holds:"
+                          f" {', '.join(sorted(missing))}")
+
+        def check_piece(offset: int, sha256: str, old: str | None = None) -> None:
+            frame = store / f"frame-{offset}"
+            check_frame(frame, sizes[sha256])
+            if decompressed_digest(frame, sizes[sha256], old and store / old) != sha256:
+                raise Refused(f"{pieces_path.name}: the {'patch' if old else 'piece'} at {offset}"
+                              f" does not give the file with SHA-256 {sha256}")
+
+        in_parallel(jobs, [*((check_piece, piece["offset"], sha256) for sha256, (piece, _) in frames.items()),
+                           *((check_piece, offset, patch.newer, patch.older) for patch, offset in wanted.items())])
+    print(f"{list_path.name}: {len(files)} files, {len(frames)} pieces and {len(wanted)} patches match {archive.name}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("make", "check"):
+        command = commands.add_parser(name)
+        command.add_argument("archives", type=Path, nargs="+", metavar="ARCHIVE")
+        command.add_argument("--source-commit", required=True)
+        command.add_argument("--protocol", type=int, required=True)
+        command.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
+        command.add_argument("--older", type=Path)
+        command.add_argument("--output" if name == "make" else "--files", type=Path, required=True)
+    arguments = parser.parse_args()
+    # Compressing takes minutes on a computer someone may be using.
+    os.nice(10)
+    # Leave no gigabytes behind when the terminal closes or a job is stopped.
+    for number in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(number, lambda received, frame: sys.exit(128 + received))
+    try:
+        if not release.COMMIT.fullmatch(arguments.source_commit) or not 0 < arguments.protocol < 65536:
+            raise Refused("needs a full source commit and a daemon protocol number")
+        if arguments.command == "make":
+            make(arguments.archives, arguments.older, arguments.output, arguments.source_commit,
+                 arguments.protocol, arguments.jobs)
+        else:
+            for archive in arguments.archives:
+                check_archive(archive, arguments.older, arguments.files, arguments.source_commit,
+                              arguments.protocol, arguments.jobs)
+    except (Refused, OSError) as error:
+        print(f"release-files: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

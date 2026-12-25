@@ -390,6 +390,8 @@ JOBS = (
               sources=("scripts/release-metadata", "scripts/script_loader.py", "website/releases.json"),
               syntax=(("bash", "scripts/release"), ("bash", "scripts/publish-release"),
                       ("bash", "scripts/build-release-linux"))),
+        Suite("release files", "tests/release_files.py",
+              sources=("scripts/release-files", "scripts/release-metadata", "scripts/script_loader.py")),
         Suite("release signatures", "tests/publish_release_signatures.py",
               sources=("scripts/publish-release", "scripts/release-github-tags.sh", "scripts/release-signatures.sh",
                        "scripts/release-metadata", "scripts/package-android", "scripts/check-update-sources",

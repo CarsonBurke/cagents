@@ -116,6 +116,7 @@
   "Codex busy buttons": 2,
   "local install head check": 3,
   "release metadata": 11,
+  "release files": 4,
   "release signatures": [
     63,
     67

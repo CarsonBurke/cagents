@@ -176,6 +176,11 @@ def dmg_names(version: str) -> tuple[str, str]:
     return f"Cagents-{version}-arm64.dmg", "Cagents-arm64.dmg"
 
 
+def file_list_names(version: str, target: str) -> tuple[str, str]:
+    """A platform's file list and the pieces it describes."""
+    return f"cagents-{version}-{target}.files.json", f"cagents-{version}-{target}.pieces"
+
+
 def macos_checksum_members(version: str) -> set[str]:
     return {f"cagents-{version}-{DARWIN_TARGET}.tar.gz", DARWIN_INSTALLER, *dmg_names(version)}
 
