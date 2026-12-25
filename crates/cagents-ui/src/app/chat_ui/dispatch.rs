@@ -1593,7 +1593,7 @@ impl Cagents {
                     };
                     return self.start_chat(target.card, session, intent, None, false);
                 }
-                if !runtime.is_saved_history_snapshot(&snapshot) || snapshot.history_loading {
+                if !runtime.is_saved_history_snapshot(&snapshot) {
                     return Task::none();
                 }
                 // What the last press was told no longer answers this one.
@@ -1605,7 +1605,7 @@ impl Cagents {
                 // this action neither sends the draft nor creates a new chat.
                 if saved_reader {
                     // This local pane can leave history only through an
-                    // explicit Resume on its connected, settled reader.
+                    // explicit Resume on its connected reader.
                     if self.chat_awaiting_admission(target.card) || self.holds_reopen(target.card) {
                         return Task::none();
                     }
@@ -3201,6 +3201,7 @@ impl Cagents {
                         self.resume_history_navigation(target),
                     ]);
                 }
+                let starting = self.chat_start_pending(target.card);
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return remember;
                 };
@@ -3515,12 +3516,13 @@ impl Cagents {
                         } else if reading && chat::failure::history_not_kept(&error) {
                             let said_in_place = runtime.history_kept_back().is_some()
                                 && runtime.failed_history_seek().is_some();
-                            if asked && !unasked && !said_in_place {
+                            if asked && !unasked && !said_in_place && !starting {
                                 runtime.note_attempt(error);
                             }
                         // A page that didn't come leaves a chat as
-                        // unconnected as it was, for the reason it was.
-                        } else if !(unasked || reading && runtime.disconnected) {
+                        // unconnected as it was, for the reason it was, and
+                        // one cut short by a new start is superseded by it.
+                        } else if !(unasked || reading && (runtime.disconnected || starting)) {
                             runtime.note(error.clone());
                             runtime.error = Some(error);
                         }

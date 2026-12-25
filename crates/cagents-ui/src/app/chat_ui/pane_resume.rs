@@ -141,7 +141,7 @@ impl Cagents {
                     runtime.note_attempt(refusal);
                     continue;
                 }
-                if resume.intent != chat::Intent::Resume && !runtime.commands.is_idle() {
+                if resume.intent != chat::Intent::Resume && !runtime.commands.only_reads_history() {
                     continue;
                 }
                 tasks.push(self.start_chat(card, resume.session, resume.intent, None, false));

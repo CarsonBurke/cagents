@@ -23272,10 +23272,119 @@ fn a_resume_on_a_disconnected_reader_reconnects_then_starts_a_provider() {
     assert!(!app.chat_ui.resuming_on_attach.contains_key(&card));
 }
 
-/// A reader that attaches still loading its history can't start a provider
-/// yet. The message waits for the history, then starts one.
+/// A reader that attaches unable to resume yet (its folder still missing,
+/// say) can't start a provider yet. The message waits until it can, then
+/// starts one.
 #[test]
-fn a_resume_held_while_reopening_waits_for_saved_history_to_load() {
+fn a_resume_held_while_reopening_waits_until_saved_history_can_resume() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    let target = chat_runtime(&app, card).target;
+    drop(app.handle_chat_ui(Action::Reconnect(target)));
+    let restoring = app.chat_ui.attempt(card).unwrap().target;
+    assert!(
+        app.resume_lost_work(card, "Carry on".into(), None)
+            .is_some()
+    );
+    let missing = Snapshot {
+        read_only_reason: Some(chat::ReadOnlyReason::FolderMissing("/work/shed".into()).into()),
+        ..saved_history_snapshot(&source)
+    };
+    answer_start(
+        &mut app,
+        restoring,
+        Ok(Arc::new(ClientHandle::fixture(source.clone(), missing))),
+    );
+    assert!(app.chat_ui.attempt(card).is_none(), "nothing starts yet");
+    assert_eq!(held(&app, card).as_deref(), Some("Carry on"));
+
+    // Its folder returns.
+    let target = chat_runtime(&app, card).target;
+    let loaded = saved_history_snapshot(&source);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.connection = Connection::Live(Arc::new(ClientHandle::fixture(
+        source.clone(),
+        loaded.clone(),
+    )));
+    runtime.snapshot = Arc::new(loaded);
+    drop(app.dispatch_queued(target));
+    let attempt = app.chat_ui.attempt(card).expect("then a provider starts");
+    assert_eq!(attempt.intent, chat::Intent::Start);
+}
+
+/// Resuming or sending to a saved Claude chat goes ahead while Find or
+/// Load earlier is reading earlier pages, and an interrupted page read
+/// leaves no stale failure behind.
+#[test]
+fn resuming_or_sending_to_a_saved_chat_preempts_earlier_history_loading() {
+    // Explicit Resume while LoadEarlier is in flight and history_loading is true.
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    let target = chat_runtime(&app, card).target;
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = true;
+    });
+    write(&mut app, card, "Keep this draft");
+    drop(app.chat_send(target, Command::LoadEarlier, false));
+    let load_id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history_loading = true;
+    });
+
+    drop(app.handle_chat_ui(Action::ResumeSaved(target)));
+    let attempt = app
+        .chat_ui
+        .attempt(card)
+        .expect("resume starts while earlier history is loading");
+    assert_eq!(attempt.intent, chat::Intent::Start);
+    let started = attempt.target;
+
+    // Closing the old history reader during Resume can fail its in-flight page read.
+    drop(app.handle_chat_ui(Action::CommandFinished(
+        target,
+        load_id,
+        Err("Chat is closing".into()),
+    )));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.error, None);
+    assert!(runtime.failures.is_empty());
+
+    answer_start(&mut app, started, Ok(ready_provider(&source)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.snapshot.ready);
+    assert_eq!(runtime.error, None);
+    assert!(runtime.failures.is_empty());
+    assert_eq!(runtime.composer.text(), "Keep this draft");
+
+    // Sending a message while history_loading is true resumes and delivers it.
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    read_only_because(&mut app, card, &source, chat::ReadOnlyReason::NOT_STARTED);
+    let target = chat_runtime(&app, card).target;
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = true;
+    });
+    drop(app.chat_send(target, Command::LoadEarlier, false));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history_loading = true;
+    });
+    write(&mut app, card, "Continue from here");
+    assert!(chat_runtime(&app, card).composer_submit_available());
+    assert_eq!(app.composer_send_refusal(target), None);
+
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let attempt = app
+        .chat_ui
+        .attempt(card)
+        .expect("send-to-resume starts while earlier history is loading");
+    assert_eq!(attempt.intent, chat::Intent::Start);
+    let started = attempt.target;
+    answer_start(&mut app, started, Ok(ready_provider(&source)));
+    assert_eq!(sent(&app, card).as_deref(), Some("Continue from here"));
+
+    // A held update-resume attaching to saved history with history_loading starts immediately.
     let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let source = reading_saved_history(&mut app, card);
     let target = chat_runtime(&app, card).target;
@@ -23294,20 +23403,10 @@ fn a_resume_held_while_reopening_waits_for_saved_history_to_load() {
         restoring,
         Ok(Arc::new(ClientHandle::fixture(source.clone(), loading))),
     );
-    assert!(app.chat_ui.attempt(card).is_none(), "nothing starts yet");
-    assert_eq!(held(&app, card).as_deref(), Some("Carry on"));
-
-    // Its history arrives.
-    let target = chat_runtime(&app, card).target;
-    let loaded = saved_history_snapshot(&source);
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    runtime.connection = Connection::Live(Arc::new(ClientHandle::fixture(
-        source.clone(),
-        loaded.clone(),
-    )));
-    runtime.snapshot = Arc::new(loaded);
-    drop(app.dispatch_queued(target));
-    let attempt = app.chat_ui.attempt(card).expect("then a provider starts");
+    let attempt = app
+        .chat_ui
+        .attempt(card)
+        .expect("held resume starts immediately without waiting for earlier history");
     assert_eq!(attempt.intent, chat::Intent::Start);
 }
 
@@ -23514,7 +23613,7 @@ fn a_history_resume_recovery_that_finds_a_reader_keeps_the_transition() {
 
 #[test]
 fn saved_history_explicit_resume_refuses_unsettled_or_executing_attachments() {
-    for mutation in 0..6 {
+    for mutation in 0..7 {
         let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.session.launch.session_id = Some(KNOWN_THREAD.into());
@@ -23526,7 +23625,7 @@ fn saved_history_explicit_resume_refuses_unsettled_or_executing_attachments() {
             ..Default::default()
         };
         match mutation {
-            0 => snapshot.history_loading = true,
+            0 => snapshot.error = Some("History cannot be loaded".into()),
             1 => snapshot.session_id = Some("another-conversation".into()),
             2 => snapshot.busy = true,
             3 => snapshot.read_only_reason = None,
@@ -23535,6 +23634,7 @@ fn saved_history_explicit_resume_refuses_unsettled_or_executing_attachments() {
                 runtime.session.native_continuity =
                     chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
             }
+            6 => snapshot.waiting = true,
             _ => unreachable!(),
         }
         runtime.connection = Connection::Live(Arc::new(ClientHandle::fixture(
