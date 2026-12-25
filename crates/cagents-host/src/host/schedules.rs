@@ -8,7 +8,9 @@
 //! and stops whatever the reader asks at once, whatever the agent is doing.
 //! A recurring job that comes due while its conversation is busy runs once
 //! when it settles; one due while no session of its lineage runs moves on to
-//! its next time.
+//! its next time. While this computer has lost its network, what is due waits
+//! for it, as a wakeup spent on a turn that can't reach its provider would be
+//! the last of its loop.
 //!
 //! A one-time job or wakeup never lapses (see [`Schedule::kept`]). One that
 //! comes due while its conversation is busy, or while cagents restarts its
@@ -49,7 +51,7 @@ const FILE_NAME: &str = "schedules.sqlite3";
 /// How often it looks again with nothing due, in case a wake was missed.
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
 /// How often it looks again while something due waits for its conversation,
-/// which wakes it as soon as it settles.
+/// which wakes it as soon as it settles, or for a network, which doesn't.
 const WAITING_RECHECK: Duration = Duration::from_secs(15);
 /// How long a conversation that refused a scheduled run or its schedule is
 /// left before it is asked again.
@@ -157,6 +159,9 @@ struct Work {
     /// Lineages whose every live conversation's agent has exited, with no
     /// new one starting, since when.
     exited: HashMap<Lineage, u64>,
+    /// Whether this computer has had a network since the service started;
+    /// see [`Self::lost_network`].
+    had_network: bool,
 }
 
 /// A scheduled run handed to its conversation, whose turn may not have
@@ -396,6 +401,7 @@ impl Handle {
                 firing: HashMap::new(),
                 held: HashMap::new(),
                 exited: HashMap::new(),
+                had_network: false,
             }),
             closed: Mutex::new(Vec::new()),
             wake: Wake::default(),
@@ -491,6 +497,12 @@ impl Handle {
     /// Actors are sent commands without the service's lock, which a Stop and
     /// an agent's tool call take: one slow actor holds up neither.
     fn tick(&self, host: &SharedHost) -> Result<Duration, String> {
+        self.look(host, agent_execution::continuation::network::may_connect())
+    }
+
+    /// As [`Self::tick`], while this computer `may_connect` or not.
+    fn look(&self, host: &SharedHost, may_connect: bool) -> Result<Duration, String> {
+        let offline = self.work().lost_network(may_connect);
         // Taken before what is live: a close removes its conversation before
         // noting it, so no conversation noted here is still seen running.
         let closed = std::mem::take(&mut *self.0.closed.lock().unwrap_or_else(|p| p.into_inner()));
@@ -500,7 +512,11 @@ impl Handle {
         let due = self.settle(&live, now);
         for due in due {
             let chat = &live[due.chat];
-            let fired = self.fire(host, chat, &due, now);
+            let fired = if offline {
+                Fired::Waits
+            } else {
+                self.fire(host, chat, &due, now)
+            };
             if matches!(fired, Fired::Ran) {
                 refresh_turn_state(&chat.handle);
             }
@@ -966,6 +982,13 @@ impl Handle {
 }
 
 impl Work {
+    /// Whether this computer lost the network it had. One that never had any
+    /// may run its agents on a model of its own, which needs none.
+    fn lost_network(&mut self, may_connect: bool) -> bool {
+        self.had_network |= may_connect;
+        self.had_network && !may_connect
+    }
+
     /// Keeps `schedule` as `lineage`'s and saves it if it changed. One that
     /// cannot be saved is still kept, so a run never starts twice; it is
     /// saved with the next change.

@@ -9,7 +9,7 @@ use std::{
 /// route out, as while its Wi-Fi is off. A route says nothing of what lies
 /// beyond it, so asking the provider is what tells for certain. A test decides
 /// for itself, whatever the network of the computer it runs on.
-pub(super) fn may_connect() -> bool {
+pub(in crate::host) fn may_connect() -> bool {
     cfg!(test) || leads_out()
 }
 

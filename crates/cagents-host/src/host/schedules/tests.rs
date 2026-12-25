@@ -853,6 +853,38 @@ mod service {
         assert!(chat.handle.schedule_outline().kept);
     }
 
+    /// A loop's wakeup is its only one: spent on a turn that can't reach the
+    /// provider, it would end the loop.
+    #[test]
+    fn what_is_due_waits_while_the_network_is_lost() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let look = |may_connect| fixture.service.look(&fixture.host, may_connect).unwrap();
+        look(true);
+        fixture.due_wakeup(&chat, "/loop check CI");
+        assert_eq!(look(false), WAITING_RECHECK);
+        assert!(chat.provided.runs().is_empty());
+        assert!(fixture.service.work().firing.is_empty());
+        assert!(!fixture.schedule(&chat).wakeup.unwrap().missed);
+
+        look(true);
+        until("the run's turn never started", || !chat.handle.is_idle());
+        assert_eq!(chat.provided.runs(), ["/loop check CI"]);
+        assert!(fixture.schedule(&chat).wakeup.is_none());
+    }
+
+    /// A computer that never had a network may run its agents on a model of
+    /// its own.
+    #[test]
+    fn what_is_due_runs_where_there_never_was_a_network() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        fixture.due_wakeup(&chat, "/loop check CI");
+        fixture.service.look(&fixture.host, false).unwrap();
+        until("the run's turn never started", || !chat.handle.is_idle());
+        assert_eq!(chat.provided.runs(), ["/loop check CI"]);
+    }
+
     /// While cagents restarts an agent, as the daemon does on an update, the
     /// conversation has no live session; what comes due meanwhile runs late
     /// once it is back, and says so.
