@@ -856,9 +856,18 @@ fn a_device_finds_the_pull_requests_its_listing_left_out() {
     assert!(read(&quiet, &found, &[]).is_empty());
     assert!(quiet.asked.lock().unwrap().is_empty());
 
-    // GitHub failing to answer adds nothing.
+    // A pull request GitHub no longer has for a branch is forgotten.
+    let gone = Arc::new(Forge {
+        pull_requests: Vec::new(),
+        asked: Mutex::default(),
+        fail: false,
+    });
+    assert!(read(&gone, &[], &["merged"]).is_empty());
+
+    // While GitHub doesn't answer, a branch keeps what was last found for it.
     let failing = forge(true);
-    assert!(read(&failing, &[], &branches).is_empty());
+    let kept = read(&failing, &[], &["open", "merged", "moved-on", "main"]);
+    assert_eq!(numbers(&kept), [1]);
     assert!(!failing.asked.lock().unwrap().is_empty());
 }
 

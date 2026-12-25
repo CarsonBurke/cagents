@@ -351,6 +351,21 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     }
 }
 
+/// The pull request last found for a branch: the repository asked, the one the
+/// branch pushes to and its name.
+type FoundPullRequests =
+    std::collections::HashMap<(GitHubRepoKey, GitHubRepoKey, String), PullRequest>;
+
+/// What GitHub last found for branches its listings left out. A read it
+/// doesn't answer shows these, as a pull request doesn't end because GitHub
+/// is out of reach.
+static LAST_FOUND: std::sync::LazyLock<std::sync::Mutex<FoundPullRequests>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How many of those are kept. A computer with more branches forgets them all,
+/// and learns them again with the next answer.
+const LAST_FOUND_LIMIT: usize = 1024;
+
 /// How long GitHub has to answer for the branches a listing left out. The
 /// listing is already read, and waits no longer than this for them.
 const UNLISTED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -358,7 +373,8 @@ const UNLISTED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20)
 /// The pull requests of checked-out branches that `listed`, a page of the
 /// repository's latest, doesn't show: each branch's open one, or one that
 /// ended at exactly the branch's commit. One that ended elsewhere says nothing
-/// of the commits since. A failed read leaves the listing as it was.
+/// of the commits since. A branch GitHub doesn't answer for keeps what it last
+/// said of it.
 fn unlisted_pull_requests<'a, E: ProcessExecutor, G: ProcessExecutor>(
     service: &RepositoryService<E>,
     github: &GitHubService<G>,
@@ -404,13 +420,35 @@ fn unlisted_pull_requests<'a, E: ProcessExecutor, G: ProcessExecutor>(
     let (answers, _) =
         github.read_branch_heads(repository, &heads, Some(UNLISTED_TIMEOUT), cancellation);
     let mut unlisted = Vec::<PullRequest>::new();
+    let mut last_found = LAST_FOUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for (head, answer) in heads.iter().zip(answers) {
-        if let BranchPullRequest::Found(found) = answer
+        let key = (
+            repository.clone(),
+            head.head_repository.clone(),
+            head.branch.clone(),
+        );
+        let found = match answer {
+            BranchPullRequest::Found(found) => {
+                if last_found.len() >= LAST_FOUND_LIMIT && !last_found.contains_key(&key) {
+                    last_found.clear();
+                }
+                last_found.insert(key, (*found).clone());
+                Some(*found)
+            }
+            BranchPullRequest::Missing => {
+                last_found.remove(&key);
+                None
+            }
+            BranchPullRequest::Unanswered => last_found.get(&key).cloned(),
+        };
+        if let Some(found) = found
             && describes(&found, head)
             && !listed.clone().any(|known| known.number == found.number)
             && !unlisted.iter().any(|known| known.number == found.number)
         {
-            unlisted.push(*found);
+            unlisted.push(found);
         }
     }
     unlisted
