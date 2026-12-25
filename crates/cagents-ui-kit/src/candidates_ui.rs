@@ -1690,7 +1690,7 @@ impl State {
     ) -> Option<Effect> {
         let trouble = match &result {
             Err(error) => Some((
-                "Your feedback couldn’t be sent. Open the candidate to try again.",
+                "Your feedback may not have arrived. Open the candidate to see whether it did.",
                 design::failure_cause(error).to_owned(),
             )),
             Ok(receipt) => match &receipt.delivery {
