@@ -658,6 +658,14 @@ impl Actor {
                     "Codex WebSocket write stalled for 30 seconds",
                 ));
             }
+            // An answer already received settles its outcome first.
+            let settles = !close_sent && !peer_closed && !flushing;
+            if settles && !read_again {
+                let now = Instant::now();
+                while let Some(step) = self.adapter.expire_outcome(now) {
+                    self.provider_step(step)?;
+                }
+            }
             self.retry_receipts();
             if self.dirty
                 && self.visible.load(Ordering::Acquire)
@@ -685,7 +693,10 @@ impl Actor {
             } else {
                 -1
             };
-            let timeout = self.receipt_retries.poll_timeout(timeout, Instant::now());
+            let now = Instant::now();
+            let timeout = self.receipt_retries.poll_timeout(timeout, now);
+            let deadline = self.adapter.outcome_deadline().filter(|_| settles);
+            let timeout = Self::poll_timeout_at(timeout, deadline, now);
             let command_stops = self
                 .native_holder
                 .as_ref()
@@ -847,6 +858,92 @@ mod tests {
             Some("Final provider title"),
             "closing must retain semantic events from the in-flight response"
         );
+    }
+
+    /// The server says nothing more, so only the deadline can wake the chat.
+    #[test]
+    fn an_outcome_the_server_never_settles_expires() {
+        use serde_json::{Value, json};
+
+        struct Unanswered(Option<Instant>);
+        impl Adapter for Unanswered {
+            fn initialize(&mut self) -> Result<Step, String> {
+                Ok(Step {
+                    writes: vec![json!({"method":"initialize"})],
+                    ..Step::default()
+                })
+            }
+
+            fn command(&mut self, _: Command) -> Result<Step, String> {
+                Err("fixture does not accept provider commands".into())
+            }
+
+            fn receive(&mut self, _: Value) -> Result<Step, String> {
+                self.0 = Some(Instant::now() + Duration::from_millis(50));
+                Ok(Step {
+                    events: vec![Event::Ready(true)],
+                    ..Step::default()
+                })
+            }
+
+            fn outcome_deadline(&self) -> Option<Instant> {
+                self.0
+            }
+
+            fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
+                self.0.take_if(|deadline| *deadline <= now)?;
+                Some(Step {
+                    writes: vec![json!({"method":"expired"})],
+                    ..Step::default()
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("unanswered.sock");
+        let listener = crate::descriptor::bind(&path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let (expired, told) = crossbeam_channel::bounded(1);
+        let server = thread::spawn(move || {
+            let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            assert!(matches!(socket.read().unwrap(), Message::Text(_)));
+            socket.send(Message::Text("{}".into())).unwrap();
+            let sent = socket.read();
+            expired
+                .send(matches!(&sent, Ok(Message::Text(text)) if text.contains("expired")))
+                .unwrap();
+            // Until the chat closes, answering its close.
+            while socket.read().is_ok() {}
+        });
+        let spec = ProcessSpec {
+            execution: None,
+            messages: None,
+            stdout_noise: None,
+            followed: false,
+            transport: TransportSpec::UnixWebSocket {
+                socket: path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            program: "/nonexistent/unanswered-fixture".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let mut adapter: Box<dyn Adapter> = Box::new(Unanswered(None));
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        let expired = told.recv_timeout(Duration::from_secs(30));
+        let closed = handle.close();
+        server.join().unwrap();
+        assert_eq!(expired, Ok(true));
+        closed.unwrap();
     }
 
     /// A page of a conversation full of screenshots is one large message.

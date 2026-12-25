@@ -1216,16 +1216,13 @@ impl Codex {
     }
 
     pub(super) fn queue_after_turn(&mut self, interrupted: bool, step: &mut Step) {
+        self.goals.keep_turn();
         if interrupted {
             if self.stopped.is_none() {
                 self.stop_queue();
             }
             self.read_stopped_queue(step);
-        } else if !self
-            .pending
-            .values()
-            .any(|pending| matches!(pending, Pending::GoalStop { .. }))
-        {
+        } else if !self.stop_unconfirmed() {
             // A goal can have begun another turn, which such a stop is for.
             self.stopped = None;
         }
@@ -1255,7 +1252,9 @@ impl Codex {
             || self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueStart | Pending::QueueDelete(_) | Pending::GoalStop { .. }
+                    Pending::QueueStart
+                        | Pending::QueueDelete(_)
+                        | Pending::GoalStop { until: Some(_), .. }
                 )
             })
         {
@@ -1673,6 +1672,13 @@ impl Codex {
     pub(super) fn report_permission_mode(&mut self, mode: Option<String>, step: &mut Step) {
         let offered = self.capabilities();
         self.permission_mode.clone_from(&mode);
+        if self
+            .mode_unreported
+            .as_ref()
+            .is_some_and(|(taken, _)| Some(taken) == mode.as_ref())
+        {
+            self.mode_unreported = None;
+        }
         step.events.push(Event::PermissionMode(mode));
         let offers = self.capabilities();
         if offers != offered {
@@ -2412,6 +2418,8 @@ impl Codex {
             "item/tool/requestUserInput" | "mcpServer/elicitation/request" => terms::Asked::Form,
             _ => terms::Asked::Other,
         };
+        // The title of a form that asks to approve an MCP tool's call.
+        let mut tool_call = None;
         let (title, kind) = match method {
             "item/commandExecution/requestApproval" => {
                 description = format!(
@@ -2649,17 +2657,10 @@ impl Codex {
                                 fields = value;
                                 actions.insert("accept".into(), json!("accept"));
                                 if fields.is_empty() {
-                                    let lasting = actions.len();
                                     actions.extend(terms::lasting_tool_approvals(&params["_meta"]));
-                                    // A server can send the same marks itself, so what is
-                                    // allowed to last says whose request it is, whatever
-                                    // the server's own words say. Codex runs the person's
-                                    // connectors as one server of its own.
-                                    if actions.len() > lasting
-                                        && let Some(server) = params["serverName"].as_str()
-                                        && server != "codex_apps"
-                                    {
-                                        description.push_str(&format!("\nAsked for by the MCP server {server}."));
+                                    if terms::asks_for_tool(&params["_meta"]) {
+                                        tool_call = Some(terms::tool_title(params));
+                                        description = terms::tool_call(params, agent, &mut subject);
                                     }
                                 }
                             }
@@ -2691,20 +2692,26 @@ impl Codex {
         step.events.push(Event::Request(Request {
             kind: match &kind {
                 RequestKind::Decision | RequestKind::Permissions => chat::RequestKind::Approval,
+                // A form with nothing to fill in: it asks for permission.
+                RequestKind::Elicitation if tool_call.is_some() => chat::RequestKind::Approval,
                 RequestKind::Questions => chat::RequestKind::Question,
                 RequestKind::Elicitation => chat::RequestKind::Consent,
             },
             id: id.clone(),
-            title: if child {
-                format!("Child agent · {title}")
-            } else {
-                title.into()
+            title: {
+                let title = tool_call.as_deref().unwrap_or(title);
+                if child {
+                    format!("Child agent · {title}")
+                } else {
+                    title.into()
+                }
             },
             description,
             fields,
             actions: choices,
-            subject: matches!(kind, RequestKind::Decision | RequestKind::Permissions)
-                .then(|| Box::new(subject)),
+            subject: (tool_call.is_some()
+                || matches!(kind, RequestKind::Decision | RequestKind::Permissions))
+            .then(|| Box::new(subject)),
         }));
         self.requests.insert(
             id,

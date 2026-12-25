@@ -2216,7 +2216,9 @@ pub fn request_observed_unless(
             revision: Some(looked.revision),
         }),
         Err(file_replace::Failure::Outdated) => Err(ReadOnly::NotText),
-        Err(file_replace::Failure::Failed(message)) => Err(ReadOnly::Unreadable(message)),
+        Err(
+            file_replace::Failure::Failed(message) | file_replace::Failure::Unanswered(message),
+        ) => Err(ReadOnly::Unreadable(message)),
     }
 }
 

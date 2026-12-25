@@ -1012,6 +1012,37 @@ pub(super) fn press_named<'a>(
     Some(messages)
 }
 
+/// A file that isn't opened over another says what that one still needs, for
+/// as long as it does.
+#[test]
+fn a_file_kept_open_says_what_it_waits_for() {
+    use crate::repository_widget::RepositoryRuntime;
+
+    let card = crate::model::CardId::new();
+    let (mut state, _) = state();
+    open_with(
+        &mut state,
+        loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
+    );
+    drop(state.take_effects());
+    let (mut runtime, saved) = RepositoryRuntime::post_persist_failure_fixture(card);
+    let _ = state.apply_action(card, Action::SelectFile(path("a.rs")), &mut runtime);
+    assert_eq!(state.notice.as_deref(), Some(EDITS_SAVING));
+    drop(runtime.update(saved));
+    drop(state.changes_read(&runtime));
+    assert_eq!(state.notice.as_deref(), Some(SAVE_UNCONFIRMED));
+
+    drop(state.changes_read(&RepositoryRuntime::dirty_fixture(card)));
+    assert_eq!(state.notice.as_deref(), Some(UNSAVED_EDITS));
+    let (saved, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "saved\n");
+    drop(state.changes_read(&saved));
+    assert_eq!(state.notice, None);
+
+    state.notice = Some("Comment posted to GitHub.".into());
+    drop(state.changes_read(&saved));
+    assert!(state.notice.is_some(), "it is about something else");
+}
+
 /// Every read that fails says why and offers Try again that repeats
 /// that read, except while GitHub's pacing holds reads, which resume on
 /// their own; a review read again successfully drops the failure.
@@ -3909,7 +3940,7 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
         Action::Discussion(Discussion::Reanchored {
             generation: state.generation,
             composer_revision: state.discussion.composer_revision(),
-            context: state.context.clone().unwrap(),
+            context: Box::new(state.context.clone().unwrap()),
             result: Ok(discussion::Anchor {
                 path: "c.rs".into(),
                 side: crate::github::ReviewDiffSide::Right,
