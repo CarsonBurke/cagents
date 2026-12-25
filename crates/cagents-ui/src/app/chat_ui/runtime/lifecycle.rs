@@ -143,6 +143,9 @@ impl Runtime {
             self.forget_local_presentations();
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
+        if !visible {
+            self.drop_kept_place();
+        }
         if changed && !visible {
             self.find_navigation.reader_moved();
         }
@@ -260,10 +263,16 @@ impl Runtime {
             || self.draft_permission.checking_start.is_some()
             || self.attachment_inserts.admission.has_pending_send()
             || self.has_deferred_dictation_send()
-            || matches!(
-                self.idle_resume,
-                Some((_, IdleResumeAction::Submit { revision, .. })) if revision == self.revision
-            )
+            || self.send_waits_for_provider()
+    }
+
+    /// Whether the message in the composer goes once the start under way has
+    /// brought its chat's provider up.
+    pub(in crate::app::chat_ui) fn send_waits_for_provider(&self) -> bool {
+        matches!(
+            self.idle_resume,
+            Some((_, IdleResumeAction::Submit { revision, .. })) if revision == self.revision
+        )
     }
 
     /// Takes what waits for the start `attempted` to have its provider up.
@@ -434,6 +443,7 @@ impl Runtime {
 
     pub(in crate::app) fn freeze_resume_source(&mut self) {
         self.resume_source_pinned = true;
+        self.drop_kept_place();
         // The frozen snapshot is already the visible logical projection.
         // Raw parts, complete-read budgets and their subscriptions no longer
         // belong to an actor Resume can retire before its reply arrives.

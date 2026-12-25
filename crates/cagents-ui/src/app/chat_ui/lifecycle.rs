@@ -147,6 +147,9 @@ impl Cagents {
         if edge == scroll::Edge::End && runtime.selected_subagent.is_none() {
             runtime.deferred_hold = false;
         }
+        if runtime.selected_subagent.is_none() {
+            runtime.let_go_of_kept_place();
+        }
         runtime.find_navigation.cancel();
         runtime
             .scroll_memory
@@ -1398,7 +1401,11 @@ impl Cagents {
         } else {
             chat::Intent::Start
         };
-        self.open_chat(card, session, intent)
+        let opening = self.open_chat(card, session, intent);
+        if intent == chat::Intent::Start {
+            self.show_page_while_starting(card);
+        }
+        opening
     }
 
     /// Preserve only the exact explicit launch the failed pane was trying.
@@ -2656,7 +2663,8 @@ impl Cagents {
                 // A paste or attachment still arriving only disables Fresh in
                 // place (see `stopped`); withdrawing the offer would swap the
                 // primary button for Close under the pointer.
-                runtime.offers_fresh_conversation()
+                (runtime.offers_fresh_conversation()
+                    || (runtime.disconnected && self.chat_ui.fresh_offers.contains(&card)))
                     && self.card_state(card).is_some_and(|state| matches!(&state.kind, CardKind::Chat(current) if current == &runtime.session || current == &runtime.return_session()))
             }
             _ => {

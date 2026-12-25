@@ -195,6 +195,7 @@ mod flow_layout;
 mod frozen_source_tests;
 pub(super) mod images;
 mod kept_draft;
+mod kept_place;
 pub(in crate::app) mod limit_wait;
 mod reported_reset;
 use field_value::FieldValue;
@@ -430,6 +431,13 @@ impl std::fmt::Debug for Ready {
 }
 
 impl Ready {
+    /// Whether this answer still has a started chat to hand over.
+    fn connects(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|reply| matches!(reply.as_ref(), Some(Ok(_))))
+    }
+
     /// Turns a started reply into a retryable failure, returning the actor the
     /// start produced so the caller decides what becomes of it.
     fn fail(&self, message: String) -> Option<Arc<ClientHandle>> {
@@ -4851,6 +4859,8 @@ pub(super) struct Runtime {
     /// The conversation index the window was last moved to, while the
     /// reader is still in the unloaded history around it.
     sought: Option<u64>,
+    /// The rows a reader far back keeps while a new connection loads them.
+    kept_place: Option<kept_place::KeptPlace>,
     /// The message of their own the reader is on the way to.
     own_message: Option<own_messages::Going>,
     /// The conversation's window was last told to stay with the reader

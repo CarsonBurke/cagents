@@ -199,6 +199,13 @@ impl Runtime {
         Some(items.iter().map(|item| item.id.clone()).collect())
     }
 
+    /// The row the conversation's item at `index` starts at, if the window of
+    /// `snapshot` holds it.
+    pub(in crate::app::chat_ui) fn window_row(snapshot: &Snapshot, index: u64) -> Option<usize> {
+        let offset = index.checked_sub(snapshot.history.before)?;
+        item_rows(&snapshot.items).nth(usize::try_from(offset).ok()?)
+    }
+
     /// The row each of the window's items starts at; see [`item_rows`].
     pub(in crate::app::chat_ui) fn window_items(&self) -> impl Iterator<Item = usize> + '_ {
         item_rows(&self.snapshot.items)
@@ -690,7 +697,10 @@ impl Runtime {
                 .height(LATEST_JUMP_HEIGHT)
                 .padding([0.0, space::M])
                 .class(crate::ui_controls::floating_control_style())
-                .on_press_maybe(self.can_page().then(|| action(Action::Latest(target)))),
+                .on_press_maybe(
+                    self.reaches_history()
+                        .then(|| action(Action::Latest(target))),
+                ),
             )
             .width(Length::Fill)
             .height(Length::Fill)
@@ -2338,7 +2348,8 @@ impl Runtime {
         surface_scale: f32,
     ) -> Element<'a, Message> {
         let transition = transition.into();
-        let transitioning = !matches!(transition, ViewTransition::Idle);
+        let transitioning = transition.holds_pane();
+        let connecting_to_page = matches!(transition, ViewTransition::ConnectingToPage { .. });
         if self.awaiting_admission() {
             return self.pending_admission_view(
                 transcript_clearance,
@@ -2976,7 +2987,7 @@ impl Runtime {
         let transcript_layer = crate::ui_trace::region("transcript", transcript_layer);
         let transcript_layer = crate::interaction::layer(
             transcript_layer,
-            self.history_retry_view(transitioning)
+            self.history_retry_view(transitioning && !connecting_to_page)
                 .unwrap_or_else(|| widget::Space::new().into()),
         );
         // The jump to new activity floats over the transcript's foot rather
@@ -3025,7 +3036,7 @@ impl Runtime {
         // itself.
         // An explicit resume says so on its own stopped control, whereas a
         // silently parked conversation wakes with a subtle inline status.
-        if transitioning
+        if (transitioning || connecting_to_page)
             && self.queued.is_none()
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
             && !(matches!(transition, ViewTransition::Connecting)
@@ -3079,6 +3090,8 @@ impl Runtime {
                     .into(),
             );
         } else if !waiting_for_account_home
+            // Its line above says that it is on its way.
+            && !connecting_to_page
             && (self.start_blocked.is_some()
                 || ((self.disconnected || (self.provider_stopped() && !self.silently_parked()))
                     && self.auth_error().is_none()))
@@ -3496,6 +3509,7 @@ impl Runtime {
                 ViewTransition::CheckingAccountUsage
                     | ViewTransition::ChoosingAccount
                     | ViewTransition::PreparingAutomaticDraft
+                    | ViewTransition::ConnectingToPage { sends: true, .. }
                     | ViewTransition::MovingAccount {
                         send: Some(PendingSend::Waiting),
                         ..

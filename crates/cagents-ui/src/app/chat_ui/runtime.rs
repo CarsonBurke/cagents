@@ -2004,6 +2004,8 @@ impl Runtime {
             self.reopening_queue_source = None;
             self.deferred_hold = false;
             self.own_message = None;
+            // The steps toward it are addressed to the old target.
+            self.drop_kept_place();
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
@@ -2322,6 +2324,7 @@ impl Runtime {
             scroll: view::Scroll::default(),
             history_estimate: Default::default(),
             sought: None,
+            kept_place: None,
             own_message: None,
             window_held: false,
             deferred_hold: false,
@@ -2373,6 +2376,7 @@ impl Runtime {
         self.scroll = view::Scroll::default();
         self.history_estimate.take();
         self.sought = None;
+        self.kept_place = None;
         self.own_message = None;
         self.window_held = false;
         self.deferred_hold = false;
@@ -2856,8 +2860,12 @@ impl Runtime {
     /// A history reader has no provider commands, but its local draft can
     /// still hold Claude attachments for an explicit, separately admitted
     /// resume. Do not turn this into a provider capability or send permission.
+    /// Nor does a chat that isn't connected know what its provider takes, and
+    /// its draft waits for the provider too.
     pub(in crate::app) fn accepts_draft_attachments(&self) -> bool {
-        self.snapshot.capabilities.attachments || self.has_connected_saved_history(&self.snapshot)
+        self.snapshot.capabilities.attachments
+            || self.has_connected_saved_history(&self.snapshot)
+            || self.sends_by_reconnecting()
     }
 
     /// A failed handoff can prove the provider stopped before its last
@@ -2986,7 +2994,7 @@ impl Runtime {
         let attach = !transitioning
             && (!self.provider_stopped() || parked || self.has_connected_saved_history(snapshot))
             && !self.closed_elsewhere
-            && !self.disconnected
+            && (!self.disconnected || self.sends_by_reconnecting())
             && self.queued.is_none();
         [
             (
