@@ -438,7 +438,8 @@ def interrupted_checkout(checkout, sha, dirty):
 def is_non_rust_path(path):
     if not path or path.startswith("/") or ".." in Path(path).parts:
         return False
-    return path in NON_RUST_FILES or path.startswith(NON_RUST_PREFIXES)
+    # A test in src/settings/file.rs compiles this page in.
+    return path != "docs/configuration.md" and (path in NON_RUST_FILES or path.startswith(NON_RUST_PREFIXES))
 
 
 def tree_diff_only_non_rust(repository, base_sha, target_sha):

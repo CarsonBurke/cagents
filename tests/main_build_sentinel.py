@@ -2971,6 +2971,12 @@ for name in BINS:
         self.assertNotIn("inherited_from", rename_verdict)
         self.assertGreater(len(self.recorded_tests()), tests_before_rename)
 
+        # The settings page is compiled into a test, which a release asking for the commit gets run.
+        (self.origin / "docs/configuration.md").write_text("a setting is no longer named\n")
+        page_sha = self.commit("shorten the settings page")
+        page_verdict = sentinel.require_tests(self.repo, self.state, page_sha)
+        self.assertNotIn("inherited_from", page_verdict)
+
     def release_workflow(self, text="name: Release\n"):
         path = self.origin / ".github/workflows/release.yml"
         path.parent.mkdir(parents=True, exist_ok=True)
