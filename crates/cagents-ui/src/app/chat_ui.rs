@@ -3567,9 +3567,11 @@ impl ComposerRow {
         match self {
             Self::Attach => "attach files images add upload attachment",
             Self::Plan => "plan mode leave permissions explore",
-            Self::Steering => "steering steer after turn tools interrupt",
-            Self::Fork => "fork conversation branch",
-            Self::Compact => "compact conversation summarize context",
+            Self::Steering => {
+                "steering steer read reads at after when its next step wait waits until the turn ends done now send while it works messages queue tools interrupt"
+            }
+            Self::Fork => "fork chat conversation branch",
+            Self::Compact => "compact chat conversation summarize context",
         }
     }
 }

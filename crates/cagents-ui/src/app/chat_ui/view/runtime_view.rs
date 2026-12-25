@@ -3496,6 +3496,7 @@ impl Runtime {
         let completion_panel: Option<Element<'_, Message>> = if let Some((token, rows)) =
             self.completion()
         {
+            let show_skill_badge = token.sigil == completion::COMMAND_SIGIL && token.leading;
             let source = (!transitioning).then(|| {
                 Arc::new(completion::Source {
                     revision: self.revision,
@@ -3531,7 +3532,7 @@ impl Runtime {
                     let message = source
                         .as_ref()
                         .map(|source| action(Action::Complete(target, choice(source, &row), None)));
-                    completion_row(row, id, index == highlighted, message)
+                    completion_row(row, id, index == highlighted, show_skill_badge, message)
                 })
                 .collect::<Vec<_>>();
             Some(crate::interaction::overflow_fade_y(
