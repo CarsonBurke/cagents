@@ -537,7 +537,7 @@ impl ProbeOwner {
                 if unidentified
                     && codex::verified_login_mode(self.snapshot(), self.identity()).is_some()
                 {
-                    outcome = Outcome::Failed("Codex could not read usage just now".into());
+                    outcome = Outcome::Failed(codex::USAGE_UNREAD.into());
                 } else {
                     verified_codex_login = may_act_for(identity.as_ref(), identity.as_ref())
                         && same_usage_login(identity.as_ref(), self.identity());

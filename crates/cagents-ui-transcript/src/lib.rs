@@ -30,7 +30,6 @@ use cagents_ui_kit::{
 };
 
 pub mod chat_ui;
-pub mod command_text;
 
 cagents::test_binary_setup!();
 
