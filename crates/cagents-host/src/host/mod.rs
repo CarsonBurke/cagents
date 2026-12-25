@@ -648,18 +648,17 @@ fn wait_for_daemon_admission<T>(
 /// markers so later terminal children cannot inherit a consumed descriptor.
 pub unsafe fn prepare_daemon_admission(
     #[cfg(target_os = "macos")] standby: Option<&daemon::standby::Activated>,
-    supervision: Supervision,
+    mut supervision: Supervision,
 ) -> Result<DaemonAdmission, HostError> {
     use crate::instance::DaemonAdmissionGuard;
-    #[cfg(target_os = "macos")]
+    let mut passed = supervision.take_fence();
     let acquire = || {
-        standby.map_or_else(
-            DaemonAdmissionGuard::acquire,
-            DaemonAdmissionGuard::acquire_for_standby,
-        )
+        #[cfg(target_os = "macos")]
+        if let Some(standby) = standby {
+            return DaemonAdmissionGuard::acquire_for_standby(standby);
+        }
+        DaemonAdmissionGuard::acquire_after(passed.take())
     };
-    #[cfg(not(target_os = "macos"))]
-    let acquire = DaemonAdmissionGuard::acquire;
     let admission = wait_for_daemon_admission(
         acquire,
         supervision.successor().is_some(),
