@@ -1821,7 +1821,7 @@ impl Cagents {
             }
             // An inline clone form on the start page closes on Escape and
             // returns the keyboard to its opener.
-            if self.start_page().is_some() && self.start_ui.clone.is_some() {
+            if self.start_page().is_some() && self.start_ui.asks_what_to_clone() {
                 return (
                     self.dispatch(Message::Start(start_ui::Action::Clone(
                         start_ui::clone::Action::Cancel,
