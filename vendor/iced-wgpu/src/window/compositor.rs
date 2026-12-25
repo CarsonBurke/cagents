@@ -240,7 +240,7 @@ impl Compositor {
         #[allow(unsafe_code)]
         let mut compatible_surface = compatible_window
             .clone()
-            .and_then(|window| instance.create_surface(window).ok());
+            .and_then(|window| create_surface(&instance, window));
 
         let mut adapter_options = wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::from_env()
@@ -307,7 +307,7 @@ impl Compositor {
                 )
                 .await;
                 compatible_surface = compatible_window
-                    .and_then(|window| instance.create_surface(window).ok());
+                    .and_then(|window| create_surface(&instance, window));
                 adapter_options = wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::from_env()
                         .unwrap_or(wgpu::PowerPreference::HighPerformance),
@@ -460,6 +460,17 @@ impl Compositor {
 
         Err(Error::RequestDeviceFailed(errors))
     }
+}
+
+/// Creates a surface to choose an adapter with, if the platform can.
+fn create_surface<W: compositor::Window>(
+    instance: &wgpu::Instance,
+    window: W,
+) -> Option<wgpu::Surface<'static>> {
+    // Some platforms panic where others report an error.
+    catch_unwind(AssertUnwindSafe(|| instance.create_surface(window)))
+        .ok()?
+        .ok()
 }
 
 /// Creates a [`Compositor`] with the given [`Settings`] and window.

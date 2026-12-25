@@ -321,7 +321,6 @@ where
             size.width,
             size.height,
         ));
-        self.surface_version = self.state.surface_version();
         self.needs_draw = true;
     }
 

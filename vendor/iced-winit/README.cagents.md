@@ -374,7 +374,9 @@ The pinned shell panicked when a surface ran out of memory, and wgpu ended the
 application for every other failure of the device. On
 `SurfaceError::OutOfMemory` or `DeviceLost` the event loop now makes another
 compositor, gives each window a new surface and renderer, and has it draw in
-full. The application's state is untouched. `recovery::Recovery` decides when:
+full. It asks for wgpu by name: libcosmic's renderer would otherwise fall back
+to drawing in software, until a restart, and a canvas cached for the GPU panics
+when drawn that way. The application's state is untouched. `recovery::Recovery` decides when:
 at once, then after one second, doubling to thirty, while that fails or the
 replacement is lost within a minute. Windows show their last frame meanwhile
 and keep handling input. The lost compositor stays until then, so that a window

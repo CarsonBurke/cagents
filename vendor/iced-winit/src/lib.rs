@@ -1140,6 +1140,7 @@ async fn run_instance<P>(
                             display_handle: &display_handle,
                             graphics_settings: &graphics_settings,
                             default_fonts: &default_fonts,
+                            backend: None,
                         },
                     )
                     .await
@@ -1272,6 +1273,12 @@ async fn run_instance<P>(
                                     display_handle: &display_handle,
                                     graphics_settings: &graphics_settings,
                                     default_fonts: &default_fonts,
+                                    // The only one that loses a device.
+                                    // Falling back to drawing in software
+                                    // would last until the application is
+                                    // restarted, and what widgets cached for
+                                    // the GPU can't be drawn that way.
+                                    backend: Some("wgpu"),
                                 },
                             )
                             .await
@@ -2548,6 +2555,8 @@ struct CreateCompositor<'a, P: Program> {
     display_handle: &'a winit::event_loop::OwnedDisplayHandle,
     graphics_settings: &'a iced_graphics::Settings,
     default_fonts: &'a [Cow<'static, [u8]>],
+    /// The backend to use, or `None` for the first that works.
+    backend: Option<&'static str>,
     runtime: &'a mut Runtime<
         <P as Program>::Executor,
         Proxy<<P as Program>::Message>,
@@ -2562,6 +2571,7 @@ async fn create_compositor<'a, P>(
         display_handle,
         graphics_settings,
         default_fonts,
+        backend,
         runtime,
     }: CreateCompositor<'a, P>,
 ) -> Result<
@@ -2584,11 +2594,12 @@ where
             let shell = Shell::new(proxy.clone());
 
             let mut compositor =
-                <P::Renderer as compositor::Default>::Compositor::new(
+                <P::Renderer as compositor::Default>::Compositor::with_backend(
                     graphics_settings,
                     display_handle,
                     window,
                     shell,
+                    backend,
                 )
                 .await;
 
