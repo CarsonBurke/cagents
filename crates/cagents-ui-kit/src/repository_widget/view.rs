@@ -387,7 +387,6 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
 /// [`selected_file_chrome_mapped_with`], or without a `review` the toolbar
 /// alone, whose own steps past the first change and past the last go on to
 /// another file where `files` says so.
-#[allow(clippy::too_many_arguments)]
 fn file_chrome<'a, M: Clone + 'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,

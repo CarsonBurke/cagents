@@ -2528,13 +2528,23 @@ impl State {
         }
     }
 
-    /// The file at `path` when words written on it wait to be sent. An empty
-    /// comment has nothing to lose.
+    /// The file at `path` when words written on it wait to be sent. A comment
+    /// with nothing new in it has nothing to lose, and one that was sent waits
+    /// for GitHub, not for the reader.
     pub(super) fn written_on(&self, path: Option<&Path>) -> Option<&str> {
         let composer = self.discussion.composer.as_ref()?;
+        let sent = self.discussion.sent == Some(cache::Sent::Composer) && !self.can_discard_draft();
         self.draft_path()
             .filter(|draft| path == Some(Path::new(draft)))
-            .filter(|_| !composer.content.text().trim().is_empty())
+            .filter(|_| !sent && self.is_written(composer))
+    }
+
+    /// Closes the open comment if nothing is written in it, so that it doesn't
+    /// keep the reader from writing one somewhere else.
+    pub(super) fn close_unwritten_comment(&mut self) {
+        if (self.discussion.composer.as_ref()).is_some_and(|composer| !self.is_written(composer)) {
+            drop(self.update_discussion(Action::Cancel));
+        }
     }
 
     /// Whether a comment is being written on a line `path` had before.

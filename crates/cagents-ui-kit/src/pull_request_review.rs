@@ -1702,6 +1702,7 @@ impl State {
             self.effects.push(Effect::Refused(said));
             return None;
         }
+        self.close_unwritten_comment();
         let path = self.files[next].entry.path.clone();
         runtime.open_at(path.as_path().to_owned(), start);
         Some(Action::SelectFile(path))

@@ -3621,12 +3621,17 @@ fn a_step_past_a_files_changes_leaves_no_comment_behind() {
     // At the list's end there is nothing to say.
     assert_eq!(step_change(&mut state, &mut runtime, false), None);
 
-    // Without words there is nothing to lose.
+    // Without words there is nothing to lose, or to stand in the way of a
+    // comment on the next file.
     let erase = text_editor::Action::Edit(text_editor::Edit::Backspace);
     let action = state.review_action(Discussion::Composer(erase));
     let _ = state.apply_action(card, action, &mut runtime);
     assert_eq!(step_change(&mut state, &mut runtime, true), None);
     assert_eq!(state.selected, Some(path("d.rs")));
+    assert_eq!(state.draft_path(), None);
+    let action = state.review_action(Discussion::BeginFile("d.rs".into()));
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(state.draft_path(), Some("d.rs"));
 }
 
 /// Going back can show another file, or this one as it was: neither is what
