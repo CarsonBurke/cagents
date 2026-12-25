@@ -3902,6 +3902,52 @@ impl CloseTarget {
     }
 }
 
+/// Closes what a completed local worker of an automation still owns, and
+/// proves that nothing else has its conversation.
+fn close_completed_owner(
+    host: &SharedHost,
+    handle: &Handle,
+    source: &Session,
+) -> Result<(), String> {
+    handle.decide_detached_work(super::agent_execution::detached_work_on_close(
+        host, source.id,
+    ));
+    handle.close_for_resume()?;
+    if has_native_owner(source).map_err(|error| error.message)? {
+        return Err("The automation's native owner has not confirmed its stop".into());
+    }
+    Ok(())
+}
+
+/// Proves that nothing runs any more of an automation's conversation whose
+/// provider exited by itself in the middle of a run. The conversation stays to
+/// be opened again for the next run. An error leaves its owner in place.
+pub(super) fn settle_exited_automation(
+    host: &SharedHost,
+    source: &Session,
+    handle: &Handle,
+) -> Result<(), String> {
+    let hosted = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&source.id)
+            .filter(|record| record.handle().same_attachment(handle))
+            .map(Record::session)
+            .ok_or("The exact automation provider changed before settlement")?
+    };
+    // A helper publishes how its provider ended only once it is closed.
+    if retained_actor::finish_exited_attachment_for_start(host, &hosted)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(());
+    }
+    if handle.actor_identity().is_some() || !handle.is_completed() {
+        return Err("The automation provider has not confirmed its stop".into());
+    }
+    close_completed_owner(host, handle, &hosted)
+}
+
 /// The page kept of a conversation whose close is proved: its newest messages,
 /// wherever its readers left the window they share. A helper that did not
 /// publish those as it ended, being older or for want of room, leaves only
@@ -3916,7 +3962,6 @@ fn ended_page(handle: &Handle) -> Option<chat::Snapshot> {
     }
     Some(shown)
 }
-
 /// A settled fresh run keeps its stopped conversation for the workspace or run
 /// history. Its provider and optional console no longer occupy runtime slots.
 pub(super) fn settle_fresh_automation(
@@ -3970,13 +4015,7 @@ pub(super) fn settle_fresh_automation(
         // A completed local worker can still own a detached Codex app-server
         // after transport loss. Join and close its exact owner as ChatClose
         // does before publishing a stop or releasing capacity.
-        handle.decide_detached_work(super::agent_execution::detached_work_on_close(
-            host, source.id,
-        ));
-        handle.close_for_resume()?;
-        if has_native_owner(&target.source).map_err(|error| error.message)? {
-            return Err("The automation's native owner has not confirmed its stop".into());
-        }
+        close_completed_owner(host, handle, &target.source)?;
         let _ = return_listener_allocation(&target.source);
     }
     super::agent_execution::flush_observations(host, source.id, target.instance)?;

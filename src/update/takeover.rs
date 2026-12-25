@@ -1153,6 +1153,9 @@ impl Kept {
 
     /// Copies the stores nobody has open. Copies an earlier run finished stay:
     /// the new version may have changed the stores since.
+    ///
+    /// Nobody serves meanwhile, so this doesn't wait for the disk.
+    /// [`Self::put_back_stores`] does before it uses them.
     fn copy_stores(&self) -> io::Result<()> {
         let stores = self.stores();
         if stores.try_exists()? {
@@ -1170,11 +1173,8 @@ impl Kept {
             let mut copy = Self::open_copy(&copied)?;
             let length = io::copy(&mut store, &mut copy)?;
             copy.set_len(length)?;
-            copy.sync_all()?;
         }
-        File::open(&partial)?.sync_all()?;
-        fs::rename(partial, stores)?;
-        File::open(&self.directory)?.sync_all()
+        fs::rename(partial, stores)
     }
 
     /// Whether the new version may have had the stores.

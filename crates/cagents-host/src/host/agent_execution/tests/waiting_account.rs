@@ -550,6 +550,7 @@ impl Family {
                         ),
                         attachments: &[],
                         waits_for_slot: true,
+                        title: None,
                         // Not held to the lead's narrower mode on start, so the
                         // test exercises `waiting_account`'s refusal to move it.
                         led: crate::host::model::Led {
