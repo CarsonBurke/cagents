@@ -479,6 +479,7 @@ mod tests {
                     session_mode: SessionMode::Reuse,
                     reuse_minutes: None,
                     account_chosen: false,
+                    command: None,
                     precheck: None,
                 },
                 100,
@@ -560,6 +561,8 @@ mod tests {
                 account: None,
                 said: None,
                 stopped_by: None,
+                command: None,
+                agreed_command: None,
             };
             tx.execute("INSERT OR IGNORE INTO automation_firings(id,automation,revision,occurrence_key,record,created_ms,state,run_id)
                 VALUES(?1,?2,?3,?4,?5,?6,'interrupted',NULL)",

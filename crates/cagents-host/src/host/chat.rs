@@ -35,7 +35,8 @@ pub(in crate::host) use account_recovery::{REACHED, Reached};
 mod lost_execution;
 use lost_execution::*;
 pub(in crate::host) use lost_execution::{
-    SCHEDULED_AGENT, fence_lost_automation, let_go_of_lost, lost_processes, nothing_runs,
+    SCHEDULED_AGENT, fence_lost_automation, fence_lost_automation_launch, let_go_of_lost,
+    lost_processes, nothing_runs,
 };
 mod upgrade;
 use commands::*;
@@ -198,7 +199,10 @@ pub(super) fn hosted_transcript_sessions(
     let mut roster = chat::protocol::HostedTranscriptSessions::default();
     for record in state.chats.values() {
         let launch = &record.session().launch;
-        if matches!(launch.provider, Provider::Claude | Provider::Antigravity) {
+        if matches!(
+            launch.provider,
+            Provider::Claude | Provider::Antigravity | Provider::Codex
+        ) {
             // A history page can own the actor snapshot while we own the host
             // roster. Defer collection so ordinary host requests can proceed.
             let current = record.handle().try_session_id()?;
@@ -3545,6 +3549,29 @@ pub(super) fn stop_seen(
         unanswered.settle()?;
     }
     Ok(late)
+}
+
+/// The conversation, if `client` can stop one task its agent left running.
+/// That neither ends a turn nor takes a cagents agent over from its owner,
+/// but only the person does it.
+pub(super) fn stops_tasks(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+) -> Result<Option<Handle>, ProtocolError> {
+    use super::agent_execution::terminals;
+    if terminals::acting_for(host, client).is_some() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            terminals::Guardrail::AgentTakeover.refusal(),
+            false,
+        ));
+    }
+    let (handle, provider) = host
+        .chat_presentation()
+        .command_target(client, chat_id, false)?;
+    let able = matches!(provider, Provider::Claude | Provider::Codex) && handle.stops_tasks();
+    Ok(able.then_some(handle))
 }
 
 /// Runs `apply` once `request` holds what a person's request to an agent

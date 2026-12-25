@@ -260,7 +260,7 @@ impl Adapter for Omp {
         match command {
             Command::Prompt{text:message,attachments,mode} => {
                 if self.activity.is_busy() && mode == PromptMode::Send {
-                    return Err("OMP is busy; steer or queue instead of sending another prompt".into());
+                    return Err(chat::failure::delivery::TURN_BEGAN.into());
                 }
                 // Written for a turn that has just ended, it starts the next
                 // one: OMP would hold it until something else did.
@@ -1173,6 +1173,7 @@ impl Adapter for Omp {
                                 saved.history_item(message, &key);
                             }
                             let items = self.message_items(message, &key);
+                            self.observe_history_steps(&items);
                             if let Some(opening) = &mut self.history_opening {
                                 for item in &items {
                                     chat::OpeningTitle::observe(opening, item);
@@ -1184,6 +1185,7 @@ impl Adapter for Omp {
                             step.writes.push(self.history_page(Some(cursor)));
                         } else {
                             self.history_messages = MessageOccurrences::default();
+                            self.stop_history_steps(&mut step);
                             if self.history_recovery_deadline.take().is_some() {
                                 step.events.push(Event::HistoryRecovered);
                             }

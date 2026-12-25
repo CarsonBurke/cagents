@@ -681,8 +681,11 @@ impl Limited {
     /// from here on. No look has found this one where it is now.
     fn hold_unseen(&self) {
         let courier = self.continuations();
+        courier.continuations().state().moving = Some(moving_to(TerminalId::new()));
+        // Let any pass that checked `moving` before it was set finish first,
+        // so its `at_the_stop` cannot record a turn after `unseen` clears it.
+        self.scan();
         let mut state = courier.continuations().state();
-        state.moving = Some(moving_to(TerminalId::new()));
         for followed in state.waits.values_mut() {
             followed.unseen();
         }
@@ -5183,7 +5186,7 @@ fn answered_after_a_failed_move(pressed: bool) -> (Limited, TerminalId) {
     let handle = chat.handle(reopened);
     chat.prompt(reopened, "a message of my own");
     eventually("its turn ending", || {
-        chat.prompts().len() == 2 && handle.finished_at().is_some()
+        chat.prompts().len() == 2 && handle.finished_at().is_some() && handle.is_idle()
     });
     assert_eq!(handle.turn_generation(), 1);
     std::fs::remove_file(refusal(&chat.accounts)).unwrap();
