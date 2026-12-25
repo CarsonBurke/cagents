@@ -328,6 +328,45 @@ fn a_count_is_shown_only_for_the_base_it_was_made_for() {
     assert_eq!(line(&app).as_deref(), Some("This publishes its 3 commits."));
 }
 
+/// A branch name or an address has no place to break between words.
+#[test]
+fn a_long_name_in_the_line_wraps() {
+    use iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree},
+    };
+    struct Height<'a> {
+        of: &'a str,
+        height: f32,
+    }
+    impl Operation for Height<'_> {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
+            if text == self.of {
+                self.height = bounds.height;
+            }
+        }
+    }
+    let (mut app, _) = opened();
+    let name = "a".repeat(400);
+    answer(&mut app, Ok(found(Sends::Nothing, Some(name.as_str()))));
+    let renderer = crate::app::tests::headless_renderer();
+    let mut dialog = app.dialog().unwrap();
+    let mut tree = Tree::new(dialog.as_widget());
+    let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 1200.0));
+    let node = dialog.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let mut line = Height {
+        of: &name,
+        height: 0.0,
+    };
+    dialog
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut line);
+    assert!(line.height >= 2.0 * design::LINE_CAPTION, "{}", line.height);
+}
+
 #[test]
 fn a_branch_with_nothing_to_send_is_read_again_before_it_is_used() {
     let (mut app, _) = opened();

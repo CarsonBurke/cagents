@@ -6,8 +6,7 @@ use cagents::{
         CancellationToken, HeadState, HistoryRevision, MutationFailure, NoPushPlace, Oid,
         ProcessFailureKind, PushOutcome, PushPlace, PushPreview, PushRequest, RemoteBranch,
         RemoteRefRecord, RepositoryReply, RepositoryRequest, RepositorySnapshot, SnapshotOptions,
-        SnapshotRead, TrackingState, ValidatedBranchName, ValidatedRefName, WorkRange,
-        force_push_command, push_place, remote_branch,
+        SnapshotRead, ValidatedBranchName, ValidatedRefName, WorkRange, push_place, remote_branch,
     },
 };
 use std::path::PathBuf;
@@ -379,44 +378,14 @@ pub fn read_pull_request_branch(
             found.sends = Sends::More(push);
         }
         _ if follows_there && snapshot.upstream_replaced > 0 => {
-            // As Changes has it.
-            let others = matches!(
-                snapshot.status.tracking,
-                TrackingState::Compared { behind, .. } if behind > snapshot.upstream_replaced
-            );
-            // The remote may have been asked since the numbers were read. A
-            // command would name a commit they don't count to.
-            let counted = upstream(&snapshot, name).is_some_and(|follows| {
-                snapshot
-                    .remote_refs
-                    .iter()
-                    .any(|known| known.name == *follows && known.oid == *at)
-            });
-            let command = if counted {
-                force_push_command(&push.request.branch, &push.request.target, at).ok()
-            } else {
-                None
-            };
-            let replace = if others {
-                let replace = match command {
-                    Some(command) => format!("run “{command}”"),
-                    None => format!("replace what {} has", to.shown),
-                };
-                format!(
-                    "It also has commits from elsewhere. In a terminal, cherry-pick those unless \
-                     you have already, then {replace}"
-                )
-            } else {
-                let replacing = match command {
-                    Some(command) => format!("In a terminal, “{command}”"),
-                    None => "Replacing them in a terminal".to_owned(),
-                };
-                format!("{replacing} sends yours and deletes those there, whoever made them")
-            };
+            // Changes says what to do once the push was refused.
+            let checkout = worktree.file_name().unwrap_or(worktree.as_os_str());
             let why = format!(
-                "{} still has commits that {name} replaced, as an amend or rebase does, and the \
-                 pull request is made from those. Pulling would bring them back. {replace}",
-                to.shown
+                "{} has commits that {name} replaced, as an amend or rebase does, and the pull \
+                 request is made from those. To send yours, push {name} in Changes of the \
+                 worktree {}. Git refuses that, and Changes then shows what to do",
+                to.shown,
+                checkout.to_string_lossy()
             );
             return Ok(found.kept(name, &why));
         }

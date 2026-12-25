@@ -1058,7 +1058,11 @@ impl Cagents {
             if uncommitted && dialog.push().is_some() {
                 line.push_str(" Uncommitted changes stay here.");
             }
-            rows.push(design::caption(line).into());
+            rows.push(
+                design::caption(line)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into(),
+            );
         }
         let actions = dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel").on_press(Message::CancelDialog),
