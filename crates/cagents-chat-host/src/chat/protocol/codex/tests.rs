@@ -3338,6 +3338,66 @@ fn a_message_after_a_goal_stop_goes_when_the_turn_ended_first() {
     queue_start_taken(&mut adapter, &[&since]);
 }
 
+/// Codex can begin the goal's next turn just before it takes up the stop, and
+/// announce it only after its answer.
+#[test]
+fn a_message_after_a_goal_stop_outlives_a_turn_announced_after_the_answer() {
+    for (turn_ended_first, queued_first) in [(true, false), (false, false), (false, true)] {
+        let mut adapter = adapter();
+        goal_told(&mut adapter, "active");
+        queue_turn(&mut adapter, "first", "inProgress");
+        let stop = adapter.interrupt_by_reader().unwrap();
+        if turn_ended_first {
+            queue_turn(&mut adapter, "first", "completed");
+        }
+        adapter
+            .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+            .unwrap();
+        let queued = queued_first.then(|| queue_message(&mut adapter, "since"));
+        if !turn_ended_first {
+            queue_turn(&mut adapter, "first", "completed");
+        }
+        queue_turn(&mut adapter, "second", "inProgress");
+        let (request, since) = queued.unwrap_or_else(|| queue_message(&mut adapter, "since"));
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        assert!(queue_started(&mut adapter, &[&since]).is_none());
+        let shown = queue_turn_item(&mut adapter, "second", "reasoning");
+        assert_eq!(interrupted_turns(&shown), ["second"]);
+        queue_turn(&mut adapter, "second", "interrupted");
+        let started = queue_started(&mut adapter, &[&since]);
+        assert_eq!(
+            started.as_deref(),
+            Some("since"),
+            "turn ended first: {turn_ended_first}, queued first: {queued_first}"
+        );
+        queue_start_taken(&mut adapter, &[&since]);
+    }
+}
+
+/// Codex went on to its queue, so the stop says nothing of what is queued
+/// during that turn.
+#[test]
+fn a_goal_stop_is_over_once_a_message_starts_the_next_turn() {
+    let (mut adapter, older) = turn_with_a_queue();
+    goal_told(&mut adapter, "active");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    queue_turn(&mut adapter, "first", "completed");
+    queue_turn(&mut adapter, "older", "inProgress");
+    let shown = queue_turn_item(&mut adapter, "older", "userMessage");
+    assert!(interrupted_turns(&shown).is_empty());
+    let (request, later) = queue_message(&mut adapter, "later");
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    // Something else ended it.
+    queue_turn(&mut adapter, "older", "interrupted");
+    adapter
+        .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert!(queue_started(&mut adapter, &[&older, &later]).is_none());
+}
+
 /// The stop is given up, or nothing could be sent again. Its answer can still
 /// come, once the message's own turn runs.
 #[test]

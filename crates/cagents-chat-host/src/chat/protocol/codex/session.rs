@@ -1221,7 +1221,7 @@ impl Codex {
                 self.stop_queue();
             }
             self.read_stopped_queue(step);
-        } else if !self.stop_unconfirmed() {
+        } else if !self.stop_unconfirmed() && !self.goals.may_have_begun() {
             // A goal can have begun another turn, which such a stop is for.
             self.stopped = None;
         }

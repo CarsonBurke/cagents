@@ -167,6 +167,11 @@ impl Goals {
         self.unwanted = None;
     }
 
+    /// Whether a turn that the goal began before a stop can still be announced.
+    pub(super) fn may_have_begun(&self) -> bool {
+        self.stopped_at.is_some_and(|at| at.elapsed() < STOP_WAIT)
+    }
+
     /// Whether Codex would start another turn for the goal by itself.
     fn goes_on(&self) -> bool {
         self.is("active") || self.starting
@@ -181,10 +186,18 @@ impl Goals {
             return None;
         }
         let asked = self.asked.take();
-        self.starting = false;
+        let starting = std::mem::take(&mut self.starting);
         let Some(goal) = &self.current else {
             return Some("Goal cleared.".into());
         };
+        // Another client had Codex go on since the stop. The report of a
+        // `/goal` sent from here before it can come after the stop's answer.
+        if goal.status == "active"
+            && !starting
+            && before.as_ref().is_none_or(|goal| goal.status != "active")
+        {
+            self.stopped_at = None;
+        }
         if opening && goal.status == "complete" {
             return None;
         }
@@ -334,11 +347,12 @@ impl Codex {
             && self.direct_input
             && !self.activity.is_busy()
             && !self.goal_unanswered()
-            // Given up or not, the goal is one the reader stopped.
-            && !self
-                .pending
-                .values()
-                .any(|pending| matches!(pending, Pending::GoalStop { .. }))
+            // Given up or not, the goal is one the reader stopped, unless they
+            // had it go on since.
+            && !self.pending.values().any(|pending| {
+                matches!(pending, Pending::GoalStop { next_turn, .. }
+                    if *next_turn != NextTurn::Wanted)
+            })
     }
 
     /// Sets the goal active again, for Codex to begin its next turn. `text`
@@ -672,8 +686,9 @@ impl Codex {
     /// `turn` began, and no message sent from here is known to have begun it.
     pub(super) fn turn_began_by_itself(&mut self, turn: &str) {
         self.goals.turn_began();
-        let stopped = self.goals.stopped_at.take();
-        if stopped.is_some_and(|at| at.elapsed() < STOP_WAIT) && !self.compacts(turn) {
+        let stopped = self.goals.may_have_begun();
+        self.goals.stopped_at = None;
+        if stopped && !self.compacts(turn) {
             self.goals.unwanted = Some(turn.to_owned());
         }
     }
@@ -692,6 +707,9 @@ impl Codex {
         if self.goals.latest_turn == Began::Itself {
             let params = json!({"threadId":self.thread,"turnId":turn});
             self.call(step, "turn/interrupt", params, Pending::Other)?;
+        } else {
+            // A message began it, and Codex goes on to its queue after it.
+            self.stopped = None;
         }
         Ok(())
     }
@@ -754,6 +772,7 @@ impl Codex {
         if !self.activity.is_busy() {
             self.read_stopped_queue(step);
             if interrupted.is_some()
+                && !self.goals.may_have_begun()
                 && let Some(stopped) = &self.stopped
                 && stopped.written.is_empty()
             {
