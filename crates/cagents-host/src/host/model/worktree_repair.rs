@@ -165,6 +165,7 @@ fn adopt(transaction: &Transaction<'_>, scope: &Scope, home: &Home) -> Result<Ad
     )?;
     let destination = Scope::Channel(channel);
     let mut recorder = views::Recorder::default();
+    views::store::require_readable(transaction, scope)?;
     let strip = views::read(transaction, scope)?;
     let mut moved = 0;
     for pane in &strip.panes {

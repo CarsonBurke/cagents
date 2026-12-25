@@ -101,6 +101,7 @@ mod page_titles;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
+mod records;
 mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
@@ -1055,13 +1056,14 @@ impl Registry {
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?
             .into_iter()
-            .map(|(repository, items)| {
-                Ok(crate::workspace_model::NavigationOrder {
+            .filter_map(|(repository, items)| {
+                let items = serde_json::from_str(&items);
+                Some(crate::workspace_model::NavigationOrder {
+                    items: records::readable("navigation_orders", &repository, items)?,
                     repository: PathBuf::from(repository),
-                    items: serde_json::from_str(&items).map_err(|error| error.to_string())?,
                 })
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect();
         Ok(WorkspaceModel {
             navigation_orders,
             project_order: project_order::read(&self.db)?,

@@ -6,7 +6,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
-use super::Registry;
+use super::{Registry, records::readable};
 use crate::{
     automations::{Automation, Firing, FiringState, PromptScope, When},
     candidates::{
@@ -176,71 +176,89 @@ fn parse<T: serde::de::DeserializeOwned>(word: String) -> Result<T, String> {
         .map_err(|error| format!("The steward queue holds something unknown: {error}"))
 }
 
-/// Every row in the order a reader is given them: what runs, what waits, and
-/// what is finished, newest first.
+/// Every row that can be read, in the order a reader is given them: what runs,
+/// what waits, and what is finished, newest first.
 fn rows(db: &Connection) -> Result<Vec<Row>, String> {
-    db.prepare_cached(
-        "SELECT q.id, q.item, q.mode, q.state, q.queued_ms, q.finished_ms, q.note, q.attempt,
+    let rows = all_rows(db)?.into_iter();
+    Ok(rows
+        .filter_map(|(id, _, row)| readable("automation_steward_queue", &id, row))
+        .collect())
+}
+
+/// Every row with its ID and whether it is finished, which are known of one
+/// that can't be read too.
+fn all_rows(db: &Connection) -> Result<Vec<(String, bool, Result<Row, String>)>, String> {
+    let rows = db
+        .prepare_cached(
+            "SELECT q.id, q.item, q.mode, q.state, q.queued_ms, q.finished_ms, q.note, q.attempt,
                 q.firing, q.automation, json_extract(a.record, '$.definition.name'),
                 json_extract(f.record, '$.agent')
          FROM automation_steward_queue q
          LEFT JOIN automations a ON a.id = q.automation
          LEFT JOIN automation_firings f ON f.id = q.firing
          ORDER BY q.finished_ms IS NOT NULL, q.firing IS NULL, q.finished_ms DESC, q.position",
-    )
-    .and_then(|mut query| {
-        query
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    (row.get::<_, String>(2)?, row.get::<_, String>(3)?),
-                    (row.get::<_, u64>(4)?, row.get::<_, Option<u64>>(5)?),
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    (
-                        row.get::<_, Option<String>>(9)?,
-                        row.get::<_, Option<String>>(10)?,
-                    ),
-                    row.get::<_, Option<String>>(11)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-    })
-    .map_err(|error| error.to_string())?
-    .into_iter()
-    .map(
-        |(id, item, (mode, state), (queued, finished), note, attempt, firing, taker, agent)| {
-            let automation = match taker {
-                (Some(id), Some(name)) => Some(Taker {
-                    id: parse(id)?,
-                    name,
-                }),
-                _ => None,
-            };
-            let Marked { item, queued_by } = serde_json::from_str(&item)
-                .map_err(|error| format!("An item of the steward queue can't be read: {error}"))?;
-            Ok(Row {
-                entry: Entry {
-                    id: parse(id.clone())?,
-                    item,
-                    mode: parse(mode)?,
-                    state: parse(state)?,
-                    queued_at_unix_ms: queued,
-                    queued_by,
-                    finished_at_unix_ms: finished,
-                    automation,
-                    firing: firing.map(parse).transpose()?,
-                    agent: agent.map(parse).transpose()?,
-                    note,
-                },
-                id,
-                attempt: parse(attempt)?,
-            })
-        },
-    )
-    .collect()
+        )
+        .and_then(|mut query| {
+            query
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        (row.get::<_, String>(2)?, row.get::<_, String>(3)?),
+                        (row.get::<_, u64>(4)?, row.get::<_, Option<u64>>(5)?),
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        (
+                            row.get::<_, Option<String>>(9)?,
+                            row.get::<_, Option<String>>(10)?,
+                        ),
+                        row.get::<_, Option<String>>(11)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, item, (mode, state), (queued, finished), note, attempt, firing, taker, agent)| {
+                let row = (|| -> Result<Row, String> {
+                    let automation = match taker {
+                        (Some(id), Some(name)) => Some(Taker {
+                            id: parse(id)?,
+                            name,
+                        }),
+                        _ => None,
+                    };
+                    let Marked {
+                        item: named,
+                        queued_by,
+                    } = serde_json::from_str(&item).map_err(|error| {
+                        format!("An item of the steward queue can't be read: {error}")
+                    })?;
+                    Ok(Row {
+                        entry: Entry {
+                            id: parse(id.clone())?,
+                            item: named,
+                            mode: parse(mode)?,
+                            state: parse(state)?,
+                            queued_at_unix_ms: queued,
+                            queued_by,
+                            finished_at_unix_ms: finished,
+                            automation,
+                            firing: firing.map(parse).transpose()?,
+                            agent: agent.map(parse).transpose()?,
+                            note,
+                        },
+                        id: id.clone(),
+                        attempt: parse(attempt)?,
+                    })
+                })();
+                (id, finished.is_some(), row)
+            },
+        )
+        .collect())
 }
 
 fn next_position(tx: &Transaction<'_>) -> Result<i64, String> {
@@ -342,18 +360,20 @@ pub(super) fn settle(tx: &Connection, automation: &Automation) -> Result<(), Str
                 .collect::<rusqlite::Result<_>>()
         })
         .map_err(|error| error.to_string())?;
-    for (id, _, record) in rows {
-        let firing: Option<Firing> = record
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|error| error.to_string())?;
-        let standing = match &firing {
-            Some(firing) => Standing::of(
-                automation,
-                firing,
-                super::automations::run_said(tx, firing)?,
-            ),
+    for (id, firing, record) in rows {
+        let standing = match record {
+            Some(record) => {
+                let read = serde_json::from_str::<Firing>(&record);
+                // An item whose run can't be read goes on saying what it did.
+                let Some(firing) = readable("automation_firings", &firing, read) else {
+                    continue;
+                };
+                Standing::of(
+                    automation,
+                    &firing,
+                    super::automations::run_said(tx, &firing)?,
+                )
+            }
             None => Standing::Ended {
                 state: State::NeedsMe,
                 note: Some("Its run is no longer in the automation's history".into()),
@@ -597,7 +617,13 @@ impl Registry {
         now_ms: u64,
     ) -> Result<(), String> {
         self.change_steward_queue(|tx| {
-            let mut known = rows(tx)?;
+            // One that waits or runs and can't be read may be of these, which a
+            // second item of it would have run twice.
+            let mut known = all_rows(tx)?
+                .into_iter()
+                .filter(|(_, finished, row)| !finished || row.is_ok())
+                .map(|(_, _, row)| row)
+                .collect::<Result<Vec<_>, _>>()?;
             let mut changed = false;
             for item in items {
                 let found = known.iter().position(|row| row.entry.is(item));
@@ -842,15 +868,14 @@ impl Registry {
                     .collect::<rusqlite::Result<_>>()
             })
             .map_err(|error| error.to_string())?;
-        items
-            .into_iter()
-            .map(|(id, item)| {
-                let item: ItemRef = serde_json::from_str(&item).map_err(|error| {
-                    format!("An item of the steward queue can't be read: {error}")
-                })?;
-                Ok((parse(id)?, item))
-            })
-            .collect()
+        let mut noted = Vec::new();
+        for (id, item) in items {
+            let item = serde_json::from_str::<ItemRef>(&item);
+            if let Some(item) = readable("automation_steward_queue", &id, item) {
+                noted.push((parse(id)?, item));
+            }
+        }
+        Ok(noted)
     }
 
     /// Has an item marked by its branch, and since taken by a run, known by the

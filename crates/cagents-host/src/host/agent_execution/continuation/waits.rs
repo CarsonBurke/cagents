@@ -358,7 +358,13 @@ impl Continuations {
         now: u64,
     ) -> Result<Look, String> {
         if let Some(run) = wait.run {
-            match held.values().find(|held| held.run == run) {
+            let held = held.values().find(|held| held.run == run);
+            if held.is_none() && with_registry(host, |registry| registry.agent_run_is_held(run))? {
+                // `held` leaves out one this version can't read, which still
+                // waits.
+                return Ok(Look::At(Some(after(now, RETRY))));
+            }
+            match held {
                 Some(held) if held.waits_for_newer => return Ok(Look::At(None)),
                 Some(held) if held.may_go_on => {}
                 // Whoever ended it, or took the agent over, decides what is next.

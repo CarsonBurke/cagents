@@ -5,7 +5,9 @@
 use super::super::{
     command_runs::{self, AcceptedCommand, Prepared, SubmissionError},
     commands::remember_command_project_in,
-    lineage, mailbox, repository_key, take_ordinal, views, worktree_repair,
+    lineage, mailbox,
+    records::agent_over_stored,
+    repository_key, take_ordinal, views, worktree_repair,
 };
 use super::{
     Registry, SCHEDULED, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND,
@@ -315,7 +317,7 @@ impl Registry {
                     agent.spec.target.placement = Some(agent.placement.clone());
                     tx.execute(
                         "UPDATE agents SET record = ?2 WHERE id = ?1",
-                        params![agent.id.to_string(), encode(&agent)?],
+                        params![agent.id.to_string(), agent_over_stored(tx, &agent)?],
                     )
                     .map_err(|error| error.to_string())?;
                 }
@@ -1173,10 +1175,7 @@ fn previous_acceptance(
 /// Whether the view `agent` is placed in still shows its pane.
 fn pane_in_placement(db: &Connection, agent: &Agent) -> Result<bool, String> {
     let card = crate::model::CardId::from_uuid(agent.id.as_uuid());
-    Ok(views::read(db, &agent.placement)?
-        .panes
-        .iter()
-        .any(|pane| pane.id == card))
+    Ok(views::owner(db, card)?.as_ref() == Some(&agent.placement))
 }
 
 /// Whether a follow-up can no longer be shown where `agent` is placed: its
@@ -1226,7 +1225,7 @@ pub(in crate::host::model) fn rehome_automation_agent(
         "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
              ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END
          WHERE id=?1",
-        params![id.to_string(), encode(&agent)?],
+        params![id.to_string(), agent_over_stored(tx, &agent)?],
     )
     .map_err(|error| error.to_string())?;
     Ok(true)
