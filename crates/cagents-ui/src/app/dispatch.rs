@@ -3580,17 +3580,18 @@ impl Cagents {
             }
             Message::DeviceModelArrived(arrived) => self.device_model_arrived(arrived),
             Message::DaemonHealth(health) => {
+                let previous = self.daemon_health_ui.health.clone();
                 // A daemon that went away or speaks another protocol may have
                 // been replaced by an install, which is when a stale window
                 // starts losing its terminals: look now, not at the next tick.
-                let inspection = if self.daemon_health_ui.health == health {
+                let inspection = if previous == health {
                     Task::none()
                 } else {
                     self.update_update_ui(update_ui::Action::InspectInstallation)
                 };
-                let answered_again =
-                    self.daemon_health_ui.health.unavailable() && !health.unavailable();
+                let answered_again = previous.unavailable() && !health.unavailable();
                 self.daemon_health_ui.health = health;
+                let succession = self.check_succession_on_daemon_health(&previous);
                 if self.daemon_health_ui.health.unavailable() {
                     self.live_panes.mark_disconnected();
                 }
@@ -3643,6 +3644,7 @@ impl Cagents {
                 let release = self.check_device_release();
                 Task::batch([
                     inspection,
+                    succession,
                     confirmation,
                     reattach,
                     rejoin,
