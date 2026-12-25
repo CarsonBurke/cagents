@@ -1184,7 +1184,7 @@ LAUNCHERS = {
     "muse": ("acp", "fixture-acp.sh", "muse-upstream"),
     "omp": ("omp", "fixture-omp.sh", "omp"),
 }
-STUB = '''#!{python}
+STUB = '''#!{interpreter}
 """Runs the counting peer; see prove_update_providers.py in ROOT/scripts."""
 import sys
 from pathlib import Path
@@ -1201,7 +1201,8 @@ from prove_update_providers import {run}
 # turn, as Codex does.
 STATE = {
     "codex": {"codex-fixture.json": '{"retained": true}\n', "home/.codex/fixture-user-items": "",
-              "home/.codex/fixture-rollouts": "", "home/.codex/fixture-thread-history": ""},
+              "home/.codex/fixture-rollouts": "", "home/.codex/fixture-thread-history": "",
+              "home/.codex/fixture-goals": ""},
     "agy": {"home/.gemini/antigravity-cli/antigravity-oauth-token": "{}\n"},
     "muse": {"config/muse/auth.json": "{}\n",
              "bin/muse": '#!/bin/sh\nexec muse-upstream "$@"\n'},
@@ -1246,7 +1247,7 @@ def install(root, tests, scripts, providers):
         entry, run, peers = KINDS[kind]
         for name in peers:
             put(f"libexec/{kind}/peer/{name}", (fixtures / name).read_bytes())
-        put(entry, STUB.format(python=os.path.realpath(sys.executable), run=run.__name__))
+        put(entry, STUB.format(interpreter=os.path.realpath(sys.executable), run=run.__name__))
         for relative in DIRECTORIES[provider]:
             directory(relative)
         for relative, content in STATE[provider].items():

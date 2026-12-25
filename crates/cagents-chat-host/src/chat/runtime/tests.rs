@@ -4567,7 +4567,15 @@ fn original_launch_directory_survives_rename_and_replacement_without_recapture()
             snapshot.items.iter().any(|item|
             matches!(&item.content, ItemContent::Text { text, .. } if text.contains("original cwd")))
         });
+        #[cfg(target_os = "macos")]
+        if traverse_only {
+            std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o311)).unwrap();
+        }
         std::fs::rename(&original, &moved).unwrap();
+        #[cfg(target_os = "macos")]
+        if traverse_only {
+            std::fs::set_permissions(&moved, std::fs::Permissions::from_mode(0o111)).unwrap();
+        }
         std::fs::create_dir(&original).unwrap();
         std::fs::write(original.join("marker"), "replacement").unwrap();
         let (identity, pin) = handle.pinned_launch_directory().unwrap();
@@ -5308,7 +5316,16 @@ fn at_edge_pagination_is_idempotent_without_asking_the_provider_or_failing() {
             messages: None,
             unset_environment: Default::default(),
             transport: TransportSpec::JsonLines,
-            program: if exited { "/bin/true" } else { "/bin/cat" }.into(),
+            program: if exited {
+                if cfg!(target_os = "macos") {
+                    "/usr/bin/true"
+                } else {
+                    "/bin/true"
+                }
+            } else {
+                "/bin/cat"
+            }
+            .into(),
             arguments: Vec::new(),
             working_directory: std::env::temp_dir(),
             environment: BTreeMap::new(),
@@ -5376,7 +5393,16 @@ fn at_edge_pagination_is_idempotent_without_asking_the_provider_or_failing() {
             messages: None,
             unset_environment: Default::default(),
             transport: TransportSpec::JsonLines,
-            program: if exited { "/bin/true" } else { "/bin/cat" }.into(),
+            program: if exited {
+                if cfg!(target_os = "macos") {
+                    "/usr/bin/true"
+                } else {
+                    "/bin/true"
+                }
+            } else {
+                "/bin/cat"
+            }
+            .into(),
             arguments: Vec::new(),
             working_directory: std::env::temp_dir(),
             environment: BTreeMap::new(),
@@ -9781,7 +9807,19 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
             ]),
         })
     );
-    assert!(handle.request_summary(None).unwrap().quick.is_empty());
+    let asked_at = snapshot
+        .request_asked_at
+        .get(&request.id)
+        .copied()
+        .expect("pending request should record first-observed timestamp");
+    assert_eq!(handle.request_asked_at(&request.id), Some(asked_at));
+    assert_eq!(
+        handle.request_asked_at_map(),
+        BTreeMap::from([(request.id.clone(), asked_at)])
+    );
+    let summary = handle.request_summary(None).unwrap();
+    assert!(summary.quick.is_empty());
+    assert_eq!(summary.asked_at_ms, Some(asked_at));
     let answer = |expected: super::super::Request, action: &str| crate::chat::PendingAnswer {
         answer: Command::Answer {
             request_id: expected.id.clone(),
@@ -9831,6 +9869,9 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
         !snapshot.busy && snapshot.requests.is_empty()
     });
     assert!(answered.request_readings.is_empty());
+    assert!(answered.request_asked_at.is_empty());
+    assert_eq!(handle.request_asked_at(&request.id), None);
+    assert!(handle.request_asked_at_map().is_empty());
     // Sent again, as by a retry, it finds nothing to answer.
     assert!(matches!(
         handle.answer_pending(answer(request.clone(), "proceed_once")),
@@ -12055,10 +12096,15 @@ fn direct_provider_group_cleanup_retains_descendants_and_refuses_lost_ownership(
 
 #[test]
 fn pipe_eof_waits_for_exact_exit_but_preserves_unobservable_writers() {
+    // Close stdout and sleep in-process rather than forking `/bin/sleep` after
+    // EOF, so loaded macOS runners do not spend `PROTOCOL_EXIT_GRACE` on exec.
     for (tail, expected) in [
-        ("sleep 0.02; exit 0", None),
-        ("sleep 0.02; exit 7", Some("Provider exited with")),
-        ("sleep 5", Some("unobservable writer")),
+        ("time.sleep(0.01); sys.exit(0)", None),
+        (
+            "time.sleep(0.01); sys.exit(7)",
+            Some("Provider exited with"),
+        ),
+        ("time.sleep(5)", Some("unobservable writer")),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let spec = ProcessSpec {
@@ -12068,8 +12114,12 @@ fn pipe_eof_waits_for_exact_exit_but_preserves_unobservable_writers() {
             messages: None,
             unset_environment: Default::default(),
             transport: TransportSpec::JsonLines,
-            program: "/bin/sh".into(),
-            arguments: vec!["-c".into(), format!("read -r init; exec 1>&-; {tail}")],
+            program: "/usr/bin/python3".into(),
+            arguments: vec![
+                "-u".into(),
+                "-c".into(),
+                format!("import os, sys, time; sys.stdin.readline(); os.close(1); {tail}"),
+            ],
             working_directory: directory.path().into(),
             environment: BTreeMap::new(),
         };
@@ -14932,6 +14982,194 @@ fn idle_close_reports_unready_when_transient_work_is_in_flight() {
     );
     assert!(!handle.is_completed());
     handle.close().unwrap();
+}
+
+/// Says back each frame it is sent, until it is asked to close.
+const ECHOING_SERVER: &str = r#"
+import base64, hashlib, re, socket, sys
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(sys.argv[1])
+listener.listen(1)
+connection, _ = listener.accept()
+stream = connection.makefile("rwb")
+request = b""
+while not request.endswith(b"\r\n\r\n"):
+    request += stream.read(1)
+key = re.search(rb"(?i)sec-websocket-key: *(\S+)", request).group(1)
+accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+stream.write(
+    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+)
+stream.flush()
+while head := stream.read(2):
+    mask = stream.read(4)
+    said = bytes(byte ^ mask[at % 4] for at, byte in enumerate(stream.read(head[1] & 127)))
+    stream.write(bytes([head[0], len(said)]) + said)
+    stream.flush()
+    if head[0] & 15 == 8:
+        break
+"#;
+
+/// As a goal has Codex do, the provider is in its next turn by the time the
+/// end of the one the close interrupted is read.
+#[test]
+fn a_close_ends_with_the_turn_it_interrupted_though_another_began() {
+    struct GoesOn {
+        interrupts: Arc<std::sync::atomic::AtomicUsize>,
+        ended: bool,
+    }
+    impl Adapter for GoesOn {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                writes: vec![json!({"asked":"start"})],
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            assert!(matches!(command, Command::Interrupt));
+            self.interrupts.fetch_add(1, Ordering::SeqCst);
+            self.ended = false;
+            Ok(Step {
+                writes: vec![json!({"asked":"stop"})],
+                ..Step::default()
+            })
+        }
+
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            let status = |busy| Event::Status {
+                busy,
+                detail: "Working".into(),
+            };
+            self.ended = frame["asked"] == "stop";
+            Ok(Step {
+                events: if self.ended {
+                    vec![status(false), status(true)]
+                } else {
+                    vec![status(true)]
+                },
+                ..Step::default()
+            })
+        }
+
+        fn interrupted_turn_ended(&self) -> bool {
+            self.ended
+        }
+
+        // As Codex says of the turn that began since. It ends with the
+        // process, so the close interrupts nothing more.
+        fn unstopped_turn_runs(&self) -> bool {
+            self.ended
+        }
+    }
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let socket = directory.path().join("server").join("control.sock");
+    let lines = (TransportSpec::JsonLines, "/bin/cat", Vec::new());
+    let listener = (
+        TransportSpec::OwnedUnixWebSocket {
+            socket: socket.clone(),
+        },
+        "/usr/bin/python3",
+        vec![
+            "-c".to_owned(),
+            ECHOING_SERVER.to_owned(),
+            socket.to_str().unwrap().to_owned(),
+        ],
+    );
+    for (transport, program, arguments) in [lines, listener] {
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport,
+            program: program.into(),
+            arguments,
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+        };
+        let interrupts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut adapter = Box::new(GoesOn {
+            interrupts: interrupts.clone(),
+            ended: false,
+        });
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        until(&handle, |snapshot| snapshot.busy);
+        handle.close().unwrap();
+        assert_eq!(handle.failure(), None, "{program}");
+        assert_eq!(interrupts.load(Ordering::SeqCst), 1, "{program}");
+        assert!(handle.is_completed(), "{program}");
+    }
+}
+
+#[test]
+fn idle_close_waits_while_the_provider_is_about_to_go_on() {
+    struct GoesOn(Arc<AtomicBool>);
+    impl Adapter for GoesOn {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            panic!("no provider input expected")
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            panic!("no provider output expected")
+        }
+
+        fn next_turn_due(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let due = Arc::new(AtomicBool::new(true));
+    let mut adapter = Box::new(GoesOn(due.clone()));
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    assert_eq!(
+        handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Idle
+    );
+    let generation = {
+        let mut snapshot = handle.0.state.lock().unwrap();
+        snapshot.native_continuity = super::super::NativeContinuity::Durable {
+            provider_version: "fixture".into(),
+        };
+        snapshot.generation
+    };
+    let close = || {
+        handle
+            .try_close_if_idle_for_resume(generation, DetachedWork::Spare)
+            .unwrap()
+    };
+    assert_eq!(close(), IdleCloseOutcome::Unready);
+    assert!(!handle.is_completed());
+    due.store(false, Ordering::SeqCst);
+    assert_eq!(close(), IdleCloseOutcome::Granted);
 }
 
 #[test]

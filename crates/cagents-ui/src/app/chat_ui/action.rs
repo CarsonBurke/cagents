@@ -148,6 +148,9 @@ pub enum Action {
     /// and sends the first message that came back for it.
     RetryRefusedView(Target),
     Switch(CardId),
+    /// The daemon ended the Codex a person ran in this terminal, and what
+    /// resumes its conversation; or why it didn't.
+    CodexEnded(CardId, TerminalId, Result<String, chat::StartFailure>),
     Ready(Target, Ready),
     ReopeningReady(Target, Ready),
     ReadyAfterExitedQueue(Target, TerminalId, Arc<Vec<chat::QueuedMessage>>, Ready),
@@ -1078,6 +1081,7 @@ impl Action {
             Self::CancelQueued(..) => "CancelQueued",
             Self::RetryRefusedView(..) => "RetryRefusedView",
             Self::Switch(..) => "Switch",
+            Self::CodexEnded(..) => "CodexEnded",
             Self::Ready(..) => "Ready",
             Self::SavedViewOpened(..) => "SavedViewOpened",
             Self::PageWaited(..) => "PageWaited",
@@ -1788,6 +1792,8 @@ impl Action {
             | Self::RequestKeyboard(..)
             | Self::ComposerRests
             | Self::HandoffFinished(..)
+            // Codex has ended by then, or says why it hasn't.
+            | Self::CodexEnded(..)
             | Self::CloseFinished(..)
             | Self::HeldCloseFinished(..)
             | Self::FreshCloseFinished(..)

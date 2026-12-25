@@ -135,7 +135,7 @@ What the project forbids still holds where the agent has a way to be told, and c
 - While the project's `.codex/config.toml` or your own Codex configuration can't be read, a Codex chat starts read-only and asks before most commands. A sandbox mode or approval policy chosen when the chat was started stays, and the chat says that what the project forbids doesn't hold. If Codex doesn't take a limit, the chat says so.
 - A Codex chat with a goal or a waiting message can go on by itself as soon as it is resumed. In a project that is off, cagents pauses the goal first, and it goes on once the chat has its limits. If the goal can't be paused, or a message waits, the chat opens reading only, unless its limits already are that strict, and says so. Choose other permissions in it to let it do more. Any other chat gets its limits right after it is resumed, and nothing is sent to it before Codex confirms them. The chat's subagents get them the same way when cagents opens them again, until you give the chat permissions that allow more. A turn that a subagent begins before that may still have the permissions it was left in.
 - A Codex chat resumed in a project that is off also loses what else the project's file allowed its sandbox: commands use the network only if your own Codex configuration or the chat's launch options let them, and the project's or your own limits on temporary folders hold. A chat that goes by a permission profile gets that profile as your configuration has it now. If the project may have chosen the profile, or added folders the chat can write to in a mode that lets it write files, the chat says so. It is never given more than the sandbox mode named when the chat was started. If Codex would still open a paused chat with more than it had, or with another model, the chat stays closed and says so. Copy your draft, close the chat and open it again from Resume. If a message was to open an agent's chat, the agent that started it is told, or else whoever sent the message.
-- A permission mode you picked in a chat holds in a project that is off too: when the chat moves to another account, when cagents opens an agent's chat again after a restart, and when you resume a Codex chat. A Claude Code chat you resume starts in the mode it was launched with, as in any project. The same goes for one picked by an agent that may change the chat's mode. A Codex chat resumes in the mode Codex saved with it, and is never given a looser one because you picked that before. So one you made stricter in your own terminal stays stricter, and one with a goal or a waiting message opens reading only, as above. The picked mode falls away once the chat is seen in another mode that nobody picked. Planning doesn't change it, but approving a plan into another mode does. After the chat was open in a terminal, it counts again once the chat is seen in that mode.
+- A permission mode you picked in a chat holds in a project that is off too: when the chat moves to another account, when cagents opens an agent's chat again after a restart, and when you resume a Codex chat. A Claude Code chat you resume starts in the mode it was launched with, or in the one you picked if that allows less, as in any project. The same goes for one picked by an agent that may change the chat's mode. A Codex chat resumes in the mode Codex saved with it, and is never given a looser one because you picked that before. So one you made stricter in your own terminal stays stricter, and one with a goal or a waiting message opens reading only, as above. The picked mode falls away once the chat is seen in another mode that nobody picked. Planning doesn't change it, but approving a plan into another mode does. After the chat was open in a terminal, it counts again once the chat is seen in that mode.
 - cagents only knows of a mode picked since it began keeping track. If an older Codex chat resumes in a mode that allows more than your own configuration, and the project's files don't say so, the mode stays and the chat says that it may come from the project.
 - For a mode nobody is known to have picked, the following holds. If a chat moves to another account, or cagents opens an agent's chat again after a restart, it gives back the permissions the chat had only as far as the project's limits allow, since the project itself may have set them while it was on. If nobody chose a mode when the chat was started and the project's files set one that allows more than your own, it goes no further than your own. The chat then says so, and choosing a mode in it changes that. In a Claude Code chat, a mode that allows more than the project's is given back, since it can't have come from the project's files. The same goes for the mode an agent passes on to a chat it starts. It is never held to less than the mode named when the chat was started. One you choose while the chat waits for an account comes back in full. One it still had to give back from before you turned the project off comes back in full once a message opens the chat.
 - A chat that joins a Codex server that was already running says that the project may still be used there.
@@ -2925,8 +2925,8 @@ OMP, Claude and, except on macOS, Muse, resume the chat by name or ID in that
 terminal and try again.
 
 - **OMP and Claude**: switching stops what the agent is doing, closes that side and
-  goes on with the chat on the other. It asks first when work would stop, whether a
-  turn is running, waiting for your answer, or has left something running in the
+  goes on with the chat on the other. It asks first when cagents sees that work would stop: a
+  turn that is running or waiting for your answer, or something left running in the
   background. Unsent drafts, attachments and waiting commands block going back to the
   terminal, so they aren't lost.
 - **Antigravity** switches the same way. A terminal offers **Switch to chat** only
@@ -2936,9 +2936,18 @@ terminal and try again.
 - **Muse** switches the same way, except that on macOS its terminal can't. Before
   opening one in a terminal, choose a permission mode in chat that Muse's terminal
   also has.
-- **Codex** can switch while it answers, and keeps drafts and attachments. Only a
-  chat you opened in a terminal, or an agent run in one, can switch to chat. If
-  you typed `codex` in a shell, quit Codex and open the chat from **Resume chat**.
+- **Codex** can switch while it answers, and keeps drafts and attachments, in a
+  terminal you opened from a chat or that an agent runs in. If you typed `codex` in a
+  shell, switching ends that Codex and its chat goes on in the chat view. It asks
+  first when a turn is running or waiting for your answer. Commands Codex left running
+  in the background end with it, and so does text you haven't sent. The chat keeps
+  the permissions Codex had, also ones you chose while it ran, but not web search or
+  folders you added when starting it. It can't switch before the first message, while
+  the terminal runs something else, when you started Codex with its own workspace
+  sandbox, a profile or other configuration options, or with credentials or a proxy
+  the chat wouldn't have, or when Codex has full access under a permission profile. If
+  you chose another profile in Codex than your account's, the chat asks for a
+  permission mode before it goes on.
 
 The switch keeps the account and environment the terminal had. While Claude still
 runs there, it also keeps a stricter permission mode you chose: the chat starts in
@@ -2984,6 +2993,8 @@ A model you pick while Codex works on a goal counts from the goal's next turn.
 Stopping Codex pauses its goal too, as does **Deny and stop the turn** on a
 request, an update that interrupts it or a message that does, until you send
 `/goal resume`. Closing the chat doesn't.
+A chat joined to a shared Codex daemon can leave its goal working there after it
+is closed.
 Choosing a permission mode that allows less pauses an active goal for a moment,
 until the chat has that mode. If another program pauses the same goal in that
 moment, cagents can't tell the two pauses apart and sets the goal going again.

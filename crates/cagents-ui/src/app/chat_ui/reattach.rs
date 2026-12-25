@@ -4234,6 +4234,7 @@ mod tests {
         use crate::agent::{Activity, ActivityState};
         let card = live_chat_for_provider(app, Provider::Claude, Some(THREAD));
         let target = chat_runtime(app, card).target;
+        let _ = app.chat_runtime_mut(target).unwrap().set_visible(true);
         let handle = Arc::clone(chat_runtime(app, card).handle().unwrap());
         let mut snapshot = (*handle.snapshot()).clone();
         snapshot.ready = true;
@@ -4241,9 +4242,7 @@ mod tests {
         snapshot.turn_generation = 2;
         snapshot.generation += 1;
         handle.publish_snapshot_for_test(snapshot);
-        let runtime = app.chat_runtime_mut(target).unwrap();
-        let _ = runtime.set_visible(true);
-        runtime.refresh();
+        app.chat_runtime_mut(target).unwrap().refresh();
         assert!(chat_runtime(app, card).snapshot.busy);
         let working = Activity::new(Provider::Claude, ActivityState::Working);
         app.observe_agent_activity_for_card(card, Some(working));
@@ -4258,6 +4257,7 @@ mod tests {
         let target = attempt.target;
         let thread = attempt.session.launch.session_id.clone();
         let handle = fixture_handle(app, card, thread.as_deref().or(Some("thread")));
+        let _ = handle.set_visible(true);
         let mut snapshot = (*handle.snapshot()).clone();
         mutate(&mut snapshot);
         snapshot.generation += 1;

@@ -251,16 +251,17 @@ pub(in crate::host) fn fixture() -> (tempfile::TempDir, SharedHost, PathBuf, Pat
         .prefix("cagents-candidates-")
         .tempdir_in("/var/tmp")
         .unwrap();
-    let repo = temp.path().join("main");
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("main");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "--initial-branch=main"]);
     git(&repo, &["commit", "--allow-empty", "-m", "Base"]);
-    let worktree = temp.path().join("work");
+    let worktree = root.join("work");
     git(
         &repo,
         &["worktree", "add", "-b", "work", worktree.to_str().unwrap()],
     );
-    let db = temp.path().join("candidates.sqlite3");
+    let db = root.join("candidates.sqlite3");
     let host = crate::host::service::test_host();
     let mut state = host.lock().unwrap();
     state

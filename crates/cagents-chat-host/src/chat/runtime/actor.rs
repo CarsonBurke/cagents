@@ -276,6 +276,15 @@ impl Actor {
         Ok(initial)
     }
 
+    /// Whether the turn a close interrupted has ended, so that what runs is one
+    /// the provider began by itself since. Interrupting that too would only
+    /// have it begin the next, and it ends with the provider's process. A
+    /// server shared with others keeps running, so there it is still waited for.
+    pub(super) fn only_a_later_turn_runs(&self) -> bool {
+        (self.child.is_some() || self.native_holder.is_some())
+            && self.adapter.interrupted_turn_ended()
+    }
+
     pub(super) fn run(&mut self, initial: Step) -> Result<(), String> {
         let child = self.child.as_mut().ok_or("Provider process unavailable")?;
         let exit_fd = child.identity.exit_readiness().as_raw_fd();
@@ -334,8 +343,10 @@ impl Actor {
                 let courier_only = self.adapter.busy_only_for_courier();
                 let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
                 // One read can bring the end of the interrupted turn together
-                // with the start of another, which needs its own interrupt.
-                let unstopped = !interrupt_sent || self.adapter.unstopped_turn_runs();
+                // with the start of another, which needs its own interrupt
+                // unless it ends with the process.
+                let unstopped = !interrupt_sent
+                    || self.adapter.unstopped_turn_runs() && !self.only_a_later_turn_runs();
                 if busy && !courier_only && unstopped && self.pending.is_empty() {
                     match self.adapter.interrupt_for_close() {
                         Ok(step) => {
@@ -354,7 +365,9 @@ impl Actor {
                 // Keep draining while a settled turn's outcome is pending,
                 // so a matching reply still has a chance to confirm Stop.
                 let settled = self.pending.is_empty()
-                    && (courier_only || !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy);
+                    && (courier_only
+                        || !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy
+                        || interrupt_sent && self.only_a_later_turn_runs());
                 if settled && !self.adapter.outcome_pending() {
                     return Ok(());
                 }
@@ -1117,6 +1130,7 @@ impl Actor {
         }
         state.requests.clear();
         state.request_readings.clear();
+        state.request_asked_at.clear();
         state.generation = state.generation.saturating_add(1);
         self.dirty = true;
         self.resident_dirty = true;
@@ -1925,6 +1939,8 @@ impl Actor {
             Ok(IdleCloseOutcome::Unready)
         } else if readiness != UpdateReadiness::Idle {
             decline(idle_close_refusal(readiness, &state))
+        } else if self.adapter.next_turn_due() {
+            Ok(IdleCloseOutcome::Unready)
         } else if retirement
             && (!self.adapter.can_reopen_after_idle_retirement()
                 || self
@@ -3226,7 +3242,8 @@ impl Actor {
                 };
                 // Made from the whole request, before what is too large for
                 // it goes, so any difference makes another id.
-                let (shown, replaced) = self.request_ids.bind(request);
+                let (shown, replaced, asked_at_ms) =
+                    self.request_ids.bind(request, crate::chat::now_ms());
                 request.id = shown;
                 if let Some(replaced) = replaced
                     && let Some(old) = state.requests.iter_mut().find(|old| old.id == replaced)
@@ -3238,6 +3255,11 @@ impl Actor {
                 // size.
                 self.change_files.carry(request, &state.requests);
                 state.request_readings.insert(request.id.clone(), reading);
+                if let Some(asked_at_ms) = asked_at_ms {
+                    state
+                        .request_asked_at
+                        .insert(request.id.clone(), asked_at_ms);
+                }
             }
             Event::RequestResolved { id } => match self.request_ids.resolve(id) {
                 Some(shown) => *id = shown,
@@ -3292,6 +3314,12 @@ impl Actor {
             let requests = &state.requests;
             state
                 .request_readings
+                .retain(|id, _| requests.iter().any(|request| &request.id == id));
+        }
+        if !state.request_asked_at.is_empty() {
+            let requests = &state.requests;
+            state
+                .request_asked_at
                 .retain(|id, _| requests.iter().any(|request| &request.id == id));
         }
         name_changed

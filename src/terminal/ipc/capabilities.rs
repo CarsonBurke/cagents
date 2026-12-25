@@ -111,6 +111,7 @@ pub enum Capability {
     ShowDeviceNotices,
     AttendedSide,
     WorktreeCreation,
+    EndCodexForChat,
     AgentStandings,
     WatchFiles,
     SearchFiles,
@@ -129,6 +130,7 @@ pub enum Capability {
     ChatOwnWindow,
     WorkFetch,
     ProjectTrustV2,
+    ChatRequestTimes,
 }
 
 impl Capability {
@@ -212,6 +214,7 @@ impl Capability {
         Self::ShowDeviceNotices,
         Self::AttendedSide,
         Self::WorktreeCreation,
+        Self::EndCodexForChat,
         Self::AgentStandings,
         Self::WatchFiles,
         Self::SearchFiles,
@@ -228,6 +231,7 @@ impl Capability {
         Self::ChatOwnWindow,
         Self::WorkFetch,
         Self::ProjectTrustV2,
+        Self::ChatRequestTimes,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -313,6 +317,7 @@ impl Capability {
             Self::ShowDeviceNotices => "notifications.device.v1",
             Self::AttendedSide => "notifications.attended.v1",
             Self::WorktreeCreation => "device.worktree.creation.v1",
+            Self::EndCodexForChat => "terminal.end_codex.v1",
             Self::AgentStandings => "agent.standing.v1",
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
@@ -331,6 +336,7 @@ impl Capability {
             Self::ChatOwnWindow => "chat.own_window.v1",
             Self::WorkFetch => "work.fetch.v1",
             Self::ProjectTrustV2 => "project.trust.v2",
+            Self::ChatRequestTimes => "chat.request_times.v1",
         }
     }
 
