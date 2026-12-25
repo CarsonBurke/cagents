@@ -1091,10 +1091,15 @@ default, or name a level the model offers, such as `"low"`. The app's
 
 An omitted or `null` `account` is **Auto**: each run's account is chosen as it
 starts. `cagents automation run` says which account a run went to and why. Name
-an account to keep every run on it. `cagents automation show` then lists
+an account to keep every run on it. `cagents automation show` prints both
+`revision` and `execution revision` in text, and with `--json` lists
 `"account_chosen": true`. An automation saved before Auto was offered lacks it.
 Editing one leaves it so while the definition names the same account; add
 `"account_chosen": true` to keep every run there.
+
+`cagents automation run-now` exits 0 when the firing is accepted, active,
+finished, or skipped, and exits 4 (with `data.outcome: "failed"` in `--json`)
+when the firing is `failed`, `interrupted`, or `cancelled`.
 
 A proposal's defaults are resolved when the request is prepared, and approval
 verifies the account, where one is named, the directory and the channel again.
