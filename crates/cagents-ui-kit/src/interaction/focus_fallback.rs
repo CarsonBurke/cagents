@@ -998,7 +998,7 @@ mod tests {
             }
             assert_eq!(messages.contains(&Msg::HandedOver), goes);
             assert!(messages.len() <= 1, "told once: {messages:?}");
-            assert_eq!(given.get(), times, "not again with the next event");
+            assert_eq!(*given.borrow(), told, "not again with the next event");
         }
     }
 
