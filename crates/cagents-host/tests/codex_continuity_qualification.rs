@@ -530,12 +530,19 @@ unified_exec = true
         assert_eq!(
             chat.native_continuity,
             NativeContinuity::Durable {
-                provider_version: self.version.clone()
+                provider_version: self.release().into()
             },
             "Codex {} was not confirmed, so its holder ends with the daemon",
             self.version
         );
         chat
+    }
+
+    /// The release a prerelease belongs to, which is what a chat records.
+    fn release(&self) -> &str {
+        self.version
+            .split_once(['-', '+'])
+            .map_or(self.version.as_str(), |(release, _)| release)
     }
 
     /// The provider's processes: everything running its app-server on a
