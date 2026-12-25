@@ -15,11 +15,12 @@ use cagents_window_store::{Carried, CarriedBarrier, CarriedKey, CarriedState, St
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{rc::Rc, sync::Weak};
 
+mod editors;
 mod typed;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
 /// marked as missed when this version opens the window.
-const FACETS: &[&str] = &[typed::UNSENT, typed::UNSENT_ASIDE];
+const FACETS: &[&str] = &[typed::UNSENT, typed::UNSENT_ASIDE, editors::PLACE];
 
 /// Those of them that hold what a person typed and hasn't sent.
 const UNSENT: &[&str] = &[typed::UNSENT];
@@ -55,6 +56,8 @@ pub(super) struct State {
     /// The last snapshot of the window that says which changes it has.
     marked: Weak<WorkspaceState>,
     typed: typed::Typed,
+    /// Where the editors were when that was last handed over.
+    editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
 }
 
 impl State {
@@ -154,6 +157,7 @@ impl Cagents {
         };
         store.hold();
         self.carry_typed();
+        self.carry_editor_places();
         store.release();
     }
 }
