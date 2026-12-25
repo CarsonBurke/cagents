@@ -777,9 +777,9 @@ reached, the dialog says so and the branch is the ID, with the title from a URL.
 
 The dialog says what it will create: a new branch and what that starts from, or
 a branch that exists already, here or on a remote. **Base branch** is only for a
-new branch: with an existing one the dialog says it isn't used, and keeps it in
-case you go back to a new name. **Clear base branch** empties it. A base such as
-`main` means your local branch. If it is behind its remote copy, as last fetched, the dialog
+new branch. For an existing one the dialog says it isn't used and keeps it.
+**Clear base branch** empties it. A base such as `main` means your local branch.
+If it is behind its remote copy, as last fetched, the dialog
 says by how many commits and offers the remote one. A branch that starts from a
 remote one, as a new branch does by default, starts from what the remote has at
 that moment, if your repository fetches that branch. If the remote can't be reached within ten seconds or would need you

@@ -133,7 +133,7 @@ impl WorktreeDialog {
             .as_ref()
             .filter(|_| !self.draft.branch.contains("://"))
             .and_then(|refs| refs.outcome(&self.draft.branch, ""))
-            .is_some_and(|outcome| !matches!(outcome.start, WorktreeStart::NewBranch { .. }))
+            .is_some_and(|outcome| outcome.checks_out_existing())
     }
 
     pub(in crate::app) fn edit_branch(&mut self, value: String) -> Task<Message> {
@@ -206,15 +206,18 @@ impl WorktreeDialog {
             Some(IssueAnswer::Declined) | None => {
                 !self.refs_settled
                     && self.checkout_notice.is_none()
+                    && !self.told_existing()
                     && !self.draft.base.trim().is_empty()
             }
         }
     }
 
     /// Whether a Create that waited goes ahead now. One whose base turns out
-    /// not to be used stops, as nobody was told yet.
+    /// not to be used stops, unless the person was told before.
     fn goes_ahead(&mut self) -> bool {
-        !self.waits() && std::mem::take(&mut self.create_when_answered) && !self.base_unused()
+        !self.waits()
+            && std::mem::take(&mut self.create_when_answered)
+            && (self.told_existing() || !self.base_unused())
     }
 
     /// Takes `answer` about `typed`. A waiting Create goes on only if the

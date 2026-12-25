@@ -85,6 +85,13 @@ impl ActiveWorktreeOperation {
             .is_some_and(|intent| intent.skip)
     }
 
+    /// Whether its branch existed before it, which the dialog had said.
+    pub(super) fn checks_out_existing(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(CreateWorktreeRequest::checks_out_existing)
+    }
+
     /// Why it stopped, unless the user stopped it: a cancellation needs no
     /// explaining back to the person who asked for it.
     pub(super) fn failure(&self) -> Option<&str> {
