@@ -435,14 +435,50 @@ pub(in crate::host) fn reconcile_startup_losses(host: &SharedHost) -> Result<(),
     let Ok(registry) = crate::host::agent_execution::registry(host) else {
         return Ok(());
     };
-    for target in actors {
-        if let Err(error) = reconcile_startup_loss(host, &registry, &target) {
-            tracing::warn!(id = %target.source.id, %error,
-                "retained continuity loss is not committed yet; the helper retains it for the outcome broker");
-            wake(host, target.source.id);
-        }
-    }
+    crate::host::state::side_by_side::each(&actors, |target| {
+        finish_startup_loss(host, &registry, target);
+    });
     Ok(())
+}
+
+/// Reconcile any startup continuity loss for the single hosted retained actor
+/// `session_id`, without polling unrelated actors.
+pub(in crate::host) fn reconcile_startup_loss_for(
+    host: &SharedHost,
+    session_id: TerminalId,
+) -> Result<(), String> {
+    let target = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = state.chats.get(&session_id) else {
+            return Ok(());
+        };
+        let Some(identity) = record.handle().actor_identity() else {
+            return Ok(());
+        };
+        SemanticTarget {
+            handle: record.handle(),
+            source: record.session(),
+            identity,
+            notifications: state.services.notifications(),
+        }
+    };
+    let Ok(registry) = crate::host::agent_execution::registry(host) else {
+        return Ok(());
+    };
+    finish_startup_loss(host, &registry, &target);
+    Ok(())
+}
+
+fn finish_startup_loss(
+    host: &SharedHost,
+    registry: &crate::host::agent_execution::SharedRegistry,
+    target: &SemanticTarget,
+) {
+    if let Err(error) = reconcile_startup_loss(host, registry, target) {
+        tracing::warn!(id = %target.source.id, %error,
+            "retained continuity loss is not committed yet; the helper retains it for the outcome broker");
+        wake(host, target.source.id);
+    }
 }
 
 pub(super) fn reconcile_startup_loss(

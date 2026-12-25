@@ -21,8 +21,8 @@ pub(in crate::host) use outcomes_broker::broker_running;
 pub(in crate::host) use outcomes_broker::{OutcomesBroker, wake};
 pub(in crate::host) use reconciliation::{
     EndedActorCollection, collect_ended_actors, compact_retired_receipts,
-    reconcile_previous_boot_history, reconcile_retired_actors, reconcile_startup_losses,
-    retained_runs, run_claim_name,
+    reconcile_previous_boot_history, reconcile_retired_actors, reconcile_startup_loss_for,
+    reconcile_startup_losses, retained_runs, run_claim_name,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use startup::startup_install_fixture;
@@ -1321,13 +1321,20 @@ mod startup_retryability_tests {
                 _ => requested.launch.provider = Provider::Codex,
             }
             assert!(matches!(
-                restore_for_start(&host, 0, &requested, &proof, conflicting_owner),
+                restore_for_start(
+                    &host,
+                    0,
+                    &requested,
+                    &proof,
+                    conflicting_owner,
+                    SnapshotDelivery::Discard,
+                ),
                 Err(SetupError::Invalid(_)),
             ));
         }
         host.lock().unwrap().set_shutting_down(true);
         assert!(matches!(
-            restore_for_start(&host, 0, &source, &proof, owner),
+            restore_for_start(&host, 0, &source, &proof, owner, SnapshotDelivery::Discard),
             Err(SetupError::Unavailable(_)),
         ));
         assert!(host.lock().unwrap().chats.is_empty());
@@ -1964,6 +1971,11 @@ pub(super) fn publish_authenticated_source(
     .map_err(|failure| failure.to_string())
 }
 
+struct PublishedPair {
+    console: Option<crate::model::LaunchRecipe>,
+    pair: Option<crate::terminal::holder::Record>,
+}
+
 /// Commit normal installation before projecting ownership, then publish one
 /// exact acknowledged tuple to Registry and return that same tuple to the HOST.
 /// Close-only attachment keeps its existing ownership and never installs input.
@@ -1972,13 +1984,34 @@ pub(super) fn publish_authenticated_source(
 pub(super) fn publish_authenticated_source_for_start(
     host: &SharedHost,
     handle: &Handle,
-    mut source: Session,
+    source: Session,
     retained: &[crate::agent_execution::HostedSession],
     console: Option<crate::model::LaunchRecipe>,
     pair: Option<crate::terminal::holder::Record>,
     publication: Publication<'_>,
 ) -> Result<Session, chat::protocol::SetupError> {
+    publish_authenticated_source_inner(
+        host,
+        handle,
+        source,
+        retained,
+        PublishedPair { console, pair },
+        publication,
+        false,
+    )
+}
+
+fn publish_authenticated_source_inner(
+    host: &SharedHost,
+    handle: &Handle,
+    mut source: Session,
+    retained: &[crate::agent_execution::HostedSession],
+    paired: PublishedPair,
+    publication: Publication<'_>,
+    preverified_attachment: bool,
+) -> Result<Session, chat::protocol::SetupError> {
     use chat::protocol::SetupError;
+    let PublishedPair { console, pair } = paired;
     let identity = handle
         .actor_identity()
         .ok_or("Retained publication lost its authenticated actor identity")?;
@@ -2010,35 +2043,50 @@ pub(super) fn publish_authenticated_source_for_start(
         return Err("Pending publication changed its exact authenticated actor".into());
     }
     if install {
-        let inspection =
-            Handle::inspect_remote(&identity.record, proof).map_err(SetupError::Unavailable)?;
-        if inspection.identity != identity {
-            return Err("Pending publication changed its exact authenticated actor".into());
-        }
-        if publication.workspace_reopening() {
-            if !inspection.state.installed
-                || !inspection.state.owns_work
-                || inspection.state.completed
-                || inspection.state.close.closing
-                || inspection.state.close.exited
-            {
-                return Err(
-                    "The exact live helper changed before workspace recovery adoption".into(),
-                );
+        if preverified_attachment {
+            if publication.workspace_reopening() {
+                let live = handle
+                    .retained_live_state()
+                    .ok_or("Pending publication lost its authenticated actor state")?;
+                if !live.is_live_installed() {
+                    return Err(
+                        "The exact live helper changed before workspace recovery adoption".into(),
+                    );
+                }
             }
         } else {
-            enroll_pending_for_start(
-                host,
-                &inspection.identity,
-                &inspection.source,
-                &inspection.previous_sources,
-                inspection
-                    .launch_account_scope
-                    .as_ref()
-                    .map_err(String::as_str),
-                inspection.state.installed,
-            )?;
-            #[cfg(all(test, target_os = "linux"))]
+            let inspection =
+                Handle::inspect_remote(&identity.record, proof).map_err(SetupError::Unavailable)?;
+            if inspection.identity != identity {
+                return Err("Pending publication changed its exact authenticated actor".into());
+            }
+            if publication.workspace_reopening() {
+                if !inspection.state.installed
+                    || !inspection.state.owns_work
+                    || inspection.state.completed
+                    || inspection.state.close.closing
+                    || inspection.state.close.exited
+                {
+                    return Err(
+                        "The exact live helper changed before workspace recovery adoption".into(),
+                    );
+                }
+            } else {
+                enroll_pending_for_start(
+                    host,
+                    &inspection.identity,
+                    &inspection.source,
+                    &inspection.previous_sources,
+                    inspection
+                        .launch_account_scope
+                        .as_ref()
+                        .map_err(String::as_str),
+                    inspection.state.installed,
+                )?;
+            }
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if !publication.workspace_reopening() {
             startup_install_fixture::pause_before_commit(source.id);
         }
         handle
@@ -2073,28 +2121,27 @@ pub(super) fn publish_authenticated_source_for_start(
         let registry =
             super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
         // Census promotion follows the exact helper ACK and precedes input.
+        // Release the registry mutex before fsyncing the WAL so concurrent
+        // startup adoptions group-commit their WAL writes instead of
+        // serializing on disk syncs.
+        let mut writes = super::super::model::Registry::lock_syncing_late(&registry);
         let adopted = match publication {
             // The checkpoint owns agent lineage. Bind it only once the
             // replacement confirms its thread and restore keeps the actor.
             Publication::UpgradeRestart | Publication::TerminalHandoff => {
-                registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                writes
                     .register_prepared_native_actor_ownership(&prepared)
                     .map_err(SetupError::Unavailable)?;
                 false
             }
-            Publication::Console(intent) => registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
+            Publication::Console(intent) => writes
                 .adopt_and_register_native_actor(retained, false, Some(intent), &prepared)
                 .map_err(SetupError::Unavailable)?,
-            _ => registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
+            _ => writes
                 .adopt_and_register_native_actor(retained, console_released, None, &prepared)
                 .map_err(SetupError::Unavailable)?,
         };
+        writes.settle().map_err(SetupError::Unavailable)?;
         // The agent's record, and possibly its pane, now name the registered
         // successor; watching windows learn it from the edge.
         if adopted {
@@ -2102,6 +2149,28 @@ pub(super) fn publish_authenticated_source_for_start(
         }
     }
     Ok(source)
+}
+
+/// Whether an adoption entrypoint must read and return `ServerResponse::ChatAttached`
+/// (required by start/attach callers including `EXECUTION_CLIENT = 0`) or may
+/// skip the presentation snapshot and return `ServerResponse::Accepted`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SnapshotDelivery {
+    Attached,
+    Discard,
+}
+
+pub(super) fn deliver_adoption_snapshot(
+    delivery: SnapshotDelivery,
+    session: &Session,
+    handle: &Handle,
+) -> Result<ServerResponse, chat::protocol::SetupError> {
+    match delivery {
+        SnapshotDelivery::Attached => {
+            session_snapshot(session, handle).map_err(chat::protocol::SetupError::Unavailable)
+        }
+        SnapshotDelivery::Discard => Ok(ServerResponse::Accepted),
+    }
 }
 
 #[cfg(test)]
@@ -2112,7 +2181,16 @@ pub(super) fn restore(
     proof: &HostSessionProof,
     owner: crate::daemon::holder_registry::Record,
 ) -> Result<ServerResponse, String> {
-    restore_actor(host, client, requested, proof, owner, true, None)
+    restore_actor(
+        host,
+        client,
+        requested,
+        proof,
+        owner,
+        true,
+        None,
+        SnapshotDelivery::Attached,
+    )
 }
 
 /// Reattach to the resident Claude reducer; never open provider stdin, reload
@@ -2123,8 +2201,45 @@ pub(super) fn restore_for_start(
     requested: &Session,
     proof: &HostSessionProof,
     owner: crate::daemon::holder_registry::Record,
+    delivery: SnapshotDelivery,
 ) -> Result<ServerResponse, chat::protocol::SetupError> {
-    restore_actor_for_start(host, client, requested, proof, owner, true, None)
+    restore_actor_for_start(
+        host,
+        client,
+        requested,
+        proof,
+        RestoreOwner::fresh(owner),
+        true,
+        None,
+        delivery,
+    )
+}
+
+/// [`restore_for_start`] reusing an already-fetched startup adoption inspection
+/// (only from `Phase::Adopting` orphan recovery). Live attachment flags are
+/// still revalidated from `adopt_remote`'s `Attached` response.
+pub(super) fn restore_with_inspection_for_start(
+    host: &SharedHost,
+    client: ClientId,
+    requested: &Session,
+    proof: &HostSessionProof,
+    owner: crate::daemon::holder_registry::Record,
+    inspection: Box<chat::runtime::ActorInspection>,
+    delivery: SnapshotDelivery,
+) -> Result<ServerResponse, chat::protocol::SetupError> {
+    restore_actor_for_start(
+        host,
+        client,
+        requested,
+        proof,
+        RestoreOwner {
+            record: owner,
+            inspection: Some(inspection),
+        },
+        true,
+        None,
+        delivery,
+    )
 }
 
 /// An ordinary daemon exit closes each provider, then retires its helper once
@@ -2143,7 +2258,18 @@ pub(in crate::host) fn finish_interrupted_exit(
     host: &SharedHost,
     owner: &crate::daemon::holder_registry::Record,
 ) -> Result<bool, String> {
-    finish_interrupted_exit_for_start(host, owner, None, None)
+    finish_interrupted_exit_for_start(host, owner, None, None, None)
+        .map_err(|failure| failure.to_string())
+}
+
+/// [`finish_interrupted_exit`] reusing an inspection already fetched for
+/// `owner` in the current recovery pass.
+pub(in crate::host) fn finish_interrupted_exit_with_inspection(
+    host: &SharedHost,
+    owner: &crate::daemon::holder_registry::Record,
+    inspection: &chat::runtime::ActorInspection,
+) -> Result<bool, String> {
+    finish_interrupted_exit_for_start(host, owner, None, None, Some(inspection))
         .map_err(|failure| failure.to_string())
 }
 
@@ -2154,6 +2280,7 @@ fn finish_interrupted_exit_for_start(
     owner: &crate::daemon::holder_registry::Record,
     requested: Option<&Session>,
     attached: Option<&super::CloseTarget>,
+    preinspected: Option<&chat::runtime::ActorInspection>,
 ) -> Result<bool, chat::protocol::SetupError> {
     use chat::protocol::SetupError;
     let proof = host
@@ -2161,8 +2288,15 @@ fn finish_interrupted_exit_for_start(
         .unwrap_or_else(|p| p.into_inner())
         .proof()
         .clone();
-    let inspection =
-        Handle::inspect_remote(owner, proof.clone()).map_err(SetupError::Unavailable)?;
+    let fetched;
+    let inspection = match preinspected {
+        Some(inspection) => inspection,
+        None => {
+            fetched =
+                Handle::inspect_remote(owner, proof.clone()).map_err(SetupError::Unavailable)?;
+            &fetched
+        }
+    };
     if &inspection.identity.record != owner
         || requested.is_some_and(|requested| {
             requested != &inspection.source && !inspection.previous_sources.contains(requested)
@@ -2227,14 +2361,14 @@ pub(in crate::host) fn finish_interrupted_exit_of_for_start(
         }
     };
     if let Some((owner, target)) = attached {
-        return finish_interrupted_exit_for_start(host, &owner, Some(session), Some(&target));
+        return finish_interrupted_exit_for_start(host, &owner, Some(session), Some(&target), None);
     }
     let directory = registry::directory(Kind::Native).map_err(SetupError::Unavailable)?;
     match registry::recovery_candidate(&registry::socket(&directory, session.id), Kind::Native)
         .map_err(SetupError::Unavailable)?
     {
         Some(owner) if Handle::is_remote_record(&owner) => {
-            finish_interrupted_exit_for_start(host, &owner, Some(session), None)
+            finish_interrupted_exit_for_start(host, &owner, Some(session), None, None)
         }
         _ => Ok(false),
     }
@@ -2667,9 +2801,10 @@ pub(super) fn recover_cleanup_attachment_for_start(
         0,
         requested,
         &proof,
-        identity.record,
+        RestoreOwner::fresh(identity.record),
         true,
         Some(&target),
+        SnapshotDelivery::Discard,
     )?;
     Ok(())
 }
@@ -2704,7 +2839,30 @@ pub(super) fn restore_cleanup_for_test(
     proof: &HostSessionProof,
     owner: crate::daemon::holder_registry::Record,
 ) -> Result<ServerResponse, String> {
-    restore_actor(host, 0, requested, proof, owner, false, None)
+    restore_actor(
+        host,
+        0,
+        requested,
+        proof,
+        owner,
+        false,
+        None,
+        SnapshotDelivery::Discard,
+    )
+}
+
+struct RestoreOwner {
+    record: crate::daemon::holder_registry::Record,
+    inspection: Option<Box<chat::runtime::ActorInspection>>,
+}
+
+impl RestoreOwner {
+    fn fresh(record: crate::daemon::holder_registry::Record) -> Self {
+        Self {
+            record,
+            inspection: None,
+        }
+    }
 }
 
 fn restore_actor(
@@ -2715,15 +2873,17 @@ fn restore_actor(
     owner: crate::daemon::holder_registry::Record,
     publish_snapshot: bool,
     replacing: Option<&super::CloseTarget>,
+    delivery: SnapshotDelivery,
 ) -> Result<ServerResponse, String> {
     restore_actor_for_start(
         host,
         client,
         requested,
         proof,
-        owner,
+        RestoreOwner::fresh(owner),
         publish_snapshot,
         replacing,
+        delivery,
     )
     .map_err(|error| error.to_string())
 }
@@ -2733,22 +2893,25 @@ fn restore_actor_for_start(
     client: ClientId,
     requested: &Session,
     proof: &HostSessionProof,
-    owner: crate::daemon::holder_registry::Record,
+    owner: RestoreOwner,
     publish_snapshot: bool,
     replacing: Option<&super::CloseTarget>,
+    delivery: SnapshotDelivery,
 ) -> Result<ServerResponse, chat::protocol::SetupError> {
+    let record = owner.record.clone();
     let result = restore_actor_inner(
         host,
         client,
         requested,
         proof,
-        owner.clone(),
+        owner,
         publish_snapshot,
         replacing.map_or(CloseAuthority::Source, CloseAuthority::Attachment),
+        delivery,
     );
     if let Err(error) = &result {
         let inspection = publish_snapshot
-            .then(|| Handle::inspect_remote(&owner, proof.clone()).ok())
+            .then(|| Handle::inspect_remote(&record, proof.clone()).ok())
             .flatten();
         let console = inspection.as_ref().is_some_and(|inspection| {
             inspection.state.owns_work
@@ -2772,7 +2935,7 @@ fn restore_actor_for_start(
             super::console_relaunch::hold(
                 host,
                 requested.id,
-                &owner,
+                &record,
                 sources,
                 runs,
                 &error.to_string(),
@@ -2809,11 +2972,16 @@ fn restore_actor_inner(
     client: ClientId,
     requested: &Session,
     proof: &HostSessionProof,
-    owner: crate::daemon::holder_registry::Record,
+    owner: RestoreOwner,
     publish_snapshot: bool,
     authority: CloseAuthority<'_>,
+    delivery: SnapshotDelivery,
 ) -> Result<ServerResponse, chat::protocol::SetupError> {
     use chat::protocol::SetupError;
+    let RestoreOwner {
+        record: owner,
+        inspection: preinspected,
+    } = owner;
     let replacing = authority.attachment();
     if owner.terminal != requested.id
         || !chat::runtime::supports_retained_json_lines(requested.launch.provider)
@@ -2829,8 +2997,10 @@ fn restore_actor_inner(
     // The private RPC still reports operational failures as opaque strings.
     // Preserve Retry for those failures; classify only structured identities
     // observed below, never words in a helper's diagnostic.
-    let inspection =
-        Handle::inspect_remote(&owner, proof.clone()).map_err(SetupError::Unavailable)?;
+    let inspection = match preinspected {
+        Some(inspection) => *inspection,
+        None => Handle::inspect_remote(&owner, proof.clone()).map_err(SetupError::Unavailable)?,
+    };
     if inspection.identity.record != owner
         || inspection.source.id != requested.id
         || inspection.source.launch.provider != requested.launch.provider
@@ -2936,6 +3106,12 @@ fn restore_actor_inner(
     if identity != inspection.identity {
         return Err("The retained actor changed while attaching".into());
     }
+    let live_state = handle
+        .retained_live_state()
+        .ok_or("The retained actor did not provide its resident state")?;
+    if workspace_reopening && !live_state.is_live_installed() {
+        return Err("The exact live helper changed before workspace recovery adoption".into());
+    }
     let mut session = requested.clone();
     session.proof = Some(proof.clone());
     // A presentation alias predating the console cannot release its current
@@ -2947,6 +3123,7 @@ fn restore_actor_inner(
         && inspection.state.owns_work
         && !inspection.state.close.closing
         && !inspection.state.close.exited
+        && live_state.is_live_work()
     {
         super::console_relaunch::prepare(
             host,
@@ -3039,6 +3216,14 @@ fn restore_actor_inner(
             }
         }
     };
+    let preverified_attachment = replacement.is_none()
+        && handle.retained_attached_source() == Some(&inspection.source)
+        && live_state.installed == inspection.state.installed
+        && handle.launch_account_scope()
+            == inspection
+                .launch_account_scope
+                .as_ref()
+                .map_err(String::as_str);
     let mut sources = inspection.previous_sources;
     sources.push(inspection.source);
     sources.push(requested.clone());
@@ -3047,7 +3232,7 @@ fn restore_actor_inner(
     }
     sources.sort_by_key(|source| serde_json::to_vec(source).unwrap_or_default());
     sources.dedup();
-    session = publish_authenticated_source_for_start(
+    session = publish_authenticated_source_inner(
         host,
         &handle,
         session,
@@ -3056,14 +3241,16 @@ fn restore_actor_inner(
             .cloned()
             .map(crate::agent_execution::HostedSession::Chat)
             .collect::<Vec<_>>(),
-        replacement
-            .as_ref()
-            .map(|r| r.terminal.launch.clone())
-            .or_else(|| inspection.execution_console.clone()),
-        replacement
-            .as_ref()
-            .and_then(|r| r.intent.replacement_holder.clone())
-            .or_else(|| inspection.paired_holder.clone()),
+        PublishedPair {
+            console: replacement
+                .as_ref()
+                .map(|r| r.terminal.launch.clone())
+                .or_else(|| inspection.execution_console.clone()),
+            pair: replacement
+                .as_ref()
+                .and_then(|r| r.intent.replacement_holder.clone())
+                .or_else(|| inspection.paired_holder.clone()),
+        },
         if let Some(replacement) = &replacement {
             Publication::Console(&replacement.intent)
         } else {
@@ -3074,12 +3261,10 @@ fn restore_actor_inner(
                 false => Publication::Close,
             }
         },
+        preverified_attachment,
     )?;
-    let after_generation = handle.observe_next_update();
-    let observation = Observation {
-        after_generation,
-        ..Observation::default()
-    };
+    let after_generation =
+        (client != 0 || replacing.is_some()).then(|| handle.observe_next_update());
     let previous_sources = super::native_recovery::retained_upgrade_sources(sources, &session);
     let subscribers = if client == 0 {
         BTreeMap::new()
@@ -3089,6 +3274,10 @@ fn restore_actor_inner(
     let observations = if client == 0 {
         BTreeMap::new()
     } else {
+        let observation = Observation {
+            after_generation: after_generation.expect("observed for attached client"),
+            ..Observation::default()
+        };
         BTreeMap::from([(client, observation)])
     };
     let stream = super::presentation::ChatStream::shared(
@@ -3112,7 +3301,7 @@ fn restore_actor_inner(
         record.set_returning_terminal(true);
     }
     let response = if publish_snapshot {
-        session_snapshot(&record.session(), &record.handle()).map_err(SetupError::Unavailable)?
+        deliver_adoption_snapshot(delivery, &record.session(), &record.handle())?
     } else {
         // Cleanup adopts ownership without reading a presentation window.
         ServerResponse::Accepted
@@ -3161,11 +3350,16 @@ fn restore_actor_inner(
         // window. Preserve those authorized subscriptions, rebasing their
         // notification fence onto the actual new attachment's generation.
         let previous = state.chats.get(&id).expect("replacement was validated");
-        record.carry_subscribers(previous, after_generation);
+        record.carry_subscribers(
+            previous,
+            after_generation.expect("observed for replacement attachment"),
+        );
     }
-    // A retained actor can still carry its previous attachment's visibility.
-    // Publish the new level under HostState before a client can change it.
-    handle.set_visible(record.any_visible());
+    // Helper attach/attach_close resets visibility to false, so only notify the
+    // helper when carried subscribers already require visible delivery.
+    if record.any_visible() {
+        handle.set_visible(true);
+    }
     let retired = state.chats.insert(id, record);
     state.chat_reattached(id);
     state.upgrade_chats.insert(id, previous_sources);
@@ -3579,10 +3773,28 @@ fn close_with_target_inner(
             );
         }
         if matches!(authority, CloseAuthority::Shutdown(..)) {
-            restore_actor_inner(host, 0, requested, &proof, owner.clone(), false, authority)
-                .map_err(|error| error.to_string())?;
+            restore_actor_inner(
+                host,
+                0,
+                requested,
+                &proof,
+                RestoreOwner::fresh(owner.clone()),
+                false,
+                authority,
+                SnapshotDelivery::Discard,
+            )
+            .map_err(|error| error.to_string())?;
         } else {
-            restore_actor(host, 0, requested, &proof, owner.clone(), false, None)?;
+            restore_actor(
+                host,
+                0,
+                requested,
+                &proof,
+                owner.clone(),
+                false,
+                None,
+                SnapshotDelivery::Discard,
+            )?;
         }
     }
     let (handle, source, paired, target) = {
