@@ -318,6 +318,13 @@ impl AppError {
     }
 }
 
+fn error_exit_code(error: &AppError) -> ExitCode {
+    match error.kind {
+        "timeout" | "shutdown_timeout" => ExitCode::from(3),
+        _ => ExitCode::FAILURE,
+    }
+}
+
 /// Whether this invocation prints JSON, which human text is not part of.
 static JSON_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -554,7 +561,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -762,7 +769,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -780,7 +787,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -810,7 +817,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -865,7 +872,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -890,7 +897,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -922,7 +929,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -935,7 +942,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -966,7 +973,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -1193,7 +1200,7 @@ where
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::from(if error.kind == "timeout" { 3 } else { 1 })
+                error_exit_code(&error)
             }
         };
     }
@@ -1207,7 +1214,7 @@ where
         Err(mut error) => {
             device_handles::elsewhere(&mut error.message, &handles);
             emit_error(cli.global.json, &error);
-            ExitCode::from(if error.kind == "timeout" { 3 } else { 1 })
+            error_exit_code(&error)
         }
     }
 }
@@ -3015,7 +3022,10 @@ fn terminal_output(
     }
 }
 
-fn protocol_error(error: ControlError) -> AppError {
+fn protocol_error(mut error: ControlError) -> AppError {
+    while let ControlError::NotSent(inner) = error {
+        error = *inner;
+    }
     if let ControlError::Remote {
         code,
         message,
@@ -3029,17 +3039,18 @@ fn protocol_error(error: ControlError) -> AppError {
     if matches!(error, ControlError::UnsupportedVersion { .. }) {
         return daemon_connection_error(error);
     }
-    let kind = match &error {
-        ControlError::WaitTimeout { .. }
-        | ControlError::SnapshotTimeout { .. }
-        | ControlError::TerminalListTimeout => "timeout",
-        ControlError::DeviceAccess(_) | ControlError::DeviceIdentity(_) => "permission_denied",
-        ControlError::Connect(_)
-        | ControlError::Configure(_)
-        | ControlError::Frame(_)
-        | ControlError::ConnectionClosed
-        | ControlError::ConnectionRejected { .. } => "connection",
-        _ => "protocol",
+    let kind = if is_timeout_error(&error) {
+        "timeout"
+    } else {
+        match &error {
+            ControlError::DeviceAccess(_) | ControlError::DeviceIdentity(_) => "permission_denied",
+            ControlError::Connect(_)
+            | ControlError::Configure(_)
+            | ControlError::Frame(_)
+            | ControlError::ConnectionClosed
+            | ControlError::ConnectionRejected { .. } => "connection",
+            _ => "protocol",
+        }
     };
     let details = match &error {
         ControlError::Remote {
@@ -3988,7 +3999,11 @@ fn channel_output(
             let mut again = format!("{} channel list", format::program());
             if let Some(repository) = &filter {
                 again.push_str(" --repository ");
-                again.push_str(&format::shell_word(&repository.display().to_string()));
+                again.push_str(&format::shell_word(
+                    &cagents::workspace_model::primary_checkout(repository)
+                        .display()
+                        .to_string(),
+                ));
             }
             if let Some(ending) = budget::ending(omitted, ["channel", "channels"], &again) {
                 human.push('\n');
@@ -4029,7 +4044,7 @@ fn channel_list_human(channels: &[&ModelChannel], width: usize) -> String {
             .map(|channel| {
                 [
                     channel.id.to_string(),
-                    format::location(&channel.repository, None),
+                    format::project_location(&channel.repository),
                     channel.title.clone(),
                     channel
                         .checkout

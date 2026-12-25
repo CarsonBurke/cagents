@@ -664,15 +664,14 @@ fn apply_title(
             let expected = Registry::title_conversation_at(sql, *id, *card, *expected_revision)
                 .map_err(TitleAdmission::from)?;
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let agent_leads =
-                expected
-                    .leading
-                    .iter()
-                    .any(|session| match state.terminal_agent(session) {
-                        TerminalAgent::Named(..) => true,
-                        TerminalAgent::Unknown => expected.titled,
-                        TerminalAgent::Absent | TerminalAgent::Unnamed => false,
-                    });
+            let agent_leads = expected.leading.iter().any(|terminal| {
+                match state.terminal_agent(&terminal.session) {
+                    TerminalAgent::Named(..) | TerminalAgent::Busy => true,
+                    TerminalAgent::Unknown => expected.titled || terminal.console_named,
+                    TerminalAgent::Unnamed => terminal.console_named,
+                    TerminalAgent::Absent => false,
+                }
+            });
             if agent_leads {
                 return Err(TitleAdmission(ProtocolError::new(
                     ProtocolErrorCode::InvalidRequest,

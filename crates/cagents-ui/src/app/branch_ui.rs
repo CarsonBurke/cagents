@@ -597,11 +597,7 @@ impl Cagents {
         runtime: &RepositoryRuntime,
         basis: &DiffBasis,
     ) -> Option<(ActiveWorktreeKey, ReviewScope, ReviewPosition<'_>)> {
-        let source = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)?;
+        let source = self.source_control_for_worktree(&runtime.descriptor.worktree)?;
         let selected = runtime.selected_path()?;
         let path = RepoPath::parse(selected).ok()?;
         let scope = match basis {
@@ -815,7 +811,7 @@ impl Cagents {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return None;
         };
-        let source = self.sidebar_model.source_control.as_ref()?;
+        let source = self.source_control_for_worktree(&runtime.descriptor.worktree)?;
         // The panel may have gone back from the commit since.
         let drawn = |scope: &ReviewScope| match scope {
             ReviewScope::Commit(oid) => {
@@ -858,7 +854,7 @@ impl Cagents {
             return None;
         }
         let (key, scope, position) = self.review_position(card)?;
-        let (scope, file) = self.review_neighbor(&scope, &position, forward)?;
+        let (scope, file) = self.review_neighbor(&key, &scope, &position, forward)?;
         Some((key, scope, file))
     }
 
@@ -914,12 +910,7 @@ impl Cagents {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
-        let Some(source) = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)
-        else {
+        let Some(source) = self.source_control_for_worktree(&runtime.descriptor.worktree) else {
             return Task::none();
         };
         let changed = [
@@ -951,7 +942,7 @@ impl Cagents {
         let Some((key, scope, position)) = self.review_position(card) else {
             return Task::none();
         };
-        let Some((scope, file)) = self.review_neighbor(&scope, &position, forward) else {
+        let Some((scope, file)) = self.review_neighbor(&key, &scope, &position, forward) else {
             return Task::none();
         };
         self.review_advanced = None;
@@ -962,6 +953,7 @@ impl Cagents {
     /// after the changed ones: they are the rest of what there is to stage.
     fn review_neighbor(
         &self,
+        key: &ActiveWorktreeKey,
         scope: &ReviewScope,
         position: &ReviewPosition<'_>,
         forward: bool,
@@ -974,9 +966,7 @@ impl Cagents {
             (ReviewScope::Changes(ChangeArea::Untracked), false) => ChangeArea::Unstaged,
             _ => return None,
         };
-        let mut listed = (self.sidebar_model.source_control.as_ref()?)
-            .group(area)?
-            .listed();
+        let mut listed = self.source_control_model(key)?.group(area)?.listed();
         let row = if forward {
             listed.next()
         } else {
@@ -1021,10 +1011,8 @@ impl Cagents {
                     DiffBasis::IndexToWorktree | DiffBasis::HeadToIndex
                 )
                 && self
-                .sidebar_model
-                .source_control
-                .as_ref()
-                .is_some_and(|source| source.key.canonical_path == runtime.descriptor.worktree))
+                    .source_control_for_worktree(&runtime.descriptor.worktree)
+                    .is_some())
     }
 
     /// The header a pane's diff shows: where its file is among the changes
@@ -1042,10 +1030,10 @@ impl Cagents {
         };
         let review = self.review_position(card);
         let modal_open = self.modal_is_open();
-        let mut stepper = review.as_ref().and_then(|(_, scope, position)| {
+        let mut stepper = review.as_ref().and_then(|(key, scope, position)| {
             let count = position.files.len();
             let [previous, next] =
-                [false, true].map(|forward| self.review_neighbor(scope, position, forward));
+                [false, true].map(|forward| self.review_neighbor(key, scope, position, forward));
             if count == 0 && previous.is_none() && next.is_none() {
                 return None;
             }
@@ -1077,11 +1065,7 @@ impl Cagents {
                 next_chord: chords.next_file.clone(),
             })
         });
-        let source = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree);
+        let source = self.source_control_for_worktree(&runtime.descriptor.worktree);
         if let Some((state, sentence)) = comparison_state(runtime, source) {
             let stepper = stepper.get_or_insert_with(|| repository_widget::FileStepper {
                 position: String::new(),
@@ -1203,13 +1187,8 @@ impl Cagents {
             _ => return Task::none(),
         };
         let Some(key) = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| {
-                source.key.canonical_path == runtime.descriptor.worktree
-                    && source.accepts_index_changes()
-            })
+            .source_control_for_worktree(&runtime.descriptor.worktree)
+            .filter(|source| source.accepts_index_changes())
             .map(|source| source.key.clone())
         else {
             return Task::none();
@@ -1219,7 +1198,7 @@ impl Cagents {
             if scope == ReviewScope::Changes(ChangeArea::Conflict) {
                 return None;
             }
-            let (scope, file) = self.review_neighbor(&scope, &position, true)?;
+            let (scope, file) = self.review_neighbor(&key, &scope, &position, true)?;
             Some((key, scope, file))
         });
         if stage && runtime.is_dirty() {
@@ -1268,10 +1247,8 @@ impl Cagents {
         // A commit or pull that has started since refuses it, and the file
         // stays where it was, on screen.
         let accepted = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .is_some_and(|source| source.key == key && source.accepts_index_changes());
+            .source_control_model(&key)
+            .is_some_and(SourceControlModel::accepts_index_changes);
         if !accepted {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
@@ -1352,9 +1329,7 @@ impl Cagents {
             }
             ReviewScope::Commit(oid) => {
                 let Some(parent) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
+                    .source_control_model(&key)
                     .and_then(|source| source.commit_files(&oid))
                     .map(|changes| changes.commit.parent.clone())
                 else {
@@ -1375,9 +1350,7 @@ impl Cagents {
             }
             ReviewScope::Branch => {
                 let Some(branch) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
+                    .source_control_model(&key)
                     .and_then(|source| self.listed_branch(source))
                 else {
                     return (Task::none(), None);
