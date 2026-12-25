@@ -30,7 +30,9 @@ cagents follows the XDG base-directory convention. Production paths are:
 - Cache, when present: `${XDG_CACHE_HOME:-$HOME/.cache}/cagents/`. Its
   `messages.sqlite3` holds what was said in your Claude, Codex and Oh My Pi
   chats, for searching them
-- Diagnostics and the GitHub status cache: `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/`
+- Diagnostics, the GitHub status cache and the
+  [log of worktrees deleted by themselves](user-guide.md#delete-finished-worktrees-by-themselves):
+  `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/`
 - Daemon socket and lock: `$XDG_RUNTIME_DIR/cagents/` (protocol
   changes do not create a second owner)
 - Claims on the saved data, which keep a daemon or window from another runtime

@@ -11,8 +11,8 @@ clean up, as it may be waiting on a gate that is draining.
 
 --parent PID cancels if the launching process dies. --watch-parent PID
 also watches that parent's own caller. --timeout SECONDS bounds the
-whole command, and --drain-on-exit owns its descendants on normal exit
-too. --admission-until DEADLINE keeps the gate's separate admission clock.
+whole command, whose end is then reported as --timeout-message TEXT, and
+--drain-on-exit owns its descendants on normal exit too. --admission-until DEADLINE keeps the gate's separate admission clock.
 """
 
 import sys
@@ -166,6 +166,7 @@ def main():
     grace = GRACE_SECONDS
     parent = caller = admission_deadline = command_deadline = None
     drain_on_exit = False
+    timeout_message = "transport deadline expired"
     while arguments and arguments[0].startswith("--"):
         option, *arguments = arguments
         if option == "--drain-on-exit":
@@ -182,6 +183,8 @@ def main():
             admission_deadline = positive_integer(value)
         elif option == "--timeout":
             command_deadline = time.monotonic_ns() + positive_integer(value) * 1_000_000_000
+        elif option == "--timeout-message":
+            timeout_message = value
         elif option == "--hold-fd":
             # Keep this lock in the supervisor through drain(), without
             # forwarding it to commands and their unrelated descendants.
@@ -359,7 +362,7 @@ def main():
                 drain()
                 return 124
             if command_deadline is not None and time.monotonic_ns() >= command_deadline:
-                print(f"{PROGRAM}: transport deadline expired", file=sys.stderr)
+                print(f"{PROGRAM}: {timeout_message}", file=sys.stderr)
                 drain()
                 return 124
             if primary_exited():
