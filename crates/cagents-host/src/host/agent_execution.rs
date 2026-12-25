@@ -43,6 +43,7 @@ pub(super) use directory::{
 };
 pub(super) mod holds;
 pub(super) mod mailbox;
+mod named_agent;
 pub(super) mod observations;
 pub(super) mod owed_modes;
 mod ownership;
