@@ -1593,12 +1593,14 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())
     }
 
+    /// Pauses the automation of a run whose chat couldn't be closed, saying
+    /// `diagnostic`. Whether that is news.
     pub(crate) fn block_automation_release(
         &mut self,
         firing_id: Uuid,
         diagnostic: String,
         now_ms: u64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1611,7 +1613,7 @@ impl Registry {
         if let Some(agent) = firing.agent
             && automation_chat_detached(&tx, agent)?
         {
-            return Ok(());
+            return Ok(false);
         }
         // That the run was cut off, with its agent maybe still at work, is why
         // its chat stays open, and what there is to see to.
@@ -1619,7 +1621,7 @@ impl Registry {
             && automation.blocked.is_some()
             && !automation.enabled
         {
-            return Ok(());
+            return Ok(false);
         }
         let mut diagnostic = diagnostic;
         crate::agent_execution::truncate(
@@ -1628,7 +1630,7 @@ impl Registry {
         );
         let awaited = subagents_done(&mut firing);
         if automation.blocked.as_ref() == Some(&diagnostic) && !automation.enabled && !awaited {
-            return Ok(());
+            return Ok(false);
         }
         automation.blocked = Some(diagnostic);
         // One off already, by this in other words or by its owner, stays so.
@@ -1652,7 +1654,8 @@ impl Registry {
                 Some(firing.id),
             )?;
         }
-        tx.commit().map_err(|e| e.to_string())
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     /// The execution service calls this inside its dispatch-claim transaction.
