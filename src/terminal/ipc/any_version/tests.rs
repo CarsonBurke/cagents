@@ -22,7 +22,7 @@ const ASKS: &[&str] = &[
 ];
 const ANSWERS: &[&str] = &[
     // 0.2.20
-    r#"{"hello":{"version":"0.2.20","protocol":331,"oldest_protocol":331,"tree":"/versions/0.2.20","pid":7,"serving":true,"asks":["hello","status","work","stop"]}}"#,
+    r#"{"hello":{"version":"0.2.20","protocol":331,"oldest_protocol":331,"tree":"/versions/0.2.20","pid":7,"turn":3,"serving":true,"asks":["hello","status","work","stop"]}}"#,
     r#"{"status":{"serving":false,"stopping":false,"returning":2,"trouble":"No room on the disk","chats":3,"terminals":2,"working":1,"waiting":1,"left_running":1}}"#,
     r#"{"status":{"serving":true,"stopping":false,"returning":0,"chats":0,"terminals":0,"working":0,"waiting":0,"left_running":0,"next":{"version":"0.2.21","tree":"/versions/0.2.21-1f0c"},"preparing":{"state":"fetching","version":"0.2.22","received":7,"size":9}}}"#,
     r#"{"status":{"serving":true,"stopping":false,"returning":0,"chats":0,"terminals":0,"working":0,"waiting":0,"left_running":0,"preparing":{"state":"failed","version":"0.2.21","why":"It needs 3 MB more space"}}}"#,

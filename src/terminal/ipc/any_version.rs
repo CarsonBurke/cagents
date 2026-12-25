@@ -33,6 +33,7 @@ use super::{
     client_session::{DeadlineReader, DeadlineWriter, connect_until},
     framing::{read_frame_decoding, write_payload},
 };
+use crate::model::DaemonTurn;
 
 /// The first byte of every payload of this contract, and of no other this
 /// build can read.
@@ -121,6 +122,10 @@ pub struct Hello {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tree: Option<PathBuf>,
     pub pid: u32,
+    /// Which of the services it is that took over from each other since the
+    /// first of this boot. Absent for one that doesn't count them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<DaemonTurn>,
     /// Whether it answers ordinary requests: not yet while it takes over from
     /// another, and no longer once it stops.
     pub serving: bool,

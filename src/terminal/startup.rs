@@ -5,7 +5,7 @@ use std::{
     os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc,
+    sync::{Mutex, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -33,6 +33,10 @@ const DAEMON_LEAVING_TIMEOUT: Duration = Duration::from_secs(1);
 /// stopping, as long as the CLI waits for a stop it asked for.
 const DAEMON_STOPPING_TIMEOUT: Duration = Duration::from_secs(30);
 const DAEMON_STOPPING_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How long nothing starts another daemon by itself after one ended because a
+/// newer version saved what it opens. Open windows ask every two seconds, and
+/// only a newer version or an older store changes the answer.
+const NEWER_STORE_PAUSE: Duration = Duration::from_secs(60);
 
 /// Why the daemon couldn't be started or reached. Apps show this text to the
 /// person, so a variant they can meet leads with what happened and what to do,
@@ -101,6 +105,12 @@ pub enum HostedTerminalStartError {
     /// writes then.
     #[error("Cagents couldn't start its background service. {DISK_FULL}")]
     DiskFull,
+    /// The daemon refuses projects and chats that only a newer release can use.
+    /// Trying again meets the same refusal.
+    #[error(
+        "A newer version of cagents saved your projects and chats, and this version can't open them. Nothing was changed. Install the latest version of cagents, then open it again."
+    )]
+    NewerStore,
     /// The daemon refuses a checkpoint an update left partway, whose replay
     /// could start a second program on a conversation. Trying again meets the
     /// same refusal.
@@ -279,8 +289,34 @@ fn prove_daemon_ready(
     if endpoint.is_remote() {
         return Ok((socket, None));
     }
-    let client = ensure_daemon_ready_at(&socket, application)?;
+    static NEWER_STORE: NewerStorePause = NewerStorePause(Mutex::new(None));
+    let client = ensure_daemon_ready_at(&socket, application, Some(&NEWER_STORE))?;
     Ok((socket, Some(client)))
+}
+
+/// When a daemon this process started last ended because a newer version saved
+/// what it opens.
+struct NewerStorePause(Mutex<Option<Instant>>);
+
+impl NewerStorePause {
+    /// What `launch` returns, unless a launch within [`NEWER_STORE_PAUSE`] of
+    /// `now` already ended for that reason.
+    fn launch<T>(
+        &self,
+        now: Instant,
+        launch: impl FnOnce() -> Result<T, HostedTerminalStartError>,
+    ) -> Result<T, HostedTerminalStartError> {
+        let ended = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = *ended();
+        if last.is_some_and(|last| now.saturating_duration_since(last) < NEWER_STORE_PAUSE) {
+            return Err(HostedTerminalStartError::NewerStore);
+        }
+        launch().inspect_err(|error| {
+            if matches!(error, HostedTerminalStartError::NewerStore) {
+                *ended() = Some(Instant::now());
+            }
+        })
+    }
 }
 
 /// [`connect_ready_daemon`] for provider activation requested by a person,
@@ -304,15 +340,17 @@ pub fn connect_ready_daemon_for_explicit_action_at(
             .map_err(HostedTerminalStartError::Connect)?;
         return Ok(ReadyDaemon { socket, client });
     }
-    let client = ensure_daemon_ready_at(&socket, crate::notifications::Application::Cagents)?;
+    let client = ensure_daemon_ready_at(&socket, crate::notifications::Application::Cagents, None)?;
     Ok(ReadyDaemon { socket, client })
 }
 
 /// Proves the daemon at `socket` ready, starting it if nothing listens there,
-/// and returns the connection whose handshake proved it.
+/// and returns the connection whose handshake proved it. A start nobody asked
+/// for waits out `pause`.
 fn ensure_daemon_ready_at(
     socket: &Path,
     application: crate::notifications::Application,
+    pause: Option<&NewerStorePause>,
 ) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
     match connect_remaining_daemon(socket) {
         Ok(Some(client)) => return Ok(client),
@@ -361,29 +399,35 @@ fn ensure_daemon_ready_at(
     // a standard error nobody reads. Say why before starting it, and again if
     // it exits for that reason after all.
     refuse_state_served_elsewhere(socket)?;
-    start_and_verify_daemon_at(socket, timeout, &daemon_binary, scoped, |scoped| {
-        spawn_daemon(&daemon_binary, application, scoped)
-    })
-    // However the start failed, as a daemon that exited or, under a service
-    // manager, one that never became ready.
-    .or_else(|error| {
-        refuse_state_served_elsewhere(socket).inspect_err(|_| {
-            tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; another one serves this data");
-        })?;
-        // Setting an interrupted update aside makes no room, so a full disk is
-        // said first.
-        let error = name_full_disk(error, crate::instance::data_disk_is_full);
-        Err(name_interrupted_update(error, || {
-            // An update still at work recovers from this on its own.
-            if launch_is_updating(socket).map_err(|error| error.to_string())? {
-                return Ok(None);
-            }
-            match crate::upgrade::handoff::Store::observe_existing()? {
-                Some(store) => update_in_the_way(&store),
-                None => Ok(None),
-            }
-        }))
-    })
+    let launch = || {
+        start_and_verify_daemon_at(socket, timeout, &daemon_binary, scoped, |scoped| {
+            spawn_daemon(&daemon_binary, application, scoped)
+        })
+        // However the start failed, as a daemon that exited or, under a service
+        // manager, one that never became ready.
+        .or_else(|error| {
+            refuse_state_served_elsewhere(socket).inspect_err(|_| {
+                tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; another one serves this data");
+            })?;
+            // Setting an interrupted update aside makes no room, so a full disk is
+            // said first.
+            let error = name_full_disk(name_newer_store(error), crate::instance::data_disk_is_full);
+            Err(name_interrupted_update(error, || {
+                // An update still at work recovers from this on its own.
+                if launch_is_updating(socket).map_err(|error| error.to_string())? {
+                    return Ok(None);
+                }
+                match crate::upgrade::handoff::Store::observe_existing()? {
+                    Some(store) => update_in_the_way(&store),
+                    None => Ok(None),
+                }
+            }))
+        })
+    };
+    match pause {
+        Some(pause) => pause.launch(Instant::now(), launch),
+        None => launch(),
+    }
 }
 
 fn update_in_the_way(
@@ -427,6 +471,18 @@ fn ended_while_starting(error: &HostedTerminalStartError) -> bool {
         HostedTerminalStartError::HostExited { .. } => true,
         HostedTerminalStartError::HostProtocol(error) => error.is_connection_closed(),
         _ => false,
+    }
+}
+
+fn name_newer_store(error: HostedTerminalStartError) -> HostedTerminalStartError {
+    match &error {
+        HostedTerminalStartError::HostExited { status, .. }
+            if status.code() == Some(i32::from(crate::daemon::NEWER_STORE_EXIT)) =>
+        {
+            tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; a newer version saved what it opens");
+            HostedTerminalStartError::NewerStore
+        }
+        _ => error,
     }
 }
 
@@ -860,9 +916,12 @@ fn start_daemon_at(
             // A user manager may disappear or reject transient units after
             // our availability check. Fall back only after the launcher has
             // exited and no concurrent daemon owns the lease. Never terminate
-            // an existing daemon or retry while restoration owns its lease.
+            // an existing daemon or retry while restoration owns its lease,
+            // nor when the exit code says the launcher had become the daemon.
             Err(HostedTerminalStartError::HostExited { status, .. })
-                if scoped && started.elapsed() < timeout =>
+                if scoped
+                    && status.code() != Some(i32::from(crate::daemon::NEWER_STORE_EXIT))
+                    && started.elapsed() < timeout =>
             {
                 tracing::warn!(target: "cagents::terminal::hosted",%status, "daemon user scope exited before readiness; using process-group fallback");
                 scoped = false;

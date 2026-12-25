@@ -52,6 +52,7 @@ fn a_client_of_any_version_learns_who_serves_and_what_runs() {
     assert_eq!(hello.version, crate::version());
     assert_eq!(hello.protocol, PROTOCOL_VERSION);
     assert_eq!(hello.pid, std::process::id());
+    assert_eq!(hello.turn, host.turn());
     assert!(hello.serving);
     // The rest on the same connection, however many.
     let status = asked(&mut stream, &Ask::new(STATUS)).status.unwrap();

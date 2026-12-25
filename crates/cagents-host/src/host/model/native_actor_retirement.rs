@@ -312,7 +312,7 @@ fn valid_continuity(source: &chat::Session, phase: NativeActorPhase) -> bool {
 fn compatible_source(old: &chat::Session, new: &chat::Session) -> bool {
     old.id == new.id
         && old.launch.provider == new.launch.provider
-        && old.launch.recipe == new.launch.recipe
+        && old.launch.recipe.starts_the_same(&new.launch.recipe)
         && old.owned_codex_listener == new.owned_codex_listener
 }
 
@@ -451,8 +451,8 @@ impl Registry {
             let entry: NativeActorOwnership =
                 serde_json::from_str(&encoded).map_err(|error| error.to_string())?;
             if entry.actor != identity.instance
-                || entry.owner != identity.record
-                || &entry.source != source
+                || !entry.owner.same_holder(&identity.record)
+                || !entry.source.names_same_chat(source)
                 || !entry.is_pending()
             {
                 return Err("A different or installed actor holds this census entry".into());
@@ -550,7 +550,7 @@ impl Registry {
             let previous: NativeActorOwnership =
                 serde_json::from_str(&previous).map_err(|e| e.to_string())?;
             if previous.actor != actor
-                || previous.owner != *owner
+                || !previous.owner.same_holder(owner)
                 || previous.source.id != source.id
             {
                 return Err("Retained actor census changed its exact helper".into());
@@ -885,7 +885,7 @@ impl Registry {
             return Err("Retained actor retirement exceeds its metadata bound".into());
         }
         if known.actor != actor
-            || known.owner != *owner
+            || !known.owner.same_holder(owner)
             || !compatible_source(&known.source, source)
             || !same_scope(&known.scope, &receipt.scope)
         {
@@ -1522,6 +1522,33 @@ pub(super) mod tests {
                 .unwrap()
                 .is_pending()
         );
+    }
+
+    /// Another version saves and repeats what it knows of a chat and its
+    /// helper, which can be less than this one does.
+    #[test]
+    fn a_row_another_version_wrote_still_names_its_helper() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let mut registry = Registry::at(&directory.path().join("registry")).unwrap();
+        let (actor, owner, source, scope) = fixture(directory.path());
+        registry
+            .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            .unwrap();
+        let mut known = owner.clone();
+        known.version += 1;
+        let mut more = source.clone();
+        more.launch.draft_model = Some(Box::new(crate::model::ChatDraftModel {
+            session: source.id,
+            provider: source.launch.provider,
+            model: Some("later".into()),
+            reasoning: None,
+        }));
+        registry
+            .register_native_actor_ownership(actor, &known, &more, Ok(&scope))
+            .unwrap();
+        registry
+            .commit_native_actor_retirement(actor, &owner, &source, Ok(&scope), None)
+            .unwrap();
     }
 
     #[test]

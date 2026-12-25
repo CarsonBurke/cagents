@@ -135,6 +135,7 @@ fn hello(host: &SharedHost) -> Hello {
         oldest_protocol: PROTOCOL_VERSION,
         tree: tree(),
         pid: std::process::id(),
+        turn: host.turn(),
         serving: serving(host),
         asks: ASKS.map(str::to_owned).into(),
     }

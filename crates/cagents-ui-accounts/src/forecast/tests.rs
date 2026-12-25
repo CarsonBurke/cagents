@@ -296,11 +296,15 @@ fn a_pool_runs_out_only_when_every_account_is_spent_at_once() {
 fn paces_and_moments_read_in_the_readers_terms() {
     assert_eq!(
         describe_pace(WindowKind::Weekly, 0.09 / DAY as f64),
-        "≈\u{a0}9% of the weekly allowance a day"
+        "≈\u{a0}9% of the weekly usage limit a day"
     );
     assert_eq!(
         describe_pace(WindowKind::Session, 0.001 / HOUR as f64),
-        "under 1% of the session allowance an hour"
+        "under 1% of the session usage limit an hour"
+    );
+    assert_eq!(
+        describe_pace(WindowKind::Other, 0.12 / DAY as f64),
+        "≈\u{a0}12% of the usage limit a day"
     );
     assert_eq!(
         pace_rate(WindowKind::Weekly, 0.43 / DAY as f64),
