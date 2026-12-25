@@ -689,15 +689,14 @@ impl State {
         );
         if !view.modal_open {
             field = field.on_input(Action::Query).on_submit(|_| Action::Submit);
-            if !self.query.is_empty() {
-                field =
-                    field.trailing_icon(ui_controls::field::clear(Action::Query(String::new())));
-            }
         }
         let empty = self.query.is_empty();
-        crate::interaction::focused_key(field, move |event| {
-            ListStep::pressed_in_field(event, empty).map(Action::Step)
-        })
+        ui_controls::field::clearable_with_keys(
+            field,
+            &self.query,
+            (!view.modal_open).then(|| Action::Query(String::new())),
+            move |event| ListStep::pressed_in_field(event, empty).map(Action::Step),
+        )
     }
 
     fn controls(&self, enabled: bool) -> Element<'_, Action> {
@@ -1163,5 +1162,152 @@ mod tests {
             neighbours: 0,
         });
         assert_eq!(cut, ("…é ".into(), "needle".into(), String::new()));
+    }
+
+    #[test]
+    fn escape_in_project_search_field_clears_when_non_empty_and_propagates_when_empty() {
+        use cosmic::iced::advanced::{
+            clipboard,
+            widget::{Operation, operation},
+        };
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Rectangle, Size, mouse};
+
+        #[derive(Debug, Clone)]
+        enum Out {
+            Search(Action),
+            Outer,
+        }
+
+        #[derive(Default)]
+        struct Focused(Option<widget::Id>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                _: Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0 = id.cloned();
+                }
+            }
+        }
+
+        let key = |named: keyboard::key::Named| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(named),
+                modified_key: keyboard::Key::Named(named),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let escape = key(keyboard::key::Named::Escape);
+        let down = key(keyboard::key::Named::ArrowDown);
+        fn view(modal_open: bool) -> View {
+            View {
+                scope: "pane".into(),
+                worktree: "main".into(),
+                modal_open,
+                room: 400.0,
+                font: iced::Font::MONOSPACE,
+            }
+        }
+        fn wrap(state: &State, modal_open: bool) -> Element<'_, Out> {
+            crate::interaction::focused_unclaimed_key(
+                state.view_in(view(modal_open)).map(Out::Search),
+                |event| crate::ui_controls::is_escape(event).then_some(Out::Outer),
+            )
+        }
+        let size = Size::new(320.0, 500.0);
+        let id = field_id("pane");
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+        // Non-empty query: ArrowDown still steps the list, Escape clears and
+        // keeps focus in the field.
+        let mut state = searched(vec![found("a.rs", 0)], Summary::default());
+        let cache = {
+            let mut ui =
+                UserInterface::build(wrap(&state, false), size, Cache::new(), &mut renderer);
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus::<()>(id.clone()),
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                std::slice::from_ref(&down),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(
+                matches!(
+                    messages.as_slice(),
+                    [Out::Search(Action::Step(ListStep::Next))]
+                ),
+                "{messages:?}"
+            );
+
+            messages.clear();
+            let _ = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(
+                matches!(
+                    messages.as_slice(),
+                    [Out::Search(Action::Query(query))] if query.is_empty()
+                ),
+                "{messages:?}"
+            );
+            let mut focused = Focused::default();
+            ui.operate(&renderer, &mut focused);
+            assert_eq!(focused.0, Some(id.clone()));
+            ui.into_cache()
+        };
+
+        // Once cleared, Escape propagates to the surrounding panel.
+        state.update(Action::Query(String::new()));
+        {
+            let mut ui = UserInterface::build(wrap(&state, false), size, cache, &mut renderer);
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(matches!(messages.as_slice(), [Out::Outer]), "{messages:?}");
+        }
+
+        // Under a modal, a non-empty field stands down and leaves Escape alone.
+        let non_empty = searched(vec![found("a.rs", 0)], Summary::default());
+        {
+            let mut ui =
+                UserInterface::build(wrap(&non_empty, true), size, Cache::new(), &mut renderer);
+            ui.operate(&renderer, &mut operation::focusable::focus::<()>(id));
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(matches!(messages.as_slice(), [Out::Outer]), "{messages:?}");
+        }
     }
 }
