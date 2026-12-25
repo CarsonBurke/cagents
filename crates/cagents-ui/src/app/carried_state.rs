@@ -15,6 +15,7 @@ use cagents_window_store::{Carried, CarriedKey, CarriedState, StateStore};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{rc::Rc, sync::Weak};
 
+mod editors;
 mod looks;
 mod typed;
 
@@ -23,6 +24,7 @@ mod typed;
 const FACETS: &[&str] = &[
     typed::UNSENT,
     typed::UNSENT_ASIDE,
+    editors::PLACE,
     looks::PLACES,
     looks::LOOK,
 ];
@@ -64,6 +66,8 @@ pub(super) struct State {
     /// The last snapshot of the window that says which changes it has.
     marked: Weak<WorkspaceState>,
     typed: typed::Typed,
+    /// Where the editors were when that was last handed over.
+    editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
     looks: looks::Looks,
 }
 
@@ -158,6 +162,7 @@ impl Cagents {
         };
         store.hold();
         self.carry_typed();
+        self.carry_editor_places();
         self.carry_looks();
         store.release();
     }
