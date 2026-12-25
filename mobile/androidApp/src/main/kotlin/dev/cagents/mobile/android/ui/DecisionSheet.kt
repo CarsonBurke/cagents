@@ -1492,7 +1492,7 @@ private fun ReplyButton(onReply: () -> Unit) {
  * column before it gives up the end of its words.
  */
 @Composable
-private fun ButtonLabel(label: String) {
+internal fun ButtonLabel(label: String) {
     val size = LocalTextStyle.current.fontSize
     Text(
         label,
