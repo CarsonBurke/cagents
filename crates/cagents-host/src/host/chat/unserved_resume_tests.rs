@@ -197,7 +197,8 @@ fn serve_until(
             "initialize" => json!({"userAgent":"codex/0.166.0","codexHome":home}),
             "thread/resume" => json!({"thread":thread,"model":"fixture-model"}),
             // The adapter reads Codex's effective configuration for where it compacts.
-            "config/read" => json!({"config":{}}),
+            "config/read" => json!({"config":{},"layers":[]}),
+            "thread/goal/get" => json!({"goal":null}),
             "model/list" | "skills/list" => json!({"data":[]}),
             "thread/queue/list"
             | "thread/backgroundTerminals/list"
@@ -1613,6 +1614,17 @@ fn a_resume_reconnects_a_managed_codex_chat_with_the_patience_of_any_other() {
     reconnect_managed_codex(Reconnected::Resume);
 }
 
+/// An agent whose daemon was killed under it goes on without anybody opening
+/// its pane.
+#[test]
+fn a_prompt_reconnects_a_managed_codex_chat_as_its_pane_would() {
+    const NAME: &str = "host::chat::unserved_resume_tests::a_prompt_reconnects_a_managed_codex_chat_as_its_pane_would";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    reconnect_managed_codex(Reconnected::Prompt);
+}
+
 /// The update counts on this shorter wait for each of its conversations.
 #[test]
 fn an_update_reconnects_a_managed_codex_chat_within_its_allowance() {
@@ -1628,6 +1640,7 @@ fn an_update_reconnects_a_managed_codex_chat_within_its_allowance() {
 enum Reconnected {
     Window,
     Resume,
+    Prompt,
     Update,
 }
 
@@ -1784,7 +1797,7 @@ fn reconnect_managed_codex(by: Reconnected) {
         })
     };
     let expected = match by {
-        Reconnected::Window | Reconnected::Resume => OPENING_SAVED,
+        Reconnected::Window | Reconnected::Resume | Reconnected::Prompt => OPENING_SAVED,
         Reconnected::Update => CODEX_RECONNECT_CONFIRMATION,
     };
     codex_reconnect::CONFIRMING.set(Some(Box::new(move |patience: Duration| {
@@ -1799,6 +1812,9 @@ fn reconnect_managed_codex(by: Reconnected) {
                     .unwrap()
             );
             resolve_upgrade(&host, &source).unwrap()
+        }
+        Reconnected::Prompt => {
+            super::super::agent_execution::reopen_for_prompt(&host, &source).unwrap()
         }
         Reconnected::Update => {
             assert!(

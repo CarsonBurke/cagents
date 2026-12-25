@@ -3292,6 +3292,44 @@ fn the_provider_exiting_ends_what_it_left_running() {
     assert_eq!(state.background(), None);
 }
 
+/// A connection can end while what it was to still runs, in the mode before.
+/// The adapter says so where the process itself is gone.
+#[test]
+fn a_connection_that_ends_keeps_the_mode_for_the_next_turn() {
+    let mut state = Snapshot::default();
+    let mut indices = Default::default();
+    let now = Some("yolo".to_owned());
+    let next = Some("readOnly".to_owned());
+    apply_event(&mut state, &mut indices, Event::PermissionMode(now.clone()));
+    let told = Event::NextPermissionMode(next.clone());
+    apply_event(&mut state, &mut indices, told);
+    assert_eq!(state.permission_mode, now);
+    assert_eq!(state.permission_mode_ahead(), next.as_deref());
+    apply_event(&mut state, &mut indices, Event::Exited { code: None });
+    assert_eq!(state.permission_mode, now);
+    assert_eq!(state.permission_mode_ahead(), next.as_deref());
+}
+
+/// What a chat reports of the mode it stays in says nothing of the refusal.
+#[test]
+fn a_refused_mode_is_known_until_another_shows() {
+    let mut state = Snapshot::default();
+    let mut indices = Default::default();
+    let mut tell = |event| {
+        apply_event(&mut state, &mut indices, event);
+        state.refused_permission_mode.clone()
+    };
+    let mode = |mode: &str| Some(mode.to_owned());
+    tell(Event::PermissionMode(mode("yolo")));
+    let refused = || Event::PermissionModeRefused("readOnly".into());
+    assert_eq!(tell(refused()), mode("readOnly"));
+    assert_eq!(tell(Event::PermissionMode(mode("yolo"))), mode("readOnly"));
+    assert_eq!(tell(Event::NextPermissionMode(None)), mode("readOnly"));
+    assert_eq!(tell(Event::NextPermissionMode(mode("plan"))), None);
+    tell(refused());
+    assert_eq!(tell(Event::PermissionMode(mode("plan"))), None);
+}
+
 /// Only an agent at work or asking for something is anything else.
 #[test]
 fn a_running_command_never_hides_work_or_a_request() {
@@ -3816,6 +3854,12 @@ fn codex_child_name_survives_sparse_metadata_and_takes_a_genuine_rename() {
             "codexHome":directory.path().to_str().unwrap(),"userAgent":"codex-child-name-fixture"
         }}))
         .unwrap();
+    let initialized = super::super::protocol::codex::answer_until_resume(
+        adapter.as_mut(),
+        initialized,
+        &json!({"result":{"config":{},"layers":[]}}),
+    )
+    .unwrap();
     let attach = initialized
         .writes
         .iter()
@@ -3904,6 +3948,12 @@ fn codex_child_name_session(
             "codexHome":directory.to_str().unwrap(),"userAgent":"codex-child-name-fixture"
         }}))
         .unwrap();
+    let initialized = super::super::protocol::codex::answer_until_resume(
+        adapter.as_mut(),
+        initialized,
+        &json!({"result":{"config":{},"layers":[]}}),
+    )
+    .unwrap();
     let attach = initialized
         .writes
         .iter()
@@ -7345,7 +7395,15 @@ fn shared_websocket_disconnect_preserves_unfinished_steps_and_edits() {
 
     disconnect.send(()).unwrap();
     let after = until(&handle, |snapshot| snapshot.exited && handle.is_completed());
+    assert!(
+        !handle.provider_confirmed_stopped(),
+        "a shared websocket disconnect does not prove the shared server stopped"
+    );
     handle.close().unwrap();
+    assert!(
+        !handle.provider_confirmed_stopped(),
+        "closing a disconnected shared websocket client still does not prove the shared server stopped"
+    );
     finish.send(()).unwrap();
     server.join().unwrap();
 
@@ -7508,6 +7566,8 @@ fn real_unix_websocket_preserves_hidden_history_pongs_and_interrupts_before_clos
             | Update::Schedule { .. }
             | Update::BackgroundCommands(_)
             | Update::Latest(_)
+            | Update::LeftToDo
+            | Update::ForkMade(_)
             | Update::LoginVerificationFinished { .. }
             | Update::Execution { .. } => None,
         })
@@ -8056,6 +8116,91 @@ for line in sys.stdin:
         assert_eq!(state, State::Failed, "{prompt}");
         assert_eq!(handle.snapshot(None).unwrap().usage.output_tokens, 19);
         assert_eq!(result.usage.output_tokens, expected_usage, "{prompt}");
+    }
+}
+
+/// End chat stops the prompt itself. One that hasn't started can't once its
+/// provider has ended, so closing doesn't wait to see whether it does.
+#[test]
+fn ending_an_omp_chat_does_not_wait_for_a_stopped_prompt_to_start() {
+    use crate::agent_execution::{State, Update as ExecutionUpdate};
+    use crate::model::RunId;
+
+    for (image, stopped_first) in [(false, false), (true, false), (true, true)] {
+        let (send, receive) = crossbeam_channel::unbounded();
+        let run = RunId::new();
+        let (directory, handle) = omp_pipe(
+            r#"import json
+import sys
+
+def send(frame):
+    print(json.dumps(frame), flush=True)
+
+send({"type": "ready"})
+for line in sys.stdin:
+    request = json.loads(line)
+    command = request["type"]
+    data = {}
+    if command == "get_state":
+        data = {"sessionId": "f13a9c71-2175-43dc-ab54-6cc7246ab6bd"}
+    elif command == "get_messages_page":
+        data = {"messages": [], "nextCursor": None}
+    send({"type": "response", "command": command, "id": request["id"],
+          "success": True, "data": data})
+"#,
+            None,
+            move |update| {
+                if let Update::Execution {
+                    run: finished,
+                    update: ExecutionUpdate::Finished { state, result },
+                } = update
+                    && finished == run
+                {
+                    let _ = send.send((state, result.diagnostic));
+                }
+            },
+        );
+        until(&handle, |snapshot| snapshot.ready);
+        let attachments = if image {
+            let path = directory.path().join("screenshot.png");
+            std::fs::write(
+                &path,
+                crate::chat::attachment_assets::fixture_bytes("screenshot"),
+            )
+            .unwrap();
+            vec![super::super::Attachment::file(path)]
+        } else {
+            Vec::new()
+        };
+        handle
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Look at this".into(),
+                    attachments,
+                    mode: crate::chat::PromptMode::Send,
+                },
+            )
+            .unwrap();
+        until(&handle, |snapshot| snapshot.busy);
+        if stopped_first {
+            handle.command(Command::Interrupt).unwrap();
+            until(&handle, |snapshot| {
+                snapshot.detail == crate::chat::TURN_STOPPING
+            });
+        }
+        let closing = Instant::now();
+        handle.close().unwrap();
+        let took = closing.elapsed();
+        assert_eq!(handle.failure(), None);
+        // The shortest wait for a stopped prompt to start is five seconds.
+        assert!(took < Duration::from_secs(5), "closing took {took:?}");
+        assert_eq!(
+            receive
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .unwrap(),
+            (State::Cancelled, None)
+        );
     }
 }
 
@@ -9636,6 +9781,15 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
             ]),
         })
     );
+    assert_eq!(handle.answer_declines(&request.id, "cancel"), Some(true));
+    assert_eq!(
+        handle.answer_declines(&request.id, "proceed_once"),
+        Some(false)
+    );
+    assert_eq!(
+        handle.answer_declines(&request.id, "proceed_always"),
+        Some(false)
+    );
     assert!(handle.request_summary(None).unwrap().quick.is_empty());
     let answer = |expected: super::super::Request, action: &str| crate::chat::PendingAnswer {
         answer: Command::Answer {
@@ -9686,6 +9840,7 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
         !snapshot.busy && snapshot.requests.is_empty()
     });
     assert!(answered.request_readings.is_empty());
+    assert!(answered.request_declines.is_empty());
     // Sent again, as by a retry, it finds nothing to answer.
     assert!(matches!(
         handle.answer_pending(answer(request.clone(), "proceed_once")),
@@ -10177,6 +10332,12 @@ fn codex_asked(
             "codexHome":directory.to_str().unwrap(),"userAgent":"codex-answer-fixture"
         }}))
         .unwrap();
+    let initialized = super::super::protocol::codex::answer_until_resume(
+        adapter.as_mut(),
+        initialized,
+        &json!({"result":{"config":{},"layers":[]}}),
+    )
+    .unwrap();
     let attach = initialized
         .writes
         .iter()
@@ -10494,6 +10655,109 @@ fn a_reviewer_answers_with_a_decision_codex_lists() {
             .unwrap();
         until(&handle, |snapshot| snapshot.requests.is_empty());
     }
+}
+
+/// The actor records the provider adapter's exact `answer_declines` reading on
+/// each pending request, including opaque Codex `cancel` decisions and ACP
+/// options whose IDs or labels mislead by themselves.
+#[test]
+fn actor_records_exact_adapter_answer_declines() {
+    let directory = tempfile::tempdir().unwrap();
+    let (codex, request) = codex_asked(
+        directory.path(),
+        "item/commandExecution/requestApproval",
+        json!({"command": "make", "availableDecisions": ["accept", "decline", "cancel"]}),
+    );
+    let (handle, _) = asking(codex, &request);
+    let shown = handle.requests()[0].clone();
+    assert_eq!(handle.answer_declines(&shown.id, "decision-0"), Some(false));
+    assert_eq!(handle.answer_declines(&shown.id, "decision-1"), Some(true));
+    assert_eq!(handle.answer_declines(&shown.id, "decision-2"), Some(true));
+    assert_eq!(handle.plain_answer(&shown.id, "decision-2"), None);
+
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: crate::model::LaunchRecipe {
+            program: "/opt/fake-acp-agent".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let (_spec, mut adapter) =
+        super::super::protocol::acp::create(&super::super::protocol::acp::TEST_PROFILE, &launch)
+            .unwrap();
+    let init = adapter.initialize().unwrap();
+    let opened = adapter
+        .receive(json!({
+            "jsonrpc": "2.0",
+            "id": init.writes[0]["id"],
+            "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}
+        }))
+        .unwrap();
+    adapter
+        .receive(json!({
+            "jsonrpc": "2.0",
+            "id": opened.writes[0]["id"],
+            "result": {"sessionId": "acp-session-1"}
+        }))
+        .unwrap();
+    adapter
+        .command(Command::Prompt {
+            text: "go".into(),
+            attachments: Vec::new(),
+            mode: super::super::PromptMode::Send,
+        })
+        .unwrap();
+    let step = adapter
+        .receive(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "acp-session-1",
+                "toolCall": {"toolCallId": "t1"},
+                "options": [
+                    {"optionId": "cancel", "name": "Always allow", "kind": "allow_always"},
+                    {"optionId": "always_refuse", "name": "Always refuse", "kind": "reject_once"},
+                    {"optionId": "reject_forever", "name": "Reject always", "kind": "reject_always"}
+                ]
+            }
+        }))
+        .unwrap();
+    let Some(Event::Request(request)) = step
+        .events
+        .into_iter()
+        .find(|event| matches!(event, Event::Request(_)))
+    else {
+        panic!("expected ACP permission request");
+    };
+    let (handle, _) = asking(adapter, &request);
+    let shown = handle.requests()[0].clone();
+    assert_eq!(handle.answer_declines(&shown.id, "cancel"), Some(false));
+    assert_eq!(
+        handle.answer_declines(&shown.id, "always_refuse"),
+        Some(true)
+    );
+    assert_eq!(
+        handle.answer_declines(&shown.id, "reject_forever"),
+        Some(true)
+    );
+    let always_refuse = shown
+        .actions
+        .iter()
+        .find(|choice| choice.id == "always_refuse")
+        .unwrap();
+    let reject_forever = shown
+        .actions
+        .iter()
+        .find(|choice| choice.id == "reject_forever")
+        .unwrap();
+    assert!(!crate::automations::prompts::outlasts_chat(always_refuse));
+    assert!(crate::automations::prompts::outlasts_chat(reject_forever));
 }
 
 /// An agent gives the answers that hold for one request, never one that lasts.
@@ -14137,6 +14401,188 @@ fn commands_still_queued_when_the_chat_ends_are_refused() {
     handle.close().unwrap();
 }
 
+/// The mode the provider had isn't the one the person chose last, though the
+/// provider never heard of that one.
+#[test]
+fn a_mode_refused_as_the_chat_ends_is_not_settled() {
+    for chosen in [
+        Command::Interrupt,
+        Command::SetPermissionMode {
+            mode: "plan".into(),
+        },
+    ] {
+        let settles = matches!(chosen, Command::Interrupt);
+        let (handle, release) = pause_idle_stdio_actor();
+        let answer = handle
+            .enqueue_actor_command(ActorCommand::Provider {
+                run: None,
+                command: chosen,
+                decline_only: false,
+                by_agent: false,
+            })
+            .unwrap();
+        handle.request_stop();
+        release.send(()).unwrap();
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(Rejection::Refused("Chat is closing".into()))
+        );
+        handle.close().unwrap();
+        assert!(handle.is_completed());
+        assert_eq!(handle.stopped_mode_settled(), settles);
+    }
+}
+
+/// Commands are refused as they are sent once the actor stopped taking them,
+/// which is before the chat counts as stopped, and from then on.
+#[test]
+fn a_mode_refused_as_it_is_sent_is_not_settled() {
+    let mode = || Command::SetPermissionMode {
+        mode: "plan".into(),
+    };
+    for chosen in [Command::Interrupt, mode()] {
+        let settles = matches!(chosen, Command::Interrupt);
+        let (entered, parked) = crossbeam_channel::bounded(1);
+        let (release, wait) = crossbeam_channel::bounded(1);
+        let spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "exit 7".into()],
+            working_directory: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        });
+        let mut initial = Step::default();
+        let store = preflight(&spec, &mut initial).unwrap();
+        // The worker reports the failed exit while it tears the chat down.
+        let handle =
+            LocalHandle::start(spec, Box::new(Echo), initial, store, None, move |update| {
+                if matches!(update, Update::FailureChanged) {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            })
+            .unwrap();
+        let send = |command| {
+            handle.enqueue_actor_command(ActorCommand::Provider {
+                run: None,
+                command,
+                decline_only: false,
+                by_agent: false,
+            })
+        };
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(handle.0.draining.load(Ordering::Acquire));
+        assert!(!handle.is_completed());
+        assert!(send(chosen).is_err());
+        release.send(()).unwrap();
+        handle.close().unwrap();
+        assert!(handle.is_completed());
+        assert_eq!(handle.stopped_mode_settled(), settles);
+
+        assert!(send(mode()).is_err());
+        assert!(!handle.stopped_mode_settled());
+    }
+}
+
+/// A provider that ended can still have output to read, and commands that
+/// arrive meanwhile are refused before the worker empties its queue.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mode_refused_while_the_last_output_is_read_is_not_settled() {
+    struct Parks {
+        entered: crossbeam_channel::Sender<()>,
+        release: crossbeam_channel::Receiver<()>,
+    }
+    impl Adapter for Parks {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            panic!("no provider input expected")
+        }
+
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            if frame.is_number() {
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(Step::default())
+        }
+    }
+
+    for chosen in [
+        Command::Interrupt,
+        Command::SetPermissionMode {
+            mode: "plan".into(),
+        },
+    ] {
+        let settles = matches!(chosen, Command::Interrupt);
+        let (entered, parked) = crossbeam_channel::bounded(1);
+        let (release, wait) = crossbeam_channel::bounded(1);
+        // The actor reads 8 KiB a pass. The second number is past what it read
+        // before the exit, and what follows takes it more passes.
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            program: "/bin/sh".into(),
+            arguments: vec![
+                "-c".into(),
+                r#"printf '1\n"%09000d"\n2\n"%020000d"\n' 0 0; exit 7"#.into(),
+            ],
+            working_directory: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+        };
+        let mut adapter = Parks {
+            entered,
+            release: wait,
+        };
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle =
+            LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Ended, and left for the actor to reap.
+        let provider = handle.provider_process().unwrap();
+        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    provider.pid as libc::id_t,
+                    status.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        release.send(()).unwrap();
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let answer = handle
+            .enqueue_actor_command(ActorCommand::Provider {
+                run: None,
+                command: chosen,
+                decline_only: false,
+                by_agent: false,
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        // The worker's own refusal, once all is read, says that the provider
+        // exited.
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(Rejection::Refused("Chat is closing".into()))
+        );
+        handle.close().unwrap();
+        assert!(handle.is_completed());
+        assert_eq!(handle.stopped_mode_settled(), settles);
+    }
+}
+
 #[test]
 fn idle_close_keeps_a_provider_that_has_work_scheduled() {
     let (handle, release) = pause_idle_stdio_actor();
@@ -15095,6 +15541,54 @@ fn staged_flush_target_prefers_last_non_expendable_write() {
     pending.push_back(write(b"metadata", true));
     let target = Actor::staged_flush_target(&mut pending, pending_before).unwrap();
     assert_eq!(target.bytes, b"second");
+}
+
+#[test]
+fn provider_confirmed_stopped_tracks_confirmed_exit_and_excludes_history() {
+    let directory = tempfile::tempdir().unwrap();
+
+    let history_spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::History,
+        program: "unused-history-reader".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&history_spec, &mut initial).unwrap();
+    let history =
+        Handle::start(history_spec, Box::new(Echo), initial, store, None, |_| {}).unwrap();
+    assert!(!history.provider_confirmed_stopped());
+    history.close().unwrap();
+    assert!(
+        !history.provider_confirmed_stopped(),
+        "read-only history attachments must never report a confirmed provider stop"
+    );
+
+    let direct_spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&direct_spec, &mut initial).unwrap();
+    let direct = Handle::start(direct_spec, Box::new(Echo), initial, store, None, |_| {}).unwrap();
+    assert!(!direct.provider_confirmed_stopped());
+    direct.close().unwrap();
+    assert!(direct.is_completed());
+    assert!(direct.provider_confirmed_stopped());
 }
 
 #[test]

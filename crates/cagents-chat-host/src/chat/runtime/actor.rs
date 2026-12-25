@@ -325,6 +325,9 @@ impl Actor {
                 if closing.is_none() {
                     closing = Some(Instant::now());
                 }
+                if let Some(step) = self.adapter.leave_stopped_prompt() {
+                    self.provider_step(step)?;
+                }
                 // A provider that holds only a courier message, for a turn
                 // it has yet to start, is closed as it is: no turn to stop.
                 let courier_only = self.adapter.busy_only_for_courier();
@@ -1028,6 +1031,9 @@ impl Actor {
         while let Ok(request) = self.incoming.try_recv() {
             match request {
                 CommandRequest::Actor(command, reply) => {
+                    if command.chooses_mode() {
+                        self.mode_refused.store(true, Ordering::Release);
+                    }
                     let _effects = InputEffects(match &command {
                         ActorCommand::RetainedProvider { effects, .. } => Some(effects.clone()),
                         _ => None,
@@ -1110,6 +1116,7 @@ impl Actor {
         }
         state.requests.clear();
         state.request_readings.clear();
+        state.request_declines.clear();
         state.generation = state.generation.saturating_add(1);
         self.dirty = true;
         self.resident_dirty = true;
@@ -1179,6 +1186,9 @@ impl Actor {
             let effects = InputEffects(effects);
             let refuse = |error| reply.send(Err(Rejection::Refused(error)));
             if closing || self.stop.load(Ordering::Acquire) {
+                if command.chooses_mode() {
+                    self.mode_refused.store(true, Ordering::Release);
+                }
                 let _ = refuse("Chat is closing".into());
                 continue;
             }
@@ -1719,6 +1729,11 @@ impl Actor {
             // composer, not the conversation's error.
             let side_question = matches!(command, Command::SideQuestion(_));
             let was_selecting_first_model = self.adapter.first_model_pending();
+            if matches!(command, Command::SetPermissionMode { .. }) {
+                // Whoever asks reads only the answer to this.
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.refused_permission_mode = None;
+            }
             let prepared = if scoped_interrupt {
                 self.adapter.interrupt_interactive_turn()
             } else if let Some(subagents) = owner_interrupt {
@@ -2248,7 +2263,10 @@ impl Actor {
                  resumes from disk without its running turn"
             );
         }
+        // The holder keeps one conversation for good. One that was never used
+        // gets its thread, and with it another ID, only once it starts.
         if let Some(Some(thread)) = &identity
+            && self.adapter.thread_loaded()
             && let Some(holder) = &mut self.native_holder
             && let Some(identity) = self.adapter.server_identity()
             && let Some(version) = super::super::native_holder::codex_version(&identity.user_agent)
@@ -3148,6 +3166,7 @@ impl Actor {
             .map(|store| store.lock().unwrap_or_else(|p| p.into_inner()));
         let shared_state = self.state.clone();
         let mut state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
+        let count_stands = self.retained <= STATE_LIMIT && lengthens_child_item(&state, &event);
         let name_changed = self.project_resident_event(&mut state, event, preview_observed);
         if let Some(store) = &mut diagnostic_store {
             if reset {
@@ -3165,7 +3184,11 @@ impl Actor {
             state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
             store.diagnostics.publish(&mut state);
         }
-        let error_changed = self.account_projection(&mut state);
+        let error_changed = if count_stands {
+            self.publish_projection(&mut state)
+        } else {
+            self.account_projection(&mut state)
+        };
         drop(state);
         drop(diagnostic_store);
         self.notify_projection(name_changed, error_changed);
@@ -3197,6 +3220,12 @@ impl Actor {
                             .map(|reading| (action.id.clone(), reading))
                     })
                     .collect();
+                let declines: Vec<String> = request
+                    .actions
+                    .iter()
+                    .filter(|action| self.adapter.answer_declines(&request.id, &action.id))
+                    .map(|action| action.id.clone())
+                    .collect();
                 let reading = crate::chat::RequestReading {
                     line: self.adapter.approval_line(request),
                     answers,
@@ -3215,6 +3244,7 @@ impl Actor {
                 // size.
                 self.change_files.carry(request, &state.requests);
                 state.request_readings.insert(request.id.clone(), reading);
+                state.request_declines.insert(request.id.clone(), declines);
             }
             Event::RequestResolved { id } => match self.request_ids.resolve(id) {
                 Some(shown) => *id = shown,
@@ -3271,6 +3301,12 @@ impl Actor {
                 .request_readings
                 .retain(|id, _| requests.iter().any(|request| &request.id == id));
         }
+        if !state.request_declines.is_empty() {
+            let requests = &state.requests;
+            state
+                .request_declines
+                .retain(|id, _| requests.iter().any(|request| &request.id == id));
+        }
         name_changed
     }
 
@@ -3285,6 +3321,12 @@ impl Actor {
             );
             self.retained = trimmed;
         }
+        self.publish_projection(state)
+    }
+
+    /// The rest of [`Self::account_projection`], for a change that leaves what
+    /// it counts as it was.
+    fn publish_projection(&mut self, state: &mut Snapshot) -> bool {
         let error_changed = self.published_error != state.error;
         if error_changed {
             self.published_error.clone_from(&state.error);
@@ -3419,6 +3461,16 @@ impl Actor {
                 .clone_from(&state.background_commands);
             state.background_commands.clone()
         });
+        let left_changed = state.left_to_do != self.published_left;
+        if left_changed {
+            self.published_left.clone_from(&state.left_to_do);
+        }
+        let fork = if state.fork_made == self.published_fork {
+            None
+        } else {
+            self.published_fork.clone_from(&state.fork_made);
+            state.fork_made.clone()
+        };
         let latest = state
             .observe_latest(observed_at())
             .then(|| state.latest.clone());
@@ -3454,6 +3506,12 @@ impl Actor {
         }
         if let Some(commands) = commands {
             (self.notify)(Update::BackgroundCommands(commands));
+        }
+        if left_changed {
+            (self.notify)(Update::LeftToDo);
+        }
+        if let Some(fork) = fork {
+            (self.notify)(Update::ForkMade(fork));
         }
         if let Some(latest) = latest {
             self.resident_dirty = true;
@@ -3514,6 +3572,24 @@ impl Actor {
 /// little more, and leaves room for what follows.
 const TRIMMED_STATE: usize = STATE_LIMIT - 64 * 1024;
 
+/// Whether `event` only adds text to an item a listed subagent already has,
+/// as nearly every event of a working subagent does. [`presentation_bytes`]
+/// leaves items out, so beyond the digits of a length its count can't grow,
+/// and counting means writing out everything else the chat keeps. One that
+/// lists a subagent or an item is counted.
+fn lengthens_child_item(state: &Snapshot, event: &Event) -> bool {
+    let (Event::SubagentTextDelta { id, item_id, .. }
+    | Event::SubagentOutputDelta { id, item_id, .. }) = event
+    else {
+        return false;
+    };
+    state
+        .subagents
+        .iter()
+        .find(|agent| agent.id == *id)
+        .is_some_and(|agent| agent.items.iter().any(|item| item.id == *item_id))
+}
+
 /// How much a chat keeps in memory besides its transcript, which is on disk.
 fn presentation_bytes(state: &mut Snapshot) -> usize {
     let items = std::mem::take(&mut state.items);
@@ -3567,7 +3643,67 @@ fn trim_presentation(state: &mut Snapshot, excess: usize) -> bool {
 #[cfg(test)]
 mod trim_tests {
     use super::*;
-    use crate::chat::{PermissionDenial, QueuedMessage};
+    use crate::chat::{
+        Item, ItemContent, PermissionDenial, Phase, QueuedMessage, Role, ToolStatus,
+    };
+
+    #[test]
+    fn a_subagents_text_is_not_counted_again_only_where_the_count_stays() {
+        let item = |id: &str, content| Event::SubagentItem {
+            id: "child".into(),
+            item: Item {
+                id: id.into(),
+                role: Role::Assistant,
+                content,
+                started_at: None,
+                at: None,
+            },
+        };
+        let text = |child: &str, id: &str, bytes: usize| Event::SubagentTextDelta {
+            id: child.into(),
+            item_id: id.into(),
+            role: Role::Assistant,
+            thinking: false,
+            delta: "x".repeat(bytes),
+        };
+        let mut state = Snapshot::default();
+        let mut apply = |event: Event| {
+            let before = presentation_bytes(&mut state);
+            let skipped = lengthens_child_item(&state, &event);
+            apply_event(&mut state, &mut BTreeMap::new(), event);
+            let after = presentation_bytes(&mut state);
+            (skipped, after.saturating_sub(before))
+        };
+        // What it lists is counted.
+        let (skipped, grown) = apply(text("child", "streamed", 10));
+        assert!(!skipped && grown > 0, "a subagent: {grown}");
+        let (skipped, grown) = apply(text("child", "next", 10));
+        assert!(!skipped && grown > 0, "an item: {grown}");
+        let whole = ItemContent::Text {
+            text: "x".into(),
+            thinking: false,
+            phase: Phase::Final,
+        };
+        assert!(!apply(item("whole", whole)).0);
+        let tool = ItemContent::Tool {
+            name: "Bash".into(),
+            input: String::new(),
+            output: String::new(),
+            status: ToolStatus::Running,
+        };
+        assert!(!apply(item("tool", tool)).0);
+
+        assert_eq!(apply(text("child", "streamed", 10_000)), (true, 0));
+        let output = Event::SubagentOutputDelta {
+            id: "child".into(),
+            item_id: "tool".into(),
+            offset: 0,
+            delta: "x".repeat(10_000),
+        };
+        assert_eq!(apply(output), (true, 0));
+        // An item it has whole also says how long it is: 1, then 10001.
+        assert_eq!(apply(text("child", "whole", 10_000)), (true, 4));
+    }
 
     #[test]
     fn a_chat_with_many_refused_calls_and_queued_messages_stays_within_its_limit() {

@@ -24,6 +24,8 @@ async fn selected_home_probes_remove_inherited_credentials_but_system_keeps_them
                 child.env(name, "fixture-only");
             }
         }
+        // Requests go to a cloud provider, which keeps all that is set beside it.
+        child.env("CLAUDE_CODE_USE_BEDROCK", "1");
         assert!(child.status().unwrap().success());
         return;
     }
@@ -87,6 +89,54 @@ async fn a_probe_never_runs_inside_the_session_cagents_was_started_from() {
         .await
         .unwrap();
     assert!(output.status.success(), "{:?}", output.status);
+}
+
+/// A check finds the plan that the key of cagents's own shell would hide, as
+/// chats on it do, and keeps a key that is all there is to sign in with.
+#[test]
+fn a_check_goes_without_an_inherited_key_where_a_plan_is_signed_in() {
+    const CHILD: &str = "CAGENTS_PROBE_SHELL_KEY_TEST";
+    let account = Account::system(Provider::Claude);
+    let Some(home) = std::env::var_os("HOME").filter(|_| std::env::var_os(CHILD).is_some()) else {
+        let directory = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "account::probe::tests::a_check_goes_without_an_inherited_key_where_a_plan_is_signed_in",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("HOME", directory.path())
+            .env("ANTHROPIC_API_KEY", "fake-key")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let removed = |command: &Command| {
+        command
+            .as_std()
+            .get_envs()
+            .any(|(name, value)| name == "ANTHROPIC_API_KEY" && value.is_none())
+    };
+    let (command, shell) = prepared_command(&account, Path::new("claude"), None);
+    assert!(!removed(&command) && shell.keeps_credential());
+
+    let home = PathBuf::from(home).join(".claude");
+    std::fs::create_dir(&home).unwrap();
+    shell_key::store_fake_sign_in(&home);
+    let (command, shell) = prepared_command(&account, Path::new("claude"), None);
+    assert!(removed(&command) && !shell.keeps_credential());
+    let probed = Probed::state(UsageStatus::Ok, "", 1, None);
+    let Ok(probed) = note_shell_key(Ok(probed), &shell) else {
+        panic!("the check succeeded");
+    };
+    assert_eq!(probed.snapshot.key_setting, None);
+    assert_eq!(
+        probed.snapshot.shell_key.unwrap().withheld,
+        ["ANTHROPIC_API_KEY"]
+    );
 }
 
 #[test]
@@ -1084,6 +1134,7 @@ async fn codex_sparse_quota_fails_without_publishing_a_replacement_after_late_mo
                         }
                     );
                     assert_eq!(catalog.unwrap().observed_at, 30);
+                    assert_eq!(snapshot.off_plan, account_kind == 2);
                     // A key is a sign-in, though it names nobody.
                     assert_eq!(identity.is_some(), matches!(account_kind, 0 | 2));
                 }
@@ -1091,6 +1142,108 @@ async fn codex_sparse_quota_fails_without_publishing_a_replacement_after_late_mo
             }
         }
     }
+}
+
+/// Codex asks for no login where another provider takes the work. Its
+/// settings name that provider, also where a check fails for it.
+#[test]
+fn codex_on_another_provider_is_not_on_a_plan() {
+    let mut answers = CodexAnswers::default();
+    answers.take(
+        json!({"id":2,"result":{"account":null,"requiresOpenaiAuth":false}}),
+        || 1,
+    );
+    answers.take(json!({"id":3,"error":{"code":-1,"message":"none"}}), || 1);
+    answers.take(json!({"id":4,"result":{"data":[]}}), || 1);
+    let probed = name_redirect(finish_codex_probe(Ok(answers.finish())), "model_provider").unwrap();
+    assert!(probed.snapshot.off_plan && probed.snapshot.pays_by_use());
+    assert_eq!(
+        probed.snapshot.key_setting.as_deref(),
+        Some("model_provider")
+    );
+
+    let failed = name_redirect(Err("Codex failed".into()), "openai_base_url")
+        .err()
+        .unwrap();
+    assert_eq!(
+        failed.message,
+        "Codex failed. Its config.toml sets openai_base_url, which changes how its requests are sent"
+    );
+}
+
+/// The figures belong to the login a key in the account's settings outranks,
+/// so none of them is published, and what was read about the login stays.
+#[test]
+fn a_key_in_the_settings_stands_in_place_of_the_plans_usage() {
+    let status = || {
+        Ok(Observed {
+            value: json!({"loggedIn":true,"email":"fixture@example.test","subscriptionType":"max"}),
+            observed_at: 1,
+        })
+    };
+    let usage = || {
+        Ok(ClaudeSession {
+            catalog: None,
+            usage: Observed {
+                value: Ok(json!({"subscription_type":"max","rate_limits":{"limits":[
+                    {"kind":"session","group":"session","percent":100,"resets_at":null}]}})),
+                observed_at: 2,
+            },
+        })
+    };
+    let unchanged = charge_to_setting(finish_claude_probe(status(), usage()), None).unwrap();
+    assert_eq!(unchanged.snapshot.status, UsageStatus::Limited);
+
+    let mut read = finish_claude_probe(status(), usage()).unwrap();
+    read.resets_unread(
+        &Account::system(Provider::Claude),
+        reset_transport::UnreadResets::ALL,
+        "fixture".into(),
+    );
+    let failed = finish_claude_probe(status(), Err("no answer".into()));
+    assert!(failed.is_err());
+    for (probed, plan) in [(Ok(read), Some("max")), (failed, None)] {
+        let probed = charge_to_setting(probed, Some("ANTHROPIC_API_KEY")).unwrap();
+        assert!(probed.unread_resets.is_none());
+        assert_eq!(
+            probed.identity.as_ref().unwrap().email.as_deref(),
+            Some("fixture@example.test")
+        );
+        let snapshot = probed.snapshot;
+        assert_eq!(snapshot.status, UsageStatus::Unavailable);
+        assert_eq!(snapshot.key_setting.as_deref(), Some("ANTHROPIC_API_KEY"));
+        assert!(snapshot.windows.is_empty() && snapshot.resets.is_empty());
+        assert_eq!(snapshot.unread_resets(), None);
+        assert_eq!(snapshot.plan.is_some(), plan.is_some());
+        #[cfg(feature = "host")]
+        assert!(background::publishable(
+            Provider::Claude,
+            probed.identity.as_ref(),
+            &snapshot,
+            None
+        ));
+    }
+
+    // A gateway leaves the figures: the login may be what pays there.
+    let elsewhere =
+        name_redirect(finish_claude_probe(status(), usage()), "ANTHROPIC_BASE_URL").unwrap();
+    assert!(elsewhere.snapshot.payer_unknown() && !elsewhere.snapshot.plan_unused());
+    assert_eq!(elsewhere.snapshot.windows.len(), 1);
+
+    // Claude counts a key as a sign-in, so one it calls signed out is.
+    let signed_out = charge_to_setting(
+        finish_claude_probe(
+            Ok(Observed {
+                value: json!({"loggedIn":false}),
+                observed_at: 1,
+            }),
+            usage(),
+        ),
+        Some("ANTHROPIC_API_KEY"),
+    )
+    .unwrap();
+    assert_eq!(signed_out.snapshot.status, UsageStatus::NeedsLogin);
+    assert_eq!(signed_out.snapshot.key_setting, None);
 }
 
 /// A fake CLI stands in for the provider's: the probe has to speak the
@@ -1839,6 +1992,8 @@ fn an_acp_account_is_probed_only_when_its_answer_can_have_changed() {
     assert_eq!(reused(Reuse::Refresh), None);
     store(UsageStatus::NeedsLogin);
     assert_eq!(reused(Reuse::Reading), Some(UsageStatus::NeedsLogin));
+    // Someone may have signed in since, so work asks before it goes elsewhere.
+    assert_eq!(reused(Reuse::Routing), None);
     // No allowance changes with a subscription bought elsewhere.
     store(UsageStatus::Limited);
     assert_eq!(reused(Reuse::Reading), None);
@@ -1912,6 +2067,18 @@ fn an_acp_account_is_probed_only_when_its_answer_can_have_changed() {
     assert!(matches!(
         prepare(&agy, Some(&cache), Reuse::Routing, now, path),
         Prepared::Probe { .. }
+    ));
+    // One answer that nobody is signed in serves every start that waited.
+    let signed_out = Entry {
+        identity: None,
+        snapshot: UsageSnapshot::state(UsageStatus::NeedsLogin, "", now),
+        inventory_observed_at: Some(now),
+    };
+    cache.store(&key, signed_out).unwrap();
+    assert!(matches!(
+        prepare(&agy, Some(&cache), Reuse::Routing, now, path),
+        Prepared::Done(Outcome::Answered { snapshot, .. })
+            if snapshot.source == UsageSource::Cache
     ));
 }
 

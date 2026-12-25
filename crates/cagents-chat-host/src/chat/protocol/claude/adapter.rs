@@ -5,7 +5,13 @@ const READ_ONLY: &str = "This saved conversation is read-only; no provider was s
 impl Adapter for Claude {
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
         super::super::ProviderMetadata::Claude {
-            prepared_identity: self.prepared_identity.clone(),
+            prepared_identity: self
+                .prepared_identity
+                .clone()
+                .map(|identity| PreparedIdentity {
+                    limits: self.limits.clone(),
+                    ..identity
+                }),
         }
     }
 
@@ -336,14 +342,8 @@ impl Adapter for Claude {
             self.handshake()
                 .map_err(super::super::SetupError::Invalid)?
         };
-        if let Some(error) = self.history_error.take() {
-            step.events.push(Event::Item(history_notice(
-                "Earlier messages in this conversation could not be shown",
-                format!(
-                    "cagents could not read this conversation's saved transcript, so its earlier messages are not shown here. Claude Code reads the transcript itself when it resumes, so it may still have the earlier context.\n\nDetails: {error}"
-                ),
-            )));
-        }
+        step.events
+            .extend(self.history_missing.take().map(Event::Item));
         if let Some(mut history) = self.history.take() {
             history.settle_stopped();
             self.refused_agents = history.refused_launches();

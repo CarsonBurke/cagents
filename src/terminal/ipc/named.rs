@@ -575,47 +575,6 @@ mod v1_pane {
 
 /// [`automation_reply_json`] for a request, with what its positional layout
 /// has no place for; see [`crate::automations::Request::shown_command`].
-mod automation_request_json {
-    use crate::automations::Request;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
-    use serde_json::Value;
-
-    const SHOWN_COMMAND: &str = "shown_command";
-
-    /// The fields of the request in `json`, which names its kind outside them.
-    fn fields(json: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
-        json.as_object_mut()?.values_mut().next()?.as_object_mut()
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        request: &Request,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let Some(shown) = request.shown_command() else {
-            return super::automation_reply_json::serialize(request, serializer);
-        };
-        let mut json = serde_json::to_value(request).map_err(ser::Error::custom)?;
-        if let Some(fields) = fields(&mut json) {
-            fields.insert(SHOWN_COMMAND.into(), shown.into());
-        }
-        json.to_string().serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Request, D::Error> {
-        let json = String::deserialize(deserializer)?;
-        let mut request: Request = serde_json::from_str(&json).map_err(de::Error::custom)?;
-        if let Some(shown) = request.shown_command_mut() {
-            let mut json: Value = serde_json::from_str(&json).map_err(de::Error::custom)?;
-            *shown = fields(&mut json)
-                .and_then(|fields| fields.get(SHOWN_COMMAND))
-                .and_then(Value::as_u64);
-        }
-        Ok(request)
-    }
-}
-
 mod automation_reply_json {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
@@ -633,6 +592,86 @@ mod automation_reply_json {
     ) -> Result<T, D::Error> {
         let json = String::deserialize(deserializer)?;
         serde_json::from_str(&json).map_err(de::Error::custom)
+    }
+}
+
+/// [`automation_reply_json`] for a request, carrying fields the positional
+/// layout has no place for: the ID to create an automation under, and the
+/// command revision the person was shown.
+mod automation_request_json {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+    use serde_json::Value;
+    use uuid::Uuid;
+
+    use crate::automations::{Definition, Request};
+
+    const SHOWN_COMMAND: &str = "shown_command";
+
+    #[derive(Serialize)]
+    enum WithId<'a> {
+        Create {
+            id: Uuid,
+            definition: &'a Definition,
+        },
+    }
+
+    #[derive(Deserialize)]
+    enum IdOf {
+        Create {
+            #[serde(default)]
+            id: Option<Uuid>,
+        },
+    }
+
+    /// The fields of the request in `json`, which names its kind outside them.
+    fn fields(json: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
+        json.as_object_mut()?.values_mut().next()?.as_object_mut()
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        request: &Request,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if let Request::Create {
+            id: Some(id),
+            definition,
+        } = request
+        {
+            return super::automation_reply_json::serialize(
+                &WithId::Create {
+                    id: *id,
+                    definition,
+                },
+                serializer,
+            );
+        }
+        let Some(shown) = request.shown_command() else {
+            return super::automation_reply_json::serialize(request, serializer);
+        };
+        let mut json = serde_json::to_value(request).map_err(ser::Error::custom)?;
+        if let Some(fields) = fields(&mut json) {
+            fields.insert(SHOWN_COMMAND.into(), shown.into());
+        }
+        json.to_string().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Request, D::Error> {
+        let json = String::deserialize(deserializer)?;
+        let mut request: Request = serde_json::from_str(&json).map_err(de::Error::custom)?;
+        if let Request::Create { id, .. } = &mut request {
+            let IdOf::Create { id: sent } =
+                serde_json::from_str(&json).map_err(de::Error::custom)?;
+            *id = sent;
+        }
+        if let Some(shown) = request.shown_command_mut() {
+            let mut json: Value = serde_json::from_str(&json).map_err(de::Error::custom)?;
+            *shown = fields(&mut json)
+                .and_then(|fields| fields.get(SHOWN_COMMAND))
+                .and_then(Value::as_u64);
+        }
+        Ok(request)
     }
 }
 
@@ -1936,8 +1975,14 @@ impl Operation for crate::mobile::access::Request {
 /// Reads and changes which projects chats on the daemon's computer trust: see
 /// [`crate::device_service::project_trust`].
 impl Operation for crate::device_service::project_trust::Request {
-    const CAPABILITY: Capability = Capability::ProjectTrust;
+    const CAPABILITY: Capability = Capability::ProjectTrustV2;
     type Reply = crate::device_service::project_trust::Reply;
+}
+
+/// The same for a window that predates a project without an answer.
+impl Operation for crate::device_service::project_trust::v1::Request {
+    const CAPABILITY: Capability = Capability::ProjectTrust;
+    type Reply = crate::device_service::project_trust::v1::Reply;
 }
 
 /// How long a [`PhoneWatching`] report that the phone is watching holds
@@ -3656,6 +3701,46 @@ mod tests {
         }
     }
 
+    /// Either side may be the older one, which neither sends nor reads the ID.
+    #[test]
+    fn an_automation_is_created_under_the_id_sent_with_it() {
+        use crate::automations::{Request, builtin};
+
+        let definition = builtin::default_at(
+            builtin::PERMISSION_REVIEWER,
+            1,
+            crate::agent_execution::Target {
+                repository: "/repo".into(),
+                directory: "/repo".into(),
+                placement: None,
+            },
+        )
+        .unwrap();
+        for id in [None, Some(uuid::Uuid::from_u128(7))] {
+            let operation = Request::Create {
+                id,
+                definition: definition.clone(),
+            };
+            let sent = postcard::to_stdvec(&AutomationJson {
+                authority: crate::agent_execution::Authority::default(),
+                operation: operation.clone(),
+            })
+            .unwrap();
+            let read: AutomationJson = postcard::from_bytes(&sent).unwrap();
+            assert_eq!(read.operation, operation);
+
+            let (_, json): (crate::agent_execution::Authority, String) =
+                postcard::from_bytes(&sent).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Request>(&json).unwrap(),
+                Request::Create {
+                    id: None,
+                    definition: definition.clone(),
+                },
+                "an older daemon still creates it"
+            );
+        }
+    }
     #[test]
     fn automation_json_frames_match_the_recording() {
         use crate::automations::{
@@ -3686,7 +3771,10 @@ mod tests {
             },
         )
         .unwrap();
-        let operation = Request::Create { definition };
+        let operation = Request::Create {
+            id: None,
+            definition,
+        };
         let request = NamedEnvelope::new(
             305,
             41,
@@ -6408,11 +6496,84 @@ mod tests {
     }
 
     #[test]
+    fn project_trust_frames_for_an_older_window_match_the_recording() {
+        use crate::device_service::project_trust::{
+            self,
+            v1::{Answers, InForce, Reply, Request},
+        };
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/project.trust.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 322;
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests = [
+            project_trust::Request::Read,
+            project_trust::Request::SetAutomatic(false),
+            project_trust::Request::SetProject {
+                project: "/work/example".into(),
+                trusted: true,
+            },
+        ]
+        .map(Request);
+        let replies = [
+            Reply::Answers(Answers {
+                automatic: true,
+                projects: [
+                    (
+                        "/work/example".to_owned(),
+                        InForce {
+                            trusted: false,
+                            off_with: Some("/work".into()),
+                        },
+                    ),
+                    (
+                        "/work/other".to_owned(),
+                        InForce {
+                            trusted: true,
+                            off_with: None,
+                        },
+                    ),
+                ]
+                .into(),
+            }),
+            Reply::Unusable,
+        ];
+        let recording = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests.iter().map(|request| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, request).unwrap())
+            }).collect::<Vec<_>>(),
+            "responses": replies.iter().map(|reply| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, reply).unwrap())
+            }).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&recording).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recording, recorded);
+    }
+
+    #[test]
     fn project_trust_frames_match_the_recording() {
         use crate::device_service::project_trust::{Answers, InForce, Reply, Request};
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wire-formats/capabilities/project.trust.v1.json");
+            .join("tests/fixtures/wire-formats/capabilities/project.trust.v2.json");
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),
@@ -6441,14 +6602,21 @@ mod tests {
                     (
                         "/work/example".to_owned(),
                         InForce {
-                            trusted: false,
+                            trusted: Some(false),
                             off_with: Some("/work".into()),
                         },
                     ),
                     (
                         "/work/other".to_owned(),
                         InForce {
-                            trusted: true,
+                            trusted: Some(true),
+                            off_with: None,
+                        },
+                    ),
+                    (
+                        "/work/unanswered".to_owned(),
+                        InForce {
+                            trusted: None,
                             off_with: None,
                         },
                     ),

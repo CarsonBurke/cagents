@@ -201,17 +201,14 @@ impl Runtime {
     }
 
     /// Whether a stopped card's buttons can be pressed now.
-    /// `saved_history`: it reads a saved conversation, which must finish
-    /// loading first.
-    fn offer_enabled(&self, transitioning: bool, saved_history: bool) -> bool {
+    fn offer_enabled(&self, transitioning: bool) -> bool {
         !transitioning
             && self.commands.is_idle()
             && !self.choosing_attachments()
             && self.attachment_inserts.count() == 0
-            && (!saved_history || !self.snapshot.history_loading)
     }
 
-    /// Whether Reconnect can be pressed now on a chat that isn't connected:
+    /// Whether Reconnect or resuming a saved chat can be pressed now:
     /// also while more of its saved conversation loads.
     fn reconnect_enabled(&self, transitioning: bool) -> bool {
         !transitioning
@@ -230,7 +227,7 @@ impl Runtime {
         let provider = self.session.launch.provider.label();
         let unresumable = fresh_available;
         let saved_history = self.has_connected_saved_history(snapshot);
-        let enabled = self.offer_enabled(transitioning, saved_history);
+        let enabled = self.offer_enabled(transitioning);
         if let Some(reopen) = self.start_blocked {
             let guidance = reopen.guidance(
                 unresumable,
@@ -292,7 +289,11 @@ impl Runtime {
                     }
                     Some(reason) => chat::ReadOnlyReason::from(reason).into(),
                 },
-                primary: Some(("Resume chat", Press::ResumeSaved, enabled)),
+                primary: Some((
+                    "Resume chat",
+                    Press::ResumeSaved,
+                    self.reconnect_enabled(transitioning),
+                )),
                 secondary: None,
                 primary_labels: &[],
             };
@@ -658,7 +659,6 @@ impl Runtime {
     /// and delivers the message once its provider is up.
     pub(super) fn sends_by_resuming_saved(&self) -> bool {
         self.has_connected_saved_history(&self.snapshot)
-            && !self.snapshot.history_loading
             && self.session.launch.session_id.is_some()
             && missing_folder(&self.snapshot).is_none()
             && !self.terminal_handoff_stopped
@@ -670,7 +670,8 @@ impl Runtime {
             && self.auth_error().is_none()
             && self.queued.is_none()
             && self.followups.is_empty()
-            && self.commands.is_idle()
+            // Reading further back in the saved conversation holds up nothing.
+            && self.commands.only_reads_history()
     }
 
     /// Whether the pane's own line above the composer says this chat isn't
@@ -746,7 +747,7 @@ impl Runtime {
                 "Restore the folder this chat ran in, press {label} above, then {then}."
             ));
         }
-        Some(match self.offer_waits_for() {
+        Some(match self.offer_waits_for(true) {
             _ if enabled => format!("Press {label} above, then {then}."),
             Some(first) => format!("{first}, press {label} above, then {then}."),
             None => format!("When {label} above becomes available, press it, then {then}."),
@@ -755,14 +756,14 @@ impl Runtime {
 
     /// What the stopped pane's buttons wait for, as the first step of the way
     /// back to its provider.
-    fn offer_waits_for(&self) -> Option<&'static str> {
+    fn offer_waits_for(&self, waits_for_history: bool) -> Option<&'static str> {
         if self.choosing_attachments() {
             Some("Finish or cancel the file chooser")
         } else if self.attachment_inserts.count() > 0 {
             Some("Once the attachments have loaded")
         } else if !self.commands.only_reads_history() {
             Some("Once the last thing you asked for has finished")
-        } else if !self.commands.is_idle() || self.snapshot.history_loading {
+        } else if waits_for_history && !self.commands.is_idle() {
             Some("Once the saved chat has loaded")
         } else {
             None
@@ -771,7 +772,7 @@ impl Runtime {
 
     /// Why Resume, pressed on a saved chat, can't start it yet.
     pub(super) fn resume_saved_refusal(&self) -> Option<String> {
-        let first = self.offer_waits_for()?;
+        let first = self.offer_waits_for(false)?;
         Some(if self.choosing_attachments() {
             format!("{first}, then try again.")
         } else {
@@ -1228,5 +1229,114 @@ mod tests {
             );
             assert_eq!(stopped.primary, Some(("Reconnect", Press::Reconnect, true)));
         }
+    }
+
+    #[test]
+    fn saved_history_offers_resume_and_send_while_earlier_history_loads() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("saved-claude-find"));
+        let target = chat_runtime(&app, card).target;
+        let handle = {
+            let runtime = chat_runtime_mut(&mut app, card);
+            runtime.session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+            runtime.session.terminal = None;
+            let snapshot = Snapshot {
+                session_id: runtime.session.launch.session_id.clone(),
+                exited: true,
+                has_earlier: true,
+                read_only_reason: Some(chat::ReadOnlyReason::NOT_STARTED.into()),
+                ..Default::default()
+            };
+            let session = runtime.session.clone();
+            let handle = Arc::new(ClientHandle::fixture(session, snapshot.clone()));
+            runtime.connection = Connection::Live(handle.clone());
+            runtime.snapshot = Arc::new(snapshot);
+            handle
+        };
+
+        // Reading earlier pages (as Find or Load earlier does) must not hold up Resume or Send.
+        crate::app::chat_ui::tests::publish(&mut app, target, &handle, |snapshot| {
+            snapshot.history_loading = true;
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.has_connected_saved_history(&runtime.snapshot));
+        let stopped = runtime.stopped(false, false);
+        assert_eq!(
+            stopped.guidance,
+            "Claude Code stopped. Send a message to continue."
+        );
+        assert_eq!(
+            stopped.primary,
+            Some(("Resume chat", Press::ResumeSaved, true))
+        );
+        assert!(runtime.sends_by_resuming_saved());
+        assert_eq!(runtime.send_refusal(false), None);
+        assert_eq!(runtime.resume_saved_refusal(), None);
+        assert_eq!(
+            runtime.readiness(false, false),
+            Readiness::Recovers(Press::ResumeSaved)
+        );
+
+        // An in-flight LoadEarlier command alongside history_loading also holds up nothing.
+        crate::app::chat_ui::tests::publish(&mut app, target, &handle, |snapshot| {
+            snapshot.history_loading = false;
+        });
+        drop(app.chat_send(target, Command::LoadEarlier, false));
+        crate::app::chat_ui::tests::publish(&mut app, target, &handle, |snapshot| {
+            snapshot.history_loading = true;
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.commands.is_idle());
+        assert!(runtime.commands.only_reads_history());
+        assert_eq!(
+            runtime.stopped(false, false).primary,
+            Some(("Resume chat", Press::ResumeSaved, true))
+        );
+        assert!(runtime.sends_by_resuming_saved());
+        assert_eq!(runtime.send_refusal(false), None);
+        assert_eq!(runtime.resume_saved_refusal(), None);
+        assert_eq!(
+            runtime.readiness(false, false),
+            Readiness::Recovers(Press::ResumeSaved)
+        );
+
+        // An open file chooser still blocks Resume.
+        let ticket = chat_runtime_mut(&mut app, card)
+            .begin_attachment_choice()
+            .unwrap();
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.stopped(false, false).primary,
+            Some(("Resume chat", Press::ResumeSaved, false))
+        );
+        assert_eq!(
+            runtime.resume_saved_refusal().as_deref(),
+            Some("Finish or cancel the file chooser, then try again.")
+        );
+        assert_eq!(runtime.readiness(false, false), Readiness::Cannot);
+        drop(app.update(Message::ChatUi(Action::Attached(ticket, Ok(None)))));
+
+        // A non-history command in flight still blocks Resume and Send.
+        drop(app.chat_send(
+            target,
+            Command::SetModel {
+                model: "other".into(),
+                reasoning: None,
+            },
+            false,
+        ));
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.commands.only_reads_history());
+        assert_eq!(
+            runtime.stopped(false, false).primary,
+            Some(("Resume chat", Press::ResumeSaved, false))
+        );
+        assert!(!runtime.sends_by_resuming_saved());
+        assert_eq!(
+            runtime.resume_saved_refusal().as_deref(),
+            Some("Once the last thing you asked for has finished, try again.")
+        );
+        assert_eq!(runtime.readiness(false, false), Readiness::Cannot);
     }
 }

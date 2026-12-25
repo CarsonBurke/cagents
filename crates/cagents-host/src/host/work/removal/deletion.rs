@@ -20,8 +20,8 @@ use crate::{
     },
     repository::{RepositoryService, WorktreeRecord, may_be_disconnected, refuse_nested_worktrees},
     worktree_cleanup::{
-        FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, recover_now, remove_confirmed,
-        running_windows, survey, underway,
+        FencedTarget, REF_CHANGED, WORKTREE_CHANGED, WRITTEN_MEANWHILE, recover_now,
+        remove_confirmed, running_windows, survey, underway,
     },
     worktree_content::{self, Verdict},
     worktree_deletion::{Confirmed, Content, Deleted, Reply, Review, Session},
@@ -521,7 +521,7 @@ pub(in crate::host) fn delete(
     }
     let worktree = match removed {
         Ok(worktree) => worktree,
-        Err(error) if content_changed || error == WRITTEN_MEANWHILE => {
+        Err(error) if content_changed || error == WRITTEN_MEANWHILE || error == REF_CHANGED => {
             let reason = if sessions.is_empty() {
                 CONTENT_CHANGED
             } else {

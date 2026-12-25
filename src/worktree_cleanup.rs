@@ -72,6 +72,7 @@ pub struct FencedTarget {
     repository: PathBuf,
     /// The checked-out branch's short name; `None` when detached.
     branch: Option<String>,
+    ref_storage: crate::repository::RefStorage,
     common_dir: PathBuf,
     checkout: crate::fs_safety::Root,
     admin: crate::fs_safety::Root,
@@ -104,17 +105,22 @@ impl FencedTarget {
         {
             return Err("Worktree repository changed".into());
         }
-        // Files-backend locks do not fence a reftable repository. Preserve
-        // unsupported ref storage rather than claiming the same guarantee.
         use crate::process::ProcessExecutor;
         let command = cleanup_ref_storage_command(repository);
         let output = crate::process::SystemProcessExecutor
             .execute(&command, &cancellation)
             .map_err(|error| error.to_string())?;
-        if (!output.stdout.is_empty() && output.stdout.as_slice() != b"files\n")
-            || (output.exit_code != Some(0) && output.exit_code != Some(1))
-        {
-            return Err("Repository reference storage is unsupported".into());
+        let ref_storage = match output.exit_code {
+            Some(1) => crate::repository::RefStorage::Files,
+            Some(0) => crate::repository::RefStorage::from_config_value(Some(&output.stdout)),
+            _ => crate::repository::RefStorage::Unsupported,
+        };
+        if ref_storage == crate::repository::RefStorage::Unsupported {
+            return Err(
+                "This repository uses an unsupported Git reference storage format, so nothing was \
+                 deleted."
+                    .into(),
+            );
         }
         let admin_dir = service
             .git_dir(path, &cancellation)
@@ -123,6 +129,7 @@ impl FencedTarget {
         let target = Self {
             repository: repository.to_owned(),
             branch,
+            ref_storage,
             common_dir,
             checkout,
             admin,
@@ -374,6 +381,11 @@ pub fn running_windows() -> Result<Vec<crate::instance::VerifiedWindow>, String>
 pub const WRITTEN_MEANWHILE: &str =
     "Something wrote in the worktree while it was being deleted. Nothing was deleted.";
 
+/// The worktree's HEAD or checked-out branch moved while it was being checked.
+#[cfg(feature = "host")]
+pub const REF_CHANGED: &str =
+    "The worktree's HEAD or branch changed while it was being checked. Nothing was deleted.";
+
 /// Whether a submodule is checked out in the worktree whose files are in
 /// `folder`: one whose directory holds a `.git`. One never checked out there is
 /// removed like any directory. Only a gitlink can hold one: every other index
@@ -491,6 +503,47 @@ fn unrecorded(error: io::Error) -> String {
 }
 
 #[cfg(feature = "host")]
+#[derive(Debug, PartialEq, Eq)]
+struct ReftableHeadState {
+    symref: Option<Vec<u8>>,
+    head_oid: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "host")]
+fn capture_reftable_head_state(
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+    path: &Path,
+    expected_branch: Option<&str>,
+    cancellation: &crate::process::CancellationToken,
+) -> Result<ReftableHeadState, String> {
+    let query = |arguments: &[&str]| -> Result<Option<Vec<u8>>, String> {
+        let command = service.git_read(path, arguments.iter().copied());
+        let output = service
+            .executor()
+            .execute(&command, cancellation)
+            .map_err(|error| error.to_string())?;
+        match output.exit_code {
+            Some(0) => Ok(Some(output.stdout.trim_ascii_end().to_vec())),
+            Some(1) => Ok(None),
+            _ => match output.require_success(&command.program) {
+                Ok(_) => Err("Git exited unexpectedly while checking HEAD".into()),
+                Err(error) => Err(error.reported_detail()),
+            },
+        }
+    };
+    let symref = query(&["symbolic-ref", "-q", "HEAD"])?;
+    let matches_expected = match expected_branch {
+        Some(branch) => symref.as_deref() == Some(format!("refs/heads/{branch}").as_bytes()),
+        None => symref.is_none(),
+    };
+    if !matches_expected {
+        return Err(REF_CHANGED.into());
+    }
+    let head_oid = query(&["rev-parse", "-q", "--verify", "HEAD^{commit}"])?;
+    Ok(ReftableHeadState { symref, head_oid })
+}
+
+#[cfg(feature = "host")]
 fn remove_fenced_checkout(
     target: FencedTarget,
     verify: impl FnOnce() -> Result<Survey, String>,
@@ -501,31 +554,55 @@ fn remove_fenced_checkout(
 ) -> Result<RemovedWorktree, String> {
     let path = target.checkout.path();
     target.ensure_directories_current()?;
-    // Git's own metadata locks prevent checkout, commit, and packed-ref
-    // maintenance from changing the confirmed head during removal.
-    let mut head = crate::repository::GitFileLock::acquire_beneath(
-        &target.admin,
-        std::ffi::OsStr::new("HEAD"),
-    )?;
-    let branch = target
-        .branch
-        .as_ref()
-        .map(|branch| {
-            // A packed branch below a directory of refs may have no loose
-            // directory to lock in; Git creates leading directories alike.
-            let loose = target.common_dir.join("refs/heads").join(branch);
-            if Path::new(branch)
-                .components()
-                .any(|part| !matches!(part, std::path::Component::Normal(_)))
-            {
-                return Err(format!("Branch {branch} is not a valid branch name"));
-            }
-            if let Some(parent) = loose.parent() {
-                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            }
-            crate::repository::GitFileLock::acquire(&loose)
-        })
-        .transpose()?;
+    let is_reftable = match target.ref_storage {
+        crate::repository::RefStorage::Files => false,
+        crate::repository::RefStorage::Reftable => true,
+        crate::repository::RefStorage::Unsupported => {
+            return Err(
+                "This repository uses an unsupported Git reference storage format, so nothing was \
+                 deleted."
+                    .into(),
+            );
+        }
+    };
+    // Git's own metadata locks prevent checkout, commit, and ref maintenance
+    // from changing the confirmed head during removal.
+    let mut head = if is_reftable {
+        let stack = crate::fs_safety::open_directory_beneath(&target.admin, Path::new("reftable"))
+            .map_err(|error| error.to_string())?;
+        crate::repository::GitFileLock::acquire_beneath(
+            &stack,
+            std::ffi::OsStr::new("tables.list"),
+        )?
+    } else {
+        crate::repository::GitFileLock::acquire_beneath(
+            &target.admin,
+            std::ffi::OsStr::new("HEAD"),
+        )?
+    };
+    let branch = if is_reftable {
+        None
+    } else {
+        target
+            .branch
+            .as_ref()
+            .map(|branch| {
+                // A packed branch below a directory of refs may have no loose
+                // directory to lock in; Git creates leading directories alike.
+                let loose = target.common_dir.join("refs/heads").join(branch);
+                if Path::new(branch)
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                {
+                    return Err(format!("Branch {branch} is not a valid branch name"));
+                }
+                if let Some(parent) = loose.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                }
+                crate::repository::GitFileLock::acquire(&loose)
+            })
+            .transpose()?
+    };
     head.check()?;
     if let Some(branch) = &branch {
         branch.check()?;
@@ -543,23 +620,93 @@ fn remove_fenced_checkout(
     {
         return Err("Worktree administrative identity changed".into());
     }
-    let locks = std::iter::once(&head).chain(&branch).collect::<Vec<_>>();
-    let removal =
-        aside::Removal::begin(&target.common_dir, &target.checkout, &target.admin, &locks)
-            .map_err(unrecorded)?;
+    let before_reftable = if is_reftable {
+        Some(capture_reftable_head_state(
+            service,
+            path,
+            target.branch.as_deref(),
+            &cancellation,
+        )?)
+    } else {
+        None
+    };
+    let mut removal = if is_reftable {
+        None
+    } else {
+        let locks = std::iter::once(&head).chain(&branch).collect::<Vec<_>>();
+        Some(
+            aside::Removal::begin(&target.common_dir, &target.checkout, &target.admin, &locks)
+                .map_err(unrecorded)?,
+        )
+    };
     let checked = verify()?;
-    // The repository-wide locks confirm that no ref packing or config write
-    // is in flight as the removal commits, then go: the HEAD and branch locks
-    // alone fix the confirmed head.
-    for name in ["packed-refs", "config"] {
-        crate::repository::GitFileLock::acquire(&target.common_dir.join(name))
-            .and_then(|lock| lock.check())
-            .map_err(|error| {
-                format!(
-                    "Another Git operation in this repository is running ({error}); retry shortly"
-                )
-            })?;
-    }
+    // In the files backend, repository-wide locks confirm that no ref packing
+    // or config write is in flight as the removal commits, then go: the HEAD
+    // and branch locks alone fix the confirmed head. In the reftable backend,
+    // the shared tables.list lock is acquired after `verify` (which may write
+    // a snapshot ref into the shared store) and held through removal once HEAD
+    // and the checked-out branch are re-verified unchanged under both locks.
+    let common_refs = if is_reftable {
+        let common_root =
+            crate::fs_safety::Root::open(&target.common_dir).map_err(|error| error.to_string())?;
+        let common_stack =
+            crate::fs_safety::open_directory_beneath(&common_root, Path::new("reftable"))
+                .map_err(|error| error.to_string())?;
+        let common_refs = crate::repository::GitFileLock::acquire_beneath(
+            &common_stack,
+            std::ffi::OsStr::new("tables.list"),
+        )
+        .and_then(|lock| {
+            lock.check()?;
+            Ok(lock)
+        })
+        .map_err(|error| {
+            format!("Another Git operation in this repository is running ({error}); retry shortly")
+        })?;
+        crate::repository::GitFileLock::acquire_beneath(
+            &common_root,
+            std::ffi::OsStr::new("config"),
+        )
+        .and_then(|lock| lock.check())
+        .map_err(|error| {
+            format!("Another Git operation in this repository is running ({error}); retry shortly")
+        })?;
+        head.check()?;
+        common_refs.check()?;
+        if service
+            .ref_storage(&target.repository, &cancellation)
+            .map_err(|error| error.to_string())?
+            != crate::repository::RefStorage::Reftable
+        {
+            return Err(REF_CHANGED.into());
+        }
+        let after_reftable =
+            capture_reftable_head_state(service, path, target.branch.as_deref(), &cancellation)?;
+        if before_reftable.as_ref() != Some(&after_reftable) {
+            return Err(REF_CHANGED.into());
+        }
+        removal = Some(
+            aside::Removal::begin(
+                &target.common_dir,
+                &target.checkout,
+                &target.admin,
+                &[&head, &common_refs],
+            )
+            .map_err(unrecorded)?,
+        );
+        Some(common_refs)
+    } else {
+        for name in ["packed-refs", "config"] {
+            crate::repository::GitFileLock::acquire(&target.common_dir.join(name))
+                .and_then(|lock| lock.check())
+                .map_err(|error| {
+                    format!(
+                        "Another Git operation in this repository is running ({error}); retry shortly"
+                    )
+                })?;
+        }
+        None
+    };
     let records = service
         .list_worktrees(&target.repository, &cancellation)
         .map_err(|error| error.to_string())?;
@@ -582,7 +729,7 @@ fn remove_fenced_checkout(
     }
     target.ensure_directories_current()?;
     take_away(
-        removal,
+        removal.expect("removal record initialized before take_away"),
         service,
         &target.repository,
         path,
@@ -598,6 +745,7 @@ fn remove_fenced_checkout(
         before_decide,
     )?;
     head.retired_with_directory();
+    drop(common_refs);
     Ok(crate::repository::RemovedWorktree {
         common_dir: target.common_dir,
         admin_dir: target.admin.path().to_owned(),
@@ -1659,6 +1807,175 @@ mod tests {
         ] {
             assert!(!path.exists());
         }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn reftable_fenced_removal_deletes_clean_worktree_and_refuses_moved_or_contended_refs() {
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::reftable_fenced_removal_deletes_clean_worktree_and_refuses_moved_or_contended_refs"
+        )) else {
+            return;
+        };
+        let directory = crate::repository::retained_managed_fixture_directory();
+        let root = directory.path().canonicalize().unwrap();
+        let repository = root.join("repository");
+        let worktree = root.join("worktree");
+        std::fs::create_dir(&repository).unwrap();
+        let git = |dir: &Path, arguments: &[&str]| {
+            let output = fixture_git(dir).args(arguments).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{arguments:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(
+            &repository,
+            &["init", "--ref-format=reftable", "-b", "main"],
+        );
+        std::fs::write(repository.join("tracked"), "original").unwrap();
+        git(&repository, &["add", "tracked"]);
+        git(
+            &repository,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                "initial",
+            ],
+        );
+        let base = git(&repository, &["rev-parse", "HEAD"]);
+        git(
+            &repository,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "second",
+            ],
+        );
+        let second = git(&repository, &["rev-parse", "HEAD"]);
+        git(
+            &repository,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature",
+                worktree.to_str().unwrap(),
+                &base,
+            ],
+        );
+        let admin = PathBuf::from(git(&worktree, &["rev-parse", "--absolute-git-dir"]));
+        let common = repository.join(".git");
+        let service = crate::repository::RepositoryService::system("git");
+
+        // Contended worktree reftable lock refuses without touching anything.
+        let held_admin =
+            crate::repository::GitFileLock::acquire(&admin.join("reftable/tables.list")).unwrap();
+        let target = FencedTarget::capture(&repository, &worktree, Some("feature".into())).unwrap();
+        let error = remove_fenced_checkout(
+            target,
+            || survey(&worktree),
+            |_| Ok(()),
+            || Ok(()),
+            false,
+            &service,
+        )
+        .unwrap_err();
+        assert!(error.contains("tables.list.lock"), "{error}");
+        assert!(worktree.exists());
+        assert_eq!(git(&repository, &["rev-parse", "refs/heads/feature"]), base);
+        drop(held_admin);
+
+        // Contended shared reftable lock refuses without touching anything.
+        let held_common =
+            crate::repository::GitFileLock::acquire(&common.join("reftable/tables.list")).unwrap();
+        let target = FencedTarget::capture(&repository, &worktree, Some("feature".into())).unwrap();
+        let error = remove_fenced_checkout(
+            target,
+            || survey(&worktree),
+            |_| Ok(()),
+            || Ok(()),
+            false,
+            &service,
+        )
+        .unwrap_err();
+        assert!(error.contains("Another Git operation"), "{error}");
+        assert!(worktree.exists());
+        assert_eq!(git(&repository, &["rev-parse", "refs/heads/feature"]), base);
+        drop(held_common);
+
+        // During `verify`, worktree HEAD is fenced against checkout, and moving
+        // the branch from outside is caught under the shared reftable lock.
+        let target = FencedTarget::capture(&repository, &worktree, Some("feature".into())).unwrap();
+        let error = remove_fenced_checkout(
+            target,
+            || {
+                let detach = fixture_git(&worktree)
+                    .args(["checkout", "--detach"])
+                    .output()
+                    .unwrap();
+                assert!(
+                    !detach.status.success(),
+                    "worktree reftable lock must fence HEAD transitions"
+                );
+                git(&repository, &["update-ref", "refs/heads/feature", &second]);
+                survey(&worktree)
+            },
+            |_| Ok(()),
+            || Ok(()),
+            false,
+            &service,
+        )
+        .unwrap_err();
+        assert_eq!(error, REF_CHANGED);
+        assert!(worktree.exists());
+        assert_eq!(
+            git(&repository, &["rev-parse", "refs/heads/feature"]),
+            second
+        );
+        assert!(!admin.join("reftable/tables.list.lock").exists());
+        assert!(!common.join("reftable/tables.list.lock").exists());
+
+        // Reset back and verify clean fenced removal succeeds with no leftover locks.
+        git(&repository, &["update-ref", "refs/heads/feature", &base]);
+        let target = FencedTarget::capture(&repository, &worktree, Some("feature".into())).unwrap();
+        let removed = remove_fenced_checkout(
+            target,
+            || survey(&worktree),
+            |_| Ok(()),
+            || {
+                let move_branch = fixture_git(&repository)
+                    .args(["update-ref", "refs/heads/feature", &second])
+                    .output()
+                    .unwrap();
+                assert!(
+                    !move_branch.status.success(),
+                    "shared reftable lock must fence branch writes during take_away"
+                );
+                Ok(())
+            },
+            false,
+            &service,
+        )
+        .unwrap();
+        assert_eq!(removed.path, worktree);
+        assert!(!worktree.exists());
+        assert!(!admin.exists());
+        assert_eq!(git(&repository, &["rev-parse", "refs/heads/feature"]), base);
+        assert!(!common.join("reftable/tables.list.lock").exists());
+        assert!(!common.join("config.lock").exists());
     }
 
     #[test]

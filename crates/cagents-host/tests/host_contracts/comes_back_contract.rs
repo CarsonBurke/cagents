@@ -2,12 +2,11 @@
 //! that was told to stop stays away.
 
 use crate::{host_fixture::PrivateHostFixture, private_cli_capture::DEFAULT_CLI_ENVIRONMENT};
+#[cfg(target_os = "linux")]
+use cagents::daemon::{RuntimePaths, for_good::kill_for_good};
 use cagents::{
     control::{ControlClient, connect_control_socket},
-    daemon::{
-        HostLease, RuntimePaths, for_good::kill_for_good, peer_credentials,
-        supervision::SUPERVISOR_ENV,
-    },
+    daemon::{HostLease, peer_credentials, supervision::SUPERVISOR_ENV},
     pinned_process::PinnedProcess,
     terminal_ipc::StartupState,
 };
@@ -22,7 +21,7 @@ use std::{
 };
 
 pub(crate) const SOON: Duration = Duration::from_secs(30);
-const SUPERVISOR: &str = "cagents-keeper";
+pub(crate) const SUPERVISOR: &str = "cagents-keeper";
 
 /// What the system knows about running processes.
 #[cfg(target_os = "linux")]
@@ -198,15 +197,22 @@ impl Service {
         }
     }
 
+    /// Whether process `pid` holds the lease, for itself or the next daemon.
+    #[cfg(target_os = "linux")]
+    pub fn is_held_by(&self, pid: u32) -> bool {
+        processes::holds(pid, &self.socket().with_file_name("cagentsd.lock"))
+    }
+
     /// The process that the lease names.
-    fn recorded(&self) -> Option<u32> {
+    pub fn recorded(&self) -> Option<u32> {
         let record = fs::read(self.socket().with_file_name("cagentsd.lock")).ok()?;
         let record: serde_json::Value = serde_json::from_slice(&record).ok()?;
         record["pid"].as_u64()?.try_into().ok()
     }
 
     /// Ends `daemon` as an update does that doesn't ask it.
-    fn kill_for_good(&mut self, daemon: u32) {
+    #[cfg(target_os = "linux")]
+    pub fn kill_for_good(&mut self, daemon: u32) {
         let socket = self.socket();
         let paths = RuntimePaths {
             lock: socket.with_file_name("cagentsd.lock"),
@@ -224,8 +230,14 @@ impl Service {
     }
 
     pub fn assert_stays_away(&mut self) {
-        self.wait_until_none_is_left();
+        self.assert_nobody_has_its_place();
         assert!(!self.socket().exists());
+    }
+
+    /// As [`assert_stays_away`](Self::assert_stays_away), though the socket's
+    /// file may be left.
+    pub fn assert_nobody_has_its_place(&mut self) {
+        self.wait_until_none_is_left();
         assert!(!HostLease::is_held_at(&self.socket()).unwrap());
     }
 
@@ -367,24 +379,10 @@ fn a_daemon_that_is_killed_right_after_it_was_asked_to_stop_stays_away() {
     let _ = connection.read(&mut [0]);
     kill_and_see_it_gone(first);
 
-    // The kill can leave the socket's file behind, but nobody is there.
-    let deadline = Instant::now() + SOON;
-    loop {
-        let _ = service.first.try_wait();
-        let left = service.processes();
-        if left.is_empty() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "still there: {left:?}: {}",
-            service.log()
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(!HostLease::is_held_at(&service.socket()).unwrap());
+    service.assert_nobody_has_its_place();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_update_can_end_a_daemon_that_would_come_back() {
     let mut service = Service::start();

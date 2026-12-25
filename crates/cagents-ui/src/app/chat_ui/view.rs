@@ -1815,6 +1815,8 @@ enum QueueTiming {
     AfterUpdate,
     /// Held here until the conversation is on an account with usage.
     WithUsage,
+    /// Held here until the conversation is signed in again.
+    WithSignIn,
     /// Another's, which the daemon holds until an agent slot is free.
     ForSlot,
     /// Another's, held until the agent's account or model takes work again.
@@ -1900,6 +1902,10 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once this chat's account has usage, or it moves to one that has",
             ),
+            Self::WithSignIn => (
+                Some(Icon::AgentWaiting),
+                "Sent once you sign in again, or with Send now",
+            ),
             Self::ForSlot => (Some(Icon::Pending), "Sent once an agent slot is free"),
             Self::ForAccess => (
                 Some(Icon::Pending),
@@ -1953,6 +1959,7 @@ impl QueueTiming {
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
+            Self::WithSignIn => "Waiting for sign-in",
             Self::ForSlot => "Waiting for an agent slot",
             Self::ForAccess => "Waiting",
             Self::ForNewer => "Waiting for a cagents update",
@@ -1982,6 +1989,7 @@ impl QueueTiming {
             Self::NextTurn
             | Self::AfterUpdate
             | Self::WithUsage
+            | Self::WithSignIn
             | Self::ForSlot
             | Self::ForAccess
             | Self::ForNewer

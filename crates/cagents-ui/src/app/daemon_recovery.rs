@@ -6,12 +6,12 @@ use std::{
 pub(super) use crate::close_proof::KeptPane;
 #[cfg(test)]
 use crate::close_proof::{Evidence, prove_not_hosted_with};
-#[cfg(test)]
-pub(super) use crate::terminal::recovery::admitted;
 use crate::terminal::recovery::{self, RecoveryPlan, refuse_conversation_held_elsewhere};
+#[cfg(test)]
+pub(super) use crate::terminal::recovery::{admitted, same_recovery_content};
 pub(super) use crate::terminal::recovery::{
     adoptable_lineage, conversation_hosted_elsewhere, ensure_admitted, list_terminals_for_source,
-    same_recovery_content,
+    matches_recovery_descendant,
 };
 
 mod inventory;
@@ -34,6 +34,9 @@ pub(super) struct RecoveredTerminal {
     /// An authenticated held terminal may have completed while orphaned. Attach
     /// its final grid and exit status instead of launching its recipe again.
     pub(super) attach_completed: bool,
+    /// A verified same-boot cleanup receipt proved this terminal was already
+    /// closed, so automatic recovery must offer relaunch instead of spawning.
+    pub(super) already_closed: bool,
     pub(super) session: TerminalSession,
     pub(super) expected_host: Option<HostSessionProof>,
     pub(super) recovery_lease: Option<crate::daemon::RecoveryLease>,
@@ -97,6 +100,7 @@ fn reconcile_without_proof(
     }
     Ok(RecoveredTerminal {
         attach_completed: false,
+        already_closed: false,
         session,
         expected_host: None,
         recovery_lease: None,
@@ -172,6 +176,7 @@ pub(super) fn reconcile_batched(
         }
         return Ok(RecoveredTerminal {
             attach_completed: false,
+            already_closed: false,
             session,
             expected_host: None,
             recovery_lease: None,
@@ -383,9 +388,6 @@ fn reconcile_on(
     let mut client = connect()?;
     let client = client.client_mut();
     let plan = recovery::inspect(&session, explicit_retry, socket, client, proc_root, holder)?;
-    if matches!(plan, RecoveryPlan::AlreadyClosed { .. }) {
-        return Err(recovery::TERMINAL_ALREADY_CLOSED.into());
-    }
     Ok(resolve_plan(&session, plan, recovery_lease, socket))
 }
 
@@ -395,16 +397,16 @@ fn resolve_plan(
     recovery_lease: Option<crate::daemon::RecoveryLease>,
     socket: &Path,
 ) -> RecoveredTerminal {
-    let (session, host, attach_completed) = match plan {
+    let (session, host, attach_completed, already_closed) = match plan {
         RecoveryPlan::Attach {
             session,
             host,
             completed,
-        } => (*session, host, completed),
+        } => (*session, host, completed, false),
         RecoveryPlan::Relaunch { id, recipe, host } => {
             let transcript = super::transcript_path_for(&recipe, id);
             let session = recovery::replacement_session(source, id, recipe, transcript);
-            (session, host, false)
+            (session, host, false, false)
         }
         RecoveryPlan::AlreadyClosed { host } => {
             let mut session = source.clone();
@@ -412,11 +414,12 @@ fn resolve_plan(
                 recipe: source.launch.clone(),
                 last_exit: None,
             };
-            (session, host, false)
+            (session, host, false, true)
         }
     };
     RecoveredTerminal {
         attach_completed,
+        already_closed,
         session,
         expected_host: Some(host),
         recovery_lease,

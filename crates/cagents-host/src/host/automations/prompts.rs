@@ -579,7 +579,10 @@ impl Handle {
                 if let Err(error) = registry.forget_settled_prompts(now, RESTORED_RETENTION_MS) {
                     tracing::warn!(%error, "cannot forget the permission prompts settled long ago");
                 }
-                Some(registry.settled_prompts(now, RESTORED_RETENTION_MS))
+                Some((
+                    registry.settled_prompts(now, RESTORED_RETENTION_MS),
+                    registry.recent_prompt_decisions(now, RESTORED_RETENTION_MS),
+                ))
             } else {
                 None
             };
@@ -616,7 +619,7 @@ impl Handle {
             self.withdraw(&registry, broker.as_ref(), &mut work, id, now);
             work.armed.remove(&id);
         }
-        if let Some(restored) = restored {
+        if let Some((restored, restored_decisions)) = restored {
             work.restored = true;
             work.settled_generation = settled_generation;
             match restored {
@@ -637,6 +640,32 @@ impl Handle {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "cannot read the permission prompts already settled");
+                    work.looked = true;
+                }
+            }
+            match restored_decisions {
+                Ok((decisions, complete)) => {
+                    let decided = decisions
+                        .into_iter()
+                        .filter(|decision| decision.outcome != Outcome::Superseded)
+                        .map(|decision| {
+                            (
+                                (decision.session, decision.request_id),
+                                decision.prompt,
+                                decision.summary,
+                                decision.at_ms,
+                            )
+                        });
+                    work.ledger.restore_decided(decided, now);
+                    if !complete {
+                        work.looked = true;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "cannot read the permission prompt decisions already recorded"
+                    );
                     work.looked = true;
                 }
             }
@@ -661,9 +690,9 @@ impl Handle {
         }
         let (pending, withheld) = scan(host, &registry, &answerers, &opt_outs)?;
         let settled = work.arm(&answerers, &pending, now);
-        keep_settled(&registry, &settled, now);
+        keep_settled(&registry, &settled, now)?;
         let observed = work.ledger.observe(pending, withheld, now);
-        keep_settled(&registry, &observed, now);
+        keep_settled(&registry, &observed, now)?;
         work.forget_settled(&registry, now);
         // A confirmed update holds new runs and ends those in flight; the
         // prompts wait for it.
@@ -728,7 +757,11 @@ impl Handle {
                             if !work.ledger.retry(&key, &request, now)
                                 && work.ledger.settle(&key, &request, now)
                             {
-                                keep_settled(&registry, &[(key.clone(), request.clone())], now);
+                                warn_keep_settled(
+                                    &registry,
+                                    &[(key.clone(), request.clone())],
+                                    now,
+                                );
                                 work.leave_undecided(
                                     &registry,
                                     &request,
@@ -823,7 +856,7 @@ impl Handle {
                     }
                     match work.ledger.claim(key, expected, now) {
                         Claim::Current => {
-                            keep_settled(registry, &[(key.clone(), expected.clone())], now);
+                            warn_keep_settled(registry, &[(key.clone(), expected.clone())], now);
                             work.leave_undecided(
                                 registry,
                                 expected,
@@ -898,7 +931,7 @@ impl Handle {
                         {
                             let unread = failed(&key, &request, UNREAD, by, now);
                             work.leave_undecided(registry, &request, unread);
-                            keep_settled(registry, &[(key, request)], now);
+                            warn_keep_settled(registry, &[(key, request)], now);
                         }
                         None
                     }
@@ -909,14 +942,14 @@ impl Handle {
                         if work.ledger.settle(&key, &request, now) {
                             let left = failed(&key, &request, MOVED_ON, by, now);
                             work.leave_undecided(registry, &request, left);
-                            keep_settled(registry, &[(key, request)], now);
+                            warn_keep_settled(registry, &[(key, request)], now);
                         }
                         None
                     }
                     Err(Undescribed::Gone(error)) => {
                         tracing::debug!(%error, session = %key.0, "a prompt can no longer be answered");
                         if work.ledger.settle(&key, &request, now) {
-                            keep_settled(registry, &[(key, request)], now);
+                            warn_keep_settled(registry, &[(key, request)], now);
                         }
                         None
                     }
@@ -1007,9 +1040,29 @@ impl Handle {
             let shown = (goes_on && work.ledger.is_current(key, expected))
                 .then(|| turn.shown.get(key).cloned().unwrap_or_default());
             if shown.is_none() {
+                if let Err(error) =
+                    adopt_external_settled_prompt(registry, work, key, expected, now)
+                {
+                    tracing::warn!(
+                        %error,
+                        session = %key.0,
+                        "cannot verify settled prompts before answering"
+                    );
+                    work.ledger.settle(key, expected, now);
+                    continue;
+                }
                 match work.ledger.claim(key, expected, now) {
                     Claim::Current => {
-                        keep_settled(registry, &[(key.clone(), expected.clone())], now);
+                        if let Err(error) =
+                            keep_settled(registry, &[(key.clone(), expected.clone())], now)
+                        {
+                            tracing::warn!(
+                                %error,
+                                session = %key.0,
+                                "cannot keep a prompt settled before answering it"
+                            );
+                            continue;
+                        }
                     }
                     Claim::Settled => continue,
                     Claim::Gone => {
@@ -1059,16 +1112,12 @@ impl Handle {
         if let Some(pending) = self.take_up(host, registry, pending, unread) {
             let (session, request_id) = pending.key.clone();
             let decision = self.deliver(host, registry, pending);
-            record(registry, &decision);
-            if matches!(
+            let forget = matches!(
                 decision.outcome,
                 Outcome::Approved | Outcome::Denied | Outcome::Answered
-            ) {
-                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-                if let Err(error) = registry.forget_answered_prompt(session, &request_id) {
-                    tracing::warn!(%error, "cannot forget a prompt an automation answered");
-                }
-            }
+            )
+            .then_some((session, request_id.as_str()));
+            record_and_forget(registry, &decision, forget);
         }
     }
 
@@ -1109,26 +1158,46 @@ impl Handle {
         };
         {
             let mut work = self.work();
+            if let Err(error) =
+                adopt_external_settled_prompt(registry, &mut work, key, expected, at)
+            {
+                tracing::warn!(
+                    %error,
+                    session = %key.0,
+                    "cannot verify settled prompts before answering"
+                );
+                work.ledger.settle(key, expected, at);
+                return None;
+            }
             if let Some(why) = why
                 && work.ledger.decide_anew(key, expected, shown, why)
             {
                 return None;
             }
-            let claim = work.ledger.claim(key, expected, at);
-            if claim == Claim::Current {
-                keep_settled(registry, &[(key.clone(), expected.clone())], at);
-            }
-            if wrote.is_err() {
-                let by = By::decided(&pending.decision);
-                match claim {
-                    Claim::Current => {
+            let by = By::decided(&pending.decision);
+            match work.ledger.claim(key, expected, at) {
+                Claim::Current => {
+                    if let Err(error) =
+                        keep_settled(registry, &[(key.clone(), expected.clone())], at)
+                    {
+                        tracing::warn!(
+                            %error,
+                            session = %key.0,
+                            "cannot keep a prompt settled before answering it"
+                        );
+                        return None;
+                    }
+                    if wrote.is_err() {
                         let unread = failed(key, expected, UNREAD, by, at);
                         work.leave_undecided(registry, expected, unread);
+                        return None;
                     }
-                    Claim::Settled => {}
-                    Claim::Gone => record(registry, &superseded(key, expected, by, at)),
                 }
-                return None;
+                Claim::Settled => return None,
+                Claim::Gone => {
+                    record(registry, &superseded(key, expected, by, at));
+                    return None;
+                }
             }
         }
         let reason = match wrote {
@@ -1322,7 +1391,7 @@ impl Handle {
         for (_, key, expected) in &turn.prompts {
             match work.ledger.claim(key, expected, now) {
                 Claim::Current => {
-                    keep_settled(registry, &[(key.clone(), expected.clone())], now);
+                    warn_keep_settled(registry, &[(key.clone(), expected.clone())], now);
                     work.leave_undecided(registry, expected, failed(key, expected, LOST, by, now));
                 }
                 Claim::Settled => {}
@@ -1392,7 +1461,7 @@ impl Handle {
             }
             match work.ledger.claim(key, expected, now) {
                 Claim::Current => {
-                    keep_settled(registry, &[(key.clone(), expected.clone())], now);
+                    warn_keep_settled(registry, &[(key.clone(), expected.clone())], now);
                     work.leave_undecided(
                         registry,
                         expected,
@@ -1407,7 +1476,7 @@ impl Handle {
             tracing::warn!(%error, automation = %owner, %agent, "a run that stopped responding couldn't be ended");
             // What waits behind it can't be decided either.
             let (_, waiting) = work.ledger.disarm(owner, now);
-            keep_settled(registry, &waiting, now);
+            warn_keep_settled(registry, &waiting, now);
             for (key, request) in &waiting {
                 work.leave_undecided(registry, request, failed(key, request, reason, by, now));
             }
@@ -1432,7 +1501,7 @@ impl Handle {
                 .collect()
         });
         let (turn, settled) = work.ledger.disarm(owner, now);
-        keep_settled(registry, &settled, now);
+        warn_keep_settled(registry, &settled, now);
         let Some(turn) = turn else {
             return;
         };
@@ -1635,19 +1704,69 @@ fn record(registry: &agent_execution::SharedRegistry, decision: &Decision) {
     }
 }
 
+fn record_and_forget(
+    registry: &agent_execution::SharedRegistry,
+    decision: &Decision,
+    forget_settled: Option<(TerminalId, &str)>,
+) {
+    let recorded = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .record_prompt_decision_and_forget_settled(decision, forget_settled);
+    if let Err(error) = recorded {
+        tracing::warn!(%error, "cannot record what an automation did about a prompt");
+    }
+}
+
+/// If `automation_prompt_settled` was updated outside the ledger since the
+/// last tick, adopts any matching settled row for `key` without advancing
+/// `work.settled_generation` so the next tick still withdraws any stale
+/// automation before adopting the remaining external settlements.
+fn adopt_external_settled_prompt(
+    registry: &agent_execution::SharedRegistry,
+    work: &mut Work,
+    key: &Key,
+    expected: &chat::Request,
+    at: u64,
+) -> Result<(), String> {
+    let settled = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if registry.prompt_settled_generation() == work.settled_generation {
+            return Ok(());
+        }
+        registry.settled_prompt(key.0, &key.1, at, RESTORED_RETENTION_MS)?
+    };
+    if let Some(settled) = settled
+        && ledger::is_settled(&settled.request, expected)
+    {
+        work.ledger
+            .adopt_settled([(key.clone(), settled.request, settled.at_ms)]);
+    }
+    Ok(())
+}
+
 fn keep_settled(
     registry: &agent_execution::SharedRegistry,
     settled: &[(Key, chat::Request)],
     now: u64,
-) {
+) -> Result<(), String> {
     if settled.is_empty() {
-        return;
+        return Ok(());
     }
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     for ((session, _), request) in settled {
-        if let Err(error) = registry.settle_prompt(*session, request, now, SETTLED_RETENTION_MS) {
-            tracing::warn!(%error, "cannot keep a prompt that stays the person's");
-        }
+        registry.settle_prompt(*session, request, now, SETTLED_RETENTION_MS)?;
+    }
+    Ok(())
+}
+
+fn warn_keep_settled(
+    registry: &agent_execution::SharedRegistry,
+    settled: &[(Key, chat::Request)],
+    now: u64,
+) {
+    if let Err(error) = keep_settled(registry, settled, now) {
+        tracing::warn!(%error, "cannot keep a prompt that stays the person's");
     }
 }
 
@@ -1980,18 +2099,15 @@ fn context(
     before: Option<&Shown>,
     reference: String,
 ) -> Result<(shared::PromptContext, Shown), Undescribed> {
-    let (provider, directory, handle) = {
+    let (hosted, handle) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state
             .chats
             .get(&session)
             .ok_or_else(|| Undescribed::Gone("The session closed before it was answered".into()))?;
-        (
-            record.session().launch.provider,
-            record.session().launch.recipe.working_directory.clone(),
-            record.handle(),
-        )
+        (record.session().clone(), record.handle())
     };
+    let launch = &hosted.launch;
     let mail = mail(registry, session).map_err(Undescribed::Unread)?;
     let snapshot = newest(&handle).map_err(Undescribed::Unread)?;
     let conversation = snapshot.session_id.as_deref();
@@ -2027,7 +2143,8 @@ fn context(
             .unwrap_or_else(|| Asked::in_window(&snapshot.items, snapshot.has_earlier, since)),
         None => Asked::default(),
     };
-    let known = known(host, session, provider, &handle, mail).map_err(Undescribed::Unread)?;
+    let known =
+        known(host, session, launch.provider, &handle, mail).map_err(Undescribed::Unread)?;
     let (person, others, shown) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let (opened, wrote) = (asked.opening, !asked.messages.is_empty());
@@ -2061,8 +2178,9 @@ fn context(
     let described = shared::PromptContext {
         reference,
         request,
-        provider,
-        directory,
+        provider: launch.provider,
+        off: crate::host::chat::off_notice(host, &hosted),
+        directory: launch.recipe.working_directory.clone(),
         transcript: shared::excerpt(&snapshot.items),
         permission_mode: snapshot.permission_mode,
         // The opening message's short form is a title and no more.
@@ -2340,6 +2458,66 @@ mod tests {
         let [said] = notes().try_into().unwrap();
         assert_eq!((said.id, said.content), (note.id, note.content));
         assert_eq!(handle.requests(), [asked]);
+    }
+
+    /// A run that answers prompts starts in a project that is off, also where
+    /// command rules have other chats there ask: its mode never does.
+    #[test]
+    fn prompts_are_answered_in_a_project_that_is_off_with_command_rules() {
+        use crate::automations::builtin::PERMISSION_REVIEWER_ID;
+        if isolated(
+            "host::automations::prompts::tests::prompts_are_answered_in_a_project_that_is_off_with_command_rules",
+        )
+        .is_some()
+        {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let project = path.with_file_name("project");
+        let rules = project.join(".codex/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("default.rules"), "").unwrap();
+        let mut settings = crate::settings::AppSettings::default();
+        settings
+            .project_trust
+            .insert(project.to_str().unwrap().into(), false);
+        let file = crate::instance::settings_path().unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        crate::settings::save(&file, &settings).unwrap();
+
+        let _broker = crate::host::automations::start(&host).unwrap();
+        assert!(super::super::builtins::seed(&host));
+        let registry = agent_execution::registry(&host).unwrap();
+        {
+            let mut registry = registry.lock().unwrap();
+            let revision = registry
+                .automation(PERMISSION_REVIEWER_ID)
+                .unwrap()
+                .revision;
+            registry
+                .set_event_automation_enabled(
+                    PERMISSION_REVIEWER_ID,
+                    revision,
+                    true,
+                    true,
+                    now().unwrap(),
+                )
+                .unwrap();
+        }
+        let agent = start(&host, &Authority::default(), &request, "ASK_PERMISSION");
+        let (session, asked) = waiting(&host, agent);
+        let (told, _) = context(&host, &registry, session, &asked, None, "P1".into()).unwrap();
+        assert!(told.off.is_some(), "the project is off");
+
+        let answering = answering(&host, 0);
+        answering.tick(&host).unwrap();
+        assert!(answering.work().undecided.is_empty());
+        let history = registry
+            .lock()
+            .unwrap()
+            .automation_history(Some(PERMISSION_REVIEWER_ID), None, 10)
+            .unwrap();
+        assert_eq!(history.firings.len(), 1, "a run was started");
     }
 
     /// Answers prompts for `host` with no thread of its own, having kept what
@@ -2737,6 +2915,19 @@ mod tests {
         /// A run takes the prompt up, `meanwhile` happens in the session,
         /// and the run chooses `action`. Returns what it was told.
         fn run(&self, action: &str, meanwhile: impl FnOnce()) -> shared::PromptContext {
+            let (described, answers) = self.finish_with(action, meanwhile);
+            for answer in answers {
+                self.answering
+                    .answer(&self.host, &self.registry, answer, &mut Default::default());
+            }
+            described
+        }
+
+        fn finish_with(
+            &self,
+            action: &str,
+            meanwhile: impl FnOnce(),
+        ) -> (shared::PromptContext, Vec<super::PendingAnswer>) {
             let owner = self.answerer.id;
             let due = self.answering.work().ledger.due(0).remove(&owner).unwrap();
             let [(key, request)] = <[_; 1]>::try_from(due).unwrap();
@@ -2814,11 +3005,7 @@ mod tests {
                     1,
                 )
             };
-            for answer in answers {
-                self.answering
-                    .answer(&self.host, &self.registry, answer, &mut Default::default());
-            }
-            described
+            (described, answers)
         }
 
         /// Everything recorded about the prompt.
@@ -3681,9 +3868,9 @@ mod tests {
         };
         let (pending, withheld) = scan(&host, &reopened, &answerers, &opt_outs).unwrap();
         let armed = work.arm(&answerers, &pending, now_ms);
-        super::keep_settled(&reopened, &armed, now_ms);
+        super::keep_settled(&reopened, &armed, now_ms).unwrap();
         let observed = work.ledger.observe(pending, withheld, now_ms);
-        super::keep_settled(&reopened, &observed, now_ms);
+        super::keep_settled(&reopened, &observed, now_ms).unwrap();
         assert!(
             work.ledger.due(now_ms).is_empty(),
             "a prompt that was already waiting before enabling must stay the person's after a crash and restart"
@@ -4488,6 +4675,262 @@ mod tests {
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].outcome, Outcome::Withdrawn);
         assert!(answering.work().ledger.due(now().unwrap()).is_empty());
+
+        host.services().set_prompt_answering(None);
+        handle.close().unwrap();
+    }
+
+    #[test]
+    fn keep_settled_failure_fails_closed_before_answering_prompt() {
+        // Both `take_up` (Approved) and `finish` (Denied) must fail closed
+        // without delivering an answer when persisting the settled fence fails.
+        for action in ["allow", "deny"] {
+            let deciding = Deciding::new();
+            deciding
+                .registry
+                .lock()
+                .unwrap()
+                .set_settle_prompt_failure_for_test(true)
+                .unwrap();
+            deciding.run(action, || {});
+            assert!(
+                deciding.answers().is_empty(),
+                "{action} must not reach answer_session when keep_settled fails"
+            );
+            assert_eq!(deciding.handle.requests().len(), 1);
+            assert!(deciding.recorded().is_empty());
+            assert!(!deciding.is_due());
+            deciding.close();
+        }
+    }
+
+    #[test]
+    fn take_up_skips_already_settled_or_gone_prompt_before_deliver() {
+        // 1. Prompt already settled in the ledger before `take_up` claims it.
+        {
+            let deciding = Deciding::new();
+            let (_, mut answers) = deciding.finish_with("allow", || {});
+            assert_eq!(answers.len(), 1);
+            let pending = answers.remove(0);
+            let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
+            deciding.answering.work().ledger.adopt_settled([(
+                deciding.key.clone(),
+                crate::host::model::automation_prompts::SettledRequest::of(&request),
+                2,
+            )]);
+            deciding.answering.answer(
+                &deciding.host,
+                &deciding.registry,
+                pending,
+                &mut Default::default(),
+            );
+            assert!(
+                deciding.answers().is_empty(),
+                "take_up must not deliver a prompt already settled in the ledger"
+            );
+            assert_eq!(deciding.handle.requests().len(), 1);
+            assert!(deciding.recorded().is_empty());
+            deciding.close();
+        }
+
+        // 2. Prompt gone from the ledger before `take_up` claims it.
+        {
+            let deciding = Deciding::new();
+            let (_, mut answers) = deciding.finish_with("allow", || {});
+            assert_eq!(answers.len(), 1);
+            let pending = answers.remove(0);
+            deciding.answering.work().ledger.observe([], [], 2);
+            deciding.answering.answer(
+                &deciding.host,
+                &deciding.registry,
+                pending,
+                &mut Default::default(),
+            );
+            assert!(
+                deciding.answers().is_empty(),
+                "take_up must not deliver a prompt that is already gone from the ledger"
+            );
+            assert_eq!(deciding.handle.requests().len(), 1);
+            let recorded = deciding.recorded();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].outcome, Outcome::Superseded);
+            deciding.close();
+        }
+
+        // 3. Prompt externally settled via `opt_in_session_prompts` (bumping
+        // `prompt_settled_generation`) while `take_up` is in flight.
+        {
+            let deciding = Deciding::new();
+            let (_, mut answers) = deciding.finish_with("allow", || {});
+            assert_eq!(answers.len(), 1);
+            let pending = answers.remove(0);
+            let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
+            let session = deciding.key.0;
+            {
+                let mut registry = deciding.registry.lock().unwrap();
+                registry.set_prompt_opt_out(session, true).unwrap();
+                registry
+                    .opt_in_session_prompts(session, &[(session, vec![request])], 2)
+                    .unwrap();
+            }
+            deciding.answering.answer(
+                &deciding.host,
+                &deciding.registry,
+                pending,
+                &mut Default::default(),
+            );
+            assert!(
+                deciding.answers().is_empty(),
+                "take_up must adopt external settled rows before delivering"
+            );
+            assert_eq!(deciding.handle.requests().len(), 1);
+            assert!(deciding.recorded().is_empty());
+            deciding.close();
+        }
+    }
+
+    #[test]
+    fn settled_fence_survives_when_recording_decision_fails() {
+        let deciding = Deciding::new();
+        deciding
+            .registry
+            .lock()
+            .unwrap()
+            .set_record_decision_failure_for_test(true)
+            .unwrap();
+        deciding.run("allow", || {});
+        assert_eq!(deciding.answers(), ["allow"]);
+        assert!(deciding.recorded().is_empty());
+        assert!(
+            deciding.is_settled(),
+            "automation_prompt_settled must survive when recording the decision fails"
+        );
+        deciding.close();
+    }
+
+    #[test]
+    fn startup_seeding_from_prompt_decisions_prevents_reanswering_on_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = directory.path().canonicalize().unwrap();
+        let model_path = directory.path().join("model.sqlite3");
+        let mut registry = crate::host::model::Registry::at(&model_path).unwrap();
+        open_project(&mut registry, &repository, "Prompts");
+        let created = prompt_automation(
+            &mut registry,
+            &repository,
+            "Reviewer",
+            crate::automations::PromptScope::Everywhere,
+            100,
+        );
+
+        let host = crate::host::service::test_host();
+        let shared_registry = Arc::new(Mutex::new(registry));
+        host.services()
+            .set_execution_registry(Some(Arc::clone(&shared_registry)));
+        let enabled =
+            super::super::service::enabled(&host, created.id, created.revision, true, true)
+                .unwrap();
+
+        let answers = Arc::default();
+        let handle = read_back(
+            vec![
+                prompt_request("r1", "Already approved"),
+                prompt_request("r2", "Already deferred"),
+                prompt_request("r3", "Superseded blink"),
+                prompt_request("r4", "Fresh prompt"),
+            ],
+            &answers,
+            chat::UnreadPrompts::Known(Vec::new()),
+        );
+        let requests = handle.requests();
+        let by_title = |title: &str| {
+            requests
+                .iter()
+                .find(|request| request.title == title)
+                .cloned()
+                .unwrap()
+        };
+        let approved_req = by_title("Already approved");
+        let deferred_req = by_title("Already deferred");
+        let superseded_req = by_title("Superseded blink");
+        let fresh_req = by_title("Fresh prompt");
+        let session = hosted_in(&host, &handle, Provider::Codex, &repository);
+
+        let now_ms = now().unwrap();
+        let by = By {
+            automation: enabled.id,
+            firing: None,
+            agent: None,
+        };
+        {
+            let mut store = shared_registry.lock().unwrap();
+            let approved = Decision {
+                outcome: Outcome::Approved,
+                action: Some("Allow once".into()),
+                reason: "Allowed".into(),
+                ..super::decision(
+                    &(session, approved_req.id.clone()),
+                    &approved_req,
+                    by,
+                    now_ms,
+                )
+            };
+            store
+                .settle_prompt(session, &approved_req, now_ms, super::SETTLED_RETENTION_MS)
+                .unwrap();
+            store
+                .record_prompt_decision_and_forget_settled(
+                    &approved,
+                    Some((session, approved_req.id.as_str())),
+                )
+                .unwrap();
+
+            let deferred = Decision {
+                outcome: Outcome::Deferred,
+                reason: "Left for you".into(),
+                ..super::decision(
+                    &(session, deferred_req.id.clone()),
+                    &deferred_req,
+                    by,
+                    now_ms,
+                )
+            };
+            store.record_prompt_decision(&deferred).unwrap();
+
+            let superseded = super::superseded(
+                &(session, superseded_req.id.clone()),
+                &superseded_req,
+                by,
+                now_ms,
+            );
+            store.record_prompt_decision(&superseded).unwrap();
+
+            let settled = store
+                .settled_prompts(now_ms, super::SETTLED_RETENTION_MS)
+                .unwrap()
+                .0;
+            assert!(
+                settled.is_empty(),
+                "automation_prompt_settled is empty before restart"
+            );
+        }
+
+        let restarted = restart_and_tick(&host, &model_path);
+        let due = restarted.work().ledger.due(now().unwrap());
+        let mut due_ids: Vec<String> = due
+            .get(&enabled.id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|((_, request_id), _)| request_id)
+            .collect();
+        due_ids.sort();
+        let mut expected = vec![superseded_req.id, fresh_req.id];
+        expected.sort();
+        assert_eq!(
+            due_ids, expected,
+            "approved and deferred prompts must be fenced from prompt decisions on restart"
+        );
 
         host.services().set_prompt_answering(None);
         handle.close().unwrap();

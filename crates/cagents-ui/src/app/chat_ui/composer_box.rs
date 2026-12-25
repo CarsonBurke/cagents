@@ -1024,6 +1024,42 @@ impl Cagents {
         })
     }
 
+    pub(in crate::app) fn hash_kept_quick_chat(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+
+        struct HashWriter<'a, H>(&'a mut H);
+
+        impl<H: std::hash::Hasher> std::io::Write for HashWriter<'_, H> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.write(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let Some(card) = self.quick_chat.shown_card() else {
+            false.hash(state);
+            return;
+        };
+        let Some(runtime) = self
+            .quick_chat_target()
+            .and_then(|target| self.chat_runtime(target))
+        else {
+            false.hash(state);
+            return;
+        };
+        true.hash(state);
+        let empty = self.chat_draft_is_empty(card);
+        empty.hash(state);
+        if empty {
+            let ok = serde_json::to_writer(HashWriter(state), &runtime.session).is_ok();
+            ok.hash(state);
+        }
+    }
+
     /// Opens the box as the window's last process left it. It has what it is
     /// to have of the clipboard.
     pub(in crate::app) fn reopen_quick_chat(&mut self, kept: KeptQuickChat) -> Task<Message> {

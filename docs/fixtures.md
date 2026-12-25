@@ -1326,6 +1326,8 @@ fixture thread resumes. Without the file, it keeps the usual `fixture-mini`
 catalog. This exercises catalog and selection handling, without checking
 which models or efforts a live account can use. Permissions chosen in the
 chat are retained too, and count over `home/.codex/fixture-permissions.json`.
+With `home/.codex/fixture-forgets-sandbox` present, a resumed thread has the
+sandbox `config.toml` names instead, or read-only, as in Codex 0.157.1.
 With `home/.codex/fixture-unconfirmed-model` present, thread start/resume omits
 the model field while turns keep their ordinary activity and completion frames.
 Remove the marker to report the selected model on the next start/resume.

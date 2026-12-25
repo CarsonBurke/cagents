@@ -73,7 +73,14 @@ fn token_layout(db: &Connection) -> Vec<(String, String, String, Vec<String>)> {
         .unwrap()
         .objects
         .into_iter()
-        .map(|(kind, name, table, sql)| (kind, name, table, tokens(&sql.0).unwrap()))
+        .map(|(kind, name, table, sql)| {
+            (
+                kind.into_owned(),
+                name.into_owned(),
+                table.into_owned(),
+                tokens(&sql.0).unwrap(),
+            )
+        })
         .collect()
 }
 
@@ -521,6 +528,46 @@ fn every_published_definition_has_tokens() {
 }
 
 #[test]
+fn static_current_layout_matches_reference_migration() {
+    for version in [ADDITIONS_SCHEMA - 1, SCHEMA_VERSION] {
+        let mut reference = Connection::open_in_memory().unwrap();
+        let tx = reference.transaction().unwrap();
+        reference_migration(&tx, version).unwrap();
+        let expected = inspect(&tx).unwrap().objects;
+        let actual = published_complete_layout(version).unwrap();
+        assert!(
+            actual.iter().all(|(kind, name, table, sql)| {
+                matches!(kind, Cow::Borrowed(_))
+                    && matches!(name, Cow::Borrowed(_))
+                    && matches!(table, Cow::Borrowed(_))
+                    && matches!(sql.0, Cow::Borrowed(_))
+            }),
+            "version {version} must use the static compiled layout"
+        );
+        assert_eq!(actual.len(), expected.len(), "version {version}");
+        for (static_object, reference_object) in actual.iter().zip(&expected) {
+            assert_eq!(
+                (
+                    static_object.0.as_ref(),
+                    static_object.1.as_ref(),
+                    static_object.2.as_ref(),
+                    static_object.3.0.as_ref(),
+                ),
+                (
+                    reference_object.0.as_ref(),
+                    reference_object.1.as_ref(),
+                    reference_object.2.as_ref(),
+                    reference_object.3.0.as_ref(),
+                ),
+                "version {version}: {} {}",
+                reference_object.0,
+                reference_object.1
+            );
+        }
+    }
+}
+
+#[test]
 fn console_schema24_preserves_published23_and_round_trips_through22() {
     let directory = fixture_dir();
     let path = directory.path().join("console-schema24.sqlite3");
@@ -928,7 +975,6 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             "agent_run_update_forgone",
             "agent_run_limits",
             "chat_limit_waits",
-            "chat_owed_modes",
             "chat_accounts_left",
             "automation_sign_in_waits",
             "automation_sign_in_notices",
@@ -954,6 +1000,8 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
                 0
             );
         }
+        // An older store owes no mode. Its chats are only noted as such.
+        assert!(registry.owed_modes().unwrap().is_empty());
         // These migrations extend existing tables. Strip the exact
         // added columns and compare the remaining published DDL.
         use super::super::native_actor_retirement::{CENSUS_ALLOCATION, CENSUS_BOOT};
