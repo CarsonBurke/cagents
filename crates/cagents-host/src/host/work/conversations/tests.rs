@@ -1488,6 +1488,8 @@ fn located(path: &Path) -> Source {
         format: Format::Claude,
         directory: PathBuf::from("/w/app"),
         transcript: path.to_owned(),
+        earlier: Vec::new(),
+        lacks_earlier: false,
         subagents: Some(path.with_extension("").join("subagents")),
     })
 }
@@ -1568,6 +1570,68 @@ fn a_long_transcript_is_read_from_its_newest_part_and_says_so() {
     }
     // The cut-off line is skipped rather than read from its middle.
     assert_eq!(numbers(&watched), vec![7]);
+    assert_eq!(watched.coverage, TranscriptCoverage::Partial);
+}
+
+#[test]
+fn a_codex_thread_taken_back_to_an_earlier_message_keeps_its_work_before_it() {
+    let [parent, thread, edited] = [1, 2, 3].map(|n| format!("01a1b0ba-e200-7000-8000-{n:012}"));
+    let home = tempfile::tempdir().unwrap();
+    let day = home
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("sessions/2026/11/06");
+    std::fs::create_dir_all(&day).unwrap();
+    let path = |ids: &str| day.join(format!("rollout-2026-11-06T12-00-00-{ids}.jsonl"));
+    let starts = |thread: &str, base: serde_json::Value| {
+        let meta = serde_json::json!({"type": "session_meta",
+            "payload": {"id": thread, "history_base": base}});
+        format!("{meta}\n")
+    };
+    let says = |text: &str| {
+        let message = serde_json::json!({"type": "response_item", "payload": {"type": "message",
+            "role": "user", "content": [{"type": "input_text", "text": text}]}});
+        format!("{message}\n")
+    };
+    let mentions = |number: u64| says(&format!("See https://github.com/me/repo/pull/{number}"));
+    let base = |rollout: &str, kept: &str| {
+        serde_json::json!({"thread_id": rollout, "end_ordinal_exclusive": 3,
+            "end_byte_offset": kept.len()})
+    };
+    // A fork, whose parent's work is its parent's.
+    let before_fork = starts(&parent, serde_json::Value::Null) + &mentions(9);
+    std::fs::write(path(&parent), &before_fork).unwrap();
+    // More than one pass reads.
+    let kept = starts(&thread, base(&parent, &before_fork))
+        + &mentions(1)
+        + &says(&"x".repeat(READ_PER_PASS as usize));
+    std::fs::write(path(&thread), format!("{kept}{}", mentions(2))).unwrap();
+    let transcript = path(&format!("{thread}_{edited}"));
+    std::fs::write(
+        &transcript,
+        starts(&thread, base(&thread, &kept)) + &mentions(3),
+    )
+    .unwrap();
+
+    let open = || {
+        let mut watched = Watched::new();
+        watched.source =
+            Source::Located(Located::codex(PathBuf::from("/w/app"), transcript.clone()));
+        read(&mut watched);
+        watched
+    };
+    let mut watched = open();
+    // In the order it was done, so that the newest work counts as such.
+    assert_eq!(numbers(&watched), vec![1]);
+    assert_eq!(watched.coverage, TranscriptCoverage::Pending);
+    read(&mut watched);
+    assert_eq!(numbers(&watched), vec![1, 3]);
+    assert_eq!(watched.coverage, TranscriptCoverage::Complete);
+
+    std::fs::remove_file(path(&thread)).unwrap();
+    let watched = open();
+    assert_eq!(numbers(&watched), vec![3]);
     assert_eq!(watched.coverage, TranscriptCoverage::Partial);
 }
 

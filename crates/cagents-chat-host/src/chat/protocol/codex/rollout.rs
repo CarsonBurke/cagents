@@ -26,7 +26,7 @@ use std::{
     io::{BufRead, BufReader, Read},
     ops::Range,
     os::unix::fs::FileExt as _,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
@@ -154,6 +154,9 @@ pub struct Rollout {
 
 /// The beginning of a rollout, which another continues.
 struct Earlier {
+    path: PathBuf,
+    /// The thread it says it is of, which a fork continues from outside.
+    thread: Option<String>,
     file: File,
     bytes: u64,
 }
@@ -194,7 +197,8 @@ impl Earlier {
     }
 
     fn open(path: &Path, id: &str, bytes: u64) -> Result<(Self, CodexRolloutHead), String> {
-        let (file, metadata) = open(&crate::agent::codex_base_rollout(path, id)?)?;
+        let path = crate::agent::codex_base_rollout(path, id)?;
+        let (file, metadata) = open(&path)?;
         let mut last = [0];
         if metadata.len() < bytes
             || file.read_exact_at(&mut last, bytes - 1).is_err()
@@ -202,9 +206,36 @@ impl Earlier {
         {
             return Err("The earlier Codex rollout does not hold what was continued".into());
         }
-        let head = CodexRolloutHead::read(&file);
-        Ok((Self { file, bytes }, head))
+        let mut head = CodexRolloutHead::read(&file);
+        let part = Self {
+            path,
+            thread: head.id.take(),
+            file,
+            bytes,
+        };
+        Ok((part, head))
     }
+}
+
+/// The other files that hold what the thread whose rollout is at `path` did,
+/// newest first and each with how many of its bytes do, and whether one is
+/// missing. What a fork continues is not the fork's own doing.
+pub fn earlier_of_thread(path: &Path) -> (Vec<(PathBuf, u64)>, bool) {
+    let Ok((file, _)) = open(path) else {
+        return (Vec::new(), false);
+    };
+    let mut head = CodexRolloutHead::read(&file);
+    let thread = head.id.take();
+    let (earlier, incomplete) = Earlier::all(path, head);
+    let all = earlier.len();
+    let own: Vec<_> = earlier
+        .into_iter()
+        .rev()
+        .take_while(|part| part.thread == thread)
+        .map(|part| (part.path, part.bytes))
+        .collect();
+    let missing = incomplete && own.len() == all;
+    (own, missing)
 }
 
 impl Rollout {

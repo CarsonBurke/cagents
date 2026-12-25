@@ -694,8 +694,42 @@ struct Located {
     format: Format,
     directory: PathBuf,
     transcript: PathBuf,
+    /// The files Codex left behind each time the person went back to an
+    /// earlier message, oldest first, and how much of each still counts.
+    earlier: Vec<(PathBuf, u64)>,
+    /// Some of what came before `transcript` is not in `earlier`.
+    lacks_earlier: bool,
     /// Where Claude Code keeps this conversation's subagent transcripts.
     subagents: Option<PathBuf>,
+}
+
+impl Located {
+    fn codex(directory: PathBuf, transcript: PathBuf) -> Self {
+        let (mut earlier, missing) =
+            crate::chat::protocol::codex::rollout::earlier_of_thread(&transcript);
+        // As far back as the first read of one file would go.
+        let newest = std::fs::metadata(&transcript).map_or(0, |metadata| metadata.len());
+        let mut left = FIRST_READ.saturating_sub(newest);
+        let near = earlier
+            .iter()
+            .take_while(|(_, bytes)| {
+                let reached = left > 0;
+                left = left.saturating_sub(*bytes);
+                reached
+            })
+            .count();
+        let lacks_earlier = missing || near < earlier.len();
+        earlier.truncate(near);
+        earlier.reverse();
+        Self {
+            format: Format::Codex,
+            directory,
+            transcript,
+            earlier,
+            lacks_earlier,
+            subagents: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3539,21 +3573,17 @@ fn locate(
                 Source::Located(Located {
                     format: Format::Claude,
                     directory,
+                    earlier: Vec::new(),
+                    lacks_earlier: false,
                     subagents: Some(transcript.with_extension("").join("subagents")),
                     transcript,
                 }),
             )
         }
         Provider::Codex => match crate::agent::codex_rollout(&root, &id) {
-            Ok(transcript) => Location::Found(
-                id,
-                Source::Located(Located {
-                    format: Format::Codex,
-                    directory,
-                    transcript,
-                    subagents: None,
-                }),
-            ),
+            Ok(transcript) => {
+                Location::Found(id, Source::Located(Located::codex(directory, transcript)))
+            }
             Err(_) => Location::Missed,
         },
         Provider::Omp | Provider::Antigravity | Provider::Muse => Location::Unchanged,
@@ -3661,8 +3691,33 @@ fn scan(source: &Source, cursors: &mut BTreeMap<PathBuf, Cursor>) -> Scanned {
         }
         Source::Located(located) => located.clone(),
     };
-    let mut files = vec![(located.transcript.clone(), false)];
-    let mut capped = false;
+    let mut found = Vec::new();
+    let mut complete = true;
+    let mut capped = located.lacks_earlier;
+    for (path, end) in &located.earlier {
+        if cursors
+            .get(path)
+            .is_some_and(|cursor| cursor.offset == *end)
+        {
+            continue;
+        }
+        match read_file(cursors, path, Some(*end), located.format, false, &mut found) {
+            Ok(true) => {}
+            // What was done later is read later, so that it counts as newer.
+            Ok(false) => {
+                complete = false;
+                break;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "An earlier part of a Codex thread could not be read");
+                capped = true;
+            }
+        }
+    }
+    let mut files = Vec::new();
+    if complete {
+        files.push((located.transcript.clone(), false));
+    }
     let mut readable = true;
     if let Some(subagents) = &located.subagents {
         let entries = std::fs::read_dir(subagents);
@@ -3682,7 +3737,7 @@ fn scan(source: &Source, cursors: &mut BTreeMap<PathBuf, Cursor>) -> Scanned {
             })
             .collect::<Vec<_>>();
         // The newest subagents are read when there are too many to read.
-        capped = children.len() > SUBAGENTS;
+        capped |= children.len() > SUBAGENTS;
         children.sort_by_cached_key(|path| {
             std::cmp::Reverse(
                 std::fs::metadata(path)
@@ -3697,12 +3752,10 @@ fn scan(source: &Source, cursors: &mut BTreeMap<PathBuf, Cursor>) -> Scanned {
                 .map(|path| (path, true)),
         );
     }
-    let mut complete = true;
     let mut whole_lines = true;
     let mut unavailable = None;
-    let mut found = Vec::new();
     for (path, subagent) in files {
-        match read_file(cursors, &path, located.format, subagent, &mut found) {
+        match read_file(cursors, &path, None, located.format, subagent, &mut found) {
             Ok(caught_up) => {
                 complete &= caught_up;
                 let cursor = &cursors[&path];
@@ -3732,10 +3785,12 @@ fn scan(source: &Source, cursors: &mut BTreeMap<PathBuf, Cursor>) -> Scanned {
     }
 }
 
-/// Reads the new part of one file, and reports whether it reached the end.
+/// Reads the new part of one file, up to `end` if only so much of it counts,
+/// and reports whether it reached the end.
 fn read_file(
     cursors: &mut BTreeMap<PathBuf, Cursor>,
     path: &Path,
+    end: Option<u64>,
     format: Format,
     subagent: bool,
     found: &mut Vec<transcript::Found>,
@@ -3749,7 +3804,7 @@ fn read_file(
         ));
     }
     let identity = (metadata.dev(), metadata.ino());
-    let size = metadata.len();
+    let size = end.map_or(metadata.len(), |end| end.min(metadata.len()));
     let cursor = cursors.entry(path.to_owned()).or_insert_with(|| {
         let start = size.saturating_sub(FIRST_READ);
         // Starting mid-file, the first line is whole only when the byte
