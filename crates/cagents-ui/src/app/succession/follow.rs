@@ -133,6 +133,15 @@ impl Following {
         }
     }
 
+    /// Marks the run that was just called off (`run`) as failed if no newer
+    /// service has replaced it, returning its version folder so the service
+    /// can hear of its crash.
+    pub(super) fn failed_run(&mut self, run: u32) -> Option<PathBuf> {
+        let wanted = self.wanted.take_if(|wanted| wanted.run == run)?;
+        self.tried = Some(run);
+        wanted.tree().map(Path::to_owned)
+    }
+
     /// Nothing came of what was asked for.
     pub(super) fn failed(&mut self) {
         self.asked = None;

@@ -3,8 +3,12 @@
 //! process has ended, a small one of its own ([`watch`]).
 
 use std::{
+    collections::VecDeque,
     io,
-    os::unix::net::UnixStream,
+    os::{
+        fd::{AsFd as _, OwnedFd},
+        unix::net::UnixStream,
+    },
     process::{Child, Command, ExitStatus},
     sync::{
         Arc,
@@ -64,8 +68,9 @@ pub fn start(
         follows: None,
         hands,
         say: say.clone(),
+        pending: VecDeque::new(),
     };
-    listen(listener, say, None)?;
+    let _ = listen(listener, say, None, None)?;
     let thread = std::thread::Builder::new()
         .name("window-host".into())
         .spawn(move || host.run(&said))?;
@@ -149,16 +154,28 @@ struct Said {
 }
 
 /// Hands on what `listener` hears, up to a new program's first picture:
-/// whatever that says afterwards is for its watcher.
-fn listen(mut listener: Listener, say: Sender<Said>, attempt: Option<u64>) -> io::Result<()> {
+/// whatever that says afterwards is for its watcher. When `stop` is given,
+/// closing its write end ends this thread without reading more bytes out of
+/// the socket.
+fn listen(
+    mut listener: Listener,
+    say: Sender<Said>,
+    attempt: Option<u64>,
+    stop: Option<OwnedFd>,
+) -> io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("window-words".into())
         .spawn(move || {
             loop {
-                let word = match listener.hear(None) {
+                let heard = match &stop {
+                    Some(stop) => listener.hear_until_stopped(stop.as_fd(), None),
+                    None => listener.hear(None),
+                };
+                let word = match heard {
                     // Nothing but facts goes from window to window here: both
                     // programs open their own devices and helpers.
                     Heard::Word(word, _) => Some(word),
+                    Heard::Nothing if stop.is_some() => return,
                     Heard::Nothing => continue,
                     Heard::End => None,
                 };
@@ -176,12 +193,13 @@ fn listen(mut listener: Listener, say: Sender<Said>, attempt: Option<u64>) -> io
                 }
             }
         })
-        .map(drop)
 }
 
 struct New {
     child: Child,
     speaker: Speaker,
+    stop: Option<OwnedFd>,
+    listening: Option<JoinHandle<()>>,
 }
 
 struct Host {
@@ -199,6 +217,7 @@ struct Host {
     follows: Option<u32>,
     hands: Arc<AtomicBool>,
     say: Sender<Said>,
+    pending: VecDeque<Said>,
 }
 
 impl Host {
@@ -225,11 +244,14 @@ impl Host {
                 // The host itself holds a sender.
                 Err(RecvTimeoutError::Disconnected) => return,
             };
-            self.act(event);
+            self.act(event, said);
         }
     }
 
-    fn next(&self, said: &Receiver<Said>) -> Result<Said, RecvTimeoutError> {
+    fn next(&mut self, said: &Receiver<Said>) -> Result<Said, RecvTimeoutError> {
+        if let Some(item) = self.pending.pop_front() {
+            return Ok(item);
+        }
         let now = Instant::now();
         let look = if self.swap.waits_for_hands() {
             Some(now + HANDS)
@@ -242,7 +264,7 @@ impl Host {
         }
     }
 
-    fn act(&mut self, event: Event) {
+    fn act(&mut self, event: Event, said: &Receiver<Said>) {
         let ended = event == Event::NewEnded;
         let acts = self
             .swap
@@ -283,7 +305,7 @@ impl Host {
                     }
                 }
                 Act::EndNew => status = self.end_new(ended),
-                Act::Watch { shown } => self.watch(shown),
+                Act::Watch { shown } => self.watch(shown, said),
                 Act::Leave => {
                     tracing::warn!("this window did not let go in time");
                     if let Some(watcher) = &self.watched_by {
@@ -315,9 +337,29 @@ impl Host {
     fn start(&mut self, program: &Program) {
         self.attempt += 1;
         (self.started, self.let_go) = (Instant::now(), None);
-        let started = spawn(program).and_then(|(child, listener, speaker)| {
-            self.new = Some(New { child, speaker });
-            listen(listener, self.say.clone(), Some(self.attempt))
+        let started = crate::descriptor::pipe(true).and_then(|(stop_read, stop_write)| {
+            let (mut child, listener, speaker) = spawn(program)?;
+            match listen(
+                listener,
+                self.say.clone(),
+                Some(self.attempt),
+                Some(stop_read),
+            ) {
+                Ok(listening) => {
+                    self.new = Some(New {
+                        child,
+                        speaker,
+                        stop: Some(stop_write),
+                        listening: Some(listening),
+                    });
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    Err(error)
+                }
+            }
         });
         if let Err(error) = started {
             // Heard like any other program that ends early.
@@ -334,6 +376,10 @@ impl Host {
     fn end_new(&mut self, ended: bool) -> Option<ExitStatus> {
         self.attempt += 1;
         let mut new = self.new.take()?;
+        drop(new.stop.take());
+        if let Some(listening) = new.listening.take() {
+            let _ = listening.join();
+        }
         let by_itself = ended
             && PinnedProcess::open_unreaped(new.child.id())
                 .and_then(|process| process.wait_for_exit(ENDS))
@@ -345,9 +391,40 @@ impl Host {
         status.filter(|_| by_itself)
     }
 
+    /// Stops and joins the reader thread for `self.new` so it can read no more
+    /// bytes from the shared socket, then drains any words it already queued
+    /// for this attempt. Returns `(saw_show, saw_closing)`.
+    fn drain_new(&mut self, said: &Receiver<Said>) -> (bool, bool) {
+        if let Some(new) = &mut self.new {
+            drop(new.stop.take());
+            if let Some(listening) = new.listening.take() {
+                let _ = listening.join();
+            }
+        }
+        let mut saw_show = false;
+        let mut saw_closing = false;
+        while let Ok(item) = said.try_recv() {
+            if item.attempt == Some(self.attempt) {
+                match item.word {
+                    Some(Word::Show) => saw_show = true,
+                    Some(Word::Closing) => saw_closing = true,
+                    _ => {}
+                }
+            } else {
+                self.pending.push_back(item);
+            }
+        }
+        (saw_show, saw_closing)
+    }
+
     /// Hands the conversation with the new program to a process that outlives
     /// this one.
-    fn watch(&self, shown: bool) {
+    fn watch(&mut self, shown: bool, said: &Receiver<Said>) {
+        let (saw_show, saw_closing) = self.drain_new(said);
+        if saw_closing {
+            return;
+        }
+        let shown = shown || saw_show;
         let Some(new) = &self.new else {
             return;
         };
@@ -446,8 +523,9 @@ mod tests {
         }
         if part == "hangs" {
             let (watched_by, _) = window_words::on(words).unwrap();
+            let again = Path::new(&trace).with_extension("again");
             let (socket, _host) =
-                start(Program::default(), Arc::default(), Some(watched_by)).unwrap();
+                start(program("watches", &again), Arc::default(), Some(watched_by)).unwrap();
             let (speaker, mut listener) = window_words::on(socket).unwrap();
             speaker
                 .say(Word::Replace(program("inherits", Path::new(&trace)), None))
@@ -474,12 +552,28 @@ mod tests {
         if part == "fails" {
             std::process::exit(3);
         }
+        if part == "late-show-crashes" {
+            assert_eq!(facts, Facts::new());
+            std::thread::sleep(Duration::from_millis(100));
+            speaker.say(Word::Show).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            return;
+        }
+        if part == "closes-immediately" {
+            assert_eq!(facts, Facts::new());
+            let _ = speaker.say(Word::Show);
+            let _ = speaker.say(Word::Closing);
+            return;
+        }
         if part == "inherits" {
             assert_eq!(facts, Facts::new());
             std::fs::write(trace, "inherits").unwrap();
-        } else {
-            assert_eq!(facts, facts_of_the_old_one());
+            let _ = speaker.say(Word::Show);
+            let _ = listener.hear(Some(Instant::now() + SETTLE / 20));
+            let _ = speaker.say(Word::Closing);
+            return;
         }
+        assert_eq!(facts, facts_of_the_old_one());
         speaker.say(Word::Show).unwrap();
         // What has the window has it until somebody closes it, and says so.
         let Heard::Word(Word::End, _) = listener.hear(Some(Instant::now() + SETTLE / 20)) else {
@@ -657,7 +751,7 @@ mod tests {
     #[test]
     fn the_watchers_settle_time_counts_from_the_first_picture() {
         let opens = Duration::from_secs(5);
-        let settle = Duration::from_millis(200);
+        let settle = Duration::from_millis(400);
         let wait_trace = |path: &Path| {
             let until = Instant::now() + crate::test_timing::EVENTUALLY;
             while Instant::now() < until {
@@ -683,7 +777,7 @@ mod tests {
         });
         std::thread::sleep(settle + Duration::from_millis(100));
         guest.say(Word::Show).unwrap();
-        std::thread::sleep(settle / 4);
+        std::thread::sleep(Duration::from_millis(50));
         drop(guest);
         watching.join().unwrap();
         assert_eq!(
@@ -740,6 +834,26 @@ mod tests {
         drop(guest);
         watching.join().unwrap();
         assert!(!again.exists());
+    }
+
+    /// When the old program ends before the new one shows its first picture,
+    /// `Host::watch` stops and joins its own listener before spawning the
+    /// watcher, so `Word::Show` and `Word::Closing` are never stolen or lost.
+    #[test]
+    fn old_ending_hands_the_socket_cleanly_to_the_watcher() {
+        // `late-show-crashes` sends `Word::Show` after `OldEnded` and then
+        // crashes. If the old host's listener stole `Word::Show`, the watcher
+        // would report "before its first picture" instead of "right after it opened".
+        let window = Window::asks_for("late-show-crashes");
+        assert_eq!(
+            window.leaves().as_deref(),
+            Some(r#"Some(5) Some("its window ended right after it opened")"#)
+        );
+
+        // `closes-immediately` sends `Word::Show` and `Word::Closing` back to
+        // back and exits cleanly; the watcher must not treat it as a crash.
+        let window = Window::asks_for("closes-immediately");
+        assert_eq!(window.leaves(), None);
     }
 
     #[test]

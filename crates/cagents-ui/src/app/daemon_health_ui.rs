@@ -293,7 +293,7 @@ impl Cagents {
             self.daemon_health_ui.health,
             daemon_health::State::Incompatible { .. }
         ) && crate::device::selected().is_none()
-            && self.succession.changing()
+            && self.succession_changing()
         {
             return None;
         }
