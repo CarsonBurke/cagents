@@ -30,7 +30,7 @@ pub(in crate::host) use account_recovery::{REACHED, Reached};
 mod lost_execution;
 use lost_execution::*;
 pub(in crate::host) use lost_execution::{
-    fence_lost_automation, let_go_of_lost, lost_processes, nothing_runs,
+    SCHEDULED_AGENT, fence_lost_automation, let_go_of_lost, lost_processes, nothing_runs,
 };
 mod upgrade;
 use commands::*;
@@ -3638,6 +3638,15 @@ pub(super) fn settle_fresh_automation(
     };
     if !handle.is_completed() {
         return Err("The automation provider has not confirmed its stop".into());
+    }
+    if handle.awaits_close() {
+        // Its provider exited by itself. Only a close makes the helper publish
+        // the conversation's end, which its retirement and the transcript
+        // below are read from.
+        handle.decide_detached_work(super::agent_execution::detached_work_on_close(
+            host, source.id,
+        ));
+        handle.close_for_resume()?;
     }
     if handle.actor_identity().is_none() {
         // A completed local worker can still own a detached Codex app-server

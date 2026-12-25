@@ -7,6 +7,13 @@ use crate::{
     model::{AgentId, ChannelId},
 };
 
+/// What the commands that act on any session's agent take.
+const ANY_HANDLE: &str = "Agent handle or ID, or a session ID. Unique ID prefixes work";
+/// Whose agents they act on.
+const ANY_AGENT: &str = "The person, and an agent with Full approvals, can name any \
+    session's agent or chat, whoever started it. It keeps its owner. An agent with limited \
+    approvals can name only agents it started.";
+
 // Parsed once per CLI invocation and dispatched at once, so boxing `Spawn` would only add indirection.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
@@ -113,14 +120,16 @@ pub enum AgentCommand {
         #[command(flatten)]
         show: ShowArgs,
     },
-    /// Read an owned agent and its latest run.
+    /// Read an agent and its latest run.
+    #[command(after_help = ANY_AGENT)]
     Status {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         #[command(flatten)]
         show: ShowArgs,
     },
     /// List this caller's open agents without their results.
+    #[command(after_help = "`cagents sessions --all` lists every session's agents and chats.")]
     List {
         #[arg(long, value_name = "FIELDS", value_delimiter = ',', help = FIELDS_HELP,
             value_parser = clap::builder::PossibleValuesParser::new(LIST_FIELDS))]
@@ -147,14 +156,16 @@ pub enum AgentCommand {
         #[command(flatten)]
         show: ShowArgs,
     },
-    /// List the questions and approvals an owned agent is waiting on.
+    /// List the questions and approvals an agent is waiting on.
+    #[command(after_help = ANY_AGENT)]
     Requests {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
     },
-    /// Answer one of an owned agent's requests with one of its actions.
+    /// Answer one of an agent's requests with one of its actions.
+    #[command(after_help = ANY_AGENT)]
     Answer {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         /// The request ID `requests` lists.
         request: String,
@@ -166,14 +177,16 @@ pub enum AgentCommand {
         #[arg(long = "field", value_name = "FIELD=VALUE")]
         fields: Vec<String>,
     },
-    /// Interrupt an owned agent's active run.
+    /// Interrupt an agent's active run.
     #[command(
         after_help = "It also withdraws, unsent, the prompts you left waiting for the \
-        agent, and names them. Messages from others stay and run next. To stop the agent \
-        and tell it something else, use `agent send --interrupt`."
+        agent, and names them. Messages from others stay and run next, as does everything \
+        that waits for an agent you didn't start. To stop your agent and tell it something \
+        else, use `agent send --interrupt`. The person, and an agent with Full approvals, \
+        can name any session's agent or chat. It keeps its owner."
     )]
     Interrupt {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         /// Also stop the provider's background subagents with the interrupt,
         /// including any waiting on their own background work.
@@ -196,8 +209,9 @@ pub enum AgentCommand {
         settings: SettingsArgs,
     },
     /// Stop and close an agent, including its background subagents.
+    #[command(after_help = ANY_AGENT)]
     Close {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         #[arg(
             required_unless_present = "interrupted",
             conflicts_with = "interrupted"

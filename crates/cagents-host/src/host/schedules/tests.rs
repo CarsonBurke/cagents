@@ -294,6 +294,7 @@ fn a_schedule_that_cannot_be_saved_is_kept_and_saved_later() {
         held: HashMap::new(),
         exited: HashMap::new(),
         had_network: false,
+        network_by: Instant::now(),
     };
     let lineage = Lineage(TerminalId::new());
     let stopped = Lineage(TerminalId::new());
@@ -889,13 +890,19 @@ mod service {
         assert!(fixture.schedule(&chat).wakeup.is_none());
     }
 
-    /// A computer that never had a network may run its agents on a model of
-    /// its own.
+    /// After a restart the service can be there before the Wi-Fi is. A
+    /// computer that never has a network may run its agents on a model of its
+    /// own.
     #[test]
-    fn what_is_due_runs_where_there_never_was_a_network() {
+    fn what_is_due_runs_where_no_network_comes() {
         let fixture = Fixture::new();
         let chat = fixture.chat(true, false);
         fixture.due_wakeup(&chat, "/loop check CI");
+        let next = fixture.service.look(&fixture.host, false).unwrap();
+        assert_eq!(next, WAITING_RECHECK);
+        assert!(chat.provided.runs().is_empty());
+
+        fixture.service.work().network_by = Instant::now();
         fixture.service.look(&fixture.host, false).unwrap();
         until("the run's turn never started", || !chat.handle.is_idle());
         assert_eq!(chat.provided.runs(), ["/loop check CI"]);

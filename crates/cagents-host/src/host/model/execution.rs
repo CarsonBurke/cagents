@@ -26,6 +26,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// its provider asked it to sign in; the first run's ID follows.
 pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
 
+/// How the diagnostic begins of a run that another agent than its owner
+/// stopped; that agent's session follows.
+const STOPPED_BY_ANOTHER: &str = "Another agent stopped this run, from session ";
+
 // Archived automation agents keep their records and session IDs for Run
 // history. The view excludes them before any live inventory or limit is read.
 const LIVE_AGENT_ROWS: &str = "SELECT rowid, id, origin, record, session_id FROM agents WHERE closed=0 AND workspace_visible=1";
@@ -4356,13 +4360,14 @@ impl Registry {
             )?;
             return Ok(());
         }
-        if suspension.is_none() && self.cut_off_agent_run(run, now_ms)? {
+        let went_down = limits::went_down(&self.db, run, now_ms)?;
+        if suspension.is_none() && self.cut_off_agent_run(run, went_down, now_ms)? {
             return Ok(());
         }
         let (state, diagnostic) = if let Some(suspension) = suspension {
             (State::Cancelled, suspension.unconfirmed().to_owned())
         } else {
-            let over = limits::cut_and_over(&self.db, run)?;
+            let over = limits::cut_and_over(&self.db, run, went_down, now_ms)?;
             (
                 State::Interrupted,
                 over.unwrap_or_else(|| unproven.to_owned()),
@@ -4384,12 +4389,17 @@ impl Registry {
     }
 
     /// Has `run` go on from where it was cut off. False where it can't.
-    fn cut_off_agent_run(&mut self, run: &Run, now_ms: u64) -> Result<bool, String> {
+    fn cut_off_agent_run(
+        &mut self,
+        run: &Run,
+        went_down: bool,
+        now_ms: u64,
+    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let goes_on = limits::cut_off(&tx, run, now_ms)?.is_some();
+        let goes_on = limits::cut_off(&tx, run, went_down, now_ms)?.is_some();
         tx.commit().map_err(|error| error.to_string())?;
         Ok(goes_on)
     }
@@ -4474,6 +4484,34 @@ impl Registry {
         apply_run_update(&tx, run, update.clone(), now_ms, settler)?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Notes on the unfinished `run` that `by`, an agent that doesn't own it,
+    /// is stopping it, for the run's owner to read once it ended so. `None`
+    /// takes that back, where it couldn't be stopped. A run that says
+    /// something already, as that it waits for a slot, never started.
+    pub(in crate::host) fn note_run_stopped_by(
+        &mut self,
+        run: RunId,
+        by: Option<Lineage>,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut run = read_agent_run(&tx, run)?;
+        let said = run.result.diagnostic.as_deref();
+        if run.state.is_terminal() || said.is_some_and(|said| !said.starts_with(STOPPED_BY_ANOTHER))
+        {
+            return Ok(());
+        }
+        run.result.diagnostic = by.map(|by| format!("{STOPPED_BY_ANOTHER}{by}"));
+        tx.execute(
+            "UPDATE agent_runs SET record = ?2 WHERE id = ?1",
+            params![run.id.to_string(), encode(&run)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// Cancels `run` as its agent closes. Unlike its dispatcher, the close
@@ -4661,11 +4699,17 @@ fn apply_run_update(
             run.provider_key = Some(provider_key);
             // A run carrying on the turn an update stopped began then.
             run.started_ms.get_or_insert(now_ms);
+            limits::went_on(tx, id, now_ms)?;
             run.state = State::Running;
         }
         Update::Waiting => run.state = State::Waiting,
         Update::Resumed => run.state = State::Running,
         Update::Finished { state, mut result } => {
+            let stopped_by = run
+                .result
+                .diagnostic
+                .clone()
+                .filter(|said| said.starts_with(STOPPED_BY_ANOTHER));
             // One that waited for an agent slot starts no more.
             result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
             // The turn a usage limit stopped may go on under another account.
@@ -4812,7 +4856,18 @@ fn apply_run_update(
             };
             if let Some(left) = left {
                 let provider = read_agent(tx, run.agent)?.spec.provider;
+                let went_on = left.went_on_by_itself();
                 result = left.followed_by(provider, result);
+                // Nothing else in the result says that nobody asked for this.
+                if result.diagnostic.is_none() {
+                    result.diagnostic = went_on;
+                }
+            }
+            if let Some(by) = stopped_by.filter(|_| state != State::Succeeded) {
+                result.diagnostic = Some(match result.diagnostic.take() {
+                    Some(ended) if !ended.starts_with(&by) => format!("{by}\n{ended}"),
+                    _ => by,
+                });
             }
             result.bound();
             run.result = result;

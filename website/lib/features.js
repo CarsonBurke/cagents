@@ -162,7 +162,7 @@ export const features = {
     group: "Code",
     icon: "editor",
     title: "Ceditor: a code editor beside your coding agents · cagents",
-    description: "Edit the files your agent is changing, with language servers, find and replace and editable diffs, or run Ceditor as a standalone editor on Linux.",
+    description: "Edit the files your agent is changing, with language servers, find and replace and diffs, or run Ceditor as a standalone editor on Linux.",
     screenshot: "editor",
     highlights: [
       "Autosaves, and never overwrites a file changed on disk",
