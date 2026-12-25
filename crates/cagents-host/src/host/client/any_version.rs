@@ -154,8 +154,7 @@ fn hello(host: &SharedHost) -> Hello {
 
 /// Whether ordinary requests are admitted.
 fn serving(host: &SharedHost) -> bool {
-    host.startup_state() == StartupState::Ready
-        && host.lifecycle().taking_up().is_open()
+    host.lifecycle().startup_state_for_clients() == StartupState::Ready
         && host.shutdown_state() == ShutdownState::Running
 }
 
@@ -174,7 +173,7 @@ fn tree() -> Option<PathBuf> {
 }
 
 fn status(host: &SharedHost) -> Status {
-    let (returning, startup_trouble) = match host.startup_state() {
+    let (returning, startup_trouble) = match host.lifecycle().startup_state_for_clients() {
         StartupState::Ready => (0, None),
         StartupState::Restoring { awaiting } => (awaiting, None),
         StartupState::Retained { detail } => (0, Some(detail)),

@@ -173,8 +173,13 @@ fn a_start_is_restoring_until_every_session_is_settled() {
         host.startup_state(),
         StartupState::Restoring { awaiting: 0 }
     );
+    // The services go by the sessions being there, and clients by both.
     taking_up.all_settled();
     assert_eq!(host.startup_state(), StartupState::Ready);
+    let told = || host.lifecycle().startup_state_for_clients();
+    assert_eq!(told(), StartupState::Restoring { awaiting: 0 });
+    taking_up.open();
+    assert_eq!(told(), StartupState::Ready);
     // No helper holds either, so neither is still to come.
     assert_eq!(taking_up.still_left(&host), BTreeSet::new());
 }

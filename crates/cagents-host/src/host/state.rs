@@ -547,6 +547,19 @@ impl SharedLifecycle {
         state
     }
 
+    /// [`Self::startup_state`], as clients are told it. "Ready" says there that
+    /// the services were tried too, so that whoever judges this version can ask
+    /// what it goes without. They start with every session settled, and go by
+    /// that.
+    pub(in crate::host) fn startup_state_for_clients(&self) -> StartupState {
+        match self.startup_state() {
+            StartupState::Ready if !self.taking_up().is_open() => {
+                StartupState::Restoring { awaiting: 0 }
+            }
+            state => state,
+        }
+    }
+
     pub(in crate::host) fn startup_state_before_publication(&self) -> StartupState {
         #[cfg(debug_assertions)]
         if let Some(held) = super::fixture_startup_recovery::held() {
