@@ -224,8 +224,14 @@ impl Service {
     }
 
     pub fn assert_stays_away(&mut self) {
-        self.wait_until_none_is_left();
+        self.assert_nobody_has_its_place();
         assert!(!self.socket().exists());
+    }
+
+    /// As [`assert_stays_away`](Self::assert_stays_away), though the socket's
+    /// file may be left.
+    pub fn assert_nobody_has_its_place(&mut self) {
+        self.wait_until_none_is_left();
         assert!(!HostLease::is_held_at(&self.socket()).unwrap());
     }
 
@@ -367,22 +373,7 @@ fn a_daemon_that_is_killed_right_after_it_was_asked_to_stop_stays_away() {
     let _ = connection.read(&mut [0]);
     kill_and_see_it_gone(first);
 
-    // The kill can leave the socket's file behind, but nobody is there.
-    let deadline = Instant::now() + SOON;
-    loop {
-        let _ = service.first.try_wait();
-        let left = service.processes();
-        if left.is_empty() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "still there: {left:?}: {}",
-            service.log()
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(!HostLease::is_held_at(&service.socket()).unwrap());
+    service.assert_nobody_has_its_place();
 }
 
 #[test]
