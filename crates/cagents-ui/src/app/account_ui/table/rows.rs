@@ -271,7 +271,7 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
             text: if account::reports_usage_limits(account.account.provider) {
                 out_of_usage(snapshot, limit, now)
             } else {
-                "No allowance".to_owned()
+                "No usage available".to_owned()
             },
             tip: snapshot.detail.clone(),
             remedy: None,

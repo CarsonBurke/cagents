@@ -2641,6 +2641,12 @@ impl Cagents {
                     .map_or_else(Task::none, |dialog| dialog.edit_branch(value));
                 Task::batch([issue, self.compare_worktree_base()])
             }
+            Message::WorktreePrefixChanged(value) => {
+                if let Some(dialog) = &mut self.dialogs.worktree {
+                    dialog.edit(WorktreeField::Prefix, value);
+                }
+                self.compare_worktree_base()
+            }
             Message::WorktreeIssueAnswered { typed, answer } => match answer {
                 Some(answer) => self.finish_worktree_issue(&typed, *answer),
                 None => Task::none(),
