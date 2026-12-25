@@ -63,6 +63,23 @@ impl Process {
         Self::read(self.pid).is_ok_and(|actual| actual == *self)
     }
 
+    /// Whether this exact process is certainly gone: nothing holds its pid, or
+    /// a later process does. [`Self::is_current`] also denies a process it
+    /// failed to read, as when this one is out of descriptors, so nothing may
+    /// discard a process's evidence on that answer.
+    #[cfg(feature = "host")]
+    pub fn is_gone(&self) -> bool {
+        self.absent_from(Self::read(self.pid))
+    }
+
+    #[cfg(feature = "host")]
+    fn absent_from(&self, read: io::Result<Self>) -> bool {
+        match read {
+            Ok(actual) => actual != *self,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    }
+
     /// A path that reaches the executable this process runs, for its
     /// identity. Linux names the running image itself, which stays valid when
     /// its pathname is replaced or removed; a caller confirms
@@ -975,7 +992,7 @@ fn ended_with_holder(record: &Record) -> bool {
 
 #[cfg(feature = "host")]
 pub fn discover(directory: &Path, boot: &BootId, kind: Kind) -> Result<Vec<Record>, String> {
-    discover_inner(directory, boot, kind, false)
+    discover_inner(directory, boot, kind, false, Process::read)
 }
 
 #[cfg(feature = "host")]
@@ -984,7 +1001,7 @@ pub fn recovery_candidates(
     boot: &BootId,
     kind: Kind,
 ) -> Result<Vec<Record>, String> {
-    discover_inner(directory, boot, kind, true)
+    discover_inner(directory, boot, kind, true, Process::read)
 }
 
 #[cfg(feature = "host")]
@@ -993,6 +1010,7 @@ fn discover_inner(
     boot: &BootId,
     kind: Kind,
     recovery: bool,
+    inspect: impl Fn(i32) -> io::Result<Process>,
 ) -> Result<Vec<Record>, String> {
     crate::secure_file::prepare_private_directory(directory).map_err(|error| error.to_string())?;
     let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
@@ -1019,7 +1037,9 @@ fn discover_inner(
             tracing::warn!(path = %path.display(), "ignored unrelated holder record");
             continue;
         }
-        if !record.holder.is_current() {
+        // A holder that could not be read may still serve its terminal, so its
+        // record stays and reaching it decides.
+        if record.holder.absent_from(inspect(record.holder.pid)) {
             // Candidate intake grants no mutation authority over the other
             // package's evidence, including an unresolved orphan root.
             if record.application == crate::instance::APPLICATION_ID && ended_with_holder(&record) {
@@ -1778,6 +1798,33 @@ mod tests {
             proof.remove(endpoint.parent().unwrap());
             assert!(!endpoint.exists());
         }
+    }
+
+    /// Being out of descriptors says nothing about a holder. Dropping its
+    /// record would leave a live shell that nothing can reach or close.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_holder_that_cannot_be_read_keeps_its_discovery_record() {
+        let directory = crate::test_fixture::tempdir_with_prefix("holder-unread-").unwrap();
+        let directory = directory.path();
+        let holder = record();
+        holder.create(directory).unwrap();
+        let path = holder.path(directory);
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
+            let unread = || Err(io::Error::from_raw_os_error(code));
+            assert!(!holder.holder.absent_from(unread()), "{code}");
+            assert_eq!(
+                discover_inner(directory, &holder.boot, holder.kind, false, |_| unread()).unwrap(),
+                vec![holder.clone()],
+                "{code}"
+            );
+            assert!(path.exists(), "{code}");
+        }
+        let left = discover_inner(directory, &holder.boot, holder.kind, false, |_| {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert!(left.unwrap().is_empty());
+        assert!(!path.exists(), "a holder that is gone leaves no record");
     }
 
     #[cfg(feature = "host")]
