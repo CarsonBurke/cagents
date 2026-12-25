@@ -492,6 +492,169 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
     assert!(app.core.main_window_id().is_none());
 }
 
+/// What a switch, or opening a device's window, was refused for now.
+fn switch_refusal(app: &Cagents) -> Option<&str> {
+    app.notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(NoticeKey::DeviceSwitch))
+        .map(|entry| entry.notice.message.as_str())
+}
+
+/// Each refusal is shown in Notices, and goes once what it names is over.
+#[test]
+fn a_refused_switch_says_why_until_that_is_over() {
+    use super::super::tests::editing_repository_app;
+
+    let (mut app, _) = editing_repository_app();
+    app.device_ui.devices = vec!["fixture-device".into(), "other-device".into()];
+    let look = |app: &mut Cagents| drop(app.update(Message::Device(Action::Menu(false))));
+
+    app.device_ui.busy = true;
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert_eq!(
+        switch_refusal(&app),
+        Some("Wait for the current device operation to finish, then try again.")
+    );
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+    look(&mut app);
+    assert!(switch_refusal(&app).is_some(), "it is still under way");
+    app.device_ui.busy = false;
+    look(&mut app);
+    assert_eq!(switch_refusal(&app), None);
+
+    let (_, opened) = OpenedSwitch::target(
+        "fixture-device",
+        WindowOrigin {
+            name: "primary".into(),
+            takes_place: true,
+        },
+    );
+    app.device_ui.ready_switch = Some(opened);
+    drop(app.update(Message::Device(Action::Device(1))));
+    assert_eq!(
+        switch_refusal(&app),
+        Some("Finish switching or keep both windows before choosing another device.")
+    );
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+    drop(app.update(Message::Device(Action::KeepBothWindows)));
+    assert_eq!(switch_refusal(&app), None);
+
+    drop(app.update(Message::Device(Action::DeviceOpened {
+        device: "fixture-device".into(),
+        result: Err(OpenFailure::Other("Couldn't reach fixture-device.".into())),
+        replace: true,
+        source_token: None,
+    })));
+    look(&mut app);
+    assert_eq!(switch_refusal(&app), Some("Couldn't reach fixture-device."));
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(app.device_ui.busy(), "it tries again");
+    assert_eq!(switch_refusal(&app), None);
+}
+
+/// The window a switch opened hears that the first one is still open until the
+/// person decides, whichever comes first: their choice or its answer.
+#[test]
+fn keeping_both_windows_ends_the_report_that_one_waits() {
+    use std::io::Read as _;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (_, opened) = OpenedSwitch::target(
+        "fixture-device",
+        WindowOrigin {
+            name: "primary".into(),
+            takes_place: true,
+        },
+    );
+    let slot = opened.slot.clone();
+    let report = |app: &mut Cagents| {
+        let (kept, mut heard) = std::os::unix::net::UnixStream::pair().unwrap();
+        heard.set_nonblocking(true).unwrap();
+        drop(app.update(Message::Device(Action::HeldWindowReported {
+            slot: slot.clone(),
+            report: Some(std::sync::Arc::new(crate::instance::HeldWindowReport::new(
+                kept,
+            ))),
+        })));
+        move || matches!(heard.read(&mut [0; 1]), Ok(0))
+    };
+    app.device_ui.ready_switch = Some(opened);
+    let mut ended = report(&mut app);
+    assert!(!ended(), "it still waits");
+    drop(app.update(Message::Device(Action::KeepBothWindows)));
+    assert!(ended());
+
+    let mut ended = report(&mut app);
+    assert!(ended(), "it was settled before the answer came");
+}
+
+/// The window switched to says which one is still open, why, and how to get to
+/// it, until that one closes or is kept.
+#[test]
+fn a_window_left_open_by_a_switch_is_named_until_it_lets_go() {
+    use crate::instance::{HeldWindow, HeldWindowNotice};
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let held = |device: Option<&str>| {
+        let (connection, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        HeldWindowNotice::new(
+            HeldWindow {
+                slot: "first".into(),
+                device: device.map(Into::into),
+                reason: "Finish saving or resolve your editor changes.".into(),
+            },
+            connection,
+        )
+    };
+    let said = |app: &Cagents| {
+        let entry = app
+            .notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::WindowStillOpen("first".into())))?;
+        let [show] = &app.entry_actions(entry)[..] else {
+            panic!("it offers one way there");
+        };
+        assert_eq!(show.label, "Show it");
+        assert!(matches!(
+            &show.message,
+            Message::Device(Action::ShowWindow(slot)) if slot == "first"
+        ));
+        Some(entry.notice.message.clone())
+    };
+    let earlier = held(None);
+    drop(app.update(Message::Device(Action::WindowHeld(earlier.clone()))));
+    assert_eq!(
+        said(&app).as_deref(),
+        Some(
+            "Your window on this computer is still open: Finish saving or resolve your editor changes."
+        )
+    );
+    let last = held(Some("fixture-device"));
+    drop(app.update(Message::Device(Action::WindowHeld(last.clone()))));
+    drop(app.update(Message::Device(Action::WindowReleased(earlier))));
+    assert_eq!(
+        said(&app).as_deref(),
+        Some(
+            "Your window on fixture-device is still open: Finish saving or resolve your editor changes."
+        ),
+        "what the window said since still holds"
+    );
+    drop(app.update(Message::Device(Action::WindowReleased(last.clone()))));
+    assert_eq!(said(&app), None);
+
+    // Showing one that has closed meanwhile finds that out.
+    drop(app.update(Message::Device(Action::WindowHeld(last))));
+    let shown = |result| {
+        Message::Device(Action::WindowShown {
+            slot: "first".into(),
+            result,
+        })
+    };
+    drop(app.update(shown(Ok(true))));
+    assert!(said(&app).is_some());
+    drop(app.update(shown(Ok(false))));
+    assert_eq!(said(&app), None);
+}
+
 #[test]
 fn finishing_with_a_closed_destination_preserves_the_source() {
     let mut app = super::super::tests::context_inspector_test_app(false);

@@ -180,6 +180,13 @@ pub(super) enum NoticeKey {
     WorktreeRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
+    /// The window in this slot, which a switch to this one left open. It
+    /// closing, or its person keeping both, withdraws this.
+    WindowStillOpen(String),
+    /// Switching this window to another device, or opening a device's window,
+    /// which couldn't be done. What stood in the way being over withdraws
+    /// this, and so does trying again.
+    DeviceSwitch,
     /// The device's home disk is almost full, said once until it has room.
     DiskNearlyFull,
     /// Preparing to check out the pull request reviewed in this card.
