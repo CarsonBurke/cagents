@@ -1,5 +1,55 @@
 use super::*;
 
+/// Why an idle provider isn't known to have retired.
+pub struct RetirementUnconfirmed {
+    pub(super) error: String,
+    /// The proxy whose helper didn't answer, and until when that helper may
+    /// still act on the request.
+    pub(super) pending: Option<(RemoteActor, Instant)>,
+}
+
+impl RetirementUnconfirmed {
+    /// Waits until the helper can't act on the request any more, which the
+    /// caller's reservation of the chat has to outlast. The observer then
+    /// learns the result of any close already admitted.
+    pub fn wait(self) -> String {
+        if let Some((actor, deadline)) = self.pending {
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            actor
+                .0
+                .retirement_unconfirmed
+                .store(true, Ordering::Release);
+            actor.0.wake.notify();
+        }
+        self.error
+    }
+
+    /// [`Self::wait`] on a thread of its own, if there is anything to wait
+    /// for, and then `done`.
+    pub fn wait_aside(self, done: impl FnOnce(String) + Send + 'static) {
+        if self.pending.is_some() {
+            thread::spawn(move || done(self.wait()));
+        } else {
+            done(self.error);
+        }
+    }
+}
+
+impl From<String> for RetirementUnconfirmed {
+    fn from(error: String) -> Self {
+        Self {
+            error,
+            pending: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for RetirementUnconfirmed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(formatter)
+    }
+}
+
 impl RemoteActor {
     pub fn call<T: DeserializeOwned>(&self, method: &str, args: Value) -> Result<T, String> {
         self.call_until(method, args, Instant::now() + TIMEOUT)
@@ -1186,24 +1236,23 @@ impl RemoteActor {
         &self,
         generation: u64,
         detached: DetachedWork,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, RetirementUnconfirmed> {
         let expires_at =
             crate::process::clock::since_boot().map_err(|error| error.to_string())? + TIMEOUT;
         let deadline = Instant::now() + TIMEOUT;
-        let response = self.call_until(
-            "try_retire_idle_provider",
-            json!([generation, detached == DetachedWork::Spare, expires_at]),
-            deadline,
-        );
-        if response.is_err() {
-            // The exchange can disconnect early after the helper accepted
-            // the request. Keep the daemon reservation until it expires.
-            // The observer learns the result of any close already admitted.
-            thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            self.0.retirement_unconfirmed.store(true, Ordering::Release);
-            self.0.wake.notify();
-        }
-        match response? {
+        let response = self
+            .call_until(
+                "try_retire_idle_provider",
+                json!([generation, detached == DetachedWork::Spare, expires_at]),
+                deadline,
+            )
+            // The exchange can disconnect early after the helper accepted the
+            // request.
+            .map_err(|error| RetirementUnconfirmed {
+                error,
+                pending: Some((self.clone(), deadline)),
+            })?;
+        match response {
             ConditionalClosePublication::Changed => {
                 self.refresh_after_refused_close();
                 Ok(false)

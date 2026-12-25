@@ -48,6 +48,7 @@ use std::{
 pub mod startup_observation;
 
 mod commands;
+pub use commands::RetirementUnconfirmed;
 mod server;
 use server::Server;
 mod wire;

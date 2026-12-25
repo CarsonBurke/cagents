@@ -379,30 +379,14 @@ impl Retirement {
                 return false;
             }
         };
-        let supports_retirement = self.candidate.handle.supports_provider_retirement() && {
-            #[cfg(test)]
-            {
-                !super::outdated_test_override::forces_legacy_stop(id)
-            }
-            #[cfg(not(test))]
-            {
-                true
-            }
-        };
-        let handle = &self.candidate.handle;
-        let retired = super::ask_while_idle(handle, self.candidate.generation, |generation| {
-            if supports_retirement {
-                handle.try_retire_idle_provider(generation, detached)
-            } else {
-                // Older retained helpers (such as 0.2.9) predate
-                // `try_retire_idle_provider` but support `try_stop_if_idle`,
-                // which enforces all helper-side `IdleClose::Capacity` safety
-                // checks (background tasks, scheduled work, queued messages,
-                // pending inputs). Never fall back to `try_close_if_idle`,
-                // which skips them.
-                handle.try_stop_if_idle(generation, detached)
-            }
-        });
+        let retired = super::stop_while_idle(
+            id,
+            &self.candidate.handle,
+            self.candidate.generation,
+            true,
+            detached,
+        )
+        .map_err(chat::runtime::RetirementUnconfirmed::wait);
         if retired.is_err() {
             stopping.defer_until_settled();
         } else {

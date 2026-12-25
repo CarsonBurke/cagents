@@ -2677,6 +2677,21 @@ fn conditional_idle_close_keeps_provider_owned_queued_input() {
     assert!(!actor.is_completed());
 }
 
+/// The caller learns at once that nobody answered, and whoever keeps the chat
+/// reserved lets input in only once the helper can't act on the request.
+#[test]
+fn an_unanswered_retirement_returns_before_its_request_expires() {
+    let actor = RemoteActor::fixture();
+    let mut unconfirmed = actor
+        .try_retire_idle_provider(0, DetachedWork::Spare)
+        .unwrap_err();
+    assert!(!actor.retirement_unconfirmed());
+    let (_, expires) = unconfirmed.pending.as_mut().unwrap();
+    *expires = Instant::now();
+    unconfirmed.wait();
+    assert!(actor.retirement_unconfirmed());
+}
+
 #[test]
 fn retirement_refusal_leaves_provider_and_generation_unchanged() {
     let mut fixture = resident_fixture();

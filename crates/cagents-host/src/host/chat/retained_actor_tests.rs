@@ -2754,10 +2754,9 @@ fn sigkill_host_fixture(semantic_held: bool) {
         snapshot.generation,
         crate::daemon::owned_children::DetachedWork::Stop,
     );
-    assert_eq!(
-        retirement,
-        Ok(false),
-        "idle retirement must keep the provider"
+    assert!(
+        matches!(retirement, Ok(false)),
+        "idle retirement must keep the provider: {retirement:?}"
     );
     assert!(
         handle
@@ -6521,11 +6520,48 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
     let handed = crate::host::agent_execution::tests::HandedOver::record(&host, &current);
     assert!(!handed.closed_on_purpose());
 
+    // The chat's pane is saved, as every window's is.
+    {
+        use crate::workspace_model::views::{Pane, Scope};
+        let registry = super::super::workspace::writer(&host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: root.join("project"),
+                name: "Make room fixture".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Worktree {
+                    repository: root.join("project"),
+                    path: root.join("project"),
+                },
+                panes: vec![Pane {
+                    id: crate::model::CardId::new(),
+                    title: "Finished Claude".into(),
+                    user_title: None,
+                    agent_title: None,
+                    kind: crate::model::CardKind::Chat(current),
+                    width_fraction: 1.0,
+                    scope: Some(root.join("project")),
+                    pending_terminal_start: false,
+                }],
+                closed: vec![],
+            })
+            .unwrap();
+    }
+
     // Hidden, the finished chat makes room.
     set_visible(first, false);
     let second = start(1).unwrap();
     assert!(first_handle.is_completed() && first_handle.attachment_snapshot().exited);
     assert!(!first_handle.owns_work());
+    assert!(
+        first_handle.provider_parked(),
+        "a message to the stopped chat could not reopen it"
+    );
     assert!(handed.closed_on_purpose());
     {
         let state = host.lock().unwrap();
@@ -6579,6 +6615,10 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
     let resumed = host.lock().unwrap().chats[&started.id].handle();
     cleanup.0.push(resumed.actor_identity().unwrap().record);
     assert!(second_handle.is_completed());
+    assert!(
+        !second_handle.provider_parked(),
+        "no saved pane could reopen it, so a message to it must be refused"
+    );
     assert_eq!(capacity::usage(&host.lock().unwrap()), 1);
     wait_until(
         || resumed.attachment_snapshot().ready,
