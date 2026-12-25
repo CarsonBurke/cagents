@@ -70,6 +70,11 @@ use crate::terminal::{
 /// word a test filter or a person would type.
 const ARGUMENT: &str = "--cagents-terminal-holder";
 /// Protocol 1 holders could not be detached.
+///
+/// Stays as it is from here on, as does [`HISTORY_VERSION`]: a holder runs on
+/// across updates and the way back, and an earlier version adopts no holder
+/// with a later number. What a later one says besides is a field that an
+/// earlier one leaves out.
 const PROTOCOL: u32 = 5;
 /// The holders a daemon can adopt: any that speak detaching.
 const ADOPTABLE: std::ops::RangeInclusive<u32> = 2..=PROTOCOL;
@@ -3187,12 +3192,19 @@ fn hand_over_with(
                 .live_proof()
                 .ok_or(io::ErrorKind::PermissionDenied)?,
         )?;
-        if next.source.launch != current.source.launch
-            || next.execution_recipe != current.execution_recipe
-            || (next.source != current.source
+        // The service may be of a version that knows less of them than this
+        // holder does.
+        let same_execution = match (&next.execution_recipe, &current.execution_recipe) {
+            (Some(next), Some(current)) => next.starts_the_same(current),
+            (None, None) => true,
+            _ => false,
+        };
+        if !next.source.launch.starts_the_same(&current.source.launch)
+            || !same_execution
+            || (!next.source.same_ownership(&current.source)
                 && !next.previous_sources.iter().any(|source| {
                     source.id == current.source.id
-                        && source.launch == current.source.launch
+                        && source.launch.starts_the_same(&current.source.launch)
                         && source.continuity.live_proof() == current.source.continuity.live_proof()
                 }))
             || !next.preserves_history(current).map_err(io::Error::other)?

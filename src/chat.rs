@@ -598,7 +598,6 @@ impl From<crate::device::DeviceUnavailable> for StartFailure {
 /// A cagents-owned immutable image identity. The UUID receipt is authority;
 /// the device-wide number is only its stable, human-readable label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ImageReference {
     pub id: uuid::Uuid,
     pub number: u64,
@@ -802,6 +801,10 @@ pub enum NativeContinuity {
 
 impl NativeContinuity {
     /// Current retained-actor helper protocol version.
+    ///
+    /// Stays as it is: a helper runs on across updates and the way back, and
+    /// every version takes only a helper with its own number. What a later
+    /// helper can do besides is a method that an earlier one doesn't know.
     pub const RETAINED_ACTOR_PROTOCOL: u32 = 2;
 
     /// Returns the retained-actor protocol version if this continuity is
@@ -3902,6 +3905,13 @@ pub struct Item {
 }
 
 impl Item {
+    /// Whether this stands for a message that this version can't read, which
+    /// may be anyone's; see [`subject::UNREAD_ITEM`].
+    pub fn is_unread(&self) -> bool {
+        self.role == Role::System
+            && matches!(&self.content, ItemContent::Text { text, .. } if text == subject::UNREAD_ITEM)
+    }
+
     /// Whether this is a reader's message that reached work the reader had
     /// begun ([`Phase::Steer`]), rather than one that began an exchange.
     /// Unknown for a message from a daemon before protocol
@@ -4230,6 +4240,10 @@ impl Request {
     }
 }
 
+/// What waits for a person's answer. A version that doesn't know a field a
+/// later one adds, here or in any part of it, takes the request for one it
+/// can't read whole, unless the field is empty, `false` or zero: let that mean
+/// the same as leaving the field out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct Request {
