@@ -83,11 +83,11 @@ impl Application for Editor {
                     add_notice(&mut notice, error);
                     false
                 });
-        let shortcuts =
-            crate::preferences::load_shortcuts(&flags.settings_path).unwrap_or_else(|error| {
-                add_notice(&mut notice, error);
-                crate::preferences::EditorShortcuts::default()
-            });
+        let (shortcuts, shortcut_notice) = crate::preferences::load_shortcuts(&flags.settings_path)
+            .unwrap_or_else(|error| (crate::preferences::EditorShortcuts::default(), Some(error)));
+        if let Some(shortcut_notice) = shortcut_notice {
+            add_notice(&mut notice, shortcut_notice);
+        }
         let shortcut_draft = shortcuts.clone();
         let mut targets = flags.targets;
         let mut startup_paths = saved_session.startup_paths(targets.is_empty());
@@ -2147,8 +2147,10 @@ impl Application for Editor {
                             ])
                         })
                         .collect::<Vec<_>>();
-                    let shortcuts =
-                        self.capture_preference(PreferenceWrite::Shortcuts(self.shortcuts.clone()));
+                    let shortcuts = self.capture_preference(PreferenceWrite::Shortcuts {
+                        shortcuts: self.shortcuts.clone(),
+                        reset: true,
+                    });
                     Task::batch([
                         self.set_language_server_assistance(false),
                         self.appearance(),
@@ -2165,9 +2167,12 @@ impl Application for Editor {
                             self.shortcuts = self.shortcut_draft.clone();
                             if self.settings_writable {
                                 let shortcuts = self.shortcuts.clone();
-                                return preference_task(
-                                    self.capture_preference(PreferenceWrite::Shortcuts(shortcuts)),
-                                );
+                                return preference_task(self.capture_preference(
+                                    PreferenceWrite::Shortcuts {
+                                        shortcuts,
+                                        reset: false,
+                                    },
+                                ));
                             }
                         }
                         Err(error) => self.set_notice(NoticeSource::Shortcut, Some(error)),

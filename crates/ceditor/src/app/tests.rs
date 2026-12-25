@@ -6793,6 +6793,69 @@ fn a_shortcut_error_goes_once_the_shortcut_is_valid() {
 }
 
 #[test]
+fn an_ignored_shortcut_entry_costs_only_itself_and_survives_an_edit() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings_path = directory.path().join("settings.toml");
+    let path = directory.path().join("shortcuts.toml");
+    std::fs::write(
+        &path,
+        "search_files = \"Alt+F\"\ngo_to_line = 5\nsplit_editor = \"Ctrl+E\"\nback = \"Ctrl+G\"\n",
+    )
+    .unwrap();
+    let mut app = started(&settings_path, true, |_| Ok(()));
+    assert_eq!(app.shortcuts.find_in_file, "Alt+F");
+    assert_eq!(app.shortcuts.back, "Ctrl+G");
+    assert_eq!(app.shortcuts.go_to_line, "", "Ctrl+G is Back's");
+    let notices = app.notices_text().unwrap();
+    assert!(notices.contains("go_to_line") && notices.contains("split_editor"));
+    assert!(!notices.contains("search_files"));
+
+    // The entry another version wrote stays, though this one can't use it.
+    app.settings_writable = true;
+    let task = app.update(Message::ShortcutChanged(
+        EditorShortcut::QuickOpen,
+        "Alt+P".into(),
+    ));
+    run_tasks(&mut app, task);
+    let saved: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let entry = |key: &str| saved.get(key).and_then(toml::Value::as_str);
+    assert_eq!(entry("split_editor"), Some("Ctrl+E"));
+    assert_eq!(entry("find_in_file"), Some("Alt+F"));
+    assert_eq!(entry("search_files"), None);
+    assert_eq!(entry("quick_open"), Some("Alt+P"));
+    assert_eq!(entry("back"), Some("Ctrl+G"));
+}
+
+#[test]
+fn a_shortcut_file_that_cannot_be_read_is_replaced_only_by_a_reset() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = loaded(&directory);
+    let path = directory.path().join("shortcuts.toml");
+    let broken = "back = \"Alt+B\"\nforward = \"Alt+N\n";
+    std::fs::write(&path, broken).unwrap();
+    let task = app.update(Message::ShortcutChanged(
+        EditorShortcut::GoToLine,
+        "Alt+G".into(),
+    ));
+    run_tasks(&mut app, task);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    assert!(
+        app.notices_text()
+            .unwrap()
+            .contains("Shortcuts weren't saved")
+    );
+
+    app.settings_open = true;
+    drop(app.update(Message::ResetSettings));
+    let task = app.update(Message::ResetSettings);
+    run_tasks(&mut app, task);
+    assert_eq!(
+        crate::preferences::load_shortcuts(&app.settings_path),
+        Ok((crate::preferences::EditorShortcuts::default(), None))
+    );
+}
+
+#[test]
 fn a_review_alert_without_its_repository_says_so_once_and_is_dropped_by_dismiss() {
     use cagents::notifications::{Target, review::ReviewRequest};
     use cagents_ui_kit::notifications_ui::Action as Observed;

@@ -1369,7 +1369,11 @@ enum PreferenceWrite {
         settings: SettingsWrite,
         enabled: bool,
     },
-    Shortcuts(crate::preferences::EditorShortcuts),
+    Shortcuts {
+        shortcuts: crate::preferences::EditorShortcuts,
+        /// Replaces the file rather than keeping entries it alone has.
+        reset: bool,
+    },
     Session(crate::preferences::Session),
 }
 
@@ -1378,7 +1382,7 @@ impl PreferenceWrite {
         match self {
             Self::Settings(_) => PreferenceFile::Settings,
             Self::Assistance { .. } => PreferenceFile::Assistance,
-            Self::Shortcuts(_) => PreferenceFile::Shortcuts,
+            Self::Shortcuts { .. } => PreferenceFile::Shortcuts,
             Self::Session(_) => PreferenceFile::Session,
         }
     }
@@ -1413,8 +1417,8 @@ impl PreferenceSave {
                 lanes.write_settings(&self.path, self.generation, settings)?;
                 crate::preferences::save_language_server_assistance(&self.path, enabled)
             }
-            PreferenceWrite::Shortcuts(shortcuts) => {
-                crate::preferences::save_shortcuts(&self.path, &shortcuts)
+            PreferenceWrite::Shortcuts { shortcuts, reset } => {
+                crate::preferences::save_shortcuts(&self.path, &shortcuts, reset)
             }
             PreferenceWrite::Session(session) => {
                 crate::preferences::save_session(&self.path, &session)
