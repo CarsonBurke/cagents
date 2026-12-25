@@ -27,8 +27,68 @@ struct Rule {
     protocol: String,
     ports: String,
     destination: String,
+    /// `None` when it can't be told which phones the rule is about.
+    source: Option<Subnet>,
     /// `None` for every interface.
     interface: Option<String>,
+}
+
+/// Whether a phone gets in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    Allowed,
+    Blocked,
+    /// The rules treat some phones unlike others, by an address that isn't
+    /// known before the phone connects.
+    Depends,
+}
+
+/// Which of the phones that may connect a rule is about.
+enum Phones {
+    Every,
+    Some,
+    None,
+}
+
+/// IPv4 addresses that begin alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Subnet {
+    address: u32,
+    mask: u32,
+}
+
+impl Subnet {
+    /// The network `address` is in.
+    pub(crate) fn new(address: Ipv4Addr, mask: Ipv4Addr) -> Self {
+        Self {
+            address: address.into(),
+            mask: mask.into(),
+        }
+    }
+
+    /// `network` is an address or `ADDRESS/BITS`.
+    fn parse(network: &str) -> Option<Self> {
+        let (address, bits) = network.split_once('/').unwrap_or((network, "32"));
+        let bits: u32 = bits.parse().ok()?;
+        Some(Self {
+            address: address.parse::<Ipv4Addr>().ok()?.into(),
+            mask: u32::MAX.checked_shl(32 - bits.min(32)).unwrap_or(0),
+        })
+    }
+
+    fn contains(self, address: Ipv4Addr) -> bool {
+        self.covers(Self::new(address, Ipv4Addr::BROADCAST))
+    }
+
+    /// Whether every address of `other` is in this.
+    fn covers(self, other: Self) -> bool {
+        self.mask & other.mask == self.mask && self.overlaps(other)
+    }
+
+    /// Whether any address is in both.
+    fn overlaps(self, other: Self) -> bool {
+        (self.address ^ other.address) & self.mask & other.mask == 0
+    }
 }
 
 impl Ufw {
@@ -57,13 +117,38 @@ impl Ufw {
         }
     }
 
-    /// Whether a TCP connection to `address`:`port` arriving on `interface`
-    /// gets in.
-    pub(crate) fn allows(&self, interface: &str, address: Ipv4Addr, port: u16) -> bool {
-        self.rules
-            .iter()
-            .find(|rule| rule.matches(interface, address, port))
-            .map_or(self.default_allows, |rule| rule.allow)
+    /// Whether a TCP connection to `address`:`port` that a phone in `phones`
+    /// makes, arriving on `interface`, gets in.
+    pub(crate) fn access(
+        &self,
+        interface: &str,
+        address: Ipv4Addr,
+        port: u16,
+        phones: Subnet,
+    ) -> Access {
+        // What the rules about only some of the phones do, in order, until one
+        // decides for all that are left.
+        let (mut some_allowed, mut some_blocked) = (false, false);
+        let mut rest_allowed = self.default_allows;
+        for rule in &self.rules {
+            if !rule.matches(interface, address, port) {
+                continue;
+            }
+            match rule.about(phones) {
+                Phones::Every => {
+                    rest_allowed = rule.allow;
+                    break;
+                }
+                Phones::Some if rule.allow => some_allowed = true,
+                Phones::Some => some_blocked = true,
+                Phones::None => {}
+            }
+        }
+        match rest_allowed {
+            true if !some_blocked => Access::Allowed,
+            false if !some_allowed => Access::Blocked,
+            _ => Access::Depends,
+        }
     }
 }
 
@@ -79,6 +164,7 @@ impl Rule {
             .collect();
         let (action, protocol, ports, destination) =
             (words.first()?, words.get(1)?, words.get(2)?, words.get(3)?);
+        let (source_ports, source) = (words.get(4)?, words.get(5)?);
         // A route rule filters forwarded traffic, not traffic to this computer.
         if action.starts_with("route:") {
             return None;
@@ -102,6 +188,10 @@ impl Rule {
             protocol: protocol.to_string(),
             ports: ports.to_string(),
             destination: destination.to_string(),
+            // A phone connects from a port nobody knows beforehand either.
+            source: (*source_ports == "any")
+                .then(|| Subnet::parse(source))
+                .flatten(),
             interface,
         })
     }
@@ -110,7 +200,19 @@ impl Rule {
         self.interface.as_deref().is_none_or(|own| own == interface)
             && matches!(self.protocol.as_str(), "any" | "tcp")
             && in_ports(&self.ports, port)
-            && in_network(&self.destination, address)
+            && Subnet::parse(&self.destination).is_some_and(|network| network.contains(address))
+    }
+
+    /// Which of `phones` it is about, by where they connect from.
+    fn about(&self, phones: Subnet) -> Phones {
+        match self.source {
+            Some(source) if source.covers(phones) => Phones::Every,
+            // Keeping out addresses elsewhere, such as an attacker's, says
+            // nothing of a phone here. Letting them in may: a phone's Wi-Fi
+            // can be another network that is routed to this one.
+            Some(source) if !self.allow && !source.overlaps(phones) => Phones::None,
+            _ => Phones::Some,
+        }
     }
 }
 
@@ -127,16 +229,6 @@ fn in_ports(ports: &str, port: u16) -> bool {
         })
 }
 
-/// `network` is an address or `ADDRESS/BITS`.
-fn in_network(network: &str, address: Ipv4Addr) -> bool {
-    let (base, bits) = network.split_once('/').unwrap_or((network, "32"));
-    let (Ok(base), Ok(bits)) = (base.parse::<Ipv4Addr>(), bits.parse::<u32>()) else {
-        return false;
-    };
-    let mask = u32::MAX.checked_shl(32 - bits.min(32)).unwrap_or(0);
-    u32::from(base) & mask == u32::from(address) & mask
-}
-
 /// The value of `NAME=value` or `NAME="value"` in a shell-style file.
 fn setting<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     text.lines().find_map(|line| {
@@ -151,6 +243,17 @@ mod tests {
 
     const LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 20);
 
+    /// Access for the phones on the /24 network `address` is in.
+    fn access(ufw: &Ufw, interface: &str, address: Ipv4Addr, port: u16) -> Access {
+        let phones = Subnet::new(address, Ipv4Addr::new(255, 255, 255, 0));
+        ufw.access(interface, address, port, phones)
+    }
+
+    /// Access over SSH on the LAN with `rules` and the default of a new ufw.
+    fn on_the_lan(rules: &str) -> Access {
+        access(&Ufw::parse(rules, "DROP"), "wlan0", LAN, 22)
+    }
+
     #[test]
     fn ssh_allowed_only_on_tailscale_is_blocked_on_the_lan() {
         let rules = "\
@@ -162,9 +265,10 @@ mod tests {
 ### tuple ### route:allow any any 0.0.0.0/0 any 0.0.0.0/0 in_wlan0!out_tailscale0
 ";
         let ufw = Ufw::parse(rules, "DROP");
-        assert!(ufw.allows("tailscale0", Ipv4Addr::new(100, 1, 2, 3), 22));
-        assert!(!ufw.allows("wlan0", LAN, 22));
-        assert!(ufw.allows("wlan0", LAN, 8787));
+        let tailscale = Ipv4Addr::new(100, 101, 2, 3);
+        assert_eq!(access(&ufw, "tailscale0", tailscale, 22), Access::Allowed);
+        assert_eq!(access(&ufw, "wlan0", LAN, 22), Access::Blocked);
+        assert_eq!(access(&ufw, "wlan0", LAN, 8787), Access::Allowed);
     }
 
     #[test]
@@ -174,8 +278,55 @@ mod tests {
 ### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH - in
 ";
         let ufw = Ufw::parse(rules, "DROP");
-        assert!(!ufw.allows("eth0", LAN, 22));
-        assert!(ufw.allows("wlan0", LAN, 22));
+        assert_eq!(access(&ufw, "eth0", LAN, 22), Access::Blocked);
+        assert_eq!(access(&ufw, "wlan0", LAN, 22), Access::Allowed);
+    }
+
+    #[test]
+    fn a_rule_about_other_addresses_decides_nothing_for_a_phone_here() {
+        const ALLOW: &str = "### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in";
+        let after = |rule: &str| on_the_lan(&format!("### tuple ### {rule}\n{ALLOW}\n"));
+        assert_eq!(
+            after("deny any any 0.0.0.0/0 any 203.0.113.4 in"),
+            Access::Allowed
+        );
+        assert_eq!(
+            after("reject tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"),
+            Access::Allowed
+        );
+        // The phone is among these.
+        assert_eq!(
+            after("deny any any 0.0.0.0/0 any 192.168.1.0/24 in"),
+            Access::Blocked
+        );
+        assert_eq!(
+            after("deny any any 0.0.0.0/0 any 192.168.0.0/16 in"),
+            Access::Blocked
+        );
+    }
+
+    #[test]
+    fn a_rule_about_some_of_the_phones_leaves_it_open() {
+        const ALLOW: &str = "### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in";
+        for rules in [
+            // The phone may have this address, or be in this half.
+            format!("### tuple ### deny any any 0.0.0.0/0 any 192.168.1.50 in\n{ALLOW}"),
+            format!("### tuple ### deny any any 0.0.0.0/0 any 192.168.1.128/25 in\n{ALLOW}"),
+            // Or only this one gets in, here or on a network routed to it.
+            "### tuple ### allow tcp 22 0.0.0.0/0 any 192.168.1.50 in".into(),
+            "### tuple ### allow tcp 22 0.0.0.0/0 any 10.0.0.5 in".into(),
+            // By the port the phone happens to connect from.
+            format!("### tuple ### deny tcp any 0.0.0.0/0 1024:40000 0.0.0.0/0 in\n{ALLOW}"),
+        ] {
+            assert_eq!(on_the_lan(&rules), Access::Depends, "{rules}");
+        }
+        // Alike in the end for every phone.
+        assert_eq!(
+            on_the_lan(&format!(
+                "### tuple ### allow tcp 22 0.0.0.0/0 any 192.168.1.50 in\n{ALLOW}"
+            )),
+            Access::Allowed
+        );
     }
 
     #[test]
@@ -185,13 +336,17 @@ mod tests {
 ### tuple ### allow udp 22 0.0.0.0/0 any 0.0.0.0/0 in
 ";
         let ufw = Ufw::parse(rules, "DROP");
-        assert!(ufw.allows("eth0", LAN, 2222));
-        assert!(!ufw.allows("eth0", Ipv4Addr::new(10, 0, 0, 2), 2222));
-        assert!(
-            !ufw.allows("eth0", LAN, 22),
+        // Let in from 10.0.0.0/8, where a phone may or may not be.
+        assert_eq!(access(&ufw, "eth0", LAN, 2222), Access::Depends);
+        let elsewhere = Ipv4Addr::new(10, 0, 0, 2);
+        assert_eq!(access(&ufw, "eth0", elsewhere, 2222), Access::Blocked);
+        assert_eq!(
+            access(&ufw, "eth0", LAN, 22),
+            Access::Blocked,
             "a UDP rule leaves TCP dropped"
         );
-        assert!(Ufw::parse("", "ACCEPT").allows("eth0", LAN, 22));
+        let open = Ufw::parse("", "ACCEPT");
+        assert_eq!(access(&open, "eth0", LAN, 22), Access::Allowed);
     }
 
     #[test]
@@ -209,7 +364,7 @@ mod tests {
         assert_eq!(Ufw::read_from(etc.path()), None);
         fs::write(etc.path().join("ufw/ufw.conf"), "ENABLED=yes\n").unwrap();
         let ufw = Ufw::read_from(etc.path()).unwrap();
-        assert!(!ufw.allows("eth0", LAN, 22));
+        assert_eq!(access(&ufw, "eth0", LAN, 22), Access::Blocked);
         assert_eq!(Ufw::read_from(&etc.path().join("missing")), None);
     }
 }

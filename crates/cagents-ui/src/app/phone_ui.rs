@@ -1070,6 +1070,14 @@ impl Cagents {
                         })
                         .into(),
                     );
+                } else if let Some(caution) = pairing_caution(status) {
+                    rows.push(
+                        inset(
+                            design::caption(caution)
+                                .class(cosmic::theme::Text::Custom(design::warning_text)),
+                        )
+                        .into(),
+                    );
                 }
             }
         }
@@ -1357,6 +1365,18 @@ fn pairing_blocker(status: &host::Status) -> Option<String> {
         }
         Some(_) => status.unwritable.clone(),
     }
+}
+
+/// What may keep a phone from connecting though it can pair, which only its
+/// connecting tells.
+fn pairing_caution(status: &host::Status) -> Option<&'static str> {
+    status
+        .network
+        .as_ref()
+        .is_some_and(host::Network::may_be_blocked)
+        .then_some(
+            "This computer's firewall blocks SSH from some addresses. Whether it lets your phone in can't be told until the phone connects.",
+        )
 }
 
 fn column(rows: Vec<Element<'_, Message>>) -> Element<'_, Message> {
@@ -1724,7 +1744,20 @@ fn connect_section(network: &host::Network) -> Element<'_, Message> {
                 network
                     .lan
                     .iter()
-                    .map(|address| value(address.clone()))
+                    .map(|address| {
+                        if !network.maybe_blocked.contains(address) {
+                            return value(address.clone());
+                        }
+                        let note = format!("{address} · firewall may block SSH");
+                        // Only a note while another way in works.
+                        if network.may_be_blocked() {
+                            design::caption(note)
+                                .class(cosmic::theme::Text::Custom(design::warning_text))
+                                .into()
+                        } else {
+                            muted(note)
+                        }
+                    })
                     .chain(network.blocked.iter().map(|address| {
                         let note = format!("{address} · firewall blocks SSH");
                         // Only a note while another way in works.
@@ -1836,9 +1869,35 @@ mod tests {
                 addresses: vec!["100.1.2.3".into()],
             },
             lan: Vec::new(),
+            maybe_blocked: Vec::new(),
             blocked: vec!["192.168.1.20".into()],
             only_tailscale: true,
         }
+    }
+
+    /// Pairing is offered where only some phones may get in, with a word that
+    /// this one may not.
+    #[test]
+    fn a_firewall_that_may_block_the_phone_cautions_and_does_not_refuse() {
+        let status = |network| host::Status {
+            phones: Ok(Vec::new()),
+            unknown: None,
+            unwritable: None,
+            connections: Vec::new(),
+            network: Some(network),
+            devices: devices::Devices::default(),
+        };
+        let mut lan = network();
+        lan.tailscale = host::Tailscale::NotInstalled;
+        lan.lan = vec!["192.168.1.20".into()];
+        lan.blocked.clear();
+        let open = status(lan.clone());
+        assert_eq!(pairing_blocker(&open), None);
+        assert_eq!(pairing_caution(&open), None);
+        lan.maybe_blocked = lan.lan.clone();
+        let unsure = status(lan);
+        assert_eq!(pairing_blocker(&unsure), None);
+        assert!(pairing_caution(&unsure).is_some());
     }
 
     #[test]

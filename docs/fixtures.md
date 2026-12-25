@@ -2521,7 +2521,8 @@ EOF'
 
 Every field is optional. `tailscale` set to `null` reports Tailscale as
 installed but not connected, and leaving it out reports it as not installed.
-`listening` set to `false` reports no SSH server, `blocked` lists network
+`listening` set to `false` reports no SSH server, `maybe_blocked` lists those of
+`lan` where the firewall blocks SSH from some addresses, `blocked` lists network
 addresses the firewall blocks SSH on while it allows SSH over Tailscale, and
 `connections` lists the addresses of connected phones. Leave `connections`
 out to show the phones really connected, as when a real phone pairs with the
