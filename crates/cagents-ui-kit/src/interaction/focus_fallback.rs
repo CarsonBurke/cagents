@@ -44,7 +44,7 @@ pub fn region_focus_fallback<'a, Message: 'a>(
         pairs: Vec::new(),
         region: Some((watch, fallback)),
         aside: None,
-        on_handover: None,
+        owner: None,
     })
 }
 
@@ -52,23 +52,29 @@ pub fn region_focus_fallback<'a, Message: 'a>(
 /// such as a long list that keeps its own focus. It isn't searched for the
 /// control with focus.
 ///
-/// `on_handover` is called as `fallback` is given focus, before it can take a
-/// key, and once more for what it then has to tell the application. It hears
-/// whether the control left by itself: with no press of the pointer since the
-/// one that put the keyboard there, which may have been the last press of all.
+/// `on_handover` is called once, as `fallback` is given focus and before it can
+/// take a key. It hears whether the control left by itself: with no press of
+/// the pointer since the one that put the keyboard there, which may have been
+/// the last press of all. The next event asks `tells` what the application has
+/// to hear of it. That event may be another key, so `tells` mustn't take the
+/// key pressed last for the one that took the control away.
 pub fn region_focus_fallback_beside<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     watch: Watch,
     fallback: Id,
     aside: Id,
-    on_handover: impl Fn(bool) -> Option<Message> + 'a,
+    on_handover: impl Fn(bool) + 'a,
+    tells: impl Fn() -> Option<Message> + 'a,
 ) -> Element<'a, Message> {
     Element::new(FocusFallback {
         content: content.into(),
         pairs: Vec::new(),
         region: Some((watch, fallback)),
         aside: Some(aside),
-        on_handover: Some(Box::new(on_handover)),
+        owner: Some(Owner {
+            on_handover: Box::new(on_handover),
+            tells: Box::new(tells),
+        }),
     })
 }
 
@@ -89,7 +95,7 @@ pub fn focus_fallbacks<'a, Message: 'a>(
         pairs,
         region: None,
         aside: None,
-        on_handover: None,
+        owner: None,
     })
 }
 
@@ -100,9 +106,16 @@ struct FocusFallback<'a, Message> {
     region: Option<(Watch, Id)>,
     /// The container inside that isn't watched.
     aside: Option<Id>,
-    /// Called when the region's fallback is given focus, with whether the
-    /// control that had it left by itself.
-    on_handover: Option<Box<dyn Fn(bool) -> Option<Message> + 'a>>,
+    owner: Option<Owner<'a, Message>>,
+}
+
+/// Who hears that a region's fallback is given focus.
+struct Owner<'a, Message> {
+    /// Called as it is given focus, with whether the control that had it left
+    /// by itself.
+    on_handover: Box<dyn Fn(bool) + 'a>,
+    /// Asked by the next event for what the application is told of it.
+    tells: Box<dyn Fn() -> Option<Message> + 'a>,
 }
 
 struct Watched {
@@ -140,9 +153,8 @@ struct FocusFallbackState {
     taken: Option<(Option<Id>, u64)>,
     /// Set by a diff while a control was in `held`.
     pending_region: Option<Handover>,
-    /// The [`Handover::since`] of the control whose focus the fallback was
-    /// given, while the application isn't told.
-    handed_over: Option<u64>,
+    /// Whether the fallback was given focus and the application isn't told.
+    handed_over: bool,
 }
 
 impl FocusFallbackState {
@@ -338,12 +350,12 @@ impl<Message> FocusFallback<'_, Message> {
             return false;
         };
         if let Some(since) = hands_over
-            && let Some(on_handover) = &self.on_handover
+            && let Some(owner) = &self.owner
         {
-            // An operation has no way to publish what it answers, so the
-            // next event asks again.
-            on_handover(since == pointer_presses());
-            state.handed_over = Some(since);
+            // An operation has no way to publish a message, so the next event
+            // asks for it.
+            (owner.on_handover)(since == pointer_presses());
+            state.handed_over = true;
         }
         let mut focus = operation::focusable::focus::<()>(target);
         self.content
@@ -586,12 +598,8 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusFallback<'_, Message> {
             }
         }
         let state = tree.state.downcast_mut::<FocusFallbackState>();
-        if let Some(since) = state.handed_over.take()
-            && let Some(message) = self
-                .on_handover
-                .as_ref()
-                // A press may have come since the fallback was given focus.
-                .and_then(|told| told(since == pointer_presses()))
+        if std::mem::take(&mut state.handed_over)
+            && let Some(message) = self.owner.as_ref().and_then(|owner| (owner.tells)())
         {
             shell.publish(message);
         }
@@ -915,8 +923,9 @@ mod tests {
     }
 
     /// The owner hears that the fallback was given focus before a key can
-    /// reach it, and is asked for its message once an event can carry one. It
-    /// hears whether the pointer has pressed since the control took focus.
+    /// reach it, and only then: the event that carries its message may be a key
+    /// that had nothing to do with it. It hears whether the pointer has pressed
+    /// since the control took focus.
     #[test]
     fn a_region_tells_its_owner_when_the_fallback_is_given_focus() {
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
@@ -931,7 +940,7 @@ mod tests {
                 .on_press(press)
                 .into()
         };
-        let given = &std::cell::Cell::new(None);
+        let given = &std::cell::RefCell::new(Vec::new());
         for (held, goes, pressed) in [
             (&grip, true, false),
             (&grip, true, true),
@@ -945,13 +954,11 @@ mod tests {
                     Watch::Leaving,
                     chevron.clone(),
                     Id::new("aside"),
-                    move |by_itself| {
-                        given.set(Some(by_itself));
-                        Some(Msg::HandedOver)
-                    },
+                    move |by_itself| given.borrow_mut().push(by_itself),
+                    || Some(Msg::HandedOver),
                 )
             };
-            given.set(None);
+            given.borrow_mut().clear();
             super::super::note_pointer_press();
             let mut before = region(true);
             let mut tree = Tree::new(before.as_widget());
@@ -974,11 +981,8 @@ mod tests {
                 &renderer,
                 &mut operation::black_box(&mut count),
             );
-            assert_eq!(
-                given.get(),
-                goes.then_some(!pressed),
-                "with the operation that moved it"
-            );
+            let told: Vec<_> = goes.then_some(!pressed).into_iter().collect();
+            assert_eq!(*given.borrow(), told, "with the operation that moved it");
             let mut messages = Vec::new();
             for _ in 0..2 {
                 after.as_widget_mut().update(
@@ -994,6 +998,7 @@ mod tests {
             }
             assert_eq!(messages.contains(&Msg::HandedOver), goes);
             assert!(messages.len() <= 1, "told once: {messages:?}");
+            assert_eq!(*given.borrow(), told, "not again with the next event");
         }
     }
 

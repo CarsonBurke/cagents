@@ -611,6 +611,7 @@ impl Claude {
                 root_results,
                 saved_root,
                 saved_source,
+                saved_outputs,
                 transcripts,
                 retired,
                 // Only the handshake, asked before.

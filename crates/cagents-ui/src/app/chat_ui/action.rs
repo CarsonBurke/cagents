@@ -389,7 +389,8 @@ pub enum Action {
     /// Brings forward the tab of the agent whose ID starts with the given
     /// one, as the CLI printed it when a conversation started the agent.
     OpenAgent(String),
-    SessionResolved(Result<session_links::Destination, String>),
+    /// Where the session that the link's ID, or start of one, names is.
+    SessionResolved(String, Result<session_links::Destination, String>),
     SessionLinkOpened(Result<(), String>),
     SessionLinkWindowBackend(String, TerminalId, bool),
     SessionLinkToken(String, TerminalId, Option<String>),
@@ -440,6 +441,9 @@ pub enum Action {
     ProbeFigures(Target),
     /// What a device's daemon said of the images asked about.
     FiguresProbed(Target, Vec<images::figure::Probed>),
+    /// A picture a person waits for lacks memory that Markdown images out of
+    /// sight hold.
+    MakeImageRoom,
     /// A while after a Markdown image could not be shown: it is looked at
     /// again if it is still near the viewport.
     RecheckFigure(Target, u64),
@@ -1158,6 +1162,7 @@ impl Action {
             Self::RecheckPagePreview(..) => "RecheckPagePreview",
             Self::ProbeFigures(..) => "ProbeFigures",
             Self::FiguresProbed(..) => "FiguresProbed",
+            Self::MakeImageRoom => "MakeImageRoom",
             Self::RecheckFigure(..) => "RecheckFigure",
             Self::FigureOutOfSight => "FigureOutOfSight",
             Self::Figure(..) => "Figure",
@@ -1422,6 +1427,7 @@ impl Action {
                 | Self::RecheckPagePreview(..)
                 | Self::ProbeFigures(..)
                 | Self::FiguresProbed(..)
+                | Self::MakeImageRoom
                 | Self::RecheckFigure(..)
                 | Self::FigureOutOfSight
                 | Self::SelectionPrepared(..)
@@ -1670,7 +1676,7 @@ impl Action {
                 ImageRef::Transcript(target, _) | ImageRef::Viewer(ViewerHost::Pane(target), _),
                 ImageCommand::OpenExternally,
             )
-            | Self::Figure(target, _, FigureCommand::Open | FigureCommand::OpenSource) => {
+            | Self::Figure(target, _, FigureCommand::Open { .. } | FigureCommand::OpenSource) => {
                 Some(*target)
             }
             // The copy the window keeps of a page is this computer's.

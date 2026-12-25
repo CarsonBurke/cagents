@@ -429,6 +429,7 @@ fn create_inner(
     let launch_option = |flag| {
         cagents::chat::fresh::claude_option(&launch.recipe.arguments, flag).map(str::to_owned)
     };
+    let config = config_dir(launch, &launch.recipe.working_directory);
     Ok((
         spec,
         Box::new(Claude {
@@ -456,8 +457,8 @@ fn create_inner(
             titles: super::claude_titles::ClaudeTitles::new(launch),
             selected: launch_option("--model"),
             reasoning: launch_option("--effort"),
-            plans: config_dir(launch, &launch.recipe.working_directory)
-                .map(|config| plan::directory(&config)),
+            plans: config.as_deref().map(plan::directory),
+            saved_outputs: saved_output::SavedOutputs::new(config),
             ..Claude::default()
         }),
     ))
@@ -1550,6 +1551,8 @@ struct Claude {
     /// The account's plans directory, the only place a proposed plan's file
     /// is read from; unknown when the launch names no configuration.
     plans: Option<PathBuf>,
+    /// The outputs Claude Code saved to a file rather than give whole.
+    saved_outputs: saved_output::SavedOutputs,
     /// The last permission mode other than plan the session reported, which
     /// a plan may be approved back into.
     mode_before_plan: Option<String>,
@@ -3918,6 +3921,7 @@ mod narration;
 mod oversized_result;
 mod plan;
 mod restart;
+mod saved_output;
 mod session;
 mod session_messages;
 mod session_prompts;

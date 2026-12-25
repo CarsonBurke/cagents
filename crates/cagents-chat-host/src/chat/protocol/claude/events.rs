@@ -259,6 +259,7 @@ impl Claude {
                 transcripts,
                 bypass_refused_as_root,
                 launch_mode,
+                saved_outputs,
                 plans,
                 mode_before_plan,
                 history_only,

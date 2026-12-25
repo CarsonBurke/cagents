@@ -9070,7 +9070,11 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
     let command = |command: &str, label: &str, action| ItemContent::Command {
         label: label.into(),
         command: command.into(),
-        working_directory: "/workspace".into(),
+        // Where a shell command runs is said once it is whole.
+        working_directory: match action {
+            CommandAction::Run => String::new(),
+            _ => "/workspace".into(),
+        },
         action,
         status: ToolStatus::Running,
         exit_code: None,
@@ -9163,14 +9167,24 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
                 .unwrap(),
         );
         // A call already shown as what it is has nothing left to say
-        // when its input ends; an edit, which could not say what it
-        // would do, says it now.
+        // when its input ends, but for a shell command, which says where it
+        // runs; an edit, which could not say what it would do, says it now.
         match (name, &stopped[..]) {
+            ("Bash", [content]) => {
+                let mut whole = command("git status", "Show status", CommandAction::Run);
+                if let ItemContent::Command {
+                    working_directory, ..
+                } = &mut whole
+                {
+                    *working_directory = "/workspace".into();
+                }
+                assert_eq!(*content, whole);
+            }
             ("Edit", [ItemContent::Changes { changes, .. }]) => assert_eq!(changes.len(), 1),
             ("mcp__linear__get_issue", [content]) => {
                 assert_eq!(*content, tool(r#"{"id":"ENG-1"}"#));
             }
-            (_, []) if name != "Edit" => {}
+            (_, []) if !matches!(name, "Bash" | "Edit") => {}
             (_, stopped) => panic!("{name} stopped as {stopped:?}"),
         }
     }
@@ -18769,6 +18783,104 @@ fn a_saved_stop_follows_results_across_task_notices_but_not_message_forks() {
                 "{notice}, parent: {result_parent}, fork: {fork}"
             );
             assert!(items.iter().any(|item| item.id == "saved:stop"));
+        }
+    }
+}
+
+/// Claude Code writes each of the calls made together in a record of its own,
+/// under the one written before it, and each result under its own call, so the
+/// stop leads back to only some of them.
+#[test]
+fn a_saved_stop_settles_every_call_made_together() {
+    const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
+    let call = |id: &str, parent: &str| {
+        let mut call = stop_call();
+        call["uuid"] = json!(id);
+        call["parentUuid"] = json!(parent);
+        call["message"]["content"][0]["id"] = json!(id);
+        call
+    };
+    let refused = |id: &str| {
+        let mut refusal = stop_refusal();
+        refusal["uuid"] = json!(format!("{id}-result"));
+        refusal["parentUuid"] = json!(id);
+        refusal["message"]["content"][0]["tool_use_id"] = json!(id);
+        refusal
+    };
+    let finished = |id: &str| {
+        json!({"type":"user","uuid":format!("{id}-result"),"parentUuid":id,
+            "message":{"role":"user","content":[correlation_result(id, false)]}})
+    };
+    for (frames, expected) in [
+        (
+            vec![
+                call("one", "prompt"),
+                call("two", "one"),
+                refused("one"),
+                refused("two"),
+            ],
+            vec![("one", ToolStatus::Stopped), ("two", ToolStatus::Stopped)],
+        ),
+        // One came back before the last was made, which then follows it.
+        (
+            vec![
+                call("one", "prompt"),
+                call("two", "one"),
+                finished("one"),
+                call("three", "one-result"),
+                refused("two"),
+                refused("three"),
+            ],
+            vec![
+                ("one", ToolStatus::Succeeded),
+                ("two", ToolStatus::Stopped),
+                ("three", ToolStatus::Stopped),
+            ],
+        ),
+        // The person refused one, and Claude went on to another.
+        (
+            vec![
+                call("one", "prompt"),
+                call("two", "one"),
+                refused("one"),
+                finished("two"),
+                call("three", "two-result"),
+                refused("three"),
+            ],
+            vec![
+                ("one", ToolStatus::Denied),
+                ("two", ToolStatus::Succeeded),
+                ("three", ToolStatus::Stopped),
+            ],
+        ),
+    ] {
+        let mut transcript = tempfile::tempfile().unwrap();
+        let prompt = json!({"type":"user","uuid":"prompt","parentUuid":null,"message":{"content":"Check both"}});
+        let mut stop = stop_record_frame("stop", "[Request interrupted by user]");
+        stop["parentUuid"] = frames.last().unwrap()["uuid"].clone();
+        for frame in std::iter::once(&prompt).chain(&frames).chain([&stop]) {
+            writeln!(transcript, "{frame}").unwrap();
+        }
+        transcript.rewind().unwrap();
+        let mut history =
+            History::index_for_start(transcript, SESSION, 4096, 16, Vec::new()).unwrap();
+        let mut adapter = Claude::default();
+        let step = adapter
+            .replay_history_page(&history.page().unwrap())
+            .unwrap();
+        let items = last_items(&step.events);
+        for (id, status) in expected {
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|item| item.id == id)
+                    .unwrap()
+                    .content
+                    .status(),
+                Some(status),
+                "{id}, after {} records",
+                frames.len()
+            );
         }
     }
 }
