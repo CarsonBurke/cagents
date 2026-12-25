@@ -263,6 +263,9 @@ fn start_publishing_inner(
         .transpose()?;
     // One whose helper was killed leaves a record that reads as an owner.
     retained_actor::release_ended_startups(host, &session, false).map_err(retryable_unavailable)?;
+    if !session.native_continuity.retains_provider() {
+        retained_actor::forget_lost_startups(host, &session);
+    }
     // A helper may have committed installation before host publication failed.
     // Recover its durable outbox through authenticated adoption before asking
     // an unexposed startup guard to retire it without a semantic consumer.
@@ -586,10 +589,12 @@ fn start_publishing_inner(
     }
     let allocator = host.proof().clone();
     let listeners = host.codex_listeners();
-    let lost_daemon_reopen = source.is_none()
-        && direct_resume.is_none()
-        && restart_launch.is_none()
-        && native_recovery::lost_daemon_chat(host, &requested_source, &allocator);
+    let held_from_lost_daemon =
+        if source.is_none() && direct_resume.is_none() && restart_launch.is_none() {
+            native_recovery::lost_daemon_chat(host, &requested_source, &allocator)
+        } else {
+            None
+        };
     let owned = source.is_none() && listeners.claim(&mut session, &allocator);
     let owned_socket = owned.then(|| {
         session
@@ -954,6 +959,14 @@ fn start_publishing_inner(
         chat::protocol::create_for_terminal_handoff(&process_launch)
     } else if let Some(policy) = &antigravity_policy {
         chat::protocol::create_for_antigravity_policy_resume(&process_launch, policy)
+    } else if process_launch.provider == Provider::Claude
+        && !process_launch.needs_read_only_history()
+        && restart_launch.is_none()
+        && lost_with_power(host, requested_source.id)
+        && chat::protocol::claude::history_is_gone(&process_launch)
+    {
+        tracing::warn!(chat = %requested_source.id, "a conversation was lost with the power; it begins anew");
+        chat::protocol::create_claude_anew(&process_launch, claude_settings)
     } else if process_launch.provider == Provider::Claude
         && !process_launch.needs_read_only_history()
         && retained_actor::enabled(Provider::Claude, &chat::protocol::TransportSpec::JsonLines)
@@ -1797,7 +1810,7 @@ fn start_publishing_inner(
             } else if let Some(original) = &parked_codex {
                 confirm_reopened_conversation(host, &handle, &session)
                     .and_then(|()| require_codex_idle_policy(original, &handle))
-            } else if lost_daemon_reopen {
+            } else if held_from_lost_daemon.is_some() {
                 // Publish neither the replacement nor its prior descriptor
                 // until the provider has answered for the exact conversation.
                 confirm_reopened_conversation(host, &handle, &session)
@@ -1851,6 +1864,25 @@ fn start_publishing_inner(
                     .map_err(retryable_unavailable)?
             {
                 aliases.push(crate::agent_execution::HostedSession::Chat(finished));
+            }
+            // An earlier daemon ran the provider itself, with no helper to take
+            // up again, so what its agent holds ended with it. A daemon that runs
+            // the provider itself settles that once the chat is published
+            // (`follow_restart`); a helper takes the agent over as it is.
+            if let Some(held) = &held_from_lost_daemon {
+                let ended = crate::agent_execution::HostedSession::Chat(held.clone());
+                super::super::agent_execution::registry(host)
+                    .map_err(retryable_unavailable)?
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .stop_agent_process(&ended, super::super::agent_execution::now())
+                    .map_err(retryable_unavailable)?;
+                aliases.push(ended);
+                // As its pane saved it, with the conversation's name.
+                aliases.push(crate::agent_execution::HostedSession::Chat(Session {
+                    proof: held.proof.clone(),
+                    ..requested_source.clone()
+                }));
             }
             session = retained_actor::publish_authenticated_source_for_start(
                 host,
@@ -1994,6 +2026,9 @@ fn start_publishing_inner(
             Err(error) => {
                 drop(state);
                 drop(publication_store);
+                if !remote {
+                    let _ = record.handle().close();
+                }
                 return Err(error);
             }
         };
@@ -2163,6 +2198,12 @@ fn start_publishing_inner(
             record.carry_subscribers(previous, installed_handle.observe_next_update());
         }
         let retired = state.chats.insert(id, record);
+        // The agent holds it already, before the provider has opened the
+        // conversation. If that fails, the agent stays, to be resumed.
+        if remote && held_from_lost_daemon.is_some() {
+            let work = state.chat_work(id, execution_instance);
+            state.idle_adoptions.insert(id, work);
+        }
         if let Some(previous) = &retired {
             host.exited_queue_archive()
                 .forget_resident(previous.execution_instance());
@@ -2317,6 +2358,24 @@ fn recorded_agent_model_settings_for_resume(
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     let agent = recorded_agent_for_resume(&store, session_id, provider)?;
     Some((agent.spec.model, agent.spec.reasoning_effort))
+}
+
+/// Whether the conversation of the agent of `session_id` may have been lost as
+/// the computer went down. Where nothing is saved of any other, it was moved or
+/// deleted.
+fn lost_with_power(host: &SharedHost, session_id: TerminalId) -> bool {
+    let Ok(registry) = super::super::agent_execution::registry(host) else {
+        return false;
+    };
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    recorded_agent_for_resume(&store, session_id, Provider::Claude).is_some_and(|agent| {
+        store
+            .agent_conversation_at_risk(agent.id, super::super::agent_execution::now())
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, chat = %session_id, "cannot tell whether a conversation was lost with the power");
+                false
+            })
+    })
 }
 
 /// The permission mode the person chose for the saved conversation of

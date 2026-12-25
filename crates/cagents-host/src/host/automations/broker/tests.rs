@@ -147,6 +147,86 @@ fn a_tick_leaves_a_merges_first_command_to_the_thread_starting_it() {
     assert!(handle.0.launching.lock().unwrap().is_empty());
 }
 
+/// An accepted off-schedule prompt-answering firing is left alone while its
+/// thread is still launching it, and failed immediately instead of retried
+/// once left unsent by an earlier daemon.
+#[test]
+fn an_unsent_prompt_answering_firing_is_skipped_while_launching_and_failed_once_orphaned() {
+    let (_directory, host, handle, automation) = manual_precheck_fixture();
+    let mut definition = automation.definition.clone();
+    definition.when = crate::automations::When::PermissionPrompt {
+        scope: crate::automations::PromptScope::Everywhere,
+    };
+    definition.agent.provider = crate::agent::Provider::Codex;
+    definition.agent.permission_mode =
+        crate::automations::prompts::read_only_mode(crate::agent::Provider::Codex)
+            .map(str::to_owned);
+    definition.precheck = None;
+    let automation = {
+        let mut registry = handle.0.registry.lock().unwrap();
+        let created = registry
+            .create_automation(definition, 100, automation.target_identity)
+            .unwrap();
+        registry
+            .set_event_automation_enabled(created.id, created.revision, true, true, 100)
+            .unwrap()
+    };
+    let (claim, launching) = handle
+        .claim_on_event(
+            automation.id,
+            automation.execution_revision,
+            Trigger::PermissionPrompts {
+                request: Uuid::new_v4(),
+                prompts: 1,
+            },
+            "Review pending prompt",
+            &AccountRoute::Saved,
+        )
+        .unwrap();
+    assert_eq!(claim.firing.state, FiringState::Accepted);
+    assert!(launching.is_some());
+    let run = claim.firing.run.expect("the firing accepted a run");
+    {
+        let registry = handle.0.registry.lock().unwrap();
+        let unsent = registry
+            .unsent_automation_run(&claim.firing)
+            .unwrap()
+            .expect("the run is unsent before launch");
+        assert!(unsent.answers_prompts);
+    }
+
+    // While the claiming thread still owns the launch, retry_unsent leaves it
+    // alone and schedules no retry.
+    let run_state = |registry: &Registry| registry.agent_run(run).unwrap().state;
+    assert_eq!(handle.retry_unsent(&host, 300).unwrap(), None);
+    {
+        let registry = handle.0.registry.lock().unwrap();
+        assert_eq!(
+            registry.automation_firing(claim.firing.id).unwrap().state,
+            FiringState::Accepted
+        );
+        assert_eq!(
+            run_state(&registry),
+            crate::agent_execution::State::Accepted
+        );
+    }
+
+    // Once no in-flight launch owns it, retry_unsent settles it immediately
+    // without scheduling a retry or pausing the automation.
+    drop(launching);
+    assert!(handle.0.launching.lock().unwrap().is_empty());
+    assert_eq!(handle.retry_unsent(&host, 310).unwrap(), None);
+    assert!(handle.0.unsent.lock().unwrap().is_empty());
+    let registry = handle.0.registry.lock().unwrap();
+    let firing = registry.automation_firing(claim.firing.id).unwrap();
+    assert_eq!(firing.state, FiringState::Failed);
+    assert!(firing.diagnostic.is_some());
+    assert_eq!(run_state(&registry), crate::agent_execution::State::Failed);
+    let saved = registry.automation(automation.id).unwrap();
+    assert!(saved.enabled);
+    assert_eq!(saved.active_firing, None);
+}
+
 /// Has the owner of `firing` in `directory` record that it started in `boot`.
 fn save_started(directory: &std::path::Path, firing: &Firing, boot: crate::model::BootId) {
     use std::os::unix::fs::OpenOptionsExt;
