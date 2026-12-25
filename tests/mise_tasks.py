@@ -444,7 +444,7 @@ class Behavior(unittest.TestCase):
     def test_macos_sentinel_forwards_cargo_json_format_through_mise(self):
         sentinel = load_sentinel()
         (self.checkout / "Cargo.toml").write_text('[package]\nname = "cagents"\n')
-        for script in ("check-macos", "cargo-lane", "cargo_warnings.py"):
+        for script in ("check-macos", "cargo-lane", "cargo_tests.py", "cargo_warnings.py"):
             shutil.copy(ROOT / "scripts" / script, self.checkout / "scripts" / script)
         gate = self.checkout / "scripts/cargo-gate"
         gate.write_text(RECORDER)
@@ -526,6 +526,7 @@ class Behavior(unittest.TestCase):
             "check-format", "check-protocol-contract", "check-older-clients", "check-update-sources",
             "check-bundled-assets", "script-contracts", "script-contracts",
         ]))
+        self.assertIn(["check-format", "--all"], self.calls())
 
     def test_setup_installs_the_toolchain_rust_toolchain_toml_names_then_runs_the_doctor(self):
         toolchain = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]

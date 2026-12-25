@@ -17,6 +17,7 @@ mod browser_cdp;
 mod candidates;
 mod chat;
 mod chat_activity;
+mod checkout_watch;
 mod client;
 mod commands;
 mod control_gate;
@@ -1156,7 +1157,7 @@ fn open_workspace(
         Ok(setting) => registry.use_concurrency(setting),
         Err(error) => tracing::warn!(
             %error,
-            "the agent concurrency limits cannot be configured; the defaults apply"
+            "the agent concurrency limit cannot be configured; the default applies"
         ),
     }
     // A failed best-effort repair leaves the old strips readable. Only the

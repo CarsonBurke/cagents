@@ -198,7 +198,6 @@ impl Cagents {
                 .width(Length::Fill)
                 .into(),
             None,
-            false,
         ))
     }
 }

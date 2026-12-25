@@ -2410,7 +2410,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Automation, String> {
         if enabled && !confirmed {
-            return Err("Confirm unattended execution before enabling this automation".into());
+            return Err(crate::automations::CONFIRM_ENABLING.into());
         }
         let tx = self
             .db
@@ -2649,6 +2649,15 @@ pub(super) fn set_enabled_in(
             return Err("Resolve the interrupted run before enabling this automation".into());
         }
     }
+    // A start claimed while it was last enabled is void. A run started by hand
+    // meanwhile isn't: what it may do is what is being enabled.
+    let keeps_runs = enabled && automation.active_firing.is_some() && {
+        let mut by_hand = true;
+        for held in automation.held() {
+            by_hand &= !read_firing(tx, held)?.trigger.follows_enabled();
+        }
+        by_hand
+    };
     automation.enabled = enabled;
     automation.next = next;
     let target_identity = read_target_identity(tx, automation.id, automation.execution_revision)?;
@@ -2656,7 +2665,9 @@ pub(super) fn set_enabled_in(
         .revision
         .checked_add(1)
         .ok_or("Automation revision overflow")?;
-    automation.execution_revision = automation.revision;
+    if !keeps_runs {
+        automation.execution_revision = automation.revision;
+    }
     automation.updated_ms = now_ms;
     write_revision(tx, &automation, &target_identity)?;
     write_automation(tx, &automation)?;
@@ -3097,7 +3108,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Claimed, String> {
         use crate::automations::{SkipReason, Trigger};
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3319,7 +3330,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                limits,
+                slots,
             )?
         } else {
             None
@@ -3384,7 +3395,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Option<crate::agent_execution::Accepted>, String> {
         use crate::{automations::SkipReason, host::automations::precheck::Outcome};
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3458,7 +3469,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                limits,
+                slots,
             )?
         };
         let was_enabled = automation.enabled;
@@ -3501,7 +3512,7 @@ impl Registry {
     }
 
     /// Whether asking again for a waiting firing's agent slot would change
-    /// it: a slot is free for its automation, or the firing no longer waits
+    /// it: a slot is free, or the firing no longer waits
     /// or is no longer its automation's to start. It reads only, so the
     /// scheduler can ask on every wake. It neither notices what else would
     /// refuse the firing, such as a reused agent left with an interrupted
@@ -3540,7 +3551,7 @@ impl Registry {
     /// Asks again for what a waiting firing was refused: an agent slot, or an
     /// account that can take its work, which `route` says. The firing starts
     /// if it can have both and keeps waiting otherwise. One whose
-    /// automation was paused or resumed, or whose project was closed, while
+    /// automation was changed or paused, or whose project was closed, while
     /// it waited is skipped instead, as one still in its precheck is.
     pub(crate) fn retry_automation_start(
         &mut self,
@@ -3548,7 +3559,7 @@ impl Registry {
         route: &AccountRoute,
         now_ms: u64,
     ) -> Result<SlotRetry, String> {
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3573,7 +3584,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                limits,
+                slots,
             )?
         } else {
             firing.state = FiringState::Skipped;
@@ -3710,13 +3721,8 @@ fn still_current(automation: &Automation, firing: &Firing) -> bool {
 }
 
 fn slot_wait_diagnostic(refusal: &crate::agent_execution::concurrency::LimitReached) -> String {
-    use crate::agent_execution::concurrency::Scope;
-    let allowed = match refusal.scope {
-        Scope::Caller => "agent runs this automation may have at once",
-        Scope::Global => "agent runs allowed at once",
-    };
     format!(
-        "Waiting for an agent slot: {} of the {} {allowed} are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed.",
+        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed.",
         refusal.running, refusal.limit
     )
 }
@@ -3729,7 +3735,7 @@ fn accept_firing(
     key: &str,
     route: &AccountRoute,
     now_ms: u64,
-    limits: crate::agent_execution::concurrency::Limits,
+    slots: usize,
 ) -> Result<Option<crate::agent_execution::Accepted>, String> {
     use crate::{
         agent_execution::{Destination, Origin, Submit},
@@ -3881,7 +3887,7 @@ fn accept_firing(
             &request,
             false,
             now_ms,
-            limits,
+            slots,
         )?;
         Ok((accepted, rehomed))
     })();

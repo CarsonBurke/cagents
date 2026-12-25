@@ -143,6 +143,19 @@ impl Runtime {
             self.forget_local_presentations();
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
+        if changed && !visible {
+            self.find_navigation.reader_moved();
+        }
+        if changed
+            && !visible
+            && let Some(last) = self.snapshot.items.last()
+        {
+            self.scroll_memory.look_away(Some(scroll::Seen {
+                last: last.id.clone(),
+                token: ChangeToken::of(&last.content),
+                later: view::later_history(&self.snapshot),
+            }));
+        }
         let rewarmed = visible && self.warm.take().is_some();
         if !visible && changed && self.warm.is_none() && self.keeps_warm() {
             self.warm = Some(warm::stamp());
@@ -642,6 +655,14 @@ impl Runtime {
     /// Whether this runtime still has a daemon connection to its own actor.
     pub(in crate::app) fn connected(&self) -> bool {
         self.handle().is_some() && !self.disconnected
+    }
+    /// Whether the daemon can hand this chat to its exact terminal: it is
+    /// connected, and the provider has named its session.
+    pub(in crate::app) fn connected_and_named(&self) -> bool {
+        self.connected()
+            && self
+                .handle()
+                .is_some_and(|handle| handle.snapshot().session_id.is_some())
     }
     /// Whether a message of this window's is on its way to the provider, so
     /// that ending the conversation now would lose it. One that waits here

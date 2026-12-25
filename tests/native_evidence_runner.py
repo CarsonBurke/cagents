@@ -16,8 +16,8 @@ from script_loader import load_script
 # What a checkout's own development runner starts or loads: itself, the gate
 # and what installs with it, and the lane and CEF helpers.
 RUNNER_SCRIPTS = (
-    "run-development", "refuse-compile", "cargo-lane", "cargo_warnings.py", "lane_manifest.py", "cef-dist",
-    "script_loader.py", "cargo-gate", "cargo-gate-command.py", "cargo-gate-rustc-guard", "cargo-gate-sync.py",
+    "run-development", "refuse-compile", "cargo-lane", "cargo_tests.py", "cargo_warnings.py", "lane_manifest.py",
+    "cef-dist", "script_loader.py", "cargo-gate", "cargo-gate-command.py", "cargo-gate-rustc-guard", "cargo-gate-sync.py",
     "cargo-host-test-helper.py", "cargo-incremental-retry.py", "cargo-offload", "cargo_artifacts.py",
     "cargo_build_layout.py", "cargo_lease_timing.py", "cargo_unit_store.py", "build-disk-guard", "build-host",
     "git_ancestry.py", "install-cargo-gate", "memory-capped", "native_slots.py", "offload_client.py",

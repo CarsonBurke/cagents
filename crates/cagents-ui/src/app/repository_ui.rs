@@ -129,6 +129,15 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         }
         let card = action.card();
+        // Past a file's last change is the next file.
+        if let RepositoryAction::NextChange { .. } | RepositoryAction::PreviousChange { .. } =
+            &action
+        {
+            let forward = matches!(action, RepositoryAction::NextChange { .. });
+            if let Some(step) = self.step_past_changes(card, forward) {
+                return ControlFlow::Continue(step);
+            }
+        }
         let find_preferences_changed = matches!(
             &action,
             RepositoryAction::FindOptionsChanged { .. }

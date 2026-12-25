@@ -2,6 +2,8 @@
 //! interpreting a remote path on the computer displaying the window.
 #[cfg(feature = "host")]
 use crate::worktree_cleanup::WORKTREE_CHANGED;
+#[cfg(feature = "host")]
+use cagents_os::credentials::lines_without_credentials;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -45,6 +47,7 @@ pub mod copy_edits;
 pub mod editor;
 pub mod editor_save;
 pub mod file_download;
+pub mod file_replace;
 pub mod file_upload;
 pub mod image_upload;
 pub mod stored_image;
@@ -1126,7 +1129,9 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
         .execute(&command, &CancellationToken::new())
         .map_err(|error| error.to_string())?;
     if !output.success {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        return Err(lines_without_credentials(&String::from_utf8_lossy(
+            &output.stderr,
+        )));
     }
     if let Some(path) = created {
         return Ok(Reply::WorktreeCreated { path });
@@ -1289,7 +1294,9 @@ fn recreate_worktree_command(
             .execute(&remove, &CancellationToken::new())
             .map_err(|error| error.to_string())?;
         if !output.success {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+            return Err(lines_without_credentials(
+                String::from_utf8_lossy(&output.stderr).trim(),
+            ));
         }
     }
     Ok(command
@@ -1964,7 +1971,9 @@ fn unstage_command(
         .args(["--literal-pathspecs", "ls-files", "--cached", "-z", "--"])
         .args(paths))?;
     if !indexed.success {
-        return Err(String::from_utf8_lossy(&indexed.stderr).into_owned());
+        return Err(lines_without_credentials(&String::from_utf8_lossy(
+            &indexed.stderr,
+        )));
     }
     if !indexed.stdout.is_empty() && !indexed.stdout.ends_with(b"\0") {
         return Err(
@@ -2158,6 +2167,33 @@ pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loade
             }),
             _ => Err("Unexpected device editor reply".into()),
         },
+    }
+}
+
+/// What the selected device's file holds now, with the revision a save of a
+/// copy of it is fenced on: as the device's editor reads it, or, for
+/// anything the editor doesn't, by its digest.
+#[cfg(feature = "ui")]
+pub fn request_observed(
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<copy_edits::Observed, copy_edits::ReadOnly> {
+    use copy_edits::{Content, Observed, ReadOnly};
+    let unread = match request_editor_read(root.to_owned(), path.to_owned()) {
+        Ok(loaded) => return Ok(loaded.into()),
+        Err(unread) if ReadRefusal::recognize(&unread).is_none() => {
+            return Err(ReadOnly::Unreadable(unread));
+        }
+        Err(unread) => unread,
+    };
+    tracing::debug!(%unread, "looking at a device file its editor doesn't read");
+    match file_replace::request_look(root.to_owned(), path.to_owned()) {
+        Ok(looked) => Ok(Observed {
+            content: Content::File(looked.sha256),
+            revision: Some(looked.revision),
+        }),
+        Err(file_replace::Failure::Outdated) => Err(ReadOnly::NotText),
+        Err(file_replace::Failure::Failed(message)) => Err(ReadOnly::Unreadable(message)),
     }
 }
 

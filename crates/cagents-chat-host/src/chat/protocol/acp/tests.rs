@@ -5444,6 +5444,11 @@ fn an_answer_offered_twice_is_offered_once_and_an_unclear_one_not_at_all() {
             .iter()
             .any(|event| matches!(event, Event::Request(_)))
     );
+    assert!(
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::Error { fatal: false, .. }))
+    );
 }
 
 #[test]

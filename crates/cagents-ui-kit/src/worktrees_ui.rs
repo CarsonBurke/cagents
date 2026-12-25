@@ -27,8 +27,9 @@ use crate::{
     model::{CardId, ChannelId, ProjectId, ProjectKind, WorktreeId},
     settings::PullRequestFilter,
     sidebar::{
-        AttentionState, ProjectCommand, RowDeletion, SidebarAction, SidebarEditor, SidebarProject,
-        SidebarWorktree, WorktreeOperationPhase, WorktreeOperationRow, WorktreePullRequestState,
+        AttentionState, GitHubOffer, ProjectCommand, RowDeletion, SidebarAction, SidebarEditor,
+        SidebarProject, SidebarWorktree, WorktreeOperationPhase, WorktreeOperationRow,
+        WorktreePullRequestState,
         navigation::{Activation, Current},
     },
     ui_controls::{
@@ -273,7 +274,7 @@ fn shown_sessions(sessions: &[Session]) -> usize {
     }
 }
 
-/// Whose actions menu is open.
+/// Which menu is open: a row's actions, or the pull request filter's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Menu {
     Project(ProjectId),
@@ -281,6 +282,8 @@ pub enum Menu {
     /// row rather than from the heading above it.
     Folder(ProjectId),
     Worktree(ProjectId, WorktreeId),
+    /// The pull request filter's choices, in the header.
+    PullRequests,
 }
 
 impl Menu {
@@ -302,7 +305,7 @@ impl Menu {
 pub enum Action {
     /// The filter; [`SearchEvent::Open`] is also Find in pane.
     Filter(SearchEvent),
-    /// Opens a row's actions from its actions control, or closes them.
+    /// Opens a menu from its control, or closes the open one.
     Menu(Option<Menu>),
     /// Opens a row's actions from a right click on the row itself.
     RowMenu(Menu),
@@ -314,8 +317,6 @@ pub enum Action {
     Sidebar(SidebarAction),
     /// Goes to an open pane, in whichever channel holds it.
     FocusPane(CardId),
-    /// Opens or closes the pull request filter's menu.
-    PullRequestMenu(bool),
     /// Lists only the checkouts with, or without, a pull request.
     PullRequests(PullRequestFilter),
     /// Opens the page of the candidate filed from a checkout.
@@ -333,10 +334,7 @@ impl Action {
     /// Whether this only closes the open menu, which nothing ever needs to
     /// refuse.
     pub fn closes_menu(&self) -> bool {
-        matches!(
-            self,
-            Self::Menu(None) | Self::Dismiss(_) | Self::PullRequestMenu(false)
-        )
+        matches!(self, Self::Menu(None) | Self::Dismiss(_))
     }
 }
 
@@ -429,7 +427,6 @@ pub struct State {
     /// were listed from.
     listed: Option<(u64, String, PullRequestFilter)>,
     pull_requests: PullRequestFilter,
-    pull_request_menu: bool,
     /// The open candidate filed from each checkout, by its path.
     candidates: HashMap<std::path::PathBuf, std::sync::Arc<Candidate>>,
     agents: Agents,
@@ -480,7 +477,6 @@ impl State {
     pub fn reset(&mut self) {
         self.filter = SearchToggle::default();
         self.menu = None;
-        self.pull_request_menu = false;
         self.entries.clear();
         self.listed = None;
         self.agents.clear();
@@ -582,7 +578,12 @@ impl State {
         &self.agents
     }
 
+    /// Whether what `menu` opens from is still shown.
     fn lists(&self, menu: Menu) -> bool {
+        // The filter stands in the header, whatever is listed.
+        if menu == Menu::PullRequests {
+            return true;
+        }
         self.entries.iter().any(|entry| match (entry, menu) {
             (Entry::Project { id, .. }, Menu::Project(project))
             | (Entry::Folder { id, .. }, Menu::Folder(project)) => *id == project,
@@ -599,7 +600,7 @@ impl State {
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         match action {
             Action::Filter(event) => {
-                // Opening or typing in the filter takes over from a row's
+                // Opening or typing in the filter takes over from any open
                 // menu. Leaving the field does not: a press anywhere outside
                 // it blurs it, including one inside the open menu.
                 if matches!(event, SearchEvent::Open | SearchEvent::Input(_)) {
@@ -629,15 +630,8 @@ impl State {
             }
             Action::FocusPane(card) => Some(Effect::FocusPane(card)),
             Action::DeletionReasonShown(worktree) => Some(Effect::DeletionReasonShown(worktree)),
-            Action::PullRequestMenu(open) => {
-                self.pull_request_menu = open;
-                if open {
-                    self.menu = None;
-                }
-                None
-            }
             Action::PullRequests(filter) => {
-                self.pull_request_menu = false;
+                self.menu = None;
                 // Listed again by the next projection, which follows this
                 // update.
                 (self.pull_requests != filter).then(|| {
@@ -924,7 +918,8 @@ impl<'a> View<'a> {
     /// menu button showing the choice.
     fn pull_request_picker(&self) -> Element<'a, Action> {
         let current = self.state.pull_requests;
-        let open = self.state.pull_request_menu;
+        let menu = Menu::PullRequests;
+        let open = self.state.menu == Some(menu);
         let label = match current {
             PullRequestFilter::Any => "Any PR",
             PullRequestFilter::With => "With PR",
@@ -952,7 +947,7 @@ impl<'a> View<'a> {
             None,
         ))
         .padding([space::XS, space::S])
-        .on_press_maybe(self.gated(Action::PullRequestMenu(!open)));
+        .on_press_maybe(self.gated(Action::Menu((!open).then_some(menu))));
         let content = (open && !self.modal_open).then(|| {
             pointer_moves_focus(
                 widget::column::with_children(
@@ -983,7 +978,7 @@ impl<'a> View<'a> {
             content,
             widget::popover::Position::Bottom,
             Close::new(
-                Action::PullRequestMenu(false),
+                Action::Menu(None),
                 widget::Id::new(PULL_REQUESTS_CONTROL_ID),
                 Action::Dismiss,
             ),
@@ -1002,10 +997,16 @@ impl<'a> View<'a> {
         }
         let entries = &self.state.entries;
         if entries.is_empty() {
+            // The pull request filter may be what hides the one looked for.
+            let searched = match self.state.pull_requests {
+                PullRequestFilter::Any => "No project, branch or pull request",
+                PullRequestFilter::With => "No project or worktree with a pull request",
+                PullRequestFilter::Without => "No project or worktree without a pull request",
+            };
             return placeholder("No worktrees match")
                 .icon(Icon::Search.handle())
                 .detail(format!(
-                    "No project, branch or pull request mentions “{}”.",
+                    "{searched} mentions “{}”.",
                     self.state.filter.query().trim()
                 ))
                 .into();
@@ -1091,15 +1092,15 @@ impl<'a> View<'a> {
             Entry::Empty { project, id } => self.project(project, id).map_or_else(skipped, |p| {
                 // On the name column, under the project's name.
                 widget::container(
-                    design::caption(match p.stand_in() {
-                        Some(crate::sidebar::StandIn::Unreadable(reason)) => {
+                    design::caption(match (p.read_failure(), p.stand_in()) {
+                        (Some(reason), _) => {
                             format!("This project could not be read: {reason}")
                         }
-                        Some(crate::sidebar::StandIn::Waiting(device)) => {
+                        (None, Some(crate::sidebar::StandIn::Waiting(device))) => {
                             format!("This project loads once {device} is back.")
                         }
-                        None if p.reloading => "Reading worktrees…".to_owned(),
-                        None => "No worktrees listed yet.".to_owned(),
+                        (None, _) if p.reloading => "Reading worktrees…".to_owned(),
+                        (None, _) => "No worktrees listed yet.".to_owned(),
                     })
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .width(Length::Fill),
@@ -1966,6 +1967,46 @@ impl<'a> View<'a> {
             .into()
     }
 
+    /// The way to a worktree's pull request, or to creating one, which is
+    /// greyed with its reason while GitHub refuses it. A pull request already
+    /// known opens either way.
+    fn pull_request_item(
+        &self,
+        project: &'a SidebarProject,
+        worktree: &'a SidebarWorktree,
+    ) -> Option<Element<'a, Action>> {
+        let offer = project.github_offer();
+        if offer == GitHubOffer::Absent {
+            return None;
+        }
+        let known = worktree.pull_request();
+        let refusal = offer.refusal(self.device).filter(|_| known.is_none());
+        let title = if known.is_some() {
+            "Open pull request"
+        } else {
+            "Create pull request…"
+        };
+        let name = match &refusal {
+            Some(refusal) => format!("{title}. {refusal}"),
+            None => title.to_owned(),
+        };
+        let pressable = refusal.is_none() && worktree.branch.is_some() && !worktree.detached;
+        let detail = refusal.unwrap_or_else(|| {
+            known.map_or_else(|| "On GitHub".to_owned(), |pr| format!("#{}", pr.number))
+        });
+        let press = Action::Sidebar(SidebarAction::ProjectCommand {
+            project_id: project.id,
+            worktree_id: Some(worktree.id),
+            command: ProjectCommand::PullRequest,
+        });
+        Some(
+            popover_item(Icon::PullRequest.handle(), title, detail, press.clone())
+                .name(name)
+                .on_press_maybe(pressable.then_some(press))
+                .into(),
+        )
+    }
+
     fn worktree_menu(
         &self,
         project: &'a SidebarProject,
@@ -2054,26 +2095,7 @@ impl<'a> View<'a> {
                     .on_press_maybe(branch.map(|_| command(ProjectCommand::NewWorktreeFromBranch)))
                     .into(),
                 );
-                if project.github_ready {
-                    let pr = worktree.pull_request();
-                    items.push(
-                        popover_item(
-                            Icon::PullRequest.handle(),
-                            if pr.is_some() {
-                                "Open pull request"
-                            } else {
-                                "Create pull request…"
-                            },
-                            pr.map_or_else(
-                                || "On GitHub".to_owned(),
-                                |pr| format!("#{}", pr.number),
-                            ),
-                            command(ProjectCommand::PullRequest),
-                        )
-                        .on_press_maybe(branch.map(|_| command(ProjectCommand::PullRequest)))
-                        .into(),
-                    );
-                }
+                items.extend(self.pull_request_item(project, worktree));
             }
             items.push(self.reveal_item(command(ProjectCommand::Reveal)));
             items.extend(self.editor_items(command));

@@ -9,11 +9,12 @@ use crate::model::{ConfirmedQueueSource, ExitedQueueKey};
 use crate::persistence::SavedConversation;
 use cagents_conversation_history::{
     self as history, catalog, scan,
-    search::{Fit, Keys, LEAD, Query, said},
+    search::{Fit, Keys, LEAD, Query, keep_written, said},
 };
 use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+mod heard;
 mod view;
 
 /// Conversations read before the first found ones are listed, so the newest
@@ -40,6 +41,8 @@ pub(super) struct State {
     on_page: bool,
     generation: u64,
     pub(super) query: String,
+    /// What was said of it, beyond what the rows keep.
+    listening: heard::Listening,
     rows: Vec<Row>,
     /// Indices of the rows the query and scope admit, best first.
     visible: Vec<usize>,
@@ -126,6 +129,18 @@ struct TranscriptCheck {
 struct Selection {
     card: CardId,
     listed_identity: Option<Identity>,
+}
+
+impl Selection {
+    /// Where the chosen conversation is among `rows`.
+    fn position<'a>(&self, mut rows: impl Iterator<Item = &'a Row> + Clone) -> Option<usize> {
+        rows.clone()
+            .position(|row| row.card == self.card)
+            .or_else(|| {
+                let identity = self.listed_identity.as_ref()?;
+                rows.position(|row| row.identity.as_ref() == Some(identity))
+            })
+    }
 }
 
 impl State {
@@ -362,6 +377,15 @@ impl Row {
     fn model(&self) -> Option<&str> {
         self.summary.as_deref()?.model.as_deref()
     }
+
+    /// The ID its provider keeps the conversation under.
+    fn conversation(&self) -> Option<&str> {
+        match &self.source {
+            Source::Saved(entry) => entry.session.launch.session_id.as_deref(),
+            Source::Found(found) => Some(found.id()),
+            Source::Listed { id, .. } => Some(id),
+        }
+    }
 }
 
 /// How far beyond where it was opened the picker lists conversations.
@@ -502,6 +526,8 @@ pub enum Action {
     Indexed(u64, Progress),
     /// What an agent answered when asked for its conversations.
     Listed(Box<Listened>),
+    /// What the daemon heard said of the search, by the question's number.
+    Heard(u64, heard::Answer),
     Resume(CardId),
     TranscriptChecked {
         generation: u64,
@@ -1322,6 +1348,7 @@ impl Cagents {
         Some(Task::batch([
             iced::widget::operation::focus(focus_id()).map(cosmic::Action::App),
             listing,
+            self.listen(),
         ]))
     }
 
@@ -1364,6 +1391,7 @@ impl Cagents {
         }
         state.generation = state.generation.wrapping_add(1);
         state.query.clear();
+        state.listening.clear();
         state.rows.clear();
         state.visible.clear();
         state.seeds = Arc::from([]);
@@ -1553,8 +1581,9 @@ impl Cagents {
             }
             Action::Query(query) => {
                 self.resume_ui.query = query;
+                let listening = self.listen();
                 self.refilter_resume();
-                self.reveal_resume_selection()
+                Task::batch([self.reveal_resume_selection(), listening])
             }
             Action::Reach(reach) => {
                 if let Some(scope) = &mut self.resume_ui.scope {
@@ -1598,6 +1627,7 @@ impl Cagents {
                 task
             }
             Action::Listed(listened) => self.resume_listed(*listened),
+            Action::Heard(question, answer) => self.resume_heard(question, answer),
             Action::Resume(card) => {
                 if !self.resume_listed_somewhere() || self.refuse_busy_resume() {
                     return Task::none();
@@ -2316,17 +2346,20 @@ impl Cagents {
         state
             .rows
             .sort_by_key(|row| std::cmp::Reverse(row.updated_at_unix_ms));
-        let (visible, counts) = resume_matches(&state.rows, &state.query, state.scope.as_ref());
+        let chosen = selected
+            .as_ref()
+            .and_then(|selection| selection.position(state.rows.iter()));
+        let (visible, counts) = resume_matches(
+            &state.rows,
+            &state.query,
+            &state.listening,
+            state.scope.as_ref(),
+            chosen,
+        );
         state.visible = visible;
         state.counts = counts;
         state.selected = selected.and_then(|selection| {
-            let visible_rows = || state.visible.iter().map(|&index| &state.rows[index]);
-            visible_rows()
-                .position(|row| row.card == selection.card)
-                .or_else(|| {
-                    let identity = selection.listed_identity.as_ref()?;
-                    visible_rows().position(|row| row.identity.as_ref() == Some(identity))
-                })
+            selection.position(state.visible.iter().map(|&index| &state.rows[index]))
         });
     }
 
@@ -2367,6 +2400,13 @@ impl Cagents {
                     ),
                 })
             })
+            // Said only of a search.
+            .chain(
+                state
+                    .listening
+                    .unheard()
+                    .filter(|_| !state.query.trim().is_empty()),
+            )
             .fold(Vec::new(), |mut lines, line| {
                 // An unreachable device is said once, not once per agent,
                 // nor again beside the listing's own failure.
@@ -2387,7 +2427,13 @@ impl Cagents {
         let state = &mut self.resume_ui;
         state.results.reset();
         state.selected = None;
-        let (visible, counts) = resume_matches(&state.rows, &state.query, state.scope.as_ref());
+        let (visible, counts) = resume_matches(
+            &state.rows,
+            &state.query,
+            &state.listening,
+            state.scope.as_ref(),
+            None,
+        );
         state.visible = visible;
         state.counts = counts;
     }
@@ -2741,6 +2787,10 @@ impl Cagents {
         entry: SavedConversation,
         destination: PathBuf,
     ) -> Task<Message> {
+        if let Some(reason) = self.missing_checkout_reason(&destination) {
+            self.resume_error(reason);
+            return Task::none();
+        }
         let session = match self.new_draft_session(entry.session.launch.provider, destination) {
             Ok(session) => session,
             Err(error) => {
@@ -2908,6 +2958,11 @@ impl Cagents {
         if let Some(task) = self.reopen_while_closing(&entry, read_history) {
             return task;
         }
+        if !read_history && let Some(running) = self.agent_left_without_pane(&entry.session) {
+            return self
+                .place_resumed_conversation(entry, running, None, false)
+                .1;
+        }
         let session = &entry.session;
         if read_history {
             let reader = history_reader(entry.session.clone());
@@ -2932,6 +2987,34 @@ impl Cagents {
         let session = unprepared_resume(entry.session.clone());
         self.place_resumed_conversation(entry, session, None, false)
             .1
+    }
+
+    /// The conversation of `session` as an open agent still runs it, where the
+    /// agent's own pane was closed without stopping it, as a pane that couldn't
+    /// confirm its agent's session is. No view gives such an agent a pane
+    /// again, and a second process on its conversation is refused, so
+    /// resuming goes to the one that runs.
+    pub(super) fn agent_left_without_pane(&self, session: &chat::Session) -> Option<chat::Session> {
+        use crate::agent_execution::{HostedSession, Origin};
+        session.launch.session_id.as_ref()?;
+        self.workspace_model.agents.iter().find_map(|agent| {
+            let Some(HostedSession::Chat(running)) = &agent.session else {
+                return None;
+            };
+            (!agent.closed
+                && agent.console.is_none()
+                && !matches!(agent.origin, Origin::Automation { .. })
+                && self
+                    .shared_views
+                    .closed
+                    .contains(&CardId::from_uuid(agent.id.as_uuid()))
+                && running
+                    .proof
+                    .as_ref()
+                    .is_some_and(crate::model::HostSessionProof::is_complete)
+                && same_conversation(running, session))
+            .then(|| running.clone())
+        })
     }
 
     fn resume_while_workspace_held(&mut self, entry: &SavedConversation) -> Option<Task<Message>> {
@@ -3939,6 +4022,7 @@ impl Cagents {
         // reopening needs.
         state.rows = Vec::new();
         state.visible = Vec::new();
+        state.listening.clear();
         state.selected = None;
         state.preview = None;
         state.seeds = Arc::from([]);
@@ -3970,30 +4054,55 @@ fn missing_transcript_withdrawn(title: &str) -> String {
     format!("“{title}” can't be resumed because its saved Claude transcript is missing.")
 }
 
-/// The rows `query` matches, best first, among those `scope` admits, and how
-/// many it matches at each reach.
-fn resume_matches(rows: &[Row], query: &str, scope: Option<&Scope>) -> (Vec<usize>, [usize; 3]) {
+/// The rows `query` matches by what they keep or what was `heard`, best first,
+/// among those `scope` admits, and how many it matches at each reach. The row
+/// `chosen` stays listed though chats that have the word were found since.
+fn resume_matches(
+    rows: &[Row],
+    query: &str,
+    heard: &heard::Listening,
+    scope: Option<&Scope>,
+    chosen: Option<usize>,
+) -> (Vec<usize>, [usize; 3]) {
     let query = Query::new(query);
-    let mut counts = [0; 3];
     let mut ranked = rows
         .iter()
         .enumerate()
         .filter_map(|(index, row)| {
-            let fit = query.fit(&row.keys)?;
-            let Some(scope) = scope else {
-                counts[Reach::Everywhere.index()] += 1;
-                return Some((fit, index));
-            };
-            for reach in Reach::ALL {
-                if scope.admits(reach, &row.directory) {
-                    counts[reach.index()] += 1;
-                }
-            }
-            scope
-                .admits(scope.reach, &row.directory)
-                .then_some((fit, index))
+            let fit = query.fit_told(&row.keys, heard.told(row, &query))?;
+            Some((fit, index))
         })
         .collect::<Vec<_>>();
+    let chosen = ranked
+        .iter()
+        .copied()
+        .find(|(_, index)| Some(*index) == chosen);
+    // Before the scope, so that a chat elsewhere that has the word is pointed
+    // to rather than one here that only has its letters.
+    keep_written(&mut ranked, |(fit, _)| *fit);
+    let kept = chosen.filter(|chosen| !ranked.contains(chosen));
+    let mut counts = [0; 3];
+    ranked.retain(|(_, index)| {
+        let directory = &rows[*index].directory;
+        let Some(scope) = scope else {
+            counts[Reach::Everywhere.index()] += 1;
+            return true;
+        };
+        for reach in Reach::ALL {
+            if scope.admits(reach, directory) {
+                counts[reach.index()] += 1;
+            }
+        }
+        scope.admits(scope.reach, directory)
+    });
+    if let Some(kept) = kept {
+        let reach = scope.map_or(Reach::Everywhere, |scope| scope.reach);
+        if scope.is_none_or(|scope| scope.admits(reach, &rows[kept.1].directory)) {
+            // Only here: looking elsewhere lists the rows anew, without it.
+            counts[reach.index()] += 1;
+            ranked.push(kept);
+        }
+    }
     // Stable, so equally good matches stay newest first.
     ranked.sort_by_key(|(fit, _)| *fit);
     (ranked.into_iter().map(|(_, index)| index).collect(), counts)

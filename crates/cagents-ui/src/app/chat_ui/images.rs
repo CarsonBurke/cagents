@@ -4,6 +4,7 @@ use super::*;
 mod canvas;
 pub(super) mod clipboard;
 pub(super) mod figure;
+mod holder;
 pub(super) use cagents_ui_transcript::chat_ui::image_preview as preview;
 mod stored_copy;
 pub(in crate::app) use stored_copy::Failure as StoredCopyFailure;
@@ -70,17 +71,26 @@ pub(in crate::app) enum External {
 impl Cagents {
     pub(in crate::app) fn open_image_externally(&mut self, external: External) -> Task<Message> {
         match external {
-            External::Url(url) => cosmic::task::future(async move {
-                let path = (url.scheme() == "file").then(|| url.to_file_path().ok());
-                match path.flatten() {
-                    Some(path) => Message::SystemFileOpened {
-                        name: super::super::file_ui::file_name(&path),
-                        in_dialog: false,
-                        result: open_external(url).await,
-                    },
-                    None => Message::ExternalLinkOpened(open_external(url).await.map(drop)),
+            External::Url(url) => {
+                let path = (url.scheme() == "file")
+                    .then(|| url.to_file_path().ok())
+                    .flatten();
+                if let Some(path) = &path
+                    && self.refuse_in_deleting_worktree(path)
+                {
+                    return Task::none();
                 }
-            }),
+                cosmic::task::future(async move {
+                    match path {
+                        Some(path) => Message::SystemFileOpened {
+                            name: super::super::file_ui::file_name(&path),
+                            in_dialog: false,
+                            result: open_external(url).await,
+                        },
+                        None => Message::ExternalLinkOpened(open_external(url).await.map(drop)),
+                    }
+                })
+            }
             External::Device(path) => self.open_device_file_in_system(path),
             External::Stored { reference, remote } => {
                 self.open_stored_image_in_system(reference, remote)
@@ -907,12 +917,15 @@ impl Runtime {
         self.opening_attachment = None;
     }
 
-    /// Opens `gallery` in this pane's viewer and supersedes any pending preview.
-    pub(super) fn show_image(&mut self, mut gallery: Gallery) {
+    /// Opens `gallery` in this pane's viewer and supersedes any pending
+    /// preview. `opener` is the control a key opened it from, as
+    /// [`crate::interaction::key_pressed_control`] had it at that press.
+    pub(super) fn show_image(&mut self, mut gallery: Gallery, opener: Option<iced::widget::Id>) {
         self.opening_attachment = None;
         if !self.is_visible() {
             gallery.suspend();
         }
+        gallery.opener = opener;
         self.image_viewer = Some(gallery);
     }
 }
@@ -1502,6 +1515,11 @@ pub(in crate::app) struct Gallery {
     reading: Option<iced::task::Handle>,
     reload: Option<ViewerSource>,
     suspended: bool,
+    /// What in a pane's viewer has the keyboard, as it was last heard to.
+    keyboard: Option<ViewerFocus>,
+    /// The control a key opened it from, where closing it with a key takes
+    /// the keyboard back to.
+    opener: Option<iced::widget::Id>,
 }
 impl Gallery {
     pub(in crate::app) fn file(
@@ -1537,6 +1555,8 @@ impl Gallery {
             reading: None,
             reload: None,
             suspended: false,
+            keyboard: None,
+            opener: None,
         }
     }
     /// A decoded figure opened from this transcript, with its resolved read
@@ -1607,6 +1627,8 @@ impl Gallery {
             reading: None,
             reload: Some(ViewerSource::Attachment(attachment)),
             suspended: false,
+            keyboard: None,
+            opener: None,
         }
     }
     /// The gallery the picture `id` names is drawn in, opened at it. Its
@@ -1646,6 +1668,8 @@ impl Gallery {
             reading: None,
             reload: None,
             suspended: false,
+            keyboard: None,
+            opener: None,
         })
     }
     /// The items of the transcript `runtime` shows, `None` when the selected
@@ -2116,43 +2140,92 @@ impl Gallery {
     /// in a pane whose trailing `clearance` belongs to a
     /// control floating over its corner, such as the inspector toggle. It
     /// holds the pane's keyboard while it is open (see [`viewer_focus`]);
-    /// the composer below it keeps its own.
-    pub(in crate::app) fn pane_view(&self, target: Target, clearance: f32) -> Element<'_, Message> {
+    /// the composer below it keeps its own. `pane_has_keyboard` is whether
+    /// either does, rather than another pane.
+    pub(in crate::app) fn pane_view(
+        &self,
+        target: Target,
+        clearance: f32,
+        pane_has_keyboard: bool,
+    ) -> Element<'_, Message> {
         let trailing = step::GAP_M.max(clearance);
-        let [toolbar, label, canvas, hint] = self.parts(ViewerHost::Pane(target));
-        // The pane gives its keyboard to this holder while the viewer is
-        // open (see `card_keyboard_focus`), so the arrows browse and Escape
-        // closes the viewer. It takes no space, is no Tab stop and draws
-        // nothing, so the image keeps its own pointer and cursor. It leads
-        // the toolbar, so Tab from it reaches the viewer's commands first,
-        // and Shift+Tab from the composer reaches them on the way back.
-        let holder = widget::button::custom(iced::widget::Space::new())
-            .id(viewer_focus(target.card))
-            .padding(0)
-            .class(cosmic::theme::Button::Custom {
-                active: Box::new(|_, _| widget::button::Style::new()),
-                disabled: Box::new(|_| widget::button::Style::new()),
-                hovered: Box::new(|_, _| widget::button::Style::new()),
-                pressed: Box::new(|_, _| widget::button::Style::new()),
-            });
-        let toolbar = widget::row::with_children(vec![holder.into(), toolbar])
+        let [toolbar, label, canvas] = self.parts(ViewerHost::Pane(target));
+        // Escape closes the image from the composer too, which keeps the
+        // other keys for the draft. The line keeps the room it needs with all
+        // of them, so the image doesn't move as the keyboard does.
+        let on_viewer = self.keyboard.is_some();
+        let hint = crate::ui_controls::reserving(
+            self.hint(on_viewer, on_viewer || pane_has_keyboard),
+            [self.hint(true, true)],
+            iced::alignment::Vertical::Top,
+        );
+        let ringed = self.keyboard == Some(ViewerFocus::Image { ringed: true });
+        let canvas = widget::container(canvas)
             .width(Length::Fill)
-            .align_y(iced::Alignment::Center);
-        widget::column::with_children(vec![toolbar.into(), label, canvas, hint])
+            .height(Length::Fill)
+            .padding(crate::ui_controls::FOCUS_RING_REACH)
+            .class(cosmic::theme::Container::custom(move |theme| {
+                widget::container::Style {
+                    border: iced::Border {
+                        color: if ringed {
+                            design::accent_color(theme)
+                        } else {
+                            iced::Color::TRANSPARENT
+                        },
+                        width: design::BORDER_WIDTH,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }));
+        let viewer = widget::column::with_children(vec![toolbar, label, canvas.into(), hint])
             .spacing(step::GAP_S)
             .padding(iced::Padding::from([step::GAP_S, step::GAP_M]).right(trailing))
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+        // The pane gives its keyboard to the image while the viewer is open
+        // (see `card_keyboard_focus`), so the arrows browse and Escape closes
+        // the viewer.
+        let image = viewer_focus(target.card);
+        let known = self.keyboard;
+        let held: Element<'_, Message> =
+            holder::image_holder(image.clone(), self.spoken_name(), viewer);
+        crate::interaction::focus_reported(held, move |focused| {
+            let keyboard = focused.map(|focused| {
+                if focused.is(&image) {
+                    ViewerFocus::image(known)
+                } else {
+                    ViewerFocus::Command
+                }
+            });
+            (keyboard != known).then(|| action(Action::ImageKeyboard(target, keyboard)))
+        })
+    }
+    /// The image shown and its place in the gallery, as a screen reader says
+    /// it when the keyboard comes to it.
+    fn spoken_name(&self) -> String {
+        let label = &self.entries[self.selected].label;
+        let number = self.selected + 1;
+        let place = match self.entries.len() {
+            1 => "Image".to_owned(),
+            count => format!("Image {number} of {count}"),
+        };
+        // A picture without a name is called by its number already.
+        if *label == format!("Image {number}") {
+            place
+        } else {
+            format!("{place}, {label}")
+        }
     }
     /// The viewer as a dialog over the workspace, for an image that no
     /// conversation shows. It answers Escape itself, so nothing focused
     /// beneath it can claim the key first.
     pub(in crate::app) fn dialog_view(&self) -> Element<'_, Message> {
         let host = ViewerHost::Dialog;
+        let [toolbar, label, canvas] = self.parts(host);
         let dialog = dialog_ui::overlay(
             dialog_ui::surface(
-                widget::column::with_children(self.parts(host))
+                widget::column::with_children(vec![toolbar, label, canvas, self.hint(true, true)])
                     .spacing(step::GAP_S)
                     .height(Length::Fill),
                 f32::MAX,
@@ -2172,10 +2245,10 @@ impl Gallery {
             .then_some(action(Action::EscapeImageDialog))
         })
     }
-    /// The toolbar, the image's label, the canvas and the gesture hint, each
-    /// acting on the viewer `host` shows. Every command is an icon with a
-    /// tooltip, so a narrow pane keeps all of them.
-    fn parts(&self, host: ViewerHost) -> [Element<'_, Message>; 4] {
+    /// The toolbar, the image's label and the canvas, each acting on the
+    /// viewer `host` shows. Every command is an icon with a tooltip, so a
+    /// narrow pane keeps all of them.
+    fn parts(&self, host: ViewerHost) -> [Element<'_, Message>; 3] {
         let entry = &self.entries[self.selected];
         let image = entry
             .shown()
@@ -2308,23 +2381,33 @@ impl Gallery {
             }
             _ => design::caption(entry.label.as_str()).into(),
         };
-        [toolbar, label, canvas, {
-            let copy = copy_chord();
-            let copy = [copy.as_str()];
-            let browse = ["Left", "Right"];
-            let mut hints: Vec<(&[&str], &str)> = Vec::with_capacity(2);
+        [toolbar, label, canvas]
+    }
+    /// What the pointer does on the canvas, and the keys that act where the
+    /// keyboard is: those on the image, with `on_image`, and Escape, where it
+    /// `closes` the viewer.
+    fn hint(&self, on_image: bool, closes: bool) -> Element<'_, Message> {
+        let copy = copy_chord();
+        let copy = [copy.as_str()];
+        let browse = ["Left", "Right"];
+        let close = ["Escape"];
+        let mut hints: Vec<(&[&str], &str)> = Vec::with_capacity(3);
+        if on_image {
             if self.entries.len() > 1 {
                 hints.push((&browse, "browse"));
             }
             hints.push((&copy, "copy"));
-            widget::row::with_children(vec![
-                design::caption("Scroll to zoom · Drag to pan").into(),
-                crate::interaction::key_hints(hints),
-            ])
-            .spacing(space::M)
-            .align_y(iced::Alignment::Center)
-            .into()
-        }]
+        }
+        if closes {
+            hints.push((&close, "close"));
+        }
+        widget::row::with_children(vec![
+            design::caption("Scroll to zoom · Drag to pan").into(),
+            crate::interaction::key_hints(hints),
+        ])
+        .spacing(space::M)
+        .align_y(iced::Alignment::Start)
+        .into()
     }
 }
 
@@ -2357,6 +2440,28 @@ pub enum ViewerHost {
     /// A dialog over the workspace, for an image no conversation shows: a
     /// file opened from the device browser, itself a dialog.
     Dialog,
+}
+
+/// What in a pane's image viewer has the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewerFocus {
+    /// The image, on which the arrows browse. It is `ringed` where the
+    /// pointer didn't put the keyboard there.
+    Image { ringed: bool },
+    /// One of the toolbar's commands, which leaves the image its keys.
+    Command,
+}
+impl ViewerFocus {
+    /// The image as it has the keyboard now, where `known` had it before.
+    /// What brought the keyboard decides the ring once, as it arrives; only
+    /// a press puts the ring away after that.
+    fn image(known: Option<Self>) -> Self {
+        let ringed = match known {
+            Some(Self::Image { ringed }) => ringed && !crate::interaction::pointer_pressed_last(),
+            Some(Self::Command) | None => !crate::interaction::pointer_used_last(),
+        };
+        Self::Image { ringed }
+    }
 }
 
 /// Where the keyboard starts in the viewer shown as a dialog.
@@ -2462,7 +2567,7 @@ impl Cagents {
                     return Some(Task::none());
                 };
                 let read = gallery.read(ViewerHost::Pane(target));
-                runtime.show_image(gallery);
+                runtime.show_image(gallery, crate::interaction::key_pressed_control());
                 // The keyboard moves to the viewer, as a press on the image
                 // would leave it, unless the pane doesn't hold it.
                 Some(Task::batch([read, self.focus_image_viewer(target)]))
@@ -2480,20 +2585,37 @@ impl Cagents {
                 Some(read)
             }
             Action::FocusImage(target) => Some(self.focus_image_viewer(target)),
+            Action::ImageKeyboard(target, keyboard) => {
+                self.image_viewer_mut(ViewerHost::Pane(target))?.keyboard = keyboard;
+                Some(Task::none())
+            }
             Action::CloseImage(host) => {
                 match host {
                     ViewerHost::Pane(target) => {
                         let runtime = self.chat_runtime_mut(target)?;
+                        // Closed from the composer, it leaves the keyboard
+                        // there, and closed with the pointer there is no
+                        // place on the keyboard to go back to.
+                        let opener = runtime
+                            .image_viewer
+                            .as_ref()
+                            .filter(|gallery| gallery.keyboard.is_some())
+                            .and_then(|gallery| gallery.opener.clone())
+                            .filter(|_| !crate::interaction::pointer_pressed_last());
                         runtime.dismiss_image_viewer();
                         // Its controls go with it, so the keyboard returns
-                        // to the pane's own: the composer, usually.
+                        // to what a key opened it from, or to the pane's own
+                        // control: the composer, usually.
                         if self.card_holds_keyboard(target.card) {
-                            return Some(
-                                iced::widget::operation::focus(
-                                    self.card_keyboard_focus(target.card),
-                                )
-                                .map(cosmic::Action::App),
-                            );
+                            let pane = self.card_keyboard_focus(target.card);
+                            let focus = match opener {
+                                // It may have been scrolled out of view
+                                // while the image covered it.
+                                Some(opener) => crate::workspace_widget::focus_or(opener, pane)
+                                    .chain(crate::interaction::reveal_focused()),
+                                None => iced::widget::operation::focus(pane),
+                            };
+                            return Some(focus.map(cosmic::Action::App));
                         }
                     }
                     ViewerHost::Dialog => return Some(self.close_device_image()),

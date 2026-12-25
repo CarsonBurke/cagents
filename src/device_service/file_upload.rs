@@ -167,6 +167,39 @@ pub fn store_directory() -> Option<std::path::PathBuf> {
 /// [`store_directory`] outside tests, is touched. For a file no draft or
 /// message names, by whoever sent it.
 pub fn remove(store: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    use crate::fs_safety;
+    let (store, folder, held, name) = stored(store, path)?;
+    fs_safety::unlink_within(&held, name).map_err(std::io::Error::other)?;
+    fs_safety::remove_directory_within(&store, folder).map_err(std::io::Error::other)
+}
+
+/// Opens the file a daemon answered it keeps at `path` in `store`, refusing
+/// any other as [`remove`] does.
+#[cfg(feature = "host")]
+pub(super) fn open_stored(
+    store: &std::path::Path,
+    path: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+    let (_, _, held, name) = stored(store, path)?;
+    let file =
+        crate::fs_safety::open_beneath(&held, name.as_ref()).map_err(std::io::Error::other)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+/// The store, and the name and descriptor of the folder of its own that a
+/// file kept at `path` in it has there, with the file's name.
+fn stored<'a>(
+    store: &std::path::Path,
+    path: &'a std::path::Path,
+) -> std::io::Result<(
+    crate::fs_safety::Root,
+    &'a std::ffi::OsStr,
+    crate::fs_safety::Root,
+    &'a std::ffi::OsStr,
+)> {
     use crate::fs_safety::{self, Root};
     let elsewhere = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
     let name = path.file_name().ok_or_else(elsewhere)?;
@@ -185,8 +218,7 @@ pub fn remove(store: &std::path::Path, path: &std::path::Path) -> std::io::Resul
     let store = Root::open(store)?;
     let held = fs_safety::open_directory_beneath(&store, folder.as_ref())
         .map_err(std::io::Error::other)?;
-    fs_safety::unlink_within(&held, name).map_err(std::io::Error::other)?;
-    fs_safety::remove_directory_within(&store, folder).map_err(std::io::Error::other)
+    Ok((store, folder, held, name))
 }
 
 /// The name the device stores a file under: the last component of what it
@@ -797,9 +829,64 @@ pub fn send_terminal(
     )
 }
 
+/// Sends what a copy of a device file holds, for the device to save over that
+/// file, and answers where its store keeps it. The device takes it as it does
+/// a file for a terminal.
+#[cfg(feature = "ui")]
+pub(super) fn send_saved(
+    path: &std::path::Path,
+    sha256: &str,
+    mut sent: impl FnMut(u64, u64),
+) -> Result<std::path::PathBuf, String> {
+    send_source(
+        || {
+            let source = Source::snapshot(path, Rule::Terminal, &|| Ok(()))?;
+            if source.sha256 == sha256 {
+                Ok(source)
+            } else {
+                Err(SendError::Refused(
+                    "this computer's copy changed before it was sent".into(),
+                ))
+            }
+        },
+        Rule::Terminal,
+        |received, total| {
+            sent(received, total);
+            Ok(())
+        },
+        &|| Ok(()),
+        &Cancellation::default(),
+    )
+    .map_err(|error| {
+        let (SendError::Refused(message) | SendError::Failed(message)) = error;
+        // The person saved a file rather than pasting one, and the notice
+        // offers to try again.
+        message
+            .strip_suffix(Rule::Terminal.retry())
+            .map_or(message.clone(), |message| message.trim_end().to_owned())
+    })
+}
+
 #[cfg(feature = "ui")]
 fn send_file(
     path: &std::path::Path,
+    rule: Rule,
+    sent: impl FnMut(u64, u64) -> Result<(), String>,
+    active: &dyn Fn() -> Result<(), String>,
+    cancellation: &Cancellation,
+) -> Result<std::path::PathBuf, SendError> {
+    send_source(
+        || Source::open(path, rule, active),
+        rule,
+        sent,
+        active,
+        cancellation,
+    )
+}
+
+#[cfg(feature = "ui")]
+fn send_source(
+    open: impl FnOnce() -> Result<Source, SendError>,
     rule: Rule,
     mut sent: impl FnMut(u64, u64) -> Result<(), String>,
     active: &dyn Fn() -> Result<(), String>,
@@ -807,7 +894,7 @@ fn send_file(
 ) -> Result<std::path::PathBuf, SendError> {
     use crate::terminal_ipc::named::Operation as _;
     let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
-    let mut source = Source::open(path, rule, active)?;
+    let mut source = open()?;
     active().map_err(SendError::Refused)?;
     let mut client = super::image_upload::connect_for_transfer(device, |failure, device| {
         failure_message(failure, device, rule)
@@ -827,23 +914,34 @@ fn send_file(
         device,
         |received| sent(received, total),
         active,
-        |part| match legacy {
-            Some(provider) => client
-                .device_operation_until(
-                    crate::device_service::Operation::StageFilePart(part.legacy(provider)),
-                    std::time::Instant::now() + super::image_upload::TRANSFER_STALL,
-                )
-                .map_err(|error| part_failure(error, device, rule))
-                .and_then(|reply| legacy_reply(reply, device, rule)),
-            None => client
-                .request_named_until(
-                    part,
-                    std::time::Instant::now() + super::image_upload::TRANSFER_STALL,
-                )
-                .map_err(|error| part_failure(error, device, rule))?
-                .ok_or_else(|| unexpected_reply(device, rule)),
+        |part| {
+            let until = std::time::Instant::now() + patience(&part);
+            match legacy {
+                Some(provider) => client
+                    .device_operation_until(
+                        crate::device_service::Operation::StageFilePart(part.legacy(provider)),
+                        until,
+                    )
+                    .map_err(|error| part_failure(error, device, rule))
+                    .and_then(|reply| legacy_reply(reply, device, rule)),
+                None => client
+                    .request_named_until(part, until)
+                    .map_err(|error| part_failure(error, device, rule))?
+                    .ok_or_else(|| unexpected_reply(device, rule)),
+            }
         },
     )
+}
+
+/// How long the device may take over `part`. The last one is answered once
+/// the whole file is on its disk, which takes longer than a stalled link.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+fn patience(part: &TerminalFilePart) -> std::time::Duration {
+    if part.offset + part.bytes.len() as u64 >= part.total {
+        crate::control::DEVICE_OPERATION_DEADLINE
+    } else {
+        super::image_upload::TRANSFER_STALL
+    }
 }
 
 #[cfg(feature = "ui")]
@@ -901,6 +999,26 @@ impl Source {
         rule: Rule,
         active: &dyn Fn() -> Result<(), String>,
     ) -> Result<Self, SendError> {
+        Self::of(path, rule, active, false)
+    }
+
+    /// What `path` holds now, kept apart from what is written to it while it
+    /// is sent, where this computer has room for that.
+    #[cfg(feature = "ui")]
+    fn snapshot(
+        path: &std::path::Path,
+        rule: Rule,
+        active: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Self, SendError> {
+        Self::of(path, rule, active, true)
+    }
+
+    fn of(
+        path: &std::path::Path,
+        rule: Rule,
+        active: &dyn Fn() -> Result<(), String>,
+        apart: bool,
+    ) -> Result<Self, SendError> {
         use crate::digest::hex;
         use sha2::Digest;
         use std::{io::Read, os::unix::fs::OpenOptionsExt};
@@ -926,6 +1044,21 @@ impl Source {
         let total = metadata.len();
         if total == 0 {
             return Err(SendError::Refused(format!("{name} is empty.")));
+        }
+        if apart {
+            // Beside it, where a filesystem that can shares its blocks.
+            let taken = path
+                .parent()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+                .and_then(tempfile::tempfile_in)
+                .and_then(|mut taken| std::io::copy(&mut file, &mut taken).map(|_| taken));
+            match taken {
+                Ok(taken) => file = taken,
+                Err(error) => {
+                    tracing::debug!(%error, "a file is sent as it changes, not from a snapshot");
+                }
+            }
+            std::io::Seek::rewind(&mut file).map_err(cannot)?;
         }
         let mut hasher = sha2::Sha256::new();
         let mut buffer = vec![0; PART_BYTES];
@@ -1088,6 +1221,22 @@ mod tests {
 
     fn partials(store: &std::path::Path) -> usize {
         std::fs::read_dir(store.join(".partial")).unwrap().count()
+    }
+
+    #[test]
+    fn only_the_last_part_waits_for_the_devices_disk() {
+        let part = |offset| {
+            super::patience(&TerminalFilePart {
+                upload: uuid::Uuid::nil(),
+                name: "handbook.pdf".into(),
+                total: 8,
+                sha256: String::new(),
+                offset,
+                bytes: vec![0; 4],
+            })
+        };
+        assert_eq!(part(0), super::super::image_upload::TRANSFER_STALL);
+        assert_eq!(part(4), crate::control::DEVICE_OPERATION_DEADLINE);
     }
 
     #[test]
