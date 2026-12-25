@@ -37,7 +37,7 @@ impl Runtime {
     }
 
     /// Whether the conversation is waking to be asked for that chat.
-    fn wakes_to_edit(&self) -> bool {
+    pub(super) fn wakes_to_edit(&self) -> bool {
         matches!(
             &self.idle_resume,
             Some((_, IdleResumeAction::Command(Command::BranchBefore { .. })))
