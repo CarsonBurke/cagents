@@ -1216,16 +1216,13 @@ impl Codex {
     }
 
     pub(super) fn queue_after_turn(&mut self, interrupted: bool, step: &mut Step) {
+        self.goals.keep_turn();
         if interrupted {
             if self.stopped.is_none() {
                 self.stop_queue();
             }
             self.read_stopped_queue(step);
-        } else if !self
-            .pending
-            .values()
-            .any(|pending| matches!(pending, Pending::GoalStop { .. }))
-        {
+        } else if !self.stop_unconfirmed() {
             // A goal can have begun another turn, which such a stop is for.
             self.stopped = None;
         }
@@ -1255,7 +1252,9 @@ impl Codex {
             || self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueStart | Pending::QueueDelete(_) | Pending::GoalStop { .. }
+                    Pending::QueueStart
+                        | Pending::QueueDelete(_)
+                        | Pending::GoalStop { until: Some(_), .. }
                 )
             })
         {
@@ -1669,6 +1668,13 @@ impl Codex {
     pub(super) fn report_permission_mode(&mut self, mode: Option<String>, step: &mut Step) {
         let offered = self.capabilities();
         self.permission_mode.clone_from(&mode);
+        if self
+            .mode_unreported
+            .as_ref()
+            .is_some_and(|(taken, _)| Some(taken) == mode.as_ref())
+        {
+            self.mode_unreported = None;
+        }
         step.events.push(Event::PermissionMode(mode));
         let offers = self.capabilities();
         if offers != offered {
@@ -1983,6 +1989,17 @@ impl Codex {
                     chat::explain_stop(&mut marker, chat::STOPPED_BY_UPDATE_NOTICE);
                 }
                 items.push(marker);
+            }
+            // A failure this child was seen to end on is in its transcript
+            // already, with details its history doesn't keep.
+            if turn["status"] == "failed"
+                && turn["error"].is_object()
+                && !self
+                    .child_failure
+                    .as_ref()
+                    .is_some_and(|(turn, _)| turn == turn_id)
+            {
+                items.push(failed_marker(turn_id, errors::error_report(&turn["error"])));
             }
         }
         if !earlier {

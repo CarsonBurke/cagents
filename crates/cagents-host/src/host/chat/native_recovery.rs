@@ -392,8 +392,8 @@ fn restore_with_policy_for_start(
                 record.handle().owns_work()
                     && same_conversation(&record.session().launch, &source.launch)
             })
-            || state.chat_spawning.iter().any(|(id, pending)| {
-                *id != source.id && same_conversation(&pending.launch, &source.launch)
+            || state.chat_spawning.owners().any(|pending| {
+                pending.id != source.id && same_conversation(&pending.launch, &source.launch)
             })
         {
             return Err(retryable_unavailable(

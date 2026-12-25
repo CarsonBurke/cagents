@@ -409,6 +409,9 @@ impl Cagents {
                         }
                     } else {
                         runtime.doubt_recalls();
+                        // What the daemon says of them already is taken here:
+                        // a chat out of sight reads no snapshot until shown.
+                        runtime.settle_recalls(&snapshot);
                         waiting.clear();
                     }
                     // An ended conversation goes on under a chat ID of its own.

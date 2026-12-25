@@ -232,9 +232,11 @@ fn current_admission(
             (record.session().id == source.id || super::same_conversation(&launch, &source.launch))
                 && record.handle().owns_work()
         })
-        || state.chat_spawning.values().any(|pending| {
-            pending.id == source.id || super::same_conversation(&pending.launch, &source.launch)
-        })
+        || state.chat_spawning.contains_key(&source.id)
+        || state
+            .chat_spawning
+            .owners()
+            .any(|pending| super::same_conversation(&pending.launch, &source.launch))
     {
         return Err(SetupError::Unavailable(
             "Claude resume has a current owner or unsettled admission; no replacement was prepared"
@@ -1056,6 +1058,54 @@ mod tests {
         model::{HostIncarnation, HostSessionId, LaunchRecipe, TerminalId},
     };
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn a_reader_of_the_conversation_does_not_refuse_its_resume() {
+        use crate::host::{
+            chat::capacity::Holder,
+            state::{HostLock, HostState},
+        };
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("resume-beside-reader"),
+            host_incarnation: HostIncarnation::new("current"),
+            boot_id: crate::daemon::read_boot_id().unwrap(),
+        };
+        let host: SharedHost = std::sync::Arc::new(HostLock::new(HostState::new(proof.clone())));
+        let source = Session {
+            id: TerminalId::new(),
+            launch: Launch {
+                provider: Provider::Claude,
+                session_id: Some(uuid::Uuid::new_v4().to_string()),
+                recipe: LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: vec![],
+                    working_directory: "/var/tmp".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                draft_model: None,
+            },
+            proof: Some(proof.clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: NativeContinuity::RetainedClaudeActor { protocol: 2 },
+        };
+        let mut other = source.clone();
+        other.id = TerminalId::new();
+        let admitted = |reserved: &Session, holder| {
+            {
+                let mut state = host.lock().unwrap();
+                state.chat_spawning.clear();
+                state
+                    .chat_spawning
+                    .hold(reserved.id, reserved.clone(), holder);
+            }
+            current_admission(&host, &source, &proof).is_ok()
+        };
+        assert!(admitted(&other, Holder::Reader));
+        assert!(!admitted(&other, Holder::Owner));
+        assert!(!admitted(&source, Holder::Reader), "its own ID is taken");
+    }
 
     #[test]
     fn disk_resume_joins_exact_store_retirement_to_private_issued_aliases() {

@@ -268,6 +268,33 @@ fn a_key_that_chooses_a_device_or_keeps_the_chat_here_starts_no_chat() {
     }
 }
 
+/// A mode picked for the chat is still its own after a move, and leaving plan
+/// mode still returns to the one it replaced.
+#[test]
+fn choosing_a_project_keeps_the_permission_mode_picked_before() {
+    let Fixture {
+        mut app,
+        shop,
+        card,
+        target,
+        ..
+    } = new_chat();
+    for mode in ["acceptEdits", PLAN_MODE] {
+        drop(app.handle_chat_ui(Action::PermissionMode(target, mode.into())));
+    }
+    assert_eq!(chat_runtime(&app, card).plan_toggle(), Some("acceptEdits"));
+
+    drop(app.handle_chat_ui(Action::ChooseProject(target, shop)));
+
+    let drafts = drafts(&app);
+    assert_eq!(drafts.len(), 1);
+    let moved = drafts[0];
+    assert_ne!(moved.target.card, card);
+    assert_eq!(moved.chosen_permission_mode(), Some(PLAN_MODE));
+    assert_eq!(moved.plan_toggle(), Some("acceptEdits"));
+    assert!(moved.draft_mode_chosen);
+}
+
 /// Moves the only new chat to `project` and returns the account it is then on
 /// and what its launch says of it.
 fn account_after_moving(app: &mut Cagents, project: ProjectId) -> (AccountId, Option<Hold>) {
@@ -488,6 +515,69 @@ fn a_folder_opened_for_a_new_chat_takes_it_along() {
         PathBuf::from(SHOP)
     );
     assert!(app.chat_ui.awaiting_folder.is_none());
+}
+
+/// Leaves the draft in `card` an image and a file its device didn't receive.
+fn leave_unsent(app: &mut Cagents, card: CardId) {
+    let image =
+        clipboard_image::Image::try_from((b"image".to_vec(), "image/png".to_owned())).unwrap();
+    chat_runtime_mut(app, card)
+        .attachment_inserts
+        .leave_unsent_for_test(image, PathBuf::from("/fixture/notes.txt"));
+}
+
+/// Attachments a device never received exist only in this window, so a chat
+/// holding them doesn't leave it, whenever it got them.
+#[test]
+fn a_chat_with_attachments_not_received_stays_on_this_device() {
+    let Fixture {
+        mut app,
+        card,
+        target,
+        ..
+    } = new_chat();
+    write(&mut app, card, "Look at these");
+    let sent = offer(&mut app, target);
+    leave_unsent(&mut app, card);
+    drop(app.handle_chat_ui(Action::ChatHandedOver(
+        target,
+        "build".into(),
+        sent,
+        Ok(Answer::Taken),
+    )));
+    assert!(note(&app, card).contains("stayed here"));
+    assert!(app.workspace.pending_close().is_none());
+
+    chat_runtime_mut(&mut app, card).drop_attempt_note();
+    drop(app.place_new_chat_on_device(target, "build".into()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.placing.is_none());
+    assert!(runtime.attachment_inserts.unsent.is_some());
+    assert!(note(&app, card).contains(FILES_STAY_HERE));
+}
+
+/// Another project is on the same device, so they go along.
+#[test]
+fn attachments_not_received_go_with_a_chat_to_another_project() {
+    let Fixture {
+        mut app,
+        shop,
+        card,
+        target,
+        ..
+    } = new_chat();
+    leave_unsent(&mut app, card);
+    drop(app.handle_chat_ui(Action::ChooseProject(target, shop)));
+    let drafts = drafts(&app);
+    assert_eq!(drafts.len(), 1);
+    assert_ne!(drafts[0].target.card, card);
+    assert!(drafts[0].attachment_inserts.unsent.is_some());
+    assert!(app.durable.kept_chat_drafts.is_empty(), "only in one place");
+    assert!(
+        !app.notices
+            .recent()
+            .any(|entry| entry.notice.message.contains("Unsent chat work kept"))
+    );
 }
 
 #[test]
