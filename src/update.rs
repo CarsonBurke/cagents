@@ -2050,12 +2050,24 @@ fn daemon_protocol_mismatch() -> bool {
 fn superseding_ui_from(executable: &Path) -> Option<PathBuf> {
     let layout = locate(executable).ok()?;
     let served = served_version_root(&layout).ok()?;
-    if served == layout.version_root {
+    if served == layout.version_root || was_left(&layout, &served) {
         return None;
     }
     installed::validated_programs(&served).ok()?;
     // A version for a computer without a screen has none.
     Some(served.join("bin/cagents-ui")).filter(|ui| ui.is_file())
+}
+
+/// Whether somebody went back from the version at `root`. `current` still names
+/// it until the one before has proven itself again.
+fn was_left(layout: &InstallLayout, root: &Path) -> bool {
+    crate::install::Install::at(&layout.prefix).is_ok_and(|install| {
+        let failed = install.state().failed;
+        failed.iter().any(|it| {
+            root.file_name()
+                .is_some_and(|name| name == it.tree.as_str())
+        })
+    })
 }
 
 /// The version directory this installation currently serves.

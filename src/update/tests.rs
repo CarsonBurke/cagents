@@ -2034,6 +2034,15 @@ fn a_window_left_behind_by_an_install_finds_the_installed_ui() {
         "a local install is still an install, and the running window is still stale"
     );
 
+    // Going back leaves `current` as it is for the first minute.
+    let left = serde_json::json!({
+        "failed": [{"tree": "0.2.0+local.abc", "version": "0.2.0", "reason": "", "at": 1}],
+    });
+    fs::write(root.join("state.json"), left.to_string()).unwrap();
+    assert_eq!(superseding_ui_from(&running), None);
+    fs::remove_file(root.join("state.json")).unwrap();
+    assert!(superseding_ui_from(&running).is_some());
+
     // Half of a version directory cannot host a window: its daemon or CLI
     // would come from somewhere else.
     fs::remove_file(root.join("versions/0.2.0+local.abc/bin/cagentsd")).unwrap();
