@@ -247,7 +247,7 @@ fn text_typed_before_a_close_is_committed_is_not_lost() {
     // Autosave is off here, so it is asked about.
     assert!(asks(&app));
     assert!(app.workspace.pending_close().is_none());
-    assert!(!is_closing(&app, card));
+    assert!(app.card_state(card).unwrap().existence.is_open());
     assert_eq!(
         repository_runtime(&app, card).editor_text().as_deref(),
         Some("typed\n")
