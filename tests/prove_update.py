@@ -60,6 +60,25 @@ class Route(unittest.TestCase):
                     proof.parse_versions(values)
 
 
+class Flushes(unittest.TestCase):
+    def test_flushes_and_looks_are_counted_between_two_times(self):
+        root = "/var/tmp/r"
+        lines = [
+            f'10<cagentsd> 99.000000 fsync(5<{root}/home/early>) = 0 <0.500000>',
+            f'10<cagentsd> 100.000000 fsync(5<{root}/home/lineage/0123456789abcdef.json> <unfinished ...>',
+            f'11<tokio> 100.100000 fdatasync(6<{root}/home/store-wal>) = 0 <0.010000>',
+            '11<tokio> 100.200000 getdents64(7</proc>, 0x1 /* 900 entries */, 32768) = 27000 <0.001000>',
+            '10<cagentsd> 100.250000 <... fsync resumed>) = 0 <0.250000>',
+            '11<tokio> 100.300000 getdents64(7</proc>, 0x1 /* 0 entries */, 32768) = 0 <0.000010>',
+            f'11<tokio> 100.400000 getdents64(8<{root}/home>, 0x1 /* 0 entries */, 32768) = 0 <0.000010>',
+            '12<tokio> 100.500000 +++ exited with 0 +++',
+            f'10<cagentsd> 200.000000 fsync(5<{root}/home/late>) = 0 <0.500000>',
+        ]
+        self.assertEqual(proof.flushes.summary(proof.flushes.calls_of(lines), root, 99.5, 150.0), {
+            "count": 2, "ms": 260.0, "of": {"home/lineage/HASH.json": 1, "home/store-wal": 1},
+            "looks_through_processes": 1})
+
+
 class Commands(unittest.TestCase):
     def traffic(self, cli, seconds=0.3):
         """What is found when `cli` answers during a switch. Returns the kinds of failures and the traffic."""
@@ -98,14 +117,22 @@ class Commands(unittest.TestCase):
             failures, _ = self.traffic(None, 0.0)
         self.assertEqual([kind for kind, _ in failures], ["nothing_asked"] * 3)
 
-    def test_a_command_may_not_wait_much_longer_than_they_take(self):
+    def test_a_command_may_not_wait_much_longer_than_before_the_switch(self):
         traffic = proof.Traffic(None, 1)
         traffic.fail = lambda kind, detail: failures.append((kind, detail))
-        for longest, expected in ((0.55, []), (0.65, ["command_waited_too_long"])):
+        before = [("look", at, at + took) for at, took in ((0.0, 0.1), (1.0, 0.15))]
+        for since, expected in (([("look", 9.9, 10.45)], []), ([("look", 9.9, 10.65)], ["command_waited_too_long"]),
+                                ([("look", 9.9, 30.0), ("look", 30.0, 50.0)], ["command_waited_too_long"])):
             failures = []
-            traffic.done = [("look", 0.0, took, 0, "") for took in (0.1, 0.1, 0.15, 0.2, longest)]
-            traffic.check_waits(300)
+            traffic.done = [(*command, 0, "") for command in (*before, *since)]
+            with patch.object(proof.Traffic, "KINDS", ("look",)):
+                traffic.check_waits(10.0, 300)
             self.assertEqual([kind for kind, _ in failures], expected)
+        failures = []
+        traffic.done = [("look", 9.9, 30.0, 0, "")]
+        with patch.object(proof.Traffic, "KINDS", ("look",)):
+            traffic.check_waits(10.0, 300)
+        self.assertEqual([kind for kind, _ in failures], ["nothing_asked"])
 
 
 class Ending(unittest.TestCase):
@@ -451,6 +478,27 @@ class Installed(unittest.TestCase):
             self.assertEqual(windows.now(), ["", "sh (1)"])
             thread.join()
         self.assertEqual(asked, [b'"Windows"\n'])
+
+    def test_a_watch_that_breaks_off_says_so(self):
+        windows = self.windows()  # there is no compositor
+        windows.start()
+        windows.join(timeout=5.0)
+        self.assertIsInstance(windows.error, OSError)
+
+
+class Trial(unittest.TestCase):
+    def test_the_end_waits_until_the_last_version_can_no_longer_be_given_up(self):
+        run = object.__new__(proof.Proof)
+        run.version, run.root, run.runtime_subdir, run.daemon_bin = "next", None, None, None
+        found = []
+        run.record_failure = lambda kind, *_, **__: found.append(kind)
+        for since, waited in ((None, []), (100.0, [35.0]), (0.0, [0.0])):
+            run.serving_since, slept = since, []
+            with (patch.object(proof.time, "sleep", slept.append), patch.object(proof.time, "monotonic", lambda: 130.0),
+                  patch.object(proof.torture, "verify_owned_daemon", side_effect=RuntimeError("gone"))):
+                run.verify_version()
+            self.assertEqual(slept, waited)
+        self.assertEqual(found, ["another_version_serves"] * 3)
 
 
 if __name__ == "__main__":
