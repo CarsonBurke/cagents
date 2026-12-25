@@ -267,6 +267,15 @@ impl Actor {
         Ok(initial)
     }
 
+    /// Whether the turn a close interrupted has ended, so that what runs is one
+    /// the provider began by itself since. Interrupting that too would only
+    /// have it begin the next, and it ends with the provider's process. A
+    /// server shared with others keeps running, so there it is still waited for.
+    pub(super) fn only_a_later_turn_runs(&self) -> bool {
+        (self.child.is_some() || self.native_holder.is_some())
+            && self.adapter.interrupted_turn_ended()
+    }
+
     pub(super) fn run(&mut self, initial: Step) -> Result<(), String> {
         let child = self.child.as_mut().ok_or("Provider process unavailable")?;
         let exit_fd = child.identity.exit_readiness().as_raw_fd();
@@ -339,7 +348,9 @@ impl Actor {
                 // Keep draining while a settled turn's outcome is pending,
                 // so a matching reply still has a chance to confirm Stop.
                 let settled = self.pending.is_empty()
-                    && (courier_only || !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy);
+                    && (courier_only
+                        || !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy
+                        || interrupt_sent && self.only_a_later_turn_runs());
                 if settled && !self.adapter.outcome_pending() {
                     return Ok(());
                 }

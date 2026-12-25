@@ -942,3 +942,28 @@ fn a_stop_before_the_goal_goes_on_again_is_kept() {
     assert!(answered.writes.is_empty());
     assert!(!snapshot.busy, "nothing holds the close");
 }
+
+#[test]
+fn a_closes_interrupt_is_over_when_its_own_turn_ends() {
+    let mut codex = adapter();
+    for frame in [
+        updated("Fix the build", "active"),
+        turn("turn/started", "one", "inProgress"),
+    ] {
+        codex.receive(frame).unwrap();
+    }
+    assert!(!codex.interrupted_turn_ended());
+    codex.command(Command::Interrupt).unwrap();
+    assert!(!codex.interrupted_turn_ended());
+    for frame in [
+        turn("turn/completed", "one", "interrupted"),
+        turn("turn/started", "two", "inProgress"),
+    ] {
+        codex.receive(frame).unwrap();
+        assert!(codex.interrupted_turn_ended());
+    }
+    assert!(codex.activity.is_busy());
+    // Another interrupt is for the turn that runs now.
+    codex.command(Command::Interrupt).unwrap();
+    assert!(!codex.interrupted_turn_ended());
+}

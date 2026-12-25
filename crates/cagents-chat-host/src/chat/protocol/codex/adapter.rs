@@ -386,9 +386,15 @@ impl Adapter for Codex {
             // Only the exact start reply names this request's turn, so a Stop
             // asked before a turn is known waits for that reply.
             Command::Interrupt => match self.turn().map(str::to_owned) {
-                Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
-                None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
-                None if self.withhold_text_for_goal() => {}
+                Some(turn) => {
+                    self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?;
+                    self.interrupted = InterruptedTurn::Named(turn);
+                }
+                None if self.starting_turn() => {
+                    self.held_stop = HeldStop::Waiting;
+                    self.interrupted = InterruptedTurn::None;
+                }
+                None if self.withhold_text_for_goal() => self.interrupted = InterruptedTurn::None,
                 None => return Err("There is no known active Codex turn to interrupt".into()),
             },
             // The client's form of the model's own `interrupt_agent`: a child
@@ -552,6 +558,11 @@ impl Adapter for Codex {
     fn held_stop(&self) -> HeldStop {
         self.held_stop
     }
+
+    fn interrupted_turn_ended(&self) -> bool {
+        self.interrupted == InterruptedTurn::Ended
+    }
+
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let reply = frame.get("id").is_some() && frame.get("method").is_none();
         let mut step = self.receive_frame(frame)?;

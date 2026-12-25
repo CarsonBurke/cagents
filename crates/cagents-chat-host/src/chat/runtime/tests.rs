@@ -12209,3 +12209,121 @@ fn idle_close_reports_unready_when_transient_work_is_in_flight() {
     assert!(!handle.is_completed());
     handle.close().unwrap();
 }
+
+/// Says back each frame it is sent, until it is asked to close.
+const ECHOING_SERVER: &str = r#"
+import base64, hashlib, re, socket, sys
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(sys.argv[1])
+listener.listen(1)
+connection, _ = listener.accept()
+stream = connection.makefile("rwb")
+request = b""
+while not request.endswith(b"\r\n\r\n"):
+    request += stream.read(1)
+key = re.search(rb"(?i)sec-websocket-key: *(\S+)", request).group(1)
+accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+stream.write(
+    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+)
+stream.flush()
+while head := stream.read(2):
+    mask = stream.read(4)
+    said = bytes(byte ^ mask[at % 4] for at, byte in enumerate(stream.read(head[1] & 127)))
+    stream.write(bytes([head[0], len(said)]) + said)
+    stream.flush()
+    if head[0] & 15 == 8:
+        break
+"#;
+
+/// As a goal has Codex do, the provider is in its next turn by the time the
+/// end of the one the close interrupted is read.
+#[test]
+fn a_close_ends_with_the_turn_it_interrupted_though_another_began() {
+    struct GoesOn {
+        interrupts: Arc<std::sync::atomic::AtomicUsize>,
+        ended: bool,
+    }
+    impl Adapter for GoesOn {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                writes: vec![json!({"asked":"start"})],
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            assert!(matches!(command, Command::Interrupt));
+            self.interrupts.fetch_add(1, Ordering::SeqCst);
+            self.ended = false;
+            Ok(Step {
+                writes: vec![json!({"asked":"stop"})],
+                ..Step::default()
+            })
+        }
+
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            let status = |busy| Event::Status {
+                busy,
+                detail: "Working".into(),
+            };
+            self.ended = frame["asked"] == "stop";
+            Ok(Step {
+                events: if self.ended {
+                    vec![status(false), status(true)]
+                } else {
+                    vec![status(true)]
+                },
+                ..Step::default()
+            })
+        }
+
+        fn interrupted_turn_ended(&self) -> bool {
+            self.ended
+        }
+    }
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let socket = directory.path().join("server").join("control.sock");
+    let lines = (TransportSpec::JsonLines, "/bin/cat", Vec::new());
+    let listener = (
+        TransportSpec::OwnedUnixWebSocket {
+            socket: socket.clone(),
+        },
+        "/usr/bin/python3",
+        vec![
+            "-c".to_owned(),
+            ECHOING_SERVER.to_owned(),
+            socket.to_str().unwrap().to_owned(),
+        ],
+    );
+    for (transport, program, arguments) in [lines, listener] {
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport,
+            program: program.into(),
+            arguments,
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+        };
+        let interrupts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut adapter = Box::new(GoesOn {
+            interrupts: interrupts.clone(),
+            ended: false,
+        });
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        until(&handle, |snapshot| snapshot.busy);
+        handle.close().unwrap();
+        assert_eq!(handle.failure(), None, "{program}");
+        assert_eq!(interrupts.load(Ordering::SeqCst), 1, "{program}");
+        assert!(handle.is_completed(), "{program}");
+    }
+}

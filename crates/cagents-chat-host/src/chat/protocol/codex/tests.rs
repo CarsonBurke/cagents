@@ -3039,6 +3039,7 @@ pub(super) fn adapter() -> Codex {
         turn_pricing: Default::default(),
         history_turn: None,
         held_stop: HeldStop::None,
+        interrupted: Default::default(),
         turn_boundary: NamedTurnBoundary::default(),
         notification_revision: 0,
         activity: ParentActivity::default(),

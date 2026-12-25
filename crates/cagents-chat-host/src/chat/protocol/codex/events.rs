@@ -920,6 +920,7 @@ impl Codex {
                                 .is_some_and(|early| early.terminal_observed)
                         {
                             self.held_stop = HeldStop::Dropped;
+                            self.interrupted = InterruptedTurn::Ended;
                         } else {
                             self.call(
                                 &mut step,
@@ -928,6 +929,7 @@ impl Codex {
                                 Pending::Other,
                             )?;
                             self.held_stop = HeldStop::Sent;
+                            self.interrupted = InterruptedTurn::Named(id.to_owned());
                         }
                     }
                     // An active-status update may announce newer work before
@@ -1685,6 +1687,10 @@ impl Codex {
                 }
                 self.materialized = true;
                 if method == "turn/completed" {
+                    if matches!(&self.interrupted, InterruptedTurn::Named(turn) if turn == turn_id)
+                    {
+                        self.interrupted = InterruptedTurn::Ended;
+                    }
                     self.complete_compaction_turn(turn_id, turn, &mut step);
                 }
                 if method == "turn/completed" && current {

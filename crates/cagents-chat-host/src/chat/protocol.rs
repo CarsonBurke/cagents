@@ -988,6 +988,11 @@ pub trait Adapter: Send {
     fn held_stop(&self) -> HeldStop {
         HeldStop::None
     }
+    /// Whether the turn the last [`Command::Interrupt`] was for has ended. A
+    /// provider that begins turns by itself may be in another by then.
+    fn interrupted_turn_ended(&self) -> bool {
+        false
+    }
     /// Whether a settled turn's outcome still waits on a provider reply, such
     /// as the acknowledgement of an interrupt sent before its result arrived.
     /// Closing keeps reading while the outcome is pending.
