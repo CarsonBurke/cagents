@@ -2,7 +2,7 @@ use super::*;
 use crate::editor_history::Excerpt;
 
 /// A file's text, apart from the byte order mark it may begin with.
-fn split_mark(mut text: String) -> (&'static str, String) {
+pub(super) fn split_mark(mut text: String) -> (&'static str, String) {
     use crate::editor::BYTE_ORDER_MARK;
     if !text.starts_with(BYTE_ORDER_MARK) {
         return ("", text);

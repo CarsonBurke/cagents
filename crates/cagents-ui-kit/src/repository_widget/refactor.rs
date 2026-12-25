@@ -89,7 +89,9 @@ pub struct TakenFix {
     pub distinct: bool,
 }
 
-/// One file before and after a change, by its path in the worktree.
+/// One file before and after a change, by its path in the worktree: as it is
+/// on disk, any byte order mark included, or for the open file, as its buffer
+/// has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
     path: PathBuf,
@@ -1160,6 +1162,8 @@ fn read_change(
     let FileContent::Editable { text, .. } = loaded.content else {
         return Err(format!("{name} isn't a text file that can be edited here."));
     };
+    // Open files, the server and its answers all leave the mark out.
+    let (mark, text) = super::document::split_mark(text);
     let text: Arc<str> = text.into();
     texts.push(LspFileText {
         path: file.path,
@@ -1196,8 +1200,8 @@ fn read_change(
     }
     Ok(FileChange {
         path: loaded.source,
-        before: text,
-        after,
+        before: [mark, &text].concat().into(),
+        after: [mark, &after].concat(),
     })
 }
 
