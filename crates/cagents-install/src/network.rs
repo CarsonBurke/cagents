@@ -29,7 +29,7 @@ mod answer;
 mod plan;
 mod talk;
 
-pub use answer::{Here, Running, Service, TARGET, answer_to, serve};
+pub use answer::{Here, Running, Service, TARGET, answer_to, plain, serve};
 pub use plan::{
     Own, Step, aims, aims_for, computer, follows, forget, is_stale, is_told, own, pause, press,
     stands,

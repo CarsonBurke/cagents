@@ -6,7 +6,7 @@ use std::{
     fs::File,
     io::{self, Read},
     sync::{
-        Arc,
+        Arc, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -23,6 +23,17 @@ thread_local! {
     // A static array would put the entire scratch buffer in every thread's
     // TLS block, including threads that never read a PTY.
     static BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; PTY_READ_SIZE]);
+}
+
+/// Held shared around each read of a terminal's output.
+static READING: RwLock<()> = RwLock::new(());
+
+/// Leaves all further output of every terminal in the kernel, for the process
+/// that takes this one's place. Returns once no read is underway: one that is
+/// cut off between taking the output and recording it leaves the history
+/// unusable. Whoever comes to read afterwards waits until this process ends.
+pub fn stop_reading_output() {
+    std::mem::forget(READING.write().unwrap_or_else(PoisonError::into_inner));
 }
 
 pub(super) struct Reader {
@@ -174,6 +185,7 @@ async fn read_pty(
         let message = match ready {
             Ok(mut ready) => match ready.try_io(|fd| {
                 let file = fd.get_ref();
+                let _reading = READING.read().unwrap_or_else(PoisonError::into_inner);
                 match history {
                     Some(history) => history.read(file, PTY_READ_SIZE),
                     None => read_message(file),
