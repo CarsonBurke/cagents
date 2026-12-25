@@ -2034,6 +2034,8 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         if isolated_retained() {
             return;
         }
+        // The helper saves the choice, and the daemon reads it.
+        chat::protocol::save_facts_in_this_test();
         let (host, mut request, path) = fixture();
         let _lease = lease(&host);
         let _notifications = notifications(&host);

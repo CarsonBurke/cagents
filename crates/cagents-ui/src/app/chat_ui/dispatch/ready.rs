@@ -425,6 +425,7 @@ impl Cagents {
                 } else {
                     (Vec::new(), Vec::new())
                 };
+                let returning = saved.returning;
                 let channel_name = self.observe_channel_name(target, &snapshot);
                 let title = channel_name.clone();
                 let (state, background) = handle.take_activity();
@@ -564,6 +565,13 @@ impl Cagents {
                     runtime.show(visible);
                     // It may have asked since it was attached.
                     runtime.follow_waiting(activity.state);
+                    // The same daemon still hosts the provider that
+                    // held the saved queue, and lists what it holds.
+                    // It may have let go of what was asked back.
+                    if !other_daemon && resumed_source.is_none() && !ended_here {
+                        waiting.retain(|message| returning.contains(&message.id));
+                        runtime.go_on_returning(std::mem::take(&mut waiting), &snapshot);
+                    }
                     if let Some(CardRuntime::Terminal(terminal)) = self
                         .cards
                         .insert(target.card, CardRuntime::Chat(Box::new(runtime)))
@@ -572,15 +580,11 @@ impl Cagents {
                     }
                     self.decision_inbox.clear_disconnected(session.id);
                     self.sync_decision_inbox_summary();
-                    // The same daemon still hosts the provider that
-                    // held the saved queue, and lists what it holds.
-                    if !other_daemon && resumed_source.is_none() {
-                        waiting.clear();
-                    }
                 }
-                // This chat's own last queue names all of it that was left.
+                // This chat's own last queue names all of it that was left,
+                // but for what had been asked back.
                 if ended_here {
-                    waiting.clear();
+                    waiting.retain(|message| returning.contains(&message.id));
                 }
                 // What the new provider lists is still waiting there,
                 // and what its history shows sent has arrived. The
@@ -756,8 +760,9 @@ impl Cagents {
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
                 let mut idle_resume_action = None;
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
-                    && let Some(&(attempted, _)) = runtime.idle_resume.as_ref()
+                    && let Some((waits_for, _)) = runtime.idle_resume.as_mut()
                 {
+                    let attempted = *waits_for.get_or_insert(target);
                     if !confirmed || attempted != target {
                         self.end_idle_resume(attempted);
                     } else if runtime.snapshot.ready || runtime.silently_parked() {
@@ -1130,8 +1135,11 @@ impl Cagents {
                     runtime.set_disconnected(!runtime.resume_failed);
                     runtime.connect.fail();
                     runtime.retry_saved_view();
+                    let quiet = runtime.reconnects_quietly();
                     self.end_idle_resume(target);
-                    self.observe_agent_activity_for_card(target.card, None);
+                    if !quiet {
+                        self.observe_agent_activity_for_card(target.card, None);
+                    }
                     if coming_up {
                         self.chat_still_coming_up(target.card, Instant::now())
                     } else {

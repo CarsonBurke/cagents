@@ -15152,3 +15152,177 @@ fn provider_confirmed_stopped_tracks_confirmed_exit_and_excludes_history() {
     assert!(direct.is_completed());
     assert!(direct.provider_confirmed_stopped());
 }
+
+#[test]
+fn oversized_items_do_not_mark_the_chat_failed_or_needing_attention() {
+    use crate::{
+        agent::Provider,
+        agent_execution::{
+            Lineage,
+            directory::{Entry, Member, Relation, Surface},
+            topology::{SessionFilter, member_needs_attention},
+        },
+        chat::{CommandAction, DeliveryKind},
+        model::TerminalId,
+        notifications::Kind,
+    };
+
+    struct OversizedToolScript;
+    impl Adapter for OversizedToolScript {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err("fixture commands must not reach the decoder".into())
+        }
+        fn receive(&mut self, frame: serde_json::Value) -> Result<Step, String> {
+            let uncacheable_id = "u".repeat(70 * 1024);
+            let events = match frame.as_u64() {
+                Some(1) => vec![
+                    Event::Status {
+                        busy: true,
+                        detail: "Running command".into(),
+                    },
+                    Event::Item(Item {
+                        id: "toolu_01very_long".into(),
+                        role: Role::Assistant,
+                        content: ItemContent::Command {
+                            label: "Run script".into(),
+                            command: format!("echo {}", "a".repeat(80 * 1024)),
+                            working_directory: "/repo".into(),
+                            action: CommandAction::Run,
+                            status: ToolStatus::Succeeded,
+                            exit_code: Some(0),
+                            duration_ms: Some(12),
+                            output: "done\n".into(),
+                        },
+                        started_at: None,
+                        at: None,
+                    }),
+                    Event::Item(Item {
+                        id: uncacheable_id.clone(),
+                        role: Role::Assistant,
+                        content: ItemContent::Tool {
+                            name: "Bash".into(),
+                            input: "{}".into(),
+                            output: "start".into(),
+                            status: ToolStatus::Running,
+                        },
+                        started_at: None,
+                        at: None,
+                    }),
+                    Event::OutputDelta {
+                        id: uncacheable_id.clone(),
+                        offset: 5,
+                        delta: " more".into(),
+                    },
+                    Event::ToolInputDelta {
+                        id: uncacheable_id,
+                        offset: 0,
+                        delta: "{}".into(),
+                    },
+                ],
+                Some(2) => vec![
+                    Event::Item(Item {
+                        id: "reply".into(),
+                        role: Role::Assistant,
+                        content: ItemContent::Text {
+                            text: "All checks passed.".into(),
+                            thinking: false,
+                            phase: Phase::Final,
+                        },
+                        started_at: None,
+                        at: None,
+                    }),
+                    Event::Status {
+                        busy: false,
+                        detail: "Done".into(),
+                    },
+                    Event::TurnFinished {
+                        key: Some("turn-1".into()),
+                        outcome: Kind::Succeeded,
+                    },
+                ],
+                other => return Err(format!("unexpected fixture frame {other:?}")),
+            };
+            Ok(Step {
+                events,
+                ..Step::default()
+            })
+        }
+    }
+
+    let (receipts, snapshot) = notification_frames_with_snapshot_for_test(
+        Box::new(OversizedToolScript),
+        vec![serde_json::json!(1), serde_json::json!(2)],
+        false,
+    );
+    assert_eq!(snapshot.error, None, "oversized items must not fail a chat");
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].1.preview, "All checks passed.");
+    assert_eq!(snapshot.items.len(), 3);
+    assert_eq!(snapshot.items[0].id, "toolu_01very_long");
+    assert!(matches!(
+        &snapshot.items[0].content,
+        ItemContent::Command { command, output, .. }
+            if command.ends_with("… (shortened)") && output == "done\n"
+    ));
+    assert_eq!(snapshot.items[1].role, Role::System);
+    assert!(matches!(
+        &snapshot.items[1].content,
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from,
+            sender,
+            summary,
+            body,
+        } if from.is_empty()
+            && sender.is_empty()
+            && summary == "A tool call here was too large to show"
+            && body.is_empty()
+    ));
+    assert_eq!(snapshot.items[2].id, "reply");
+
+    let id = TerminalId::new();
+    let mut member = Member {
+        session: Entry {
+            id,
+            surface: Surface::Chat,
+            provider: Some(Provider::Claude),
+            title: Some("Oversized tool call".into()),
+            channel: None,
+            view_scope: None,
+            channel_repository: None,
+            lineage_channel: None,
+            state: ActivityState::Working,
+            directory: None,
+            worktree: None,
+            project: None,
+            project_name: None,
+            delegation: None,
+            relation: Relation::Peer,
+            lineage: Lineage(id),
+        },
+        exited: snapshot.exited,
+        failure: snapshot.error.clone(),
+        active_at: None,
+        limit: None,
+        account: None,
+        cache: None,
+        context: None,
+        request: None,
+        background: None,
+        standing: None,
+    };
+    let attention = SessionFilter {
+        provider: None,
+        attention: true,
+    };
+    assert!(!member_needs_attention(&member));
+    assert!(!attention.matches(&member));
+
+    // Contrast: an actual chat error still places the session under --attention.
+    member.failure = Some("Provider request failed".into());
+    assert!(member_needs_attention(&member));
+    assert!(attention.matches(&member));
+}

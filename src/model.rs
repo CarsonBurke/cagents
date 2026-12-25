@@ -692,8 +692,8 @@ pub struct KeptChatDraft {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconfirmed: Vec<UnconfirmedMessage>,
     /// Whether the window that closed the chat still holds attachments its
-    /// device never received. They last no longer than that window, so
-    /// storage never says so.
+    /// device never received. What carries those to its next process says so,
+    /// and storage never does.
     #[serde(skip)]
     pub unsent_attachments: bool,
     pub closed_at_unix_ms: i64,
@@ -1816,6 +1816,17 @@ impl Cards {
         Some(&mut self.0[index])
     }
 
+    /// The conversation each open chat card holds, by card.
+    pub fn open_chats(&self) -> HashMap<CardId, &crate::chat::Session> {
+        self.iter()
+            .filter(|card| card.existence.is_open())
+            .filter_map(|card| match &card.kind {
+                CardKind::Chat(session) => Some((card.id, session)),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn first(&self) -> Option<&CardState> {
         self.get(0)
     }
@@ -2674,6 +2685,74 @@ impl WorkspaceState {
                 .find(|card| card.existence.is_open())
                 .map(|card| card.id);
         }
+    }
+
+    /// Leaves each pane read from storage only the unsent work that is still
+    /// about the conversation it holds. A pane that is `unrestored`, open but
+    /// unreadable, keeps all of its own.
+    pub fn settle_unsent(&mut self, unrestored: impl Fn(&CardId) -> bool, now_unix_ms: i64) {
+        let open_chats = self.cards.open_chats();
+        let shown_or_unrestored = |id: &CardId| open_chats.contains_key(id) || unrestored(id);
+        self.chat_draft_deliveries.retain(|id, delivery| {
+            open_chats.get(id).map_or_else(
+                || unrestored(id),
+                |session| delivery.matches_session(session),
+            ) && self
+                .chat_drafts
+                .get(id)
+                .is_some_and(|text| delivery.matches_draft(text))
+                && self
+                    .chat_draft_attachments
+                    .get(id)
+                    .is_none_or(Vec::is_empty)
+        });
+        self.chat_drafts_sending.retain(|id, _| {
+            shown_or_unrestored(id)
+                && (self.chat_drafts.contains_key(id)
+                    || self.chat_draft_attachments.contains_key(id))
+        });
+        self.chat_update_held
+            .retain(|id, held| shown_or_unrestored(id) && !held.is_empty());
+        self.chat_unconfirmed
+            .retain(|id, messages| shown_or_unrestored(id) && !messages.is_empty());
+        self.chat_waiting_messages.retain(|id, queue| {
+            let source = open_chats.get(id);
+            if source.is_none() && !unrestored(id) {
+                return false;
+            }
+            queue.restored = queue
+                .restored
+                .take()
+                .filter(|receipt| source.is_none_or(|source| receipt.source == source.id));
+            !queue.is_empty()
+        });
+        // A choice applies only to the draft it was made in. A replacement
+        // committed before the snapshot that would have dropped the choice
+        // does not inherit it.
+        self.chat_draft_models.retain(|id, model| {
+            open_chats
+                .get(id)
+                .map_or_else(|| unrestored(id), |session| model.applies_to(session))
+        });
+        for (origin, draft) in &mut self.kept_chat_drafts {
+            if draft
+                .confirmed_waiting
+                .as_ref()
+                .and_then(|proof| proof.receipt_key())
+                .is_some_and(|receipt| {
+                    self.returned_chat_queues
+                        .get(origin)
+                        .is_some_and(|queues| queues.contains_key(&receipt))
+                })
+            {
+                draft.confirmed_waiting = None;
+                draft.waiting.clear();
+            }
+        }
+        // A closed chat's draft waits for that chat to reopen as another card.
+        self.kept_chat_drafts
+            .retain(|id, draft| !open_chats.contains_key(id) || draft.keeps_queue_at_origin());
+        KeptChatDraft::retain_recent(&mut self.kept_chat_drafts, now_unix_ms);
     }
 }
 

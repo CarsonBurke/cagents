@@ -103,6 +103,8 @@ struct FixtureCarrier<F> {
     admissions: Arc<Mutex<AdmissionLog>>,
     /// How each session was let connect.
     routes: Arc<Mutex<Vec<Route>>>,
+    /// Connect timeout override given to each session.
+    connect_timeouts: Arc<Mutex<Vec<Option<Duration>>>>,
     connect: F,
 }
 
@@ -123,7 +125,7 @@ where
             .destination
             .as_ref()
             .map_or(Admission::Start(Plan::default()), |destination| {
-                destination.admission(unattended, waiting_since, || true, now)
+                destination.admission(unattended, waiting_since, true, || true, now)
             });
         let mut log = self.admissions.lock().unwrap();
         match &admission {
@@ -144,6 +146,10 @@ where
 
     fn connect(&self, _: &Device, _: bool, plan: Plan) -> Result<Link, StartFailure> {
         self.routes.lock().unwrap().push(plan.route);
+        self.connect_timeouts
+            .lock()
+            .unwrap()
+            .push(plan.connect_timeout);
         (self.connect)(self.sessions.fetch_add(1, Ordering::SeqCst))
     }
 }
@@ -155,6 +161,7 @@ struct Bridge {
     sessions: Arc<AtomicUsize>,
     admissions: Arc<Mutex<AdmissionLog>>,
     routes: Arc<Mutex<Vec<Route>>>,
+    connect_timeouts: Arc<Mutex<Vec<Option<Duration>>>>,
     slept: Arc<AtomicBool>,
     _directory: tempfile::TempDir,
 }
@@ -194,6 +201,7 @@ impl Bridge {
         let sessions = Arc::new(AtomicUsize::new(0));
         let admissions = Arc::new(Mutex::new(AdmissionLog::default()));
         let routes = Arc::new(Mutex::new(Vec::new()));
+        let connect_timeouts = Arc::new(Mutex::new(Vec::new()));
         let mut transport = transport_for(
             directory.path(),
             Arc::new(FixtureCarrier {
@@ -203,6 +211,7 @@ impl Bridge {
                 clock,
                 admissions: admissions.clone(),
                 routes: routes.clone(),
+                connect_timeouts: connect_timeouts.clone(),
                 connect,
             }),
         );
@@ -227,6 +236,7 @@ impl Bridge {
             sessions,
             admissions,
             routes,
+            connect_timeouts,
             slept,
             _directory: directory,
         }
@@ -643,6 +653,7 @@ fn a_dial_that_finds_the_device_down_records_it_and_a_greeting_clears_it() {
             destination: Some(destination()),
             route: Route::Alone,
             dial: Some(destination().begin_dial().unwrap()),
+            connect_timeout: None,
         };
         let mut session = Session::with_link(spawn_shared_link(command, plan).unwrap()).unwrap();
         assert!(
@@ -674,7 +685,7 @@ fn a_dial_that_finds_the_device_down_records_it_and_a_greeting_clears_it() {
     );
     let now = SystemTime::now();
     assert!(matches!(
-        destination().admission(true, None, || true, now),
+        destination().admission(true, None, true, || true, now),
         Admission::Down(UnreachableReason::Reported(recorded), retry_after)
             if recorded == reason && retry_after > now
     ));
@@ -684,6 +695,7 @@ fn a_dial_that_finds_the_device_down_records_it_and_a_greeting_clears_it() {
         destination: Some(destination()),
         route: Route::Alone,
         dial: Some(destination().begin_dial().unwrap()),
+        connect_timeout: None,
     };
     let mut link = spawn_shared_link(Command::new("/bin/cat"), plan).unwrap();
     link.lifecycle.greeted();
@@ -709,6 +721,7 @@ fn a_session_through_a_shared_master_retires_it_when_it_stops_answering() {
                 destination: Some(destination()),
                 route,
                 dial: None,
+                connect_timeout: None,
             },
         )
         .unwrap()
@@ -724,7 +737,7 @@ fn a_session_through_a_shared_master_retires_it_when_it_stops_answering() {
     assert_eq!(destination().master().unwrap().generation, 1);
     // Its replacement leads a master of the next generation.
     assert!(matches!(
-        destination().admission(false, None, || true, SystemTime::now()),
+        destination().admission(false, None, true, || true, SystemTime::now()),
         Admission::Start(Plan { route: Route::Lead(next), .. }) if next.generation == 1
     ));
 }
@@ -768,6 +781,7 @@ fn a_dial_lets_go_once_the_device_is_reached() {
         destination: Some(destination()),
         route: Route::Alone,
         dial: Some(destination().begin_dial().unwrap()),
+        connect_timeout: None,
     };
     let session = Session::with_link(
         spawn_shared_link(saying(&format!("\n{BRIDGE_LOGIN_MARKER}")), plan).unwrap(),
@@ -790,6 +804,7 @@ fn a_session_the_shared_master_refuses_connects_on_its_own() {
         destination: Some(destination()),
         route: Route::Join(master.clone()),
         dial: None,
+        connect_timeout: None,
     };
     let mut session = Session::with_link(
         spawn_shared_link(
@@ -828,6 +843,7 @@ fn end_a_lead_without_reaching_the_device(scope: &'static Scope) {
         route: Route::Lead(destination.master().unwrap()),
         destination: Some(destination),
         dial: None,
+        connect_timeout: None,
     };
     let session = Session::with_link(spawn_scoped_link(command, plan, scope).unwrap()).unwrap();
     assert!(matches!(settle(session.end(), &transport).0, Ended::Failed));
@@ -987,6 +1003,105 @@ fn a_session_that_does_not_reach_the_device_in_time_is_given_up() {
     assert!(started.elapsed() >= Duration::from_millis(300));
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
     assert_eq!(unanswered.load(Ordering::SeqCst), 1, "given up once");
+    let timeouts = bridge.connect_timeouts.lock().unwrap().clone();
+    assert_eq!(timeouts.len(), 2);
+    assert_eq!(
+        timeouts[0], None,
+        "normal attempt gets full CONNECT_TIMEOUT"
+    );
+    let fallback = timeouts[1].expect("fallback after unreached Join carries remaining budget");
+    assert!(
+        fallback >= Duration::from_secs(1) && fallback < CONNECT_TIMEOUT,
+        "expected reduced connect timeout in 1s..{CONNECT_TIMEOUT:?}, got {fallback:?}"
+    );
+}
+
+#[test]
+fn remaining_connect_timeout_bounds_fallback_after_unreached_join() {
+    assert_eq!(remaining_connect_timeout(Duration::ZERO), CONNECT_TIMEOUT);
+    assert_eq!(
+        remaining_connect_timeout(Duration::from_millis(300)),
+        Duration::from_secs(CONNECT_TIMEOUT.as_secs() - 1)
+    );
+    assert_eq!(
+        remaining_connect_timeout(JOIN_REACH),
+        Duration::from_secs(CONNECT_TIMEOUT.as_secs() - JOIN_REACH.as_secs())
+    );
+    assert_eq!(
+        remaining_connect_timeout(JOIN_REACH + Duration::from_millis(50)),
+        Duration::from_secs(CONNECT_TIMEOUT.as_secs() - JOIN_REACH.as_secs() - 1)
+    );
+    assert_eq!(
+        remaining_connect_timeout(CONNECT_TIMEOUT - Duration::from_millis(500)),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        remaining_connect_timeout(CONNECT_TIMEOUT + Duration::from_secs(5)),
+        Duration::from_secs(1)
+    );
+}
+
+/// After an unreached Join falls back with a reduced connect timeout and
+/// recovers, a later independent session after that link drops gets the full
+/// default connect timeout again.
+#[test]
+fn fallback_connect_timeout_resets_for_later_independent_sessions() {
+    struct Joined;
+
+    impl LinkLifecycle for Joined {
+        fn reach_within(&self) -> Option<Duration> {
+            Some(Duration::from_millis(200))
+        }
+
+        fn finish(self: Box<Self>, _: &Transport, _: &StreamStatus, _: Greeting) -> LinkEnd {
+            LinkEnd::Failed(StreamFailure::default())
+        }
+    }
+
+    let wedged = Arc::new(Mutex::new(Vec::new()));
+    let ended = Arc::new(Mutex::new(Vec::<UnixStream>::new()));
+    let bridge = Bridge::start({
+        let wedged = wedged.clone();
+        let ended = ended.clone();
+        move |session| {
+            if session == 0 {
+                let (input, device_input) = UnixStream::pair().unwrap();
+                let (device_output, output) = UnixStream::pair().unwrap();
+                wedged.lock().unwrap().extend([device_input, device_output]);
+                return Link {
+                    diagnostics: CarrierDiagnostics::Ssh,
+                    peer_reached: false,
+                    input: file(input),
+                    output: file(output),
+                    lifecycle: Box::new(Joined),
+                };
+            }
+            let link = device(Arc::new(echo_daemon));
+            if session == 1 {
+                ended.lock().unwrap().push(UnixStream::from(OwnedFd::from(
+                    link.output.try_clone().unwrap(),
+                )));
+            }
+            link
+        }
+    });
+
+    let mut first = bridge.connect();
+    round_trip(&mut first, b"fallback");
+    for output in ended.lock().unwrap().drain(..) {
+        output.shutdown(std::net::Shutdown::Both).unwrap();
+    }
+    assert_ends(&mut first);
+    round_trip(&mut bridge.connect(), b"fresh");
+
+    let timeouts = bridge.connect_timeouts.lock().unwrap().clone();
+    assert_eq!(timeouts.len(), 3);
+    assert_eq!(timeouts[0], None);
+    assert!(timeouts[1].is_some_and(|timeout| timeout < CONNECT_TIMEOUT));
+    assert_eq!(
+        timeouts[2], None,
+        "budget must reset for a new independent dial"
+    );
 }
 
 /// The session tells its link when the device greets it, which is when an
@@ -1806,7 +1921,7 @@ fn a_wake_asks_at_once_and_gives_up_sooner_only_on_silence() {
     session.woke(now, 2);
     assert_eq!(session.ping.map(|ping| ping.token), Some(2));
     assert_eq!(session.answer_by(), Some(now + WAKE_DEADLINE));
-    assert!(session.keepalive(now, 3, false).is_empty());
+    assert!(session.keepalive(now, 3, false).waiting.is_empty());
     assert!(!session.retiring);
 
     session.heard = now + Duration::from_millis(1);

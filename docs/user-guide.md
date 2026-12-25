@@ -1419,6 +1419,7 @@ too old to report its ID always holds them up.
 
 ```sh
 cagents work rm --landed --dry-run               # what would go, and why the rest stays
+cagents work rm --landed --fetch --dry-run       # fetch remotes and refresh before judging
 cagents work rm --landed --yes                   # remove them, keeping their branches
 cagents work rm --landed --delete-branch --yes   # delete their branches too
 ```
@@ -2457,6 +2458,8 @@ To back up cagents' own list of chats, use SQLite's `.backup` command on the
 primary `sessions.sqlite3`, the `workspace-model.sqlite3` beside it, and each
 named-window `sessions.sqlite3` you use. If a window is open, include the
 `carried.sqlite3` beside its database: it can hold text you typed a moment ago.
+In a device's window, include the `carried` directory too: it holds pasted
+pictures that haven't reached the device.
 Keep `daemon-upgrade/` with the backup
 too: it can hold parts of a stopped chat that exist nowhere else. Don't copy it during
 an update. Account homes also hold credentials: copy only the
@@ -2998,15 +3001,16 @@ runs an agent follows the same rule while the agent is known to be working or
 waiting for you.
 
 A chat that loses its connection, as when the background service restarts, keeps its draft and
-reconnects by itself, starting its agent again if that went down too. Its pane shows
-**Reconnecting** meanwhile, and **Reconnect now** skips the wait. A chat that still
-cannot reconnect keeps **Reconnect** and the reason, and one notice says how many
-chats came back and how many did not. No message is sent again. One that was queued
-behind the interrupted turn returns to the composer for you to send; where the agent
-has no queue of its own, it is sent once the chat is ready. A chat whose agent had
-already stopped is not started again by itself, nor is one started with `cagents
-agent spawn`. A window opened on another computer reconnects by itself only the chats
-that computer still runs; use **Reconnect** for the others.
+reconnects by itself, starting its agent again if that went down too. When it is back within ten
+seconds, as after an update, you see nothing of it, and a message sent meanwhile goes once the
+chat is back. After that its pane shows **Reconnecting**, and **Reconnect now** skips the wait.
+A chat that still cannot reconnect keeps **Reconnect** and the reason, and one notice says how
+many chats came back and how many did not. No message is sent again. One that was queued behind
+the interrupted turn returns to the composer for you to send; where the agent has no queue of
+its own, it is sent once the chat is ready. A chat whose agent had already stopped is not
+started again by itself, nor is one started with `cagents agent spawn`. A window opened on
+another computer reconnects by itself only the chats that computer still runs; use **Reconnect**
+for the others.
 
 In a long chat, use **Load earlier history** to go back and **New activity**, shown
 when something arrives below where you are reading, to jump to the latest.

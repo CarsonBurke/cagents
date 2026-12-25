@@ -11,9 +11,11 @@ use std::{
 };
 
 use cagents::control::{
-    ControlClient, ControlError, StartPolicy, connect_control_socket, daemon_autostart_disabled,
+    ControlClient, ControlError, StartPolicy, TypedOnce, connect_control_socket,
+    daemon_autostart_disabled,
     grammar::{standard_input, *},
-    io_timeout, is_timeout_error, remote_display, spawn_ui_process, unexpected_response,
+    io_timeout, is_timeout_error, remote_display, spawn_ui_process, takeover_time,
+    unexpected_response,
 };
 #[cfg(test)]
 use clap::Parser;
@@ -63,6 +65,7 @@ mod terminal_list;
 #[cfg(test)]
 mod terminal_start_authority_tests;
 mod transcript;
+mod update;
 mod usage;
 mod work;
 use cagents::{
@@ -367,7 +370,9 @@ fn existing_daemon_client(
                 "The background service is not running; omit --no-start to start it",
             ))
         }
-        Err(ControlError::Connect(error)) => Err(AppError::new("daemon_connection", error)),
+        Err(error @ ControlError::Connect(_)) => {
+            Err(AppError::new("daemon_connection", error.told()))
+        }
         connection => connection.map_err(handshake_error),
     }
 }
@@ -391,7 +396,7 @@ fn older_service(state: &str) -> String {
 /// the fix is to make the pair match, not to retry.
 fn daemon_connection_error(error: ControlError) -> AppError {
     let ControlError::UnsupportedVersion { actual } = error else {
-        return AppError::new("daemon_connection", error);
+        return AppError::new("daemon_connection", error.told());
     };
     let message = if actual < PROTOCOL_VERSION {
         older_service(&format!(
@@ -411,9 +416,12 @@ fn daemon_connection_error(error: ControlError) -> AppError {
 
 fn connect_existing_daemon_client() -> Result<ControlClient, AppError> {
     let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
+    if let Some(client) = cagents::device::take_prepared_client(&socket, &effective_authority()) {
+        return Ok(client);
+    }
     existing_daemon_client(
         &socket,
-        ControlClient::connect(&socket),
+        ControlClient::connect_through_takeover(&socket, None),
         daemon_connection_error,
     )
 }
@@ -421,14 +429,37 @@ fn connect_existing_daemon_client() -> Result<ControlClient, AppError> {
 /// [`terminal::connect_ready_daemon`], failing as a CLI command reports a
 /// daemon that would not start or could not be reached.
 fn connect_ready_daemon_client() -> Result<ControlClient, AppError> {
-    terminal::connect_ready_daemon()
-        .map(|ready| ready.client)
+    if cagents::device::is_remote()
+        && let Ok(socket) = daemon_socket_path()
+        && let Some(client) = cagents::device::take_prepared_client(&socket, &effective_authority())
+    {
+        return Ok(client.outlasting(&socket));
+    }
+    announce_package_upgrade();
+    terminal::past_update(terminal::connect_ready_daemon)
+        .map(|ready| ready.client.outlasting(&ready.socket))
         .map_err(|error| match error {
             terminal::HostedTerminalStartError::Connect(error) => {
-                AppError::new("daemon_connection", error)
+                AppError::new("daemon_connection", error.told())
             }
             error => AppError::new("daemon_start", error),
         })
+}
+
+/// Says why this command takes longer and windows close, if it is the first
+/// after a package manager put this version over a running one.
+fn announce_package_upgrade() {
+    // A command uses that one's service as long as it can.
+    let unusable = || {
+        !cagents::device::is_remote()
+            && daemon_socket_path().is_ok_and(|socket| ControlClient::connect(&socket).is_err())
+    };
+    if human_output() && cagents::update::package_upgrade_waits() && unusable() {
+        eprintln!(
+            "Switching to cagents {}. Open windows close and open again.",
+            cagents::version()
+        );
+    }
 }
 
 fn daemon_missing(error: &io::Error) -> bool {
@@ -472,6 +503,7 @@ fn remote_daemon_not_serving(daemon_present: bool) -> CommandOutput {
             "device": device,
             "running": false,
             "daemon_present": daemon_present,
+            "restarting": false,
             "socket": null,
             "daemon_version": null,
             "shutdown": null,
@@ -765,7 +797,8 @@ where
                     | DaemonCommand::Restart { .. }
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. },
-            } | TopCommand::Mobile { .. }
+            } | TopCommand::Update { .. }
+                | TopCommand::Mobile { .. }
                 | TopCommand::Provider {
                     command: ProviderCommand::Storage { .. },
                 }
@@ -1331,7 +1364,9 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
     #[cfg(target_os = "linux")]
     if matches!(
         command,
-        TopCommand::FinishUpdateHandoff | TopCommand::TakeOverUpdate { .. }
+        TopCommand::FinishPackageUpgrade
+            | TopCommand::FinishUpdateHandoff
+            | TopCommand::TakeOverUpdate { .. }
     ) {
         return false;
     }
@@ -1341,6 +1376,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
         command,
         TopCommand::Completions { .. }
             | TopCommand::Diagnostics
+            | TopCommand::Update { .. }
             | TopCommand::Gh { .. }
             | TopCommand::Device { .. }
             // A paired console already has its exact daemon endpoint and
@@ -1585,6 +1621,7 @@ fn execute_with_model_context(
             command,
             &project_channel_context.unwrap_or_else(ProjectChannelContext::capture),
         ),
+        TopCommand::Update { version, back } => update::execute(version, back),
         TopCommand::UpdateWorker { job_id } => {
             cagents::update::run_worker(&job_id).map_err(|error| AppError::new("update", error))?;
             Ok(CommandOutput {
@@ -1600,6 +1637,16 @@ fn execute_with_model_context(
             Ok(CommandOutput {
                 command: "update.take_over",
                 data: json!({ "job_id": job_id, "taken_over": taken_over }),
+                human: String::new(),
+            })
+        }
+        #[cfg(target_os = "linux")]
+        TopCommand::FinishPackageUpgrade => {
+            let finished = cagents::update::run_package_upgrade()
+                .map_err(|error| AppError::new("update", error))?;
+            Ok(CommandOutput {
+                command: "update.finish_package",
+                data: json!({ "finished": finished }),
                 human: String::new(),
             })
         }
@@ -1641,8 +1688,12 @@ fn launch_ui(
     // comes forward first, as it always has.
     let follow_placement =
         !new_window && !cagents::device::is_remote() && !cagents::device::local_chosen();
+    // The windows open now are of the version this one was installed over, and
+    // the one that starts replaces them.
+    let replaces_windows = cagents::update::package_upgrade_waits();
     if follow_placement
         && slot.is_none()
+        && !replaces_windows
         && instance::activate_running_ui().map_err(|error| AppError::new("launch", error))?
     {
         return Ok(already_running_ui_output());
@@ -1668,7 +1719,10 @@ fn launch_ui(
         Some(slot) => instance::activate_window(slot),
         None => instance::activate_running_ui(),
     };
-    if !new_window && activate().map_err(|error| AppError::new("launch", error))? {
+    if !new_window
+        && !replaces_windows
+        && activate().map_err(|error| AppError::new("launch", error))?
+    {
         return Ok(already_running_ui_output());
     }
     // A screen already says why this device window did not open, and offers
@@ -2353,14 +2407,22 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             let mut daemon_version = None;
             let mut startup = None;
             let mut shutdown = None;
-            let running = match ControlClient::inspect_daemon(socket) {
-                Ok(status) => {
+            // One that isn't there yet would only answer once it is.
+            let returns = cagents::control::daemon_returns(socket);
+            let running = match (!returns).then(|| {
+                match cagents::device::take_prepared_client(socket, &effective_authority()) {
+                    Some(mut client) => client.daemon_status(),
+                    None => ControlClient::inspect_daemon(socket),
+                }
+            }) {
+                None => false,
+                Some(Ok(status)) => {
                     daemon_version = Some(status.version);
                     startup = Some(status.startup);
                     shutdown = status.shutdown;
                     true
                 }
-                Err(ControlError::Connect(error))
+                Some(Err(ControlError::Connect(error)))
                     if matches!(
                         error.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
@@ -2370,7 +2432,16 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                     // Only an authenticated serving handshake establishes running.
                     false
                 }
-                Err(error) => return Err(AppError::new("protocol", error)),
+                // It left instead of answering. Of another device this may be
+                // the link that ended.
+                Some(Err(error))
+                    if cagents::device::selected().is_none()
+                        && (error.is_connection_closed()
+                            || matches!(error, ControlError::NotSent(_))) =>
+                {
+                    false
+                }
+                Some(Err(error)) => return Err(AppError::new("protocol", error.told())),
             };
             let daemon_present = running
                 || cagents::daemon::daemon_process_alive_at(&cagents::daemon::RuntimePaths {
@@ -2392,6 +2463,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 "device": cagents::device::selected().map(|device| device.name.as_str()),
                 "running": running,
                 "daemon_present": daemon_present,
+                "restarting": returns,
                 "socket": socket,
                 "daemon_version": daemon_version,
                 "startup": startup,
@@ -2418,6 +2490,13 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                     "{} background service {} {phase} ({}); cli {}",
                     instance::NAME,
                     daemon_version.as_deref().unwrap_or("starting"),
+                    socket.display(),
+                    cagents::version()
+                )
+            } else if returns {
+                format!(
+                    "{} background service ended unexpectedly and is about to start again ({}); cli {}",
+                    instance::NAME,
                     socket.display(),
                     cagents::version()
                 )
@@ -2535,7 +2614,11 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
         DaemonCommand::Preflight => {
             let socket =
                 daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
-            let mut client = ControlClient::connect(&socket).map_err(protocol_error)?;
+            let mut client =
+                match cagents::device::take_prepared_client(&socket, &effective_authority()) {
+                    Some(client) => client,
+                    None => ControlClient::connect(&socket).map_err(protocol_error)?,
+                };
             let preflight = client.shutdown_preflight().map_err(protocol_error)?;
             let capability = serde_json::to_string(&preflight.capability)
                 .map_err(|error| AppError::new("serialization", error))?;
@@ -2574,7 +2657,11 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             };
             let socket =
                 daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
-            let mut client = ControlClient::connect(&socket).map_err(protocol_error)?;
+            let mut client =
+                match cagents::device::take_prepared_client(&socket, &effective_authority()) {
+                    Some(client) => client,
+                    None => ControlClient::connect(&socket).map_err(protocol_error)?,
+                };
             let preflight = client.shutdown_preflight().map_err(protocol_error)?;
             let (terminals, chats) = client
                 .prepare_upgrade(preflight.capability, relaunch_agents)
@@ -2730,7 +2817,22 @@ fn stop_daemon_at(
     no_wait: bool,
     timeout: Duration,
 ) -> Result<CommandOutput, AppError> {
-    let mut client = match ControlClient::connect(socket) {
+    let mut reached = match cagents::device::take_prepared_client(socket, &effective_authority()) {
+        Some(client) => Ok(client),
+        None => ControlClient::connect(socket),
+    };
+    if matches!(reached, Err(ControlError::UnsupportedVersion { .. }))
+        && !cagents::device::is_remote()
+    {
+        // Only this version's service can say what a stop would end.
+        announce_package_upgrade();
+        if cagents::update::finish_package_upgrade()
+            .map_err(|error| AppError::new("update", error))?
+        {
+            reached = ControlClient::connect(socket);
+        }
+    }
+    let mut client = match reached {
         Ok(client) => client,
         Err(ControlError::Connect(error)) if daemon_missing(&error) => {
             confirm_daemon_absent(socket)?;
@@ -3064,9 +3166,11 @@ fn terminal_output(
         } => {
             let bytes = terminal_input(text, file, enter)?;
             let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
-            client
-                .write_awaiting_approval(terminal_id, bytes)
-                .map_err(protocol_error)?;
+            let mut typed = TypedOnce::new(terminal_id, bytes);
+            patience::repeating(&mut client, |client| {
+                client.type_awaiting_approval(&mut typed)
+            })
+            .map_err(|error| protocol_error(typed.given_up(error)))?;
             Ok(CommandOutput {
                 command: "terminal.write",
                 data: json!({ "terminal_id": terminal_id, "written": true }),
@@ -3084,7 +3188,10 @@ fn terminal_output(
         }
         TerminalCommand::Snapshot { terminal_id } => {
             let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
-            let snapshot = client.snapshot(terminal_id).map_err(protocol_error)?;
+            let until = Some(Instant::now() + takeover_time());
+            let snapshot =
+                patience::patiently(&mut client, until, |client| client.snapshot(terminal_id))
+                    .map_err(protocol_error)?;
             let human = snapshot.text.clone();
             Ok(CommandOutput {
                 command: "terminal.snapshot",
@@ -3139,6 +3246,20 @@ fn protocol_error(mut error: ControlError) -> AppError {
         limit_reached(*code, message.clone(), &refusal)
     } else if matches!(error, ControlError::UnsupportedVersion { .. }) {
         daemon_connection_error(error)
+    } else if matches!(error, ControlError::Unacknowledged(_)) {
+        AppError::new(
+            "connection",
+            format!("{error}, so this may have been done. Check before you run it again"),
+        )
+    } else if error.is_connection_closed() {
+        AppError::new(
+            "connection",
+            if not_sent {
+                "The background service went away before it got this, so nothing was done. Try again in a moment"
+            } else {
+                "The background service went away before it answered. If this was to change something, check whether it did before you run it again"
+            },
+        )
     } else {
         let kind = if is_timeout_error(&error) {
             "timeout"
@@ -3150,7 +3271,6 @@ fn protocol_error(mut error: ControlError) -> AppError {
                 ControlError::Connect(_)
                 | ControlError::Configure(_)
                 | ControlError::Frame(_)
-                | ControlError::ConnectionClosed
                 | ControlError::ConnectionRejected { .. } => "connection",
                 _ => "protocol",
             }
@@ -3173,7 +3293,7 @@ fn protocol_error(mut error: ControlError) -> AppError {
                 ControlError::Remote { code, message, .. } => {
                     remote_display(code, &format::daemon_diagnostic(&message))
                 }
-                error => error.to_string(),
+                error => error.told(),
             },
             details,
         }
@@ -3255,8 +3375,10 @@ fn local_daemon_for_hosted_caller() -> Option<ControlClient> {
     if !cagents::daemon::HostLease::is_held(&paths).unwrap_or(false) {
         return None;
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    ControlClient::connect_before(&paths.socket, deadline).ok()
+    // One that is there but hangs answers nobody, and holds up no command for
+    // longer than one that is replaced.
+    let deadline = Instant::now() + takeover_time();
+    ControlClient::connect_through_takeover(&paths.socket, Some(deadline)).ok()
 }
 
 /// Asks the daemon whether the caller `client` connected as may change more
@@ -3320,7 +3442,10 @@ impl ServiceRequestContext {
             return control_daemon_client();
         }
         let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
-        ControlClient::connect(&socket).map_err(|error| AppError::new("daemon_connection", error))
+        if let Some(client) = cagents::device::take_prepared_client(&socket, &self.authority) {
+            return Ok(client);
+        }
+        ControlClient::connect_through_takeover(&socket, None).map_err(daemon_connection_error)
     }
 }
 
@@ -3339,11 +3464,19 @@ impl ProjectChannelContext {
     }
 
     fn connect(&self, mutation: bool) -> Result<ControlClient, AppError> {
+        let scoped_mutation = self.authority.token().is_some() && mutation;
+        if cagents::device::is_remote() && (scoped_mutation || self.no_start) {
+            let socket =
+                daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
+            if let Some(client) = cagents::device::take_prepared_client(&socket, &self.authority) {
+                return Ok(client);
+            }
+        }
         self.connect_with(
             mutation,
             || daemon_socket_path().map_err(|error| AppError::new("socket_path", error)),
             connect_ready_daemon_client,
-            ControlClient::connect,
+            |socket| ControlClient::connect_through_takeover(socket, None),
         )
     }
 
@@ -4456,7 +4589,9 @@ fn absolute_working_directory(cwd: Option<PathBuf>) -> io::Result<PathBuf> {
                 "remote working directory must be absolute",
             )),
             None => {
-                cagents::device::prepare_with(effective_authority())?;
+                if cagents::device::home().is_none() {
+                    cagents::device::prepare_with(effective_authority())?;
+                }
                 cagents::device::home()
                     .cloned()
                     .ok_or_else(|| io::Error::other("remote HOME is unavailable"))

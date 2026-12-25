@@ -257,6 +257,9 @@ run = [
 
 [tasks."test:ui"]
 description = "Test the UI lane"
+# The tests change and draw the whole window, so each gets the stack of the
+# application's main thread; see WINDOW_STACK in scripts/lane_manifest.py.
+env = { RUST_MIN_STACK = "8388608" }
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements,cagents-ui/browser-protocol-fixture ;; esac; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.ui}} "$@"',

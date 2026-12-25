@@ -1113,12 +1113,14 @@ fn a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended() {
         session.launch.session_id.is_some().then_some(session)
     };
     eventually(|| named().is_some(), "the conversation got no name");
+    let chat = named().unwrap();
+    let provider = killed.lock().unwrap().chats[&chat.id].handle();
     // Its pane is saved too, so that its record doesn't say that it stopped.
     super::resume::pane_in_a_new_channel(
         &killed,
         &root.join("project"),
         crate::model::CardId::from_uuid(accepted.agent.id.as_uuid()),
-        named().unwrap(),
+        chat,
     );
 
     let (next, _, _) = fixture_after_a_restart();
@@ -1141,7 +1143,11 @@ fn a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended() {
     let why = refused.result.diagnostic.unwrap_or_default();
     assert!(why.contains("Once it has ended"), "{why}");
 
-    crate::host::finish_chat_shutdown(&killed).unwrap();
+    // The provider ends without a daemon that could record it. A daemon that
+    // shuts down does, and takes the chat's authority back.
+    let process = provider.provider_process().unwrap();
+    assert_eq!(unsafe { libc::kill(process.pid, libc::SIGKILL) }, 0);
+    eventually(|| provider.is_completed(), "the provider never ended");
     // A start that fails has given the chat's authority to what it tried to
     // start. That the provider before it ended is still known.
     let source = super::resume::session_of(&next, accepted.agent.id);
@@ -1239,9 +1245,8 @@ fn first_prompt_follows_the_sign_in(
         return;
     }
     let (host, mut request, path) = fixture();
-    let proof = host.lock().unwrap().proof().clone();
-    let paths = crate::daemon::RuntimePaths::discover().unwrap();
-    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let _lease = lost_helper::leased(&host);
+    let _notifications = lost_helper::notified(&host);
     let root = path.parent().unwrap();
     install_fixture_scripts(root);
     let provider = install_fixture_provider(root, "agy", "agy");

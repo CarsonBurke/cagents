@@ -74,8 +74,13 @@ impl UpdateFenceRelease {
     pub fn observe(runtime: &Path) -> io::Result<Option<Self>> {
         match Self::observe_at(&daemon_admission::fence_path_in(runtime))? {
             Some(fence) => Ok(Some(fence)),
-            None => Self::observe_at(&drain_path_in(runtime)),
+            None => Self::observe_drain(runtime),
         }
+    }
+
+    /// The drain lock alone, if held, for whoever holds the fence itself.
+    pub fn observe_drain(runtime: &Path) -> io::Result<Option<Self>> {
+        Self::observe_at(&drain_path_in(runtime))
     }
 
     fn observe_at(path: &Path) -> io::Result<Option<Self>> {
@@ -527,7 +532,6 @@ impl UiUpdateGuard {
 
     /// An already committed close is recorded in the retained checkpoint.
     /// Leave those windows there when no launch can yet reach the successor.
-    #[cfg(target_os = "macos")]
     pub(crate) fn defer_reopening_to_recovery(&mut self) {
         self.closed.clear();
     }
@@ -683,6 +687,39 @@ impl UiUpdateGuard {
             OwnedLock::held(File::from_raw_fd(INSTALL_GUARD_FD))
         });
         Ok(guard)
+    }
+
+    /// Lets go of the launch fence for `work`, which changes nothing that is in
+    /// use, and takes it back. Windows open and agents start meanwhile, so what
+    /// was seen under the fence before has to be looked at again.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn while_free<T>(
+        &self,
+        timeout: Duration,
+        work: impl FnOnce() -> T,
+    ) -> io::Result<T> {
+        let lock = self
+            .lock
+            .as_ref()
+            .ok_or_else(|| io::Error::other("update launch fence was released"))?;
+        lock.unlock()?;
+        let done = work();
+        let deadline = Instant::now() + timeout;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(done),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "cagents is starting or being installed elsewhere; try again in a moment",
+                    ));
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
     }
 
     /// Wait on a fresh description for the installer or successor to release

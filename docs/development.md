@@ -4379,11 +4379,11 @@ scripts/smoke-package-upgrades
 ```
 
 The second command requires Bubblewrap and `dpkg`. It uses an unprivileged,
-networkless root filesystem with fixture executable processes, including an
-unlinked old executable. It installs, upgrades, and removes fixture Debian
-packages using the generated maintainer-script contract, checks
-mixed-generation interruption, and preserves unrelated files and fixture user
-data. It does not signal the host daemon or install anything on the host.
+networkless root filesystem with fixture executable processes. It installs,
+upgrades, and removes fixture Debian packages with the generated maintainer
+scripts, checks that an upgrade leaves a running service alone and a removal
+waits for it, and preserves unrelated files and fixture user data. It does not
+signal the host daemon or install anything on the host.
 
 ## Installing your checkout
 
@@ -4897,6 +4897,8 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
   large workload, and `--past 1200` puts that many closed agents with their runs
   into the store.
 - `--rounds N` walks the route again, for many switches in a row.
+- `--flushes` counts what a switch waits for the disk, and how often it looks through
+  all processes, with `strace`. Its times are longer than without.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 
@@ -4904,8 +4906,9 @@ It fails when a prompt, a terminal's line, an approval or a run is lost, doubled
 or stuck, when a chat's permission mode differs, when another version serves than
 was asked for, or when no chat was at work, and names each. Where commands go on
 during the switch, none may fail, and none may wait: 300 ms without a service that
-serves is the most, 2 s after a strike. Updates from 0.2.19 are timed without a
-limit. `--report FILE` keeps every number, `--keep` the private user's files.
+serves is the most, 2 s after a strike, and a command may take that much longer than
+twice what it took before. Updates from 0.2.19 are timed without a limit.
+`--report FILE` keeps every number, `--keep` the private user's files.
 
 ## Troubleshooting
 

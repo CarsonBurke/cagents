@@ -446,9 +446,8 @@ fn an_agent_with_a_helper_says_why_it_is_sandboxed() {
         return;
     }
     let (host, request, path) = fixture();
-    let proof = host.lock().unwrap().proof().clone();
-    let paths = crate::daemon::RuntimePaths::discover().unwrap();
-    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let _lease = lost_helper::leased(&host);
+    let _notifications = lost_helper::notified(&host);
     let lead = Lead::start_in((host, request, path));
     let parent = Lineage(TerminalId::new());
     let child = lead.earlier_agent(&Origin::Child { parent }, Some("auto"), "child");
