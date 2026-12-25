@@ -1699,6 +1699,9 @@ fn initialize_serving_host(
         }
     };
     collect_transcript_caches(&paths.directory);
+    if let Err(error) = crate::terminal::sweep_stale_report_sockets(&paths.directory) {
+        tracing::warn!(%error, "stale terminal report sockets could not be swept");
+    }
     look_for_damage();
     // Git may take long over it on a slow disk.
     let creations = host.services().worktree_creations();
@@ -1903,6 +1906,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     state
         .services
         .set_background_chat_closes(Some(close_journal));
+    if let Err(error) = crate::terminal::recover_orphaned_freezes_in_runtime(
+        &paths.directory,
+        &state.proof().boot_id,
+    ) {
+        tracing::warn!(%error, "could not recover orphaned terminal freezes");
+    }
     let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
     // Only the daemon that holds the saved state knows what the person allowed.
     if saved_state_claim.is_some() {
