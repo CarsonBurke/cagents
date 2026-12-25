@@ -2050,10 +2050,8 @@ impl<'a> View<'a> {
                 (reason.to_owned(), format!("{title}. {reason}"), None)
             }
             Some(_) if worktree.unborn => {
-                let reason =
-                    crate::sidebar::unborn_worktree_reason(project.default_remote.as_deref());
-                let name = format!("{title}. {reason}");
-                (reason, name, None)
+                let reason = "Commit something first";
+                (reason.to_owned(), format!("{title}. {reason}"), None)
             }
             Some(branch) => (
                 format!("Starting at {branch}"),

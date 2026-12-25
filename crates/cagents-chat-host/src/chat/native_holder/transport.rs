@@ -1140,7 +1140,8 @@ fn connect(record: &Record, deadline: Instant) -> Result<UnixStream, String> {
 }
 
 pub fn inspect(record: &Record, proof: &HostSessionProof) -> Result<(Recovery, bool), String> {
-    inspect_with_capabilities(record, proof, None).map(|(recovery, exited, _)| (recovery, exited))
+    inspect_with_capabilities(record, proof, None, None)
+        .map(|(recovery, exited, _)| (recovery, exited))
 }
 
 /// Return current recovery data and only the exact historical sources named
@@ -1150,7 +1151,18 @@ pub fn inspect_sources(
     proof: &HostSessionProof,
     sources: &[Session],
 ) -> Result<(Recovery, bool), String> {
-    inspect_with_capabilities(record, proof, Some(sources))
+    inspect_with_capabilities(record, proof, Some(sources), None)
+        .map(|(recovery, exited, _)| (recovery, exited))
+}
+
+/// [`inspect_sources`] of a holder that has until `deadline` to answer.
+pub fn inspect_sources_until(
+    record: &Record,
+    proof: &HostSessionProof,
+    sources: &[Session],
+    deadline: Instant,
+) -> Result<(Recovery, bool), String> {
+    inspect_with_capabilities(record, proof, Some(sources), Some(deadline))
         .map(|(recovery, exited, _)| (recovery, exited))
 }
 
@@ -1165,8 +1177,13 @@ fn inspect_with_capabilities(
     record: &Record,
     proof: &HostSessionProof,
     sources: Option<&[Session]>,
+    deadline: Option<Instant>,
 ) -> Result<(Recovery, bool, Capabilities), String> {
-    let send_deadline = Instant::now() + TIMEOUT;
+    let within = |longest: Duration| {
+        let by = Instant::now() + longest;
+        deadline.map_or(by, |deadline| by.min(deadline))
+    };
+    let send_deadline = within(TIMEOUT);
     let control = connect(record, send_deadline)?;
     send_until(
         &control,
@@ -1177,7 +1194,8 @@ fn inspect_with_capabilities(
         },
         send_deadline,
     )?;
-    match receive(&control, PERSIST_TIMEOUT)? {
+    let answer_in = within(PERSIST_TIMEOUT).saturating_duration_since(Instant::now());
+    match receive(&control, answer_in)? {
         Some(Report::Inspected {
             protocol,
             record: actual,
@@ -1242,7 +1260,7 @@ fn adopt_with_history(
     // authenticate this live holder's complete issued source on its own lease-
     // checked channel, and retain the exact original Record through cleanup.
     let (original, _, capabilities) =
-        inspect_with_capabilities(record, proof, Some(std::slice::from_ref(source)))?;
+        inspect_with_capabilities(record, proof, Some(std::slice::from_ref(source)), None)?;
     if !original.recognizes(source) {
         return Err("Native role transition does not recognize the exact issued source".into());
     }

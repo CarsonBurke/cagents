@@ -202,7 +202,8 @@ class BuildIdentity(unittest.TestCase):
         self.assertEqual(self.identity("b"), self.identity("build"))
         self.assertEqual(self.identity("check"),
                          self.identity("check", environment={"CARGO_TERM_COLOR": "always",
-                                                             "RUST_BACKTRACE": "1"}))
+                                                             "RUST_BACKTRACE": "1",
+                                                             "RUST_MIN_STACK": "8388608"}))
 
     def test_a_build_from_another_directory_of_the_checkout_is_another_build(self):
         self.assertNotEqual(self.identity("check", directory="crates/a"),

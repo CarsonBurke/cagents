@@ -1396,7 +1396,7 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
     host.services().set_candidates(Some(
         Handle::at(&temp.path().join("candidates.sqlite3")).unwrap(),
     ));
-    repair_pending_feedback(&host);
+    assert!(!repair_pending_feedback(&host).unwrap());
     let repaired = timeline(&host, id, None, 50);
     let deliveries: HashMap<_, _> = repaired
         .events
@@ -1465,7 +1465,7 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
         accepted.run.id
     );
     assert_eq!(actor.prompt_count(), 0);
-    repair_pending_feedback(&host);
+    assert!(!repair_pending_feedback(&host).unwrap());
     assert_eq!(timeline(&host, id, None, 50), repaired);
     actor.close();
 }
@@ -2187,4 +2187,310 @@ fn a_candidate_an_older_daemon_queued_opens_again_with_its_history() {
     assert!(!left);
     // Opening it again finds nothing to say.
     assert_eq!(reopen().events, events);
+}
+
+#[test]
+fn repair_pending_feedback_reports_pending_remaining_when_handoff_is_busy() {
+    use crate::agent_execution::mailbox::State as MailboxState;
+
+    let (temp, host, _repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+    let id = Uuid::new_v4();
+    let candidate = create(&host, id, &worktree);
+    let (author, mut actor) = install_feedback_author(&host, &candidate);
+    let feedback_id = Uuid::new_v4();
+    let feedback = Feedback::Comment("Please preserve ordering.".into());
+    let handle = host.services().candidates().unwrap();
+    handle
+        .store()
+        .begin_feedback(
+            id,
+            feedback_id,
+            EventKind::Feedback {
+                id: feedback_id,
+                feedback: feedback.clone(),
+                destination: FeedbackDestination::Author,
+                delivery: FeedbackDelivery::Pending,
+            },
+            None,
+        )
+        .unwrap();
+    let text = feedback_text(&candidate, None, &feedback).unwrap();
+    agent_execution::candidates::deliver_author(&host, &author, None, feedback_id, &text).unwrap();
+
+    // A concurrent EnsureChannel or Feedback holds this candidate's handoff guard.
+    let handoff = handle.reserve_handoff(id).unwrap();
+    assert!(repair_pending_feedback(&host).unwrap());
+    let still_pending = timeline(&host, id, None, 50).events;
+    assert!(matches!(
+        &still_pending.last().unwrap().kind,
+        EventKind::Feedback {
+            id: found,
+            delivery: FeedbackDelivery::Pending,
+            ..
+        } if *found == feedback_id
+    ));
+
+    drop(handoff);
+    assert!(!repair_pending_feedback(&host).unwrap());
+    let settled = timeline(&host, id, None, 50).events;
+    assert!(matches!(
+        &settled.last().unwrap().kind,
+        EventKind::Feedback {
+            id: found,
+            delivery: FeedbackDelivery::AuthorMailbox {
+                message,
+                state: Some(MailboxState::Pending),
+            },
+            ..
+        } if *found == feedback_id && *message == MessageId::from_uuid(feedback_id)
+    ));
+    actor.close();
+}
+
+#[test]
+fn lengthened_title_past_message_limit_neither_wedges_repair_nor_overwrites_sent_retry() {
+    use crate::agent_execution::mailbox::State as MailboxState;
+
+    let (temp, host, _repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+    let id = Uuid::new_v4();
+    let _created = create(&host, id, &worktree);
+    let short_candidate = show(
+        &host,
+        Request::Update {
+            id,
+            title: Some("A".into()),
+            description: None,
+        },
+    );
+    let (author, mut actor) = install_feedback_author(&host, &short_candidate);
+    let commit = git(&worktree, &["rev-parse", "HEAD"]);
+    let hidden_file: PathBuf = "\u{e0041}".repeat(950).into();
+    let make_review = |pad: usize| {
+        let mut comments = vec![
+            InlineComment {
+                file: hidden_file.clone(),
+                line: 1,
+                commit: commit.clone(),
+                text: "Check".into(),
+            };
+            5
+        ];
+        comments.push(InlineComment {
+            file: "src/lib.rs".into(),
+            line: 1,
+            commit: commit.clone(),
+            text: "x".repeat(pad),
+        });
+        Feedback::Review(comments)
+    };
+    let base_len = feedback_text(&short_candidate, None, &make_review(1))
+        .unwrap()
+        .text
+        .len();
+    let feedback = make_review(1 + (MAX_MESSAGE_BYTES - base_len - 10));
+    let short_text = feedback_text(&short_candidate, None, &feedback).unwrap();
+    assert!(short_text.text.len() <= MAX_MESSAGE_BYTES);
+
+    let handle = host.services().candidates().unwrap();
+    let begin_pending = |feedback_id: Uuid| {
+        handle
+            .store()
+            .begin_feedback(
+                id,
+                feedback_id,
+                EventKind::Feedback {
+                    id: feedback_id,
+                    feedback: feedback.clone(),
+                    destination: FeedbackDestination::Author,
+                    delivery: FeedbackDelivery::Pending,
+                },
+                None,
+            )
+            .unwrap();
+    };
+    let posted_id = Uuid::new_v4();
+    let unposted_id = Uuid::new_v4();
+    begin_pending(posted_id);
+    begin_pending(unposted_id);
+    agent_execution::candidates::deliver_author(&host, &author, None, posted_id, &short_text)
+        .unwrap();
+
+    // Lengthen the title so formatted feedback now exceeds MAX_MESSAGE_BYTES.
+    let long_candidate = show(
+        &host,
+        Request::Update {
+            id,
+            title: Some("T".repeat(250)),
+            description: None,
+        },
+    );
+    assert!(feedback_text(&long_candidate, None, &feedback).is_err());
+
+    // Startup repair must still settle both Pending events without wedging.
+    assert!(!repair_pending_feedback(&host).unwrap());
+    let deliveries: HashMap<_, _> = timeline(&host, id, None, 50)
+        .events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Feedback { id, delivery, .. } => Some((id, delivery)),
+            _ => None,
+        })
+        .collect();
+    let expected_sent = FeedbackDelivery::AuthorMailbox {
+        message: MessageId::from_uuid(posted_id),
+        state: Some(MailboxState::Pending),
+    };
+    assert_eq!(deliveries[&posted_id], expected_sent);
+    assert!(matches!(
+        deliveries[&unposted_id],
+        FeedbackDelivery::Failed(_)
+    ));
+
+    // A live retry of the already-sent feedback must keep Sent instead of
+    // validating the longer text first and overwriting Sent with Failed.
+    let Response::Feedback(receipt) = send(
+        &host,
+        Request::Feedback {
+            id,
+            feedback_id: posted_id,
+            feedback: feedback.clone(),
+            destination: FeedbackDestination::Author,
+        },
+    ) else {
+        panic!("expected feedback receipt");
+    };
+    assert_eq!(receipt.delivery, expected_sent);
+
+    // Fresh submissions that exceed MAX_MESSAGE_BYTES are still rejected.
+    let fresh_error = client::process_request(
+        &host,
+        USER,
+        ClientRequest::Candidates {
+            authority: Authority::default(),
+            request: Request::Feedback {
+                id,
+                feedback_id: Uuid::new_v4(),
+                feedback,
+                destination: FeedbackDestination::Author,
+            },
+        },
+    )
+    .unwrap_err();
+    assert_eq!(fresh_error.code, ProtocolErrorCode::InvalidRequest);
+    actor.close();
+}
+
+#[test]
+fn repair_heals_pre_restart_halt_for_pending_author_feedback_without_lifting_post_restart_halt() {
+    use crate::agent_execution::mailbox::{Message, Party, State as MailboxState};
+    use std::collections::BTreeSet;
+
+    let (temp, host, _repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+    let id = Uuid::new_v4();
+    let candidate = create(&host, id, &worktree);
+    let (author, mut actor) = install_feedback_author(&host, &candidate);
+    let chats_db = temp.path().join("chats.sqlite3");
+
+    // Pre-restart: the person halted the authoring chat.
+    {
+        let (unfinished, writer) = crate::host::unfinished::Handle::at(&chats_db).unwrap();
+        host.services().set_unfinished(Some(unfinished));
+        crate::host::unfinished::interrupted(
+            &host,
+            author.session,
+            crate::host::unfinished::Who::Person,
+        );
+        host.services().set_unfinished(None);
+        drop(writer);
+    }
+
+    let handle = host.services().candidates().unwrap();
+    let registry = agent_execution::registry(&host).unwrap();
+    let feedback = Feedback::Comment("Please resume and check edge cases.".into());
+    let text = feedback_text(&candidate, None, &feedback).unwrap();
+    let post_without_lifting_halt = |feedback_id: Uuid| {
+        handle
+            .store()
+            .begin_feedback(
+                id,
+                feedback_id,
+                EventKind::Feedback {
+                    id: feedback_id,
+                    feedback: feedback.clone(),
+                    destination: FeedbackDestination::Author,
+                    delivery: FeedbackDelivery::Pending,
+                },
+                None,
+            )
+            .unwrap();
+        let message = Message {
+            id: MessageId::from_uuid(feedback_id),
+            from: Party::user(),
+            to: Party {
+                lineage: Some(author.lineage),
+                session: Some(author.session),
+                title: None,
+                device: None,
+            },
+            reply_to: None,
+            body: text.text.clone(),
+            wait_until_ms: None,
+            state: MailboxState::Pending,
+            created_ms: agent_execution::now(),
+        };
+        registry.lock().unwrap().post_message(&message).unwrap();
+    };
+    let first_id = Uuid::new_v4();
+    post_without_lifting_halt(first_id);
+
+    // Post-restart: reload the persisted halt and run repair.
+    let (unfinished, writer) = crate::host::unfinished::Handle::at(&chats_db).unwrap();
+    host.services().set_unfinished(Some(unfinished.clone()));
+    let sessions = BTreeSet::from([author.session]);
+    assert!(unfinished.is_halted(&sessions));
+    assert!(!repair_pending_feedback(&host).unwrap());
+    assert!(
+        !unfinished.is_halted(&sessions),
+        "pre-restart halt should be cleared once pending posted feedback is repaired"
+    );
+
+    // A halt requested after restart must NOT be cleared by repair.
+    crate::host::unfinished::interrupted(
+        &host,
+        author.session,
+        crate::host::unfinished::Who::Person,
+    );
+    assert!(unfinished.is_halted(&sessions));
+    let second_id = Uuid::new_v4();
+    post_without_lifting_halt(second_id);
+    assert!(!repair_pending_feedback(&host).unwrap());
+    assert!(
+        unfinished.is_halted(&sessions),
+        "post-restart halt must remain standing"
+    );
+
+    let deliveries: HashMap<_, _> = timeline(&host, id, None, 50)
+        .events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Feedback { id, delivery, .. } => Some((id, delivery)),
+            _ => None,
+        })
+        .collect();
+    for feedback_id in [first_id, second_id] {
+        assert_eq!(
+            deliveries[&feedback_id],
+            FeedbackDelivery::AuthorMailbox {
+                message: MessageId::from_uuid(feedback_id),
+                state: Some(MailboxState::Pending),
+            }
+        );
+    }
+
+    host.services().set_unfinished(None);
+    drop(writer);
+    actor.close();
 }

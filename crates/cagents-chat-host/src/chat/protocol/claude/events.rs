@@ -852,6 +852,17 @@ impl Claude {
                             &mut step,
                         );
                     } else if request["_cagents_automatic"] != true {
+                        // During a turn it can be refused only for now.
+                        if string(&request, "subtype") == "set_permission_mode"
+                            && !self.activity.is_busy()
+                            && !self
+                                .controls
+                                .values()
+                                .any(|later| later["subtype"] == "set_permission_mode")
+                        {
+                            let mode = string(&request, "mode").into();
+                            step.events.push(Event::PermissionModeRefused(mode));
+                        }
                         let what = if request["send_now"] == true {
                             "send now"
                         } else {
@@ -880,7 +891,9 @@ impl Claude {
                             {
                                 self.schedule.restore_durable(&self.cwd, session);
                             }
+                            let before = step.events.len();
                             self.restore_next_setting(&mut step)?;
+                            let ready = step.events.split_off(before);
                             self.metadata(&response["response"], &mut step);
                             self.fast_mode_metadata(&response["response"], &mut step);
                             if let Some(mode) =
@@ -888,6 +901,9 @@ impl Claude {
                             {
                                 self.permission_mode(mode, false, &mut step);
                             }
+                            // Whoever waits until the chat is ready goes by
+                            // the mode and the models it shows then.
+                            step.events.extend(ready);
                             self.status(self.activity.is_busy(), "Claude connected", &mut step);
                             self.context_usage_stale = true;
                             for key in [

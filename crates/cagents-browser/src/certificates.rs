@@ -65,6 +65,12 @@ pub struct Exceptions {
     accepted: HashMap<String, HashSet<Vec<u8>>>,
     /// The certificate Chromium has an exception of its own for, by name.
     recorded: HashMap<String, Vec<u8>>,
+    /// Exceptions Chromium was asked to forget, until CEF's completion callback
+    /// runs. Kept alongside `recorded` so subresources and navigations wait on
+    /// Chromium's clear rather than racing it.
+    clearing_recorded: HashMap<String, Vec<u8>>,
+    /// How many `clear_certificate_exceptions` calls are still in flight.
+    clearing: usize,
     /// Where a page was loaded again to ask, and nothing has asked since.
     again: HashSet<Place>,
 }
@@ -137,12 +143,24 @@ impl Exceptions {
     /// Whether Chromium would let the server at `url` pass with a
     /// certificate the person didn't let stand there.
     pub fn overreach(&self, url: &str) -> bool {
-        !self.recorded.is_empty()
-            && Place::of(url).is_some_and(|place| {
-                self.recorded
+        if !self.recorded() {
+            return false;
+        }
+        Place::of(url).is_some_and(|place| {
+            self.recorded
+                .get(&place.host)
+                .is_some_and(|recorded| !self.allows(&place, recorded))
+                || self
+                    .clearing_recorded
                     .get(&place.host)
                     .is_some_and(|recorded| !self.allows(&place, recorded))
-            })
+        })
+    }
+
+    /// Whether a main-frame navigation to `url` must wait for Chromium to
+    /// finish clearing its certificate exceptions before contacting the server.
+    pub fn waits_for_clear(&self, url: &str) -> bool {
+        Place::of(url).is_some() && (self.clearing() || self.overreach(url))
     }
 
     /// Whether the server at `place`, whose page opened with `certificate`,
@@ -169,14 +187,47 @@ impl Exceptions {
         self.again.remove(place);
     }
 
-    /// Whether Chromium has any exception on record.
+    /// Whether Chromium has any exception on record, including one currently
+    /// being cleared.
     pub fn recorded(&self) -> bool {
+        !self.recorded.is_empty() || !self.clearing_recorded.is_empty()
+    }
+
+    /// Whether Chromium has an exception that hasn't yet been asked to clear.
+    pub fn has_uncleared(&self) -> bool {
         !self.recorded.is_empty()
     }
 
-    /// Chromium's own exceptions were cleared.
+    /// Whether a `clear_certificate_exceptions` call is currently in flight.
+    pub fn clearing(&self) -> bool {
+        self.clearing > 0
+    }
+
+    /// Records that a `clear_certificate_exceptions` call has been started and
+    /// moves any currently recorded exceptions into the in-flight clear set.
+    pub fn begin_clear(&mut self) {
+        self.clearing_recorded.extend(self.recorded.drain());
+        self.clearing += 1;
+    }
+
+    /// Records that one in-flight `clear_certificate_exceptions` call completed.
+    /// Returns `true` once no clear remains in flight.
+    pub fn finish_clear(&mut self) -> bool {
+        self.clearing = self.clearing.saturating_sub(1);
+        if self.clearing == 0 {
+            self.clearing_recorded.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Chromium's own exceptions were cleared synchronously (or on stop).
     pub fn cleared(&mut self) {
         self.recorded.clear();
+        if self.clearing == 0 {
+            self.clearing_recorded.clear();
+        }
     }
 }
 
@@ -310,5 +361,48 @@ mod tests {
         assert!(exceptions.ask_again(&one));
         exceptions.asks(&other);
         assert!(exceptions.ask_again(&other));
+    }
+
+    #[test]
+    fn in_flight_clear_holds_loopback_navigations_and_keeps_overreach_until_finished() {
+        let mut exceptions = Exceptions::default();
+        let one = Place::of("https://localhost:5173/").unwrap();
+        let other = "https://localhost:8443/";
+
+        // Startup clear with nothing recorded still holds loopback navigations
+        // until CEF finishes clearing profile leftovers, without touching
+        // public sites or refusing subresources.
+        exceptions.begin_clear();
+        assert!(exceptions.clearing());
+        assert!(!exceptions.recorded());
+        assert!(!exceptions.overreach(other));
+        assert!(exceptions.waits_for_clear(other));
+        assert!(!exceptions.waits_for_clear("https://example.test/"));
+        assert!(exceptions.finish_clear());
+        assert!(!exceptions.waits_for_clear(other));
+
+        exceptions.allow(one.clone(), b"second".to_vec());
+        assert!(exceptions.overreach(other));
+        assert!(exceptions.waits_for_clear(other));
+        assert!(exceptions.has_uncleared());
+
+        // Starting a clear keeps `overreach` and `waits_for_clear` active until
+        // the last in-flight clear completes, while `reaches` drops right away.
+        exceptions.begin_clear();
+        assert!(!exceptions.has_uncleared());
+        assert!(!exceptions.reaches(&one));
+        assert!(exceptions.recorded());
+        assert!(exceptions.overreach(other));
+        assert!(exceptions.waits_for_clear(other));
+
+        // Overlapping clear stays held until both complete.
+        exceptions.begin_clear();
+        assert!(!exceptions.finish_clear());
+        assert!(exceptions.overreach(other));
+        assert!(exceptions.waits_for_clear(other));
+        assert!(exceptions.finish_clear());
+        assert!(!exceptions.recorded());
+        assert!(!exceptions.overreach(other));
+        assert!(!exceptions.waits_for_clear(other));
     }
 }

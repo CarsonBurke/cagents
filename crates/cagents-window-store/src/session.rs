@@ -786,12 +786,17 @@ pub struct SessionRuntime {
     operation_store: Arc<StateStore>,
 }
 
+/// Recently modified transcripts are left alone by production pruning as
+/// defense-in-depth alongside the before-and-after daemon census.
+const TRANSCRIPT_PRUNE_GRACE: Duration = Duration::from_secs(10);
+
 /// Reclaims terminal transcript files nothing owns any more.
 ///
 /// Session lifecycle owns this because only the session databases know which
 /// terminal ids a window still shows, and only the daemon knows which it is
-/// still writing. It does a single directory scan, one daemon request and one
-/// read-only query per other window, and no database writes.
+/// still writing. It does a single directory scan, daemon requests before and
+/// after reading the window stores, one read-only query per other window, and
+/// no database writes.
 ///
 /// Every window writes into one transcript directory, and a window records a
 /// new terminal only after the daemon has started it and its writer has
@@ -811,10 +816,11 @@ pub struct TranscriptPruner {
 impl TranscriptPruner {
     pub fn run(self) -> Result<TranscriptPruneReport, SessionError> {
         let directories = instance::project_dirs().ok_or(SessionError::DataDirectoryUnavailable)?;
-        let report = self.prune(
+        let report = self.prune_with_grace(
             &directories.data_dir().join("transcripts"),
             resident_transcript_names,
             instance::window_database_paths,
+            TRANSCRIPT_PRUNE_GRACE,
         )?;
         if report.removed() > 0 || report.refused > 0 {
             tracing::info!(
@@ -830,11 +836,22 @@ impl TranscriptPruner {
         Ok(report)
     }
 
+    #[cfg(test)]
     fn prune<E: std::fmt::Display>(
         &self,
         transcripts: &Path,
-        resident: impl FnOnce() -> Result<HashSet<String>, String>,
+        resident: impl FnMut() -> Result<HashSet<String>, String>,
         window_databases: impl FnOnce() -> Result<Vec<PathBuf>, E>,
+    ) -> Result<TranscriptPruneReport, SessionError> {
+        self.prune_with_grace(transcripts, resident, window_databases, Duration::ZERO)
+    }
+
+    fn prune_with_grace<E: std::fmt::Display>(
+        &self,
+        transcripts: &Path,
+        mut resident: impl FnMut() -> Result<HashSet<String>, String>,
+        window_databases: impl FnOnce() -> Result<Vec<PathBuf>, E>,
+        grace: Duration,
     ) -> Result<TranscriptPruneReport, SessionError> {
         let listing = TranscriptListing::scan(transcripts)?;
         if listing.is_empty() {
@@ -843,9 +860,10 @@ impl TranscriptPruner {
                 ..TranscriptPruneReport::default()
             });
         }
-        // Ask before reading the stores, but let their compatibility
-        // backfill finish even if the daemon cannot supply an inventory.
-        let resident = resident().map_err(SessionError::ResidentTerminalsUnknown);
+        // Ask before reading the stores so a terminal that exits and is saved
+        // during the scan is still accounted for, while still letting peer
+        // compatibility backfill finish if the daemon cannot answer.
+        let resident_before = resident().map_err(SessionError::ResidentTerminalsUnknown);
         let mut owners = TranscriptOwners {
             every_window_read: true,
             ..TranscriptOwners::default()
@@ -882,10 +900,15 @@ impl TranscriptPruner {
                 owners.every_window_read = false;
             }
         }
-        owners.resident = resident?;
-        Ok(self
-            .store
-            .prune_transcripts(listing, owners, TranscriptRetention::default())?)
+        let mut resident_names = resident_before?;
+        owners.add_window(self.store.claimed_transcript_names()?);
+        // Ask again after every window store has been read so a live terminal
+        // started or attached while peer databases were scanned is protected
+        // too (`resident_before ∪ resident_after`).
+        let resident_after = resident().map_err(SessionError::ResidentTerminalsUnknown)?;
+        resident_names.extend(resident_after);
+        owners.resident = resident_names;
+        Ok(listing.prune_with_grace(&owners, TranscriptRetention::default(), grace))
     }
 }
 
@@ -2221,7 +2244,9 @@ trait SessionStore {
     fn shutdown(&self) -> Result<(), StoreError>;
     /// Makes what a flush committed survive a power loss as well as a crash,
     /// before anyone is told that it was saved.
-    fn sync_log(&self) {}
+    fn sync_log(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Housekeeping the writer lane runs after a flush lands. Storage with no
     /// write-ahead log of its own has nothing to do here.
     fn checkpoint_wal_if_large(&self) {}
@@ -2359,8 +2384,8 @@ impl SessionStore for StateStore {
         Self::shutdown(self)
     }
 
-    fn sync_log(&self) {
-        report_sync(Self::sync_log(self));
+    fn sync_log(&self) -> Result<(), StoreError> {
+        Self::sync_log(self)
     }
 
     fn checkpoint_wal_if_large(&self) {
@@ -2491,21 +2516,14 @@ impl SessionStore for Arc<StateStore> {
     fn shutdown(&self) -> Result<(), StoreError> {
         StateStore::shutdown(self)
     }
-    fn sync_log(&self) {
-        report_sync(StateStore::sync_log(self));
+    fn sync_log(&self) -> Result<(), StoreError> {
+        StateStore::sync_log(self)
     }
     fn checkpoint_wal_if_large(&self) {
         report_checkpoint(StateStore::checkpoint_wal_if_large(self));
     }
     fn note_damage(&self) {
         StateStore::note_damage(self);
-    }
-}
-
-/// What was saved still survives everything but a power loss.
-fn report_sync(outcome: Result<(), StoreError>) {
-    if let Err(error) = outcome {
-        tracing::warn!(%error, "what a window saved may not survive a power loss");
     }
 }
 
@@ -2884,6 +2902,7 @@ impl PendingWrites {
                                 })
                                 .map(|(state, _)| Arc::clone(state))
                         });
+                    let mut sync_error = None;
                     let result = match refused {
                         None => Err("The exact refused terminal pane changed; review the current save notice.".into()),
                         Some(refused) => match store.recover_terminal_ownership(
@@ -2906,12 +2925,19 @@ impl PendingWrites {
                                 }
                                 self.quarantine.snapshot_landed(&snapshot, &commit.refused);
                                 self.acknowledge_retained_copy_closures(&snapshot);
-                                Ok(())
+                                match store.sync_log() {
+                                    Ok(()) => Ok(()),
+                                    Err(error) => {
+                                        let message = repair(&error);
+                                        sync_error = Some(error);
+                                        Err(message)
+                                    }
+                                }
                             }
                             Err(error) => Err(repair(&error)),
                         },
                     };
-                    if result.is_err() {
+                    if result.is_err() && sync_error.is_none() {
                         // Preserve the work captured by the reviewed action,
                         // but let ordinary identity validation guard every
                         // later retry. Only a new reviewed action can transfer.
@@ -2921,21 +2947,40 @@ impl PendingWrites {
                     // A failed reviewed action is one-shot. It cannot become
                     // an unreviewed later transfer after an I/O retry.
                     let _ = reply.send(result);
+                    if let Some(error) = sync_error {
+                        return Err(error);
+                    }
                 }
                 ConversionCheckpoint::RetainedChatCopy { copy, reply } => {
+                    let copy_id = copy.copy.id;
                     match store.preserve_chat_copy(&copy) {
                         Ok(commit) => {
                             self.workspace_generation = commit.generation;
                             self.card_generations = commit.card_generations;
-                            self.retained_chat_copies.insert(copy.copy.id, *copy);
-                            if let Some(reply) = reply {
-                                let _ = reply.send(Ok(()));
+                            self.retained_chat_copies.insert(copy_id, *copy);
+                            match store.sync_log() {
+                                Ok(()) => {
+                                    if let Some(reply) = reply {
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                }
+                                Err(error) => {
+                                    record_one_shot_refusal(
+                                        crate::diagnostics::RefusedWrite::RetainedChatCopy,
+                                        copy_id.as_uuid(),
+                                        &error,
+                                    );
+                                    if let Some(reply) = reply {
+                                        let _ = reply.send(Err(error.to_string()));
+                                    }
+                                    return Err(error);
+                                }
                             }
                         }
                         Err(error) => {
                             record_one_shot_refusal(
                                 crate::diagnostics::RefusedWrite::RetainedChatCopy,
-                                copy.copy.id.as_uuid(),
+                                copy_id.as_uuid(),
                                 &error,
                             );
                             if let Some(reply) = reply {
@@ -2954,6 +2999,19 @@ impl PendingWrites {
                     }
                 }
                 ConversionCheckpoint::ChatRecovery(recovery) => {
+                    let card = recovery.card;
+                    let report_error = |error: &StoreError| {
+                        record_one_shot_refusal(
+                            crate::diagnostics::RefusedWrite::ConversationRecovery,
+                            card.as_uuid(),
+                            error,
+                        );
+                        if save_failure_category(error) == SaveFailureCategory::Busy {
+                            ChatRebindError::Busy(error.to_string())
+                        } else {
+                            ChatRebindError::Failed(error.to_string())
+                        }
+                    };
                     let result = match recovery.kind {
                         ChatRecoveryKind::Account => store.rebind_chat_account(
                             recovery.card,
@@ -2982,25 +3040,27 @@ impl PendingWrites {
                             }
                         }
                     };
-                    if result.is_ok() {
-                        self.chat_rebindings
-                            .insert(recovery.card, (recovery.source, recovery.replacement));
-                    }
-                    // An explicit identity change is one-shot. In particular an
-                    // I/O failure must not silently commit after the UI has
-                    // refused activation and retired its candidate.
-                    let _ = recovery.reply.send(result.map_err(|error| {
-                        record_one_shot_refusal(
-                            crate::diagnostics::RefusedWrite::ConversationRecovery,
-                            recovery.card.as_uuid(),
-                            &error,
-                        );
-                        if save_failure_category(&error) == SaveFailureCategory::Busy {
-                            ChatRebindError::Busy(error.to_string())
-                        } else {
-                            ChatRebindError::Failed(error.to_string())
+                    match result {
+                        Ok(()) => {
+                            self.chat_rebindings
+                                .insert(recovery.card, (recovery.source, recovery.replacement));
+                            match store.sync_log() {
+                                Ok(()) => {
+                                    let _ = recovery.reply.send(Ok(()));
+                                }
+                                Err(error) => {
+                                    let _ = recovery.reply.send(Err(report_error(&error)));
+                                    return Err(error);
+                                }
+                            }
                         }
-                    }));
+                        Err(error) => {
+                            // An explicit identity change is one-shot. In particular an
+                            // I/O failure must not silently commit after the UI has
+                            // refused activation and retired its candidate.
+                            let _ = recovery.reply.send(Err(report_error(&error)));
+                        }
+                    }
                 }
                 ConversionCheckpoint::IdentityReplacement(mut replacement) => {
                     self.quarantine.continue_refused(&mut replacement);
@@ -3389,6 +3449,7 @@ fn persistence_loop(
     let mut retry_exhausted = false;
     let mut reported: Option<SaveFailureCategory> = None;
     let mut rebases_remaining = PERSIST_REBASES_PER_BATCH;
+    let mut log_unsynced = false;
 
     loop {
         let (lock, changed) = &*queue;
@@ -3457,7 +3518,9 @@ fn persistence_loop(
         }
         let retry_requested = std::mem::take(&mut state.retry_requested);
         let retry_answered_after = retry_requested.then_some(health.revision);
-        if retry_requested && !(writes.is_settled() && writes.quarantine.is_empty()) {
+        if retry_requested
+            && !(writes.is_settled() && !log_unsynced && writes.quarantine.is_empty())
+        {
             // An explicit retry is also the one way a refused write is offered
             // to storage again: the reader may have fixed what storage refused.
             writes.rearm_quarantine();
@@ -3496,11 +3559,22 @@ fn persistence_loop(
         // so it travels to a dialog and to the log safely.
         let mut failure = None;
         if should_persist {
-            let errors = flush_rebasing_stale_bases(&mut writes, &store, &mut rebases_remaining);
+            let mut errors =
+                flush_rebasing_stale_bases(&mut writes, &store, &mut rebases_remaining);
+            if errors.is_empty() && writes.is_settled() {
+                if let Err(error) = store.sync_log() {
+                    tracing::warn!(%error, "what a window saved may not survive a power loss");
+                    log_unsynced = true;
+                    errors.push(error);
+                } else {
+                    log_unsynced = false;
+                }
+            } else if !errors.is_empty() && writes.is_settled() {
+                log_unsynced = true;
+            }
             record_flush_errors(&last_error, &errors);
             health.quarantine(writes.quarantined());
-            if writes.is_settled() {
-                store.sync_log();
+            if writes.is_settled() && !log_unsynced {
                 health.flushed();
                 // Commits accumulate in the WAL, which SQLite never shrinks on
                 // its own; this costs one `stat` per flush and only does real
@@ -3564,7 +3638,7 @@ fn persistence_loop(
         for checkpoint in checkpoints {
             match checkpoint {
                 Checkpoint::Window(reply) => {
-                    let result = if !writes.is_settled() {
+                    let result = if !writes.is_settled() || log_unsynced {
                         Err(save_refusal(failure))
                     } else if let Some(category) = writes.quarantine.window_state() {
                         // A barrier vouches for the window's state - a terminal
@@ -3581,7 +3655,7 @@ fn persistence_loop(
                     let _ = reply.send(result);
                 }
                 Checkpoint::Pane(card, reply) => {
-                    let result = if !writes.is_settled() {
+                    let result = if !writes.is_settled() || log_unsynced {
                         Err(PaneSaveRefusal::Unsaved(save_refusal(failure)))
                     } else if let Some(refusal) = writes.quarantine.pane_state(card) {
                         tracing::warn!(%card, %refusal, "a pane's save barrier was refused");
@@ -3606,7 +3680,7 @@ fn persistence_loop(
             // snapshot to a base that fell behind is exactly the loss this
             // retry loop exists to prevent.
             let mut shutdown_rebases = PERSIST_REBASES_PER_BATCH;
-            while !writes.is_settled() {
+            while !writes.is_settled() || log_unsynced {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
@@ -3615,13 +3689,25 @@ fn persistence_loop(
                 // process holds, so retrying instantly would only burn the
                 // budget; the steady-state backoff already paces that wait.
                 thread::sleep(retry_delay.min(remaining));
-                let errors = flush_rebasing_stale_bases(&mut writes, &store, &mut shutdown_rebases);
+                let mut errors =
+                    flush_rebasing_stale_bases(&mut writes, &store, &mut shutdown_rebases);
+                if errors.is_empty() && writes.is_settled() {
+                    if let Err(error) = store.sync_log() {
+                        tracing::warn!(%error, "what a window saved may not survive a power loss");
+                        log_unsynced = true;
+                        errors.push(error);
+                    } else {
+                        log_unsynced = false;
+                    }
+                } else if !errors.is_empty() && writes.is_settled() {
+                    log_unsynced = true;
+                }
                 if !errors.is_empty() {
                     failure = Some(select_failure_category(&errors));
                 }
                 record_flush_errors(&last_error, &errors);
                 health.quarantine(writes.quarantined());
-                if writes.is_settled() {
+                if writes.is_settled() && !log_unsynced {
                     health.flushed();
                 } else {
                     health.failed(&errors, false);
@@ -3649,7 +3735,7 @@ fn persistence_loop(
             // refused catalog row does not undo that: it is lost either way,
             // and nothing a recovery reconciles depends on it.
             let mut clean_marker = false;
-            if writes.is_settled() && writes.quarantine.window_state().is_none() {
+            if writes.is_settled() && !log_unsynced && writes.quarantine.window_state().is_none() {
                 match store.shutdown() {
                     Ok(()) => clean_marker = true,
                     Err(error) => {

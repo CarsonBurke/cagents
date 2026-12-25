@@ -238,7 +238,7 @@ async fn connection(client: TcpStream, ends: &Ends) {
     let route = tokio::task::spawn_blocking(move || shared_ssh::joining(&host))
         .await
         .unwrap_or_default();
-    let mut command = session_ssh(&route);
+    let mut command = session_ssh(&route, None);
     let Destination { address, port } = &ends.destination;
     command
         .arg("-W")

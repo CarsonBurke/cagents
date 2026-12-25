@@ -20,6 +20,9 @@ other. See docs/releasing.md#file-lists-and-pieces.
         read both files back and require exactly what each ARCHIVE holds: every
         piece must give its file
 
+SHA is read from the checkout this script is in. A copy of the script outside one
+needs --repository DIR.
+
 Releases carry no patches yet, so nothing passes --older. Its DIR holds the
 archives of up to two older releases for each platform, as
 scripts/fetch-older-releases leaves them. `make` then adds patches: zstd frames
@@ -335,12 +338,13 @@ def encode(document: dict) -> bytes:
     return f"{header.removesuffix(']}')}\n{files}\n]}}\n".encode()
 
 
-def describe_source(source_commit: str, protocol: int) -> dict:
-    """What a list says about the release's source: its commit, its service's
-    PROTOCOL, and the oldest one that service answers, if the source names it."""
+def describe_source(repository: Path, source_commit: str, protocol: int) -> dict:
+    """What a list says about the release's source in REPOSITORY: its commit,
+    its service's PROTOCOL, and the oldest one that service answers, if the
+    source names it."""
     # A caller's Git routing must not redirect this to another repository.
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-    ipc = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent.parent), "show", f"{source_commit}:{IPC}"],
+    ipc = subprocess.run(["git", "-C", str(repository), "show", f"{source_commit}:{IPC}"],
                          capture_output=True, text=True, env=environment | {"GIT_NO_REPLACE_OBJECTS": "1"})
     if ipc.returncode:
         raise Refused(f"cannot read {IPC} at {source_commit}: {ipc.stderr.strip()}")
@@ -560,6 +564,7 @@ def main() -> int:
     for name in ("make", "check"):
         command = commands.add_parser(name)
         command.add_argument("archives", type=Path, nargs="+", metavar="ARCHIVE")
+        command.add_argument("--repository", type=Path, default=Path(__file__).resolve().parent.parent)
         command.add_argument("--source-commit", required=True)
         command.add_argument("--protocol", type=int, required=True)
         command.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
@@ -574,7 +579,7 @@ def main() -> int:
     try:
         if not release.COMMIT.fullmatch(arguments.source_commit) or not 0 < arguments.protocol < 65536:
             raise Refused("needs a full source commit and a daemon protocol number")
-        source = describe_source(arguments.source_commit, arguments.protocol)
+        source = describe_source(arguments.repository, arguments.source_commit, arguments.protocol)
         if arguments.command == "make":
             make(arguments.archives, arguments.older, arguments.output, source, arguments.jobs)
         else:

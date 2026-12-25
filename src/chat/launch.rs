@@ -277,8 +277,13 @@ pub fn apply_claude_permission_mode(recipe: &mut LaunchRecipe, mode: &str) -> bo
 
 pub fn clear_claude_permission_mode(recipe: &mut LaunchRecipe) {
     recipe.environment.remove("CLAUDE_CODE_PERMISSION_MODE");
-    let mut arguments = Vec::with_capacity(recipe.arguments.len());
-    let mut original = std::mem::take(&mut recipe.arguments).into_iter();
+    clear_claude_mode_options(&mut recipe.arguments);
+}
+
+/// Takes the options that name a permission mode out of Claude Code's
+/// `arguments`.
+pub fn clear_claude_mode_options(arguments: &mut Vec<String>) {
+    let mut original = std::mem::take(arguments).into_iter();
     while let Some(argument) = original.next() {
         match argument.as_str() {
             "--permission-mode" => {
@@ -289,7 +294,6 @@ pub fn clear_claude_permission_mode(recipe: &mut LaunchRecipe) {
             _ => arguments.push(argument),
         }
     }
-    recipe.arguments = arguments;
 }
 
 /// Apply a native chat's mode to a terminal launch, or check the recorded

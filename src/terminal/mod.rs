@@ -1,4 +1,4 @@
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "ui"))]
 pub mod holder;
 pub mod ipc;
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -60,9 +60,11 @@ pub use snapshot::{
     CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, HyperlinkSpan, RenderSnapshot,
     Rgb, RowSnapshot, ScrollSnapshot, Underline,
 };
+pub(crate) use startup::LAUNCHED_DAEMON_TIMEOUT;
 pub use startup::{
     HostedTerminalStartError, ReadyDaemon, connect_ready_daemon, connect_ready_daemon_for,
-    ensure_daemon_ready, ensure_daemon_ready_for, ensure_daemon_ready_on, start_daemon,
+    ensure_daemon_ready, ensure_daemon_ready_for, ensure_daemon_ready_on, past_update,
+    start_daemon,
 };
 pub use startup::{
     connect_ready_daemon_at, connect_ready_daemon_for_explicit_action,

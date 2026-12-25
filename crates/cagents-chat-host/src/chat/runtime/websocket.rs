@@ -782,14 +782,31 @@ impl Actor {
     }
 
     fn websocket_closed(&self, busy: bool) -> Result<(), String> {
-        if busy
-            || !self.pending.is_empty()
-            || (!self.stop.load(Ordering::Acquire)
-                && (!self.first_frame || self.adapter.initialization_pending()))
-        {
+        let asked = self.stop.load(Ordering::Acquire);
+        // A subagent, a question or a message still unanswered is work too.
+        let unsettled = || {
+            !self.first_frame
+                || self.adapter.initialization_pending()
+                || self.adapter.compaction_admission_pending()
+                || self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .holds_work()
+        };
+        if busy || !self.pending.is_empty() || (!asked && unsettled()) {
             Err(connection_lost(
                 "Codex closed the connection before pending work was confirmed",
             ))
+        } else if !asked && (self.child.is_some() || self.native_holder.is_some()) {
+            // Whatever its reason, this chat's own server is done with it. One
+            // that still runs is ended, as nothing else reads it. A shared
+            // server may let a reader go.
+            if self.native_installed.load(Ordering::Acquire) {
+                self.detached_work.hung_up();
+                self.release_native.store(true, Ordering::Release);
+            }
+            Err("Codex closed its connection to this chat".into())
         } else {
             Ok(())
         }

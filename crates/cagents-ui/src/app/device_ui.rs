@@ -125,7 +125,8 @@ fn editor_loaded(
     let unsaved = read
         .as_ref()
         .ok()
-        .and_then(|read| unsaved::find_other_than(&read.text, None, place));
+        .and_then(|read| unsaved::find_other_than(&read.text, None, place))
+        .map(Box::new);
     Action::EditorLoaded {
         generation,
         result: read.map(editor::Reply::Read),
@@ -3711,7 +3712,7 @@ impl Cagents {
                             });
                         self.device_ui.load_file_content(text);
                         if let Some(left) = left_unsaved {
-                            self.device_ui.recover_unsaved(left);
+                            self.device_ui.recover_unsaved(*left);
                         }
                         if let Some(fragment) = fragment {
                             self.device_ui.jump_to_fragment(&fragment);
