@@ -219,6 +219,7 @@ fn take_up(host: &SharedHost, kind: Kind, id: TerminalId) -> Result<Option<Left>
 /// What a start does once it has taken up all it could.
 fn settle_in(host: &SharedHost) {
     workspace::adopt_foreign_panes(host);
+    chat::adopt_resumed_panes(host);
     save_agent_pane_identities(host);
     agent_execution::mailbox::wake(host);
     crate::daemon::wake();

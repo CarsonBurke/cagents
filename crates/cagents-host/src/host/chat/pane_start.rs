@@ -1,5 +1,6 @@
 //! First-send ownership belongs to a pane, not its speculative conversation ID.
 mod holder_checks;
+pub(in crate::host) use holder_checks::any_retained;
 
 use super::*;
 use crate::workspace_model::views::PANE_EDIT_BUSY;
