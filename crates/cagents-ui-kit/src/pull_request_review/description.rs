@@ -4,6 +4,9 @@
 use super::*;
 use crate::github_markdown::{self, Article};
 
+/// The most files listed beneath a description; the side panel has them all.
+const MOST_FILES: usize = 100;
+
 /// What an opening review goes on to once its files are known, when it is not
 /// to stay on the description.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,11 +194,14 @@ impl State {
     }
 
     /// The review's description on a page `width` wide, beneath `above`, with
-    /// the box to answer it in at the foot of the page.
+    /// the box to answer it in at the foot of the page. With `files`, the
+    /// changed files follow it, for a page whose side panel is hidden.
     pub fn description_page<'a>(
         &'a self,
         above: Option<Element<'a, Action>>,
         width: f32,
+        answering: Answering<'_>,
+        files: bool,
     ) -> Element<'a, Action> {
         let Some(description) = &self.description else {
             return widget::Space::new().into();
@@ -213,19 +219,24 @@ impl State {
                 .view(width - 2.0 * space::XS)
                 .map(Action::Description)
         };
-        let mut text = widget::column::with_capacity(2)
+        let mut text = widget::column::with_capacity(3)
             .push(text)
             .spacing(space::M)
             .padding([space::M, space::XS]);
         if description.article.leaves_out() {
             text = text.push(self.left_out());
         }
-        let answer = self.comment_box(description.answer.clone()).map(|answer| {
-            widget::container(answer)
-                .width(Length::Fill)
-                .max_width(design::READABLE_MEASURE + 2.0 * space::S)
-                .padding([space::S, space::S + space::XS])
-        });
+        if files {
+            text = text.push_maybe(self.changed_files());
+        }
+        let answer = self
+            .comment_box(description.answer.clone(), answering)
+            .map(|answer| {
+                widget::container(answer)
+                    .width(Length::Fill)
+                    .max_width(design::READABLE_MEASURE + 2.0 * space::S)
+                    .padding([space::S, space::S + space::XS])
+            });
         let page = widget::scrollable(
             widget::container(
                 widget::column::with_capacity(2)
@@ -244,6 +255,50 @@ impl State {
             .push_maybe(answer)
             .height(Length::Fill)
             .into()
+    }
+
+    /// The files the pull request changes, each opening its diff.
+    fn changed_files(&self) -> Option<Element<'_, Action>> {
+        let more = self.files.len().saturating_sub(MOST_FILES);
+        let rows = self.files.iter().take(MOST_FILES).map(|file| {
+            let path = &file.entry.path;
+            let name = path.display();
+            let counts = line_change_counts(file.entry.added_lines, file.entry.removed_lines);
+            button::custom(
+                widget::row::with_capacity(3)
+                    .push(
+                        widget::container(crate::file_icon::icon(path.as_path()))
+                            .center_x(Length::Fixed(ROW_ICON_WIDTH)),
+                    )
+                    .push(crate::ui_controls::file_label(name.to_string()).width(Length::Fill))
+                    .push_maybe(
+                        (!counts.is_empty()).then(|| crate::ui_controls::change_counts(&counts)),
+                    )
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center)
+                    .height(Length::Fill),
+            )
+            .class(sidebar_button_style(false))
+            .name(format!("Review {name}"))
+            .padding([0.0, space::XS])
+            .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
+            .width(Length::Fill)
+            .on_press(Action::SelectFile(path.clone()))
+            .into()
+        });
+        let rows = widget::column::with_children(rows)
+            .push_maybe((more > 0).then(|| {
+                design::caption(format!("And {more} more"))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+            }))
+            .max_width(design::READABLE_MEASURE + 2.0 * space::S);
+        (!self.files.is_empty()).then(|| {
+            widget::column::with_capacity(2)
+                .push(widget::container(design::heading("Files")).padding([0.0, space::S]))
+                .push(rows)
+                .spacing(space::XS)
+                .into()
+        })
     }
 
     /// Says that a description is not all here, and leads to where it is.
@@ -568,19 +623,34 @@ mod tests {
         state.adopt_cache(kept);
         let task = state.describe();
         settle(&mut state, task);
-        assert!(press_named(|| state.description_page(None, 900.0), "Expand Testing").is_some());
+        assert!(
+            press_named(
+                || state.description_page(None, 900.0, Answering::default(), false),
+                "Expand Testing"
+            )
+            .is_some()
+        );
     }
 
     #[test]
     fn a_section_opens_where_it_is_pressed_and_a_link_leaves() {
         let mut state = opened();
         state.describe_now(LONG);
-        let pressed = press_named(|| state.description_page(None, 900.0), "Expand Testing");
+        let pressed = press_named(
+            || state.description_page(None, 900.0, Answering::default(), false),
+            "Expand Testing",
+        );
         let Some([Action::Description(turn)]) = pressed.as_deref() else {
             panic!("a press opens the section: {pressed:?}");
         };
         drop(state.update(Action::Description(turn.clone())));
-        assert!(press_named(|| state.description_page(None, 900.0), "Collapse Testing").is_some());
+        assert!(
+            press_named(
+                || state.description_page(None, 900.0, Answering::default(), false),
+                "Collapse Testing"
+            )
+            .is_some()
+        );
 
         drop(state.take_effects());
         drop(
@@ -597,8 +667,12 @@ mod tests {
     #[test]
     fn a_description_with_html_says_what_it_lacks_and_leads_to_it() {
         let mut state = opened();
-        let github =
-            |state: &State| press_named(|| state.description_page(None, 900.0), "Open on GitHub");
+        let github = |state: &State| {
+            press_named(
+                || state.description_page(None, 900.0, Answering::default(), false),
+                "Open on GitHub",
+            )
+        };
         state.describe_now(LONG);
         assert!(github(&state).is_none(), "all of it is here");
         state.describe_now("<p>Reads it once.</p>");

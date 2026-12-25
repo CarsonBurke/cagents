@@ -58,6 +58,25 @@ pub enum Action {
     /// [`Self::AskAgent`] is answered: this text of the box is in a chat now,
     /// or none of it is.
     HandedOver(Option<String>),
+    /// Sends what is in the comment box to the agent that made the pull
+    /// request, or with nothing in it goes on to the next one in the list.
+    Send,
+    /// Goes on through the list the pull request was opened from.
+    GoOn {
+        forward: bool,
+    },
+    /// Gives the keyboard back to that list.
+    BackToList,
+    /// Marks the pull request for stewarding, or takes it off the queue.
+    ToggleSteward,
+    /// Puts a comment that wasn't sent, or that the person takes back, in the
+    /// box before what is there, naming the one the shell is to forget.
+    PutBack {
+        comment: Option<uuid::Uuid>,
+        text: String,
+    },
+    /// Has the shell forget a comment that may have arrived.
+    DropComment(uuid::Uuid),
     Event(ReviewEvent),
     /// Shows or hides the review submission popover.
     ToggleReview,
@@ -1262,6 +1281,12 @@ impl State {
                     }));
                 }
             }
+            action @ (Action::Send
+            | Action::GoOn { .. }
+            | Action::BackToList
+            | Action::ToggleSteward
+            | Action::PutBack { .. }
+            | Action::DropComment(_)) => self.triage(action),
             // What was written since stays.
             Action::HandedOver(text) => {
                 self.discussion.asking = false;
@@ -1736,6 +1761,57 @@ impl State {
         self.discussion.comment.is_empty()
     }
 
+    /// Whether nothing worth sending is written in it.
+    pub(super) fn answer_is_blank(&self) -> bool {
+        self.discussion.comment.text().trim().is_empty()
+    }
+
+    pub(super) fn written_comment(&self) -> String {
+        self.discussion.comment.text()
+    }
+
+    /// Whether what is in the comment box is on its way to a chat.
+    pub(super) fn is_handing_over(&self) -> bool {
+        self.discussion.asking
+    }
+
+    /// Whether a write to GitHub is under way, or nobody knows what became of
+    /// it, which leaving the pull request has to say.
+    pub(super) fn write_holds(&self) -> bool {
+        self.discussion.busy || self.discussion.unknown.is_some()
+    }
+
+    /// Empties the comment box.
+    pub(super) fn take_comment(&mut self) -> String {
+        let text = self.discussion.comment.text();
+        self.set_comment(text_editor::Content::new());
+        text
+    }
+
+    /// Puts `text` in the comment box before what is written there, unless the
+    /// box takes none now.
+    pub(super) fn put_back_comment(&mut self, text: &str) -> bool {
+        if !self.can_write_comment() {
+            return false;
+        }
+        let written = self.discussion.comment.text();
+        let mut comment = if written.trim().is_empty() {
+            text_editor::Content::with_text(text)
+        } else {
+            text_editor::Content::with_text(&format!("{text}\n\n{written}"))
+        };
+        comment.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        self.set_comment(comment);
+        true
+    }
+
+    fn set_comment(&mut self, comment: text_editor::Content<cosmic::Renderer>) {
+        self.discussion.comment = comment;
+        self.discussion.comment_error = None;
+        self.cache_dirty = true;
+        self.discussion.drafts_saved = false;
+    }
+
     /// What the comment box holds.
     #[cfg(any(test, feature = "test-support"))]
     pub fn answer_text(&self) -> String {
@@ -1755,15 +1831,26 @@ impl State {
 
     /// One place to answer the pull request from, whether GitHub or an agent
     /// is to have what is written.
-    pub(super) fn comment_box(&self, id: widget::Id) -> Option<Element<'_, super::Action>> {
+    pub(super) fn comment_box(
+        &self,
+        id: widget::Id,
+        answering: Answering<'_>,
+    ) -> Option<Element<'_, super::Action>> {
         let target = self.target.as_ref()?;
         let ask = (!self.holds(cache::Sent::Comment) && !self.discussion.asking)
             .then_some(Action::AskAgent);
         let editor = crate::ui_controls::field::editor("Comment", &self.discussion.comment)
             .id(id)
-            .placeholder("Write a comment, or what an agent should do")
+            .placeholder(if answering.list.is_some() {
+                "Say what its agent should change, or press Enter to go on"
+            } else {
+                "Write a comment, or what an agent should do"
+            })
             .height(COMMENT_BOX_HEIGHT);
-        let mut editor = sends(editor, ask.clone());
+        let mut editor = match answering.list {
+            Some(enter_sends) => self.triage_keys(editor, enter_sends),
+            None => sends(editor, ask.clone()),
+        };
         if self.can_write_comment() {
             editor = editor.on_action(Action::CommentBox);
         }
@@ -1789,14 +1876,20 @@ impl State {
             ),
             _ => self.read_only_reason(post),
         };
-        let ask = crate::interaction::tooltip(
-            crate::ui_controls::button::secondary("Ask an agent")
-                .instead("Opening…", self.discussion.asking)
-                .on_press_maybe(ask),
-            crate::interaction::RichTip::new("Puts this in a chat, where you send it")
-                .shortcut(SEND_KEYS),
-        );
-        let mut rows = widget::column::with_capacity(3)
+        let actions = if let Some(enter_sends) = answering.list {
+            self.triage_actions(post, enter_sends)
+        } else {
+            let ask = crate::interaction::tooltip(
+                crate::ui_controls::button::secondary("Ask an agent")
+                    .instead("Opening…", self.discussion.asking)
+                    .on_press_maybe(ask),
+                crate::interaction::RichTip::new("Puts this in a chat, where you send it")
+                    .shortcut(SEND_KEYS),
+            );
+            popup_actions(ask, post)
+        };
+        let mut rows = widget::column::with_capacity(4)
+            .push_maybe(answering.kept.and_then(|kept| self.kept_comment(kept)))
             .push(editor)
             .spacing(space::S);
         if let Some(error) = &self.discussion.comment_error {
@@ -1806,7 +1899,7 @@ impl State {
                     .wrapping(iced::widget::text::Wrapping::Word),
             );
         }
-        let element: Element<'_, Action> = rows.push(popup_actions(ask, post)).into();
+        let element: Element<'_, Action> = rows.push(actions).into();
         Some(element.map(|action| self.review_action(action)))
     }
 
@@ -2492,7 +2585,7 @@ fn unavailable_text(theme: &cosmic::Theme) -> iced::widget::text::Style {
 }
 
 /// The keys that do what a comment's first button does; see [`sends`].
-const SEND_KEYS: &str = if cfg!(target_os = "macos") {
+pub(super) const SEND_KEYS: &str = if cfg!(target_os = "macos") {
     "Cmd+Enter"
 } else {
     "Ctrl+Enter"
@@ -2522,7 +2615,7 @@ fn sends<'a>(
 
 /// A popover's dismissive and committing actions, the commit at the trailing
 /// edge where the eye finishes reading.
-fn popup_actions<'a>(
+pub(super) fn popup_actions<'a>(
     dismiss: impl Into<Element<'a, Action>>,
     commit: impl Into<Element<'a, Action>>,
 ) -> Element<'a, Action> {

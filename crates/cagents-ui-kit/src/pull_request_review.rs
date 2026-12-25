@@ -110,7 +110,9 @@ pub mod file_pages;
 mod merging;
 pub mod request_ui;
 mod stewarding;
+mod triage;
 mod viewed;
+pub use triage::{Answering, Triage};
 pub use viewed::ShownPart;
 
 /// Indent per tree level, matching the sidebar's file tree.
@@ -487,6 +489,8 @@ pub enum Effect {
     Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
+    /// Go through the list the pull request was opened from.
+    Triage(Triage),
     /// Say that something the person asked for was refused, where nothing in
     /// the review may show it.
     Refused(String),
@@ -1626,6 +1630,8 @@ pub struct AppliedRepositoryEffects {
     pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
+    /// What the person did as they go through a list, if anything (last wins).
+    pub triage: Option<Triage>,
     /// What was refused that the review may not show, if anything (last wins).
     pub refused: Option<String>,
 }
@@ -1655,6 +1661,7 @@ impl State {
             merge: None,
             steward: None,
             ask_agent: None,
+            triage: None,
             refused: None,
         };
         // Before the file an effect opens is shown, or not, for them.
@@ -1696,6 +1703,7 @@ impl State {
                 Effect::Merge(asked) => applied.merge = Some(asked),
                 Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
+                Effect::Triage(triage) => applied.triage = Some(triage),
                 Effect::Refused(said) => applied.refused = Some(said),
             }
         }

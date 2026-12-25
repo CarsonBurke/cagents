@@ -779,20 +779,8 @@ impl<'a> View<'a> {
                 .map(|chat| button("Open chat", tip, CHAT_KEY, Action::OpenChat(chat))),
         );
         actions.extend(self.state.steward_toggle(row).map(|command| {
-            let (label, tip) = match &command {
-                steward_ui::Command::Ask(Request::Remove { .. }) => {
-                    ("Don’t steward", "Take it off the queue")
-                }
-                steward_ui::Command::Ask(Request::Mark { mode, .. }) => (
-                    if self.state.stewarded(&row.card).is_some() {
-                        "Steward again"
-                    } else {
-                        mode.label()
-                    },
-                    steward_ui::mode_detail(*mode),
-                ),
-                _ => (Mode::Soft.label(), steward_ui::mode_detail(Mode::Soft)),
-            };
+            let again = self.state.stewarded(&row.card).is_some();
+            let (label, tip) = steward_ui::toggle_words(&command, again);
             button(label, tip, STEWARD_KEY, Action::Steward(command))
         }));
         // A Space on one presses it, and selects the row anywhere else in it.

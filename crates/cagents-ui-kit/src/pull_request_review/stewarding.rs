@@ -27,7 +27,7 @@ impl State {
         );
     }
 
-    fn queue_item(&self) -> Option<ItemRef> {
+    pub(super) fn queue_item(&self) -> Option<ItemRef> {
         let pull_request = &self.target.as_ref()?.pull_request;
         Some(ItemRef::of_pull_request(
             pull_request.url.to_string(),
@@ -39,6 +39,10 @@ impl State {
     fn stewarded(&self) -> Option<(&Queue, &Entry)> {
         let queue = self.steward.as_deref()?;
         Some((queue, queue.of(&self.queue_item()?)?))
+    }
+
+    pub(super) fn is_stewarded(&self) -> bool {
+        self.stewarded().is_some()
     }
 
     fn landing(&self) -> Option<Landing> {

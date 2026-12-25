@@ -245,6 +245,19 @@ pub fn toggle(queue: &Queue, items: &[ItemRef]) -> Option<Command> {
     }
 }
 
+/// What a control that does [`toggle`]'s `command` for one item says, and its
+/// tip. `again` says whether the item is on the queue in some way already.
+pub fn toggle_words(command: &Command, again: bool) -> (&'static str, &'static str) {
+    match command {
+        Command::Ask(Request::Remove { .. }) => ("Don’t steward", "Take it off the queue"),
+        Command::Ask(Request::Mark { mode, .. }) => (
+            if again { "Steward again" } else { mode.label() },
+            mode_detail(*mode),
+        ),
+        _ => (Mode::Soft.label(), mode_detail(Mode::Soft)),
+    }
+}
+
 /// What came of the pull request of an entry's work, as far as GitHub was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Landing {
