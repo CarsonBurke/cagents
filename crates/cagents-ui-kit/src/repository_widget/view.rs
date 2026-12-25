@@ -1485,10 +1485,24 @@ pub(super) fn editor_surface<'a>(
         DocumentState::Loading { predecessor: None } => loading(),
         DocumentState::Failed { path, message } => {
             let name = path.file_name().unwrap_or(path.as_os_str());
-            information_state(
-                format!("Could not open {}", name.to_string_lossy()),
-                message,
-            )
+            let failed = crate::ui_controls::placeholder(format!(
+                "Could not open {}",
+                name.to_string_lossy()
+            ))
+            .icon(Icon::Info)
+            .detail(message);
+            if runtime.host.may_answer() {
+                failed
+                    .action(
+                        crate::ui_controls::button::secondary("Try again").on_press_maybe(
+                            (!runtime.document_reading)
+                                .then_some(RepositoryAction::ReadAgain { card }),
+                        ),
+                    )
+                    .into()
+            } else {
+                failed.into()
+            }
         }
         DocumentState::ReadOnly { path, reason } => read_only_state(path, reason),
         DocumentState::Editable(document) => editable_document_view(card, runtime, document, tab),

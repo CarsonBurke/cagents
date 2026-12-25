@@ -966,6 +966,84 @@ async fn an_open_device_file_follows_changes_on_the_device() {
     assert!(runtime.save_error().is_some());
 }
 
+/// Opens `notes.md` while the device can't be reached, as a link's own pane
+/// or from the Files panel, whose list failed too.
+async fn open_during_an_outage(
+    device: &FixtureDevice,
+    browsing: bool,
+) -> (RepositoryRuntime, CardId) {
+    let (mut runtime, card) = device_pane(device);
+    device.state().unreachable = true;
+    if browsing {
+        runtime = RepositoryRuntime::new(RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: WORKTREE.into(),
+            worktree: WORKTREE.into(),
+            selected_file: None,
+            reveal: None,
+        });
+        runtime.set_file_host(FileHost::Device(Arc::new(device.clone())));
+        let listing = runtime.initial_load(card);
+        settle(&mut runtime, listing).await;
+        assert!(matches!(runtime.files, FileListState::Failed(_)));
+    }
+    let opening = runtime.update(RepositoryAction::OpenFileFromBrowser {
+        card,
+        path: RepoPath::parse("notes.md").unwrap(),
+    });
+    settle(&mut runtime, opening).await;
+    assert!(
+        matches!(&runtime.document, DocumentState::Failed { message, .. }
+            if message.contains("Lost the connection")),
+        "the pane says why it is empty"
+    );
+    (runtime, card)
+}
+
+/// The link drops once the device watches the file, which is as it was when
+/// the device answers again: that it can be read now is the news.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_an_outage_kept_shut_opens_when_the_device_answers() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]).watching();
+    let (mut runtime, card) = device_pane(&device);
+    let opening = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "notes.md".into(),
+    });
+    let mut read = read_brought(&mut runtime, opening).await;
+    let RepositoryAction::FileLoadedAt { result, .. } = &mut read else {
+        panic!("a file being opened is read in front of the reader");
+    };
+    *result = Err(FileIoError::DeviceLost("the link is down".into()));
+    let task = runtime.update(read);
+    settle(&mut runtime, task).await;
+    assert!(matches!(runtime.document, DocumentState::Failed { .. }));
+    hear(&mut runtime, card).await;
+    assert_eq!(text(&runtime), "first\n");
+}
+
+/// A device too old to say when it answers is asked again by the reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_an_outage_kept_shut_opens_on_try_again() {
+    for browsing in [false, true] {
+        let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+        let (mut runtime, card) = open_during_an_outage(&device, browsing).await;
+
+        let again = runtime.update(RepositoryAction::ReadAgain { card });
+        settle(&mut runtime, again).await;
+        assert!(matches!(runtime.document, DocumentState::Failed { .. }));
+
+        device.state().unreachable = false;
+        let again = runtime.update(RepositoryAction::ReadAgain { card });
+        assert!(matches!(
+            runtime.document,
+            DocumentState::Loading { predecessor: None }
+        ));
+        settle(&mut runtime, again).await;
+        assert_eq!(text(&runtime), "first\n");
+    }
+}
+
 /// Runs `task`, and answers what its read of the file brought rather than
 /// give it to the pane.
 async fn read_brought(

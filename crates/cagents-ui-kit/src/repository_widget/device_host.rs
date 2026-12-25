@@ -50,6 +50,12 @@ pub trait DeviceFiles: Send + Sync + fmt::Debug {
     fn watch(&self) -> Option<FileWatch> {
         None
     }
+
+    /// Whether asking again may be answered, so that a failed read is worth
+    /// trying again.
+    fn may_answer(&self) -> bool {
+        true
+    }
 }
 
 /// The device this window was opened for.
@@ -96,6 +102,10 @@ impl DeviceFiles for UnreachableDevice {
             message: self.message.clone(),
             outcome_unknown: false,
         })
+    }
+
+    fn may_answer(&self) -> bool {
+        false
     }
 }
 

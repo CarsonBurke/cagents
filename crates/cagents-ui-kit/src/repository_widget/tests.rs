@@ -12269,6 +12269,35 @@ fn a_superseded_or_abandoned_file_list_read_is_cancelled() {
     assert!(third.is_cancelled(), "closing the card abandons its read");
 }
 
+/// Refusing to open a file also fails the file list, which is what `Reload`
+/// finds the file in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_could_not_be_opened_opens_on_try_again() {
+    let root = tempdir().unwrap();
+    std::fs::write(root.path().join("notes.txt"), "here\n").unwrap();
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::file_list_fixture(
+        RepositoryView {
+            selected_file: None,
+            project: ProjectId::new(),
+            repository: root.path().to_path_buf(),
+            worktree: root.path().to_path_buf(),
+            reveal: None,
+        },
+        &["notes.txt"],
+    );
+    let refused = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    runtime.fail_file_open(card, PathBuf::from("notes.txt"), &refused);
+    assert!(matches!(runtime.document, DocumentState::Failed { .. }));
+
+    let again = runtime.update(RepositoryAction::ReadAgain { card });
+    drop(super::test_support::finish(&mut runtime, again).await);
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("the file opens once it can be read");
+    };
+    assert_eq!(document.content.text(), "here\n");
+}
+
 #[test]
 fn a_refresh_tick_keeps_expanded_folders_expanded() {
     let root = tempdir().unwrap();

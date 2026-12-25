@@ -63,6 +63,14 @@ impl FileHost {
         matches!(self, Self::Local)
     }
 
+    /// Whether a read that failed may do better when it is tried again.
+    pub(super) fn may_answer(&self) -> bool {
+        match self {
+            Self::Local => true,
+            Self::Device(device) => device.may_answer(),
+        }
+    }
+
     /// Reports changes to the pane's files, unless this host can't.
     pub(super) fn watch(&self) -> Option<FileWatch> {
         match self {

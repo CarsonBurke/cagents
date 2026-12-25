@@ -390,11 +390,12 @@ impl RepositoryRuntime {
                 if let Some(watch) = &self.document_watch {
                     match &result {
                         Ok(_) => watch.arrived(),
-                        Err(FileIoError::DeviceLost(_))
-                            if background && watch.error().is_none() =>
-                        {
+                        Err(FileIoError::DeviceLost(_)) if watch.error().is_none() => {
                             watch.missed();
-                            return Task::none();
+                            // One that was to open the file says so meanwhile.
+                            if background {
+                                return Task::none();
+                            }
                         }
                         Err(_) => {}
                     }
@@ -1803,6 +1804,14 @@ impl RepositoryRuntime {
                 Task::batch([self.markdown_task(card), self.focus_editor(card)])
             }
             RepositoryAction::ReadAgain { card } => {
+                // Nothing is on screen to keep, so the file is opened as it
+                // was asked for. What failed it may have failed the file list
+                // too, which `Reload` needs to name it.
+                if matches!(self.document, DocumentState::Failed { .. })
+                    && let Some(selected) = self.selected.clone()
+                {
+                    return self.open_file_entry(card, selected);
+                }
                 if self.document_watch.is_none() && self.host.is_local() {
                     return self.update_inner(RepositoryAction::Reload { card });
                 }
