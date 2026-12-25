@@ -1205,7 +1205,7 @@ same words. A phone needs no permission for it beyond being paired.
 or out of date, and `reading` until its branches and pull requests have been
 read once, when none listed doesn't mean there are none. `items` are last touched first. An item keeps its `id` when
 its branch gets a pull request, and names nothing on the computer. `title` is
-the best name there is for the work, and `summary` the first sentence written
+the best name there is for the work, and `summary` the first sentences written
 about what it does. `branch` is absent for a pull request whose branch isn't on
 the computer. `size` counts what its commits change, once measured, and
 `uncommitted` the files changed in its checkout since; `unpushed` says the
@@ -1456,10 +1456,19 @@ worktree does, in the project's managed worktree folder (`.worktrees` in its
 main checkout) under the branch's name with each `/` as `-`. The branch
 can't start with `-`, and its folder name is at most 80 letters, digits,
 dots, hyphens and underscores. If the project already has a worktree on
-that branch, it answers with that one, so repeating a request whose answer
-was lost is safe. Git may still refuse a name, or a branch that already
+that branch, with its files written, it answers with that one, so repeating a
+request whose answer was lost is safe. It first waits for a request that is
+still making or setting up a worktree there. A branch without a worktree that
+stands at the main checkout's commit, as one that was stopped leaves, is used
+as it is. Git may still refuse a name, or any other branch that already
 exists, with `bad_request`. A repository with no main checkout, such as a
 bare one, can't have one made from the phone.
+
+The files that the project's [worktree setup](worktree-setup.md) copies are
+copied before the answer, even if a hook of the repository failed or was
+stopped. Its commands are not run, as they need a terminal, and the answer
+doesn't say so. A copy that fails or takes too long leaves the worktree
+without those files and isn't an error.
 
 `channel.create` adds a channel whose `channel` ID the phone chooses, a
 random UUID: repeating the request with the same ID and `worktree` changes

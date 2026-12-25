@@ -1,4 +1,5 @@
 use super::*;
+use iced::runtime::clipboard::WriteResult;
 
 /// Result of asking the daemon's `chat.account_route.v1` which account a new
 /// local draft should start on.
@@ -449,7 +450,7 @@ pub enum Action {
     RecheckPagePreview(Target, uuid::Uuid, bool),
     /// A click or context menu entry acting on a Markdown image.
     Figure(Target, u64, images::figure::Command),
-    ThumbnailLoaded(Target, Arc<PathBuf>, images::Loaded),
+    ThumbnailLoaded(Target, Arc<PathBuf>, images::Viewed),
     /// Keyboard to the pane's image viewer, as sending from its composer
     /// hands it back.
     FocusImage(Target),
@@ -478,6 +479,10 @@ pub enum Action {
         text_copy::Intent,
         Result<Option<images::clipboard::Png>, String>,
     ),
+    /// The clipboard took a copied image, or didn't.
+    ImageWritten(text_copy::Intent, WriteResult),
+    /// The clipboard took text copied from the named control, or didn't.
+    TextWritten(text_copy::Intent, Target, text_copy::CopyKey, WriteResult),
     CopyLiteral(String),
     CopySharedCode(Target, Arc<str>),
     CopyQueued(Target, QueueCopy),
@@ -1167,6 +1172,8 @@ impl Action {
             Self::ImageExternal(..) => "ImageExternal",
             Self::Image(..) => "Image",
             Self::ImageCopied(..) => "ImageCopied",
+            Self::ImageWritten(..) => "ImageWritten",
+            Self::TextWritten(..) => "TextWritten",
             Self::CopyLiteral(..) => "CopyLiteral",
             Self::CopySharedCode(..) => "CopySharedCode",
             Self::CopyQueued(..) => "CopyQueued",
@@ -1464,6 +1471,8 @@ impl Action {
                 | Self::ImageZoomed(..)
                 | Self::ImageKeyboard(..)
                 | Self::ImageCopied(..)
+                | Self::ImageWritten(..)
+                | Self::TextWritten(..)
         )
     }
 

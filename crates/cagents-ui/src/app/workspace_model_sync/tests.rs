@@ -4701,6 +4701,22 @@ fn managed_display_fixture() -> (
     (app, agent, pane, destination)
 }
 
+/// An agent started elsewhere fills the empty channel in front while someone
+/// types in the sidebar's search, and what they type goes on there.
+#[test]
+fn an_agent_arriving_in_an_empty_channel_leaves_the_keyboard_where_it_is() {
+    let (mut app, agent, pane, destination) = managed_display_fixture();
+    app.workspace = Workspace::default();
+    app.workspace.resize_viewport(1100.0);
+    Arc::make_mut(&mut app.durable).active_channel = Some(destination);
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    window.update(Message::FocusProjectSearch);
+    let arrived = window.app.adopt_execution_agent(&agent).unwrap();
+    window.run_operations(arrived);
+    assert_eq!(window.app.workspace.focused(), Some(pane.id));
+    assert_eq!(window.focused(), Some(crate::sidebar::search_focus_id()));
+}
+
 fn unloaded_chat_label_fixture() -> (
     Cagents,
     crate::agent_execution::Agent,
@@ -5257,6 +5273,81 @@ fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
 }
 
 #[test]
+fn an_earlier_run_opened_again_keeps_what_was_typed_over_restarts() {
+    for restarted in [false, true] {
+        let (mut app, mut model, pane, _) = mounted_automation_chat();
+        let agent = model.agents[0].clone();
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::persistence::StateStore::open(
+            directory.path().join("window.sqlite3"),
+            crate::model::BootId::new("labels-boot"),
+        )
+        .unwrap();
+        let save = |app: &mut Cagents| {
+            let state = app.persistent_workspace();
+            let base = store.stored_generations(state.id).unwrap();
+            let commit = store
+                .save_workspace(
+                    &state,
+                    crate::persistence::SnapshotBase {
+                        workspace: base.workspace,
+                        cards: &base.cards,
+                    },
+                )
+                .unwrap();
+            assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+            store.load_workspace(state.id, None).unwrap().unwrap()
+        };
+        save(&mut app);
+
+        // The next run takes the pane's place, which nobody asked to close.
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes.clear();
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+        assert!(app.card_state(pane.id).is_none());
+        let withdrawn = save(&mut app);
+
+        if restarted {
+            let mut restored = super::super::tests::context_inspector_test_app(false);
+            restored.durable = Arc::new(withdrawn);
+            restored.sidebar_model = app.sidebar_model.clone();
+            restored.workspace = Cagents::rebuild_workspace(&restored.durable);
+            restored.chat_ui = super::super::chat_ui::State::for_workspace(&restored.durable);
+            restored.shared_views =
+                super::super::shared_views::State::for_workspace(&restored.durable);
+            drop(restored.initialize_runtimes());
+            drop(restored.apply_workspace_model_update(connected(model)));
+            assert!(
+                restored
+                    .card_state(pane.id)
+                    .is_some_and(|card| !card.existence.is_open()),
+                "storage records the absence, and nothing reopens the pane unasked"
+            );
+            app = restored;
+        }
+
+        app.status = None;
+        assert!(app.open_agent_pane(&agent, "").is_some());
+        assert!(app.status.is_none(), "the person never closed it");
+        app.chat_ui =
+            super::super::chat_ui::State::with_drafts(std::collections::HashMap::from([(
+                pane.id,
+                "send this back".to_owned(),
+            )]));
+        let saved = save(&mut app);
+        let cards: Vec<_> = saved
+            .cards
+            .iter()
+            .filter(|card| card.id == pane.id)
+            .collect();
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].existence.is_open());
+        assert_eq!(saved.chat_drafts[&pane.id], "send this back");
+    }
+}
+
+#[test]
 fn delayed_automation_pane_open_leaves_the_keyboard_in_sidebar_search() {
     let (mut app, mut model, pane, _) = mounted_automation_chat();
     let mut frames = super::super::tests::AppFrames::new();
@@ -5502,6 +5593,29 @@ fn automation_chat_target(app: &Cagents, card: CardId) -> super::super::chat_ui:
         panic!("expected the automation chat to attach");
     };
     runtime.target
+}
+
+/// An automation's chat that nobody has opened takes the place of a pane being
+/// typed in. What was meant for that one neither opens the run nor joins its
+/// draft.
+#[test]
+fn typing_for_a_lost_pane_does_not_open_a_run_in_its_place() {
+    use super::super::tests::KeyPress;
+
+    let (mut app, _, pane, _) = mounted_automation_chat();
+    drop(app.workspace.focus(pane.id).unwrap());
+    assert!(app.automation_pane_needs_open(pane.id));
+    let draft = app.chat_composer_text(pane.id);
+    drop(app.unasked_after(Some(CardId::new()), |app| app.focus_pane_keyboard(pane.id)));
+    assert!(app.landed_on(pane.id));
+    drop(app.update(Message::KeyEvent {
+        event: KeyPress::character("x").typing_event(),
+        captured: false,
+    }));
+    assert_eq!(app.chat_composer_text(pane.id), draft);
+    assert!(app.automation_pane_needs_open(pane.id));
+    assert!(!app.shared_views.automation_interaction.protects(pane.id));
+    assert!(app.landed_on(pane.id), "the letter goes on with the typing");
 }
 
 #[test]
@@ -8750,12 +8864,15 @@ fn a_channel_this_window_deleted_is_never_adopted_back() {
     let published = intercept_publishes(&mut app);
 
     let _ = app.delete_channel(id);
-    assert!(!app.durable.channels.iter().any(|channel| channel.id == id));
     assert!(
         drain(&published)
             .iter()
             .any(|edit| matches!(edit, ModelEdit::DeleteChannel { id: deleted } if *deleted == id))
     );
+    let deleted = test_server::channel_deleted(&app.workspace_model, id);
+    let _ = app.apply_workspace_model_update(deleted);
+    assert!(!app.durable.channels.iter().any(|channel| channel.id == id));
+    drain(&published);
 
     let _ = app.reconcile_workspace_model();
     let _ = app.apply_workspace_model_update(ModelUpdate::Read(model));
@@ -9531,28 +9648,9 @@ fn only_a_folder_that_does_not_claim_the_worktree_counts_as_occupying_it() {
     assert!(!super::claims_worktree(&repository, &foreign));
 }
 
-#[test]
-fn a_daemon_checkout_refusal_releases_startup_without_seeding_the_channel() {
-    use crate::workspace_model::views::Scope;
-
-    let (mut app, project, repository) = app_with_project();
-    let fixture = tempfile::tempdir().unwrap();
-    let checkout = fixture.path().join("saved-worktree");
-    let id = ChannelId::new();
-    let scope = Scope::Channel(id);
-    let mut channel = local(id, project, "saved", 1);
-    channel.checkout = Some(checkout.clone());
-    channel.cards = vec![app.durable.cards[0].id];
-    Arc::make_mut(&mut app.durable).channels.push(channel);
-    let published = intercept_publishes(&mut app);
-    let mut replacement = registry(Vec::new());
-    replacement.projects.push(held_project(&repository));
-    drop(app.apply_workspace_model_update(connected(replacement)));
-
-    let request = std::iter::from_fn(|| published.try_recv_request().ok())
-        .find(|request| matches!(request.edit, ModelEdit::CreateChannel { id: sent, .. } if sent == id))
-        .unwrap();
-    assert!(!app.shared_views_ready_for_startup());
+/// What the window hears once the daemon refuses `request`, a saved channel's
+/// publication.
+fn refused_by_the_daemon(request: ModelRequest) -> ModelUpdate {
     let expected = request.edit.clone();
     let (mut client, server) = publisher_connection(move |peer, proof| {
         let received: ClientEnvelope = read_frame(peer).unwrap().unwrap();
@@ -9579,7 +9677,89 @@ fn a_daemon_checkout_refusal_releases_startup_without_seeding_the_channel() {
     let _ = publish_with_client(&updates, &receiver, &mut pending, &mut client);
     server.join().unwrap();
     assert!(pending.is_none());
-    let refusal = received.try_recv().unwrap();
+    received.try_recv().unwrap()
+}
+
+/// A folder that took the worktree's place after this window looked is found
+/// when the daemon refuses, so the channel doesn't say its worktree was
+/// removed, nor offer to make it where that folder is. Retry sharing says why
+/// it can't start, rather than showing a retry that never ran.
+#[test]
+fn a_refused_checkout_says_what_is_there_and_why_a_retry_cannot_start() {
+    use super::super::channel_ui::missing_checkout::{Absence, Action};
+
+    let (mut app, project, repository) = app_with_project();
+    let fixture = tempfile::tempdir().unwrap();
+    let checkout = fixture.path().join("saved-worktree");
+    let id = ChannelId::new();
+    let mut channel = local(id, project, "saved", 1);
+    channel.checkout = Some(checkout.clone());
+    Arc::make_mut(&mut app.durable).channels.push(channel);
+    let published = intercept_publishes(&mut app);
+    let mut replacement = registry(Vec::new());
+    replacement.projects.push(held_project(&repository));
+    drop(app.apply_workspace_model_update(connected(replacement)));
+    let request = std::iter::from_fn(|| published.try_recv_request().ok())
+        .find(|request| matches!(request.edit, ModelEdit::CreateChannel { id: sent, .. } if sent == id))
+        .unwrap();
+
+    std::fs::create_dir(&checkout).unwrap();
+    drop(app.apply_workspace_model_update(refused_by_the_daemon(request)));
+    let held = app.missing_checkout(id).expect("the channel is held");
+    assert_eq!(held.absence, Absence::Occupied);
+    assert!(!held.recreatable());
+    // The project lists nothing yet, which can't say Git forgot a folder that
+    // still claims to be the worktree.
+    app.shared_views.refused_saved_checkouts.insert(
+        crate::workspace_model::views::Scope::Channel(id),
+        CheckoutRefusal::Failed {
+            error: "not confirmed".into(),
+            present: true,
+        },
+    );
+    let held = app.missing_checkout(id).expect("still held");
+    assert_eq!(held.absence, Absence::Unverified);
+
+    let registry = std::mem::replace(&mut app.workspace_model.identity, NO_REGISTRY);
+    drop(app.update(Message::MissingCheckout(Action::RetrySharing(id))));
+    assert!(!app.missing_checkout(id).expect("still held").retrying);
+    assert_eq!(
+        app.notices
+            .entries
+            .back()
+            .map(|entry| entry.notice.message.clone()),
+        Some(
+            "Can't reach the background service. Retry sharing once it's connected again."
+                .to_owned()
+        )
+    );
+    app.workspace_model.identity = registry;
+    assert!(app.retry_saved_checkout_sharing(id).is_ok());
+}
+
+#[test]
+fn a_daemon_checkout_refusal_releases_startup_without_seeding_the_channel() {
+    use crate::workspace_model::views::Scope;
+
+    let (mut app, project, repository) = app_with_project();
+    let fixture = tempfile::tempdir().unwrap();
+    let checkout = fixture.path().join("saved-worktree");
+    let id = ChannelId::new();
+    let scope = Scope::Channel(id);
+    let mut channel = local(id, project, "saved", 1);
+    channel.checkout = Some(checkout.clone());
+    channel.cards = vec![app.durable.cards[0].id];
+    Arc::make_mut(&mut app.durable).channels.push(channel);
+    let published = intercept_publishes(&mut app);
+    let mut replacement = registry(Vec::new());
+    replacement.projects.push(held_project(&repository));
+    drop(app.apply_workspace_model_update(connected(replacement)));
+
+    let request = std::iter::from_fn(|| published.try_recv_request().ok())
+        .find(|request| matches!(request.edit, ModelEdit::CreateChannel { id: sent, .. } if sent == id))
+        .unwrap();
+    assert!(!app.shared_views_ready_for_startup());
+    let refusal = refused_by_the_daemon(request);
     drop(app.apply_workspace_model_update(refusal.clone()));
 
     assert!(app.shared_views_ready_for_startup());
@@ -9594,7 +9774,7 @@ fn a_daemon_checkout_refusal_releases_startup_without_seeding_the_channel() {
     assert!(!drain(&published).iter().any(|edit| matches!(edit,
         ModelEdit::CreateChannel { id: sent, .. } if *sent == id)));
 
-    drop(app.retry_saved_checkout_sharing(id));
+    drop(app.retry_saved_checkout_sharing(id).unwrap());
     let pending = app.shared_views.awaiting_saved_checkouts[&scope];
     // A retry waiting on the daemon shows as in progress until it answers.
     assert!(app.missing_checkout(id).expect("still held").retrying);
@@ -9619,7 +9799,10 @@ fn a_daemon_checkout_refusal_releases_startup_without_seeding_the_channel() {
         app.apply_workspace_model_update(ModelUpdate::SavedCheckoutRefused {
             channel: id,
             attempt,
-            error: "The saved checkout is still unavailable".into(),
+            refusal: CheckoutRefusal::Failed {
+                error: "The saved checkout is still unavailable".into(),
+                present: false,
+            },
         }),
     );
     assert!(app.checkout_sharing_refused(id));
