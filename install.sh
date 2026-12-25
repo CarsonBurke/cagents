@@ -1361,6 +1361,36 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 umask 077
+
+# An update's worker holds the launch fence while this script prepares the new
+# version, and cagents takes no message and starts no agent as long as it is
+# held. Checking and unpacking the archive changes nothing that is in use, so
+# the fence is free until the new version is put in place. The descriptor is
+# the worker's own open file: this lets go and takes hold for the worker too.
+LAUNCH_FENCE_FREE=0
+free_launch_fence() {
+    [ -n "$PREPARE_CANDIDATE" ] || return 0
+    # Without a flock that can take it back in time, it stays held.
+    if flock -x -w 1 "$CAGENTS_UI_UPDATE_GUARD_FD" 2>/dev/null \
+        && flock -u "$CAGENTS_UI_UPDATE_GUARD_FD" 2>/dev/null; then
+        LAUNCH_FENCE_FREE=1
+    fi
+}
+hold_launch_fence() {
+    if [ "$LAUNCH_FENCE_FREE" -eq 1 ]; then
+        flock -x -w 60 "$CAGENTS_UI_UPDATE_GUARD_FD" \
+            || fail 'another update or installation is running; try again when it has finished'
+        LAUNCH_FENCE_FREE=0
+    fi
+    set -- verify-install-guard
+    if [ "$STAGE_ONLY" -eq 1 ] || [ -n "$PREPARE_CANDIDATE" ]; then
+        set -- "$@" --stage-only
+    fi
+    installer_tool "$COORDINATOR" "$@" >/dev/null \
+        || fail 'inherited application update fence is invalid; installation was not changed'
+}
+free_launch_fence
+
 ARCHIVE_PATH=$DOWNLOAD_DIR/$ARCHIVE_NAME
 CHECKSUMS_PATH=$DOWNLOAD_DIR/SHA256SUMS
 
@@ -1868,12 +1898,12 @@ settle_interrupted_update() {
     INTERRUPTED_UPDATE=$(installer_tool "$CANDIDATE_COORDINATOR" "$@") || exit 1
 }
 if [ -n "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ]; then
-    set -- verify-install-guard
-    if [ "$STAGE_ONLY" -eq 1 ] || [ -n "$PREPARE_CANDIDATE" ]; then
-        set -- "$@" --stage-only
+    # What an earlier update left of this version is only touched with the
+    # fence held. With nothing there, unpacking comes first.
+    if [ "$LAUNCH_FENCE_FREE" -eq 0 ] || [ -e "$PREFIX/versions/$VERSION" ] \
+        || [ -L "$PREFIX/versions/$VERSION" ]; then
+        hold_launch_fence
     fi
-    installer_tool "$COORDINATOR" "$@" >/dev/null \
-        || fail 'inherited application update fence is invalid; installation was not changed'
     # AppRun compared the installed version before raising its window. Check
     # the exact selection again under the install guard before staging files.
     if [ -n "$APPIMAGE_CURRENT" ]; then
@@ -2876,6 +2906,15 @@ else
         [ "$STAGE_ONLY" -eq 0 ] || sync -f "$INSTALL_STAGE" \
             || fail 'could not durably prepare the staged update'
         NEW_VERSION_RETAINED=1
+    fi
+    if [ "$LAUNCH_FENCE_FREE" -eq 1 ]; then
+        # Most of what has to reach the disk gets there before the fence is held.
+        sync -f "$INSTALL_STAGE" || fail 'could not durably prepare the new version; nothing was changed'
+        hold_launch_fence
+        # Cleanup removes what NEW_VERSION_DIR names, so it can't name this yet.
+        if [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; then
+            fail "cagents $VERSION was installed in the meantime; open cagents to use it"
+        fi
     fi
     NEW_VERSION_DIR=$PREFIX/versions/$VERSION
     mv -T "$INSTALL_STAGE/$TOP_LEVEL" "$NEW_VERSION_DIR"
