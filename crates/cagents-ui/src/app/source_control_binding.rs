@@ -1077,6 +1077,7 @@ impl Cagents {
             .source_control_mutations
             .drain()
             .map(|(_, mutation)| mutation.cancellation)
+            .chain(self.device_ui.commit_cancellation())
             .collect();
         // A device's Git doesn't need this process, and has limits of its own.
         if running.is_empty() || crate::device::is_remote() {

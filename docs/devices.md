@@ -115,7 +115,8 @@ browses any folder there, in a project or not: choosing a file closes it and
 opens the file in an editor tab, and choosing an image shows it over the window.
 A linked file can't be chosen there; open the folder it points to.
 It also runs Git status, unstaged/staged diff, stage, unstage, and commit, lists
-worktrees, and removes a clean one without forcing deletion.
+worktrees, and removes a clean one without forcing deletion. A commit there waits
+for its hooks and can be cancelled as in **Source control**.
 
 **Cancel** in **Source control** stops a commit, push, pull or fetch on the
 device as it does here, hooks included. Only the window that started one can
