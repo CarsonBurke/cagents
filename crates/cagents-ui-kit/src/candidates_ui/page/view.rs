@@ -61,6 +61,7 @@ const TIMELINE_ESTIMATE: f32 = 48.0;
 const DIFF_FONT: f32 = 12.0;
 const DIFF_LINE: f32 = 18.0;
 const GUTTER: f32 = 40.0;
+const RENDERING_SPINNER: f32 = 12.0;
 const DESTINATION_WIDTH: f32 = 320.0;
 /// How long feedback may say it is sending before it is offered again: a
 /// daemon that stopped mid-send leaves it so.
@@ -1399,13 +1400,6 @@ impl Page {
                 said
             }
         };
-        summary.push(widget::Space::new().width(Length::Fill).into());
-        if self.rendering {
-            summary.push(crate::ui_controls::activity_spinner(
-                12.0,
-                design::muted_color,
-            ));
-        }
         if !self.drafts.is_empty() {
             summary.push(
                 crate::ui_controls::button::primary(format!(
@@ -1422,11 +1416,25 @@ impl Page {
                 .into(),
             );
         }
+        // The spinner's room is kept while it isn't shown, so that what is
+        // being read beneath doesn't move as it comes and goes.
+        let rendering: Element<'a, Action> = if self.rendering {
+            crate::ui_controls::activity_spinner(RENDERING_SPINNER, design::muted_color)
+        } else {
+            widget::Space::new().width(RENDERING_SPINNER).into()
+        };
         let summary = widget::container(
-            widget::row::with_children(summary)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .wrap(),
+            widget::row::with_children(vec![
+                widget::row::with_children(summary)
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .wrap()
+                    .into(),
+                rendering,
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center),
         )
         .padding(Padding::from([space::S, space::L]));
         let files: Vec<u64> = self
