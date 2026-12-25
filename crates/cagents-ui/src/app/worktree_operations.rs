@@ -101,6 +101,14 @@ impl ActiveWorktreeOperation {
             .map(|request| request.repository.as_path())
     }
 
+    /// Whether its branch existed before it, which the dialog had said.
+    pub(super) fn existing_branch(&self) -> Option<&str> {
+        self.request
+            .as_ref()
+            .filter(|request| request.checks_out_existing())
+            .map(|request| request.branch.as_str())
+    }
+
     /// Why it stopped, unless the user stopped it: a cancellation needs no
     /// explaining back to the person who asked for it.
     pub(super) fn failure(&self) -> Option<&str> {
@@ -526,6 +534,10 @@ impl Cagents {
             .request
             .as_ref()
             .and_then(|request| request.setup_intent.clone());
+        let invalid_setup = operation
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.invalid_setup.clone());
         let outcome = match result {
             Ok(report) => {
                 operation.created_worktree = match &report.outcome {
@@ -577,17 +589,16 @@ impl Cagents {
         if let (Some(repository), Some(WorktreeCreationOutcome::Created { worktree, warnings })) =
             (repository, outcome)
         {
-            let setup = setup_intent
-                .as_ref()
-                .map(|intent| {
-                    self.prepare_worktree_setup_task(
-                        id,
-                        worktree.path.clone(),
-                        intent,
-                        Duration::ZERO,
-                    )
+            let setup = if let Some(intent) = &setup_intent {
+                self.prepare_worktree_setup_task(id, worktree.path.clone(), intent, Duration::ZERO)
+            } else if let Some(error) = invalid_setup {
+                cosmic::task::message(Message::WorktreeSetupPrepared {
+                    worktree: worktree.path.clone(),
+                    result: Err(format!(".cagents/worktree.toml can't be used: {error}")),
                 })
-                .unwrap_or_else(Task::none);
+            } else {
+                Task::none()
+            };
             if let Some(origin) = origin {
                 return Task::batch([
                     close,

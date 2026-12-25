@@ -1055,8 +1055,7 @@ impl Cagents {
                 self.save_settings_task(false)
             }
             InspectorAction::CopyLspDiagnostic(diagnostic) => {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(diagnostic.copy_text()).map(cosmic::Action::App)
+                chat_ui::copy_saying(diagnostic.copy_text(), "Copied diagnostic")
             }
             action @ (InspectorAction::RestartLanguageServer(_)
             | InspectorAction::ToggleLanguageServerDetails(_)
@@ -2042,12 +2041,14 @@ impl Cagents {
         let covered = self.pull_request_restore_covered();
         let close_chrome = self.update_chrome(chrome_ui::Action::Close);
         self.dialogs.pull_request = Some(*dialog);
+        // The branch may have moved, here or on GitHub, since it was read.
+        let read = self.read_pull_request_branch();
         if covered {
-            return close_chrome;
+            return Task::batch([close_chrome, read]);
         }
-        close_chrome.chain(
-            iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App),
-        )
+        let focus =
+            iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App);
+        Task::batch([close_chrome.chain(focus), read])
     }
 }
 

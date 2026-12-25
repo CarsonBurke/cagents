@@ -6087,6 +6087,16 @@ fn submitted_pull_request(app: &mut Cagents) -> PullRequestDialog {
     dialog
 }
 
+/// The submission last made whose answer is still awaited.
+pub(super) fn awaited_pull_request(app: &Cagents) -> Option<uuid::Uuid> {
+    app.notices
+        .recent()
+        .find_map(|entry| match &entry.notice.key {
+            Some(NoticeKey::PullRequestCreation(submission)) => Some(*submission),
+            _ => None,
+        })
+}
+
 /// The current submission of `dialog` completing with `result`.
 pub(super) fn pull_request_completion(
     app: &Cagents,
@@ -6095,8 +6105,9 @@ pub(super) fn pull_request_completion(
 ) -> Message {
     Message::PullRequestCreated {
         dialog: Box::new(dialog.clone()),
-        submission: uuid::Uuid::new_v4(),
+        submission: awaited_pull_request(app).unwrap_or_default(),
         generation: app.dialogs.pull_request_generation,
+        published: false,
         result,
     }
 }
@@ -6115,6 +6126,7 @@ pub(super) fn pull_request_test_dialog() -> PullRequestDialog {
         retry_confirmation: None,
         candidate: None,
         edited: false,
+        reading: None,
     }
 }
 
@@ -6129,7 +6141,7 @@ pub(super) fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullReques
     );
 }
 
-fn pull_request_test_failure(exit_code: i32) -> crate::repository::ProcessFailure {
+pub(super) fn pull_request_test_failure(exit_code: i32) -> crate::repository::ProcessFailure {
     crate::repository::ProcessFailure {
         kind: crate::repository::ProcessFailureKind::Exit,
         program: "gh".into(),
@@ -7449,6 +7461,7 @@ fn creating_a_pull_request_shows_until_its_own_answer() {
                 dialog: Box::new(dialog),
                 submission,
                 generation,
+                published: false,
                 result: outcome(),
             });
             assert_eq!(running(&app), left);
@@ -7488,6 +7501,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
         dialog: Box::new(dialog),
         submission: uuid::Uuid::new_v4(),
         generation,
+        published: false,
         result: not_created(),
     };
 
@@ -8832,6 +8846,7 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
         retry_confirmation: None,
         candidate: None,
         edited: false,
+        reading: None,
     });
     assert_eq!(
         app.nested_modal_focus_target().unwrap().to_string(),
@@ -13668,6 +13683,16 @@ mod repository_clone_navigation {
         // A compiler's line names the file, and no other file's does.
         assert!(app.palette_line_result("./current.txt:7:2:").is_some());
         assert!(app.palette_line_result("other.txt:7").is_none());
+        // Go to line opens on ":", which some type again.
+        for action in [
+            palette_ui::Action::OpenGoToLine,
+            palette_ui::Action::Query("::9".into()),
+            palette_ui::Action::Submit,
+        ] {
+            let task = app.update(Message::Palette(action));
+            settle(&mut app, task).await;
+        }
+        assert_eq!(caret(&app), "Ln 9, Col 1");
     }
 
     /// Four panes, none of them a repository browser, with the first focused

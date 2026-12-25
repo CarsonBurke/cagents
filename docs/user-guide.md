@@ -608,12 +608,21 @@ action buttons on hover. **Untracked** leaves out ignored files. Lists and
 counts update by themselves; where cagents can't watch the files, as on a
 network drive, they can be a minute behind.
 
+### Create a pull request
+
+**Open or create pull request…** on a worktree publishes its branch first when
+GitHub doesn't have it, or pushes its new commits. The dialog says how many, and
+the button says so. It never pushes the branch your work lands on. If you
+committed there, choose **New worktree from this branch…** in the same menu
+first: the new branch has your commits. If the branch was published but the pull
+request wasn't created, cagents says so.
+
 ### If creating a pull request fails
 
 Your title, description, branches and draft setting are kept, so you can correct
-what is wrong and try again. Often the branch isn't on GitHub yet: push it first.
-If GitHub's answer was lost, check there, then tick **I checked GitHub; no pull request
-was created** to try again, so you don't open it twice.
+what is wrong and try again. If GitHub's answer was lost, check there, then tick
+**I checked GitHub; no pull request was created** to try again, so you don't open
+it twice.
 
 ## Pull request review
 
@@ -860,8 +869,10 @@ what you typed as the branch instead. Without a key, or when Linear can't be
 reached, the dialog says so and the branch is the ID, with the title from a URL.
 
 The dialog says what it will create: a new branch and what that starts from, or
-a branch that exists already, here or on a remote. A base such as `main` means
-your local branch. If it is behind its remote copy, as last fetched, the dialog
+a branch that exists already, here or on a remote. **Base branch** is only for a
+new branch. For an existing one the dialog says it isn't used and keeps it.
+**Clear base branch** empties it. A base such as `main` means your local branch.
+If it is behind its remote copy, as last fetched, the dialog
 says by how many commits and offers the remote one. A branch that starts from a
 remote one, as a new branch does by default, starts from what the remote has at
 that moment, if your repository fetches that branch. If the remote can't be
@@ -1724,6 +1735,12 @@ have resumed the automation by then. A run you start with
 **Run now…** while the automation is paused still goes on after its wait,
 also when you enable the automation meanwhile.
 
+If the waiting run was cut off in the middle of its work, such as by a restart, it
+may have left something half done. Pausing the automation then ends that run with an
+uncertain outcome, and the automation can't be enabled again until you have ended
+the run's agent. One that answers permission prompts, or works through the steward
+queue, can.
+
 ### Keep one chat across runs
 
 Each run has a chat of its own, which closes when the run is done. With
@@ -2012,8 +2029,9 @@ A saved command is instructions you start an agent on again and again, such as
 on them. Choose one and press **Enter**. When it needs a pull request or an issue,
 it takes the one open in the focused pane, also in a browser pane. A pull request
 of another of your projects runs in that project. With none open there, the command
-runs in the current project, on the pull request of the current worktree when it
-needs one. A command that needs something
+runs in the current project, or the open pull request's or focused pull-request
+list's project when none is selected, on the pull request of the current worktree
+when it needs one. A command that needs something
 the palette cannot tell from where you are, such as an issue number
 or a note you type, asks for it in the palette first.
 
