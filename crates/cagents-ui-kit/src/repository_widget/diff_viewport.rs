@@ -130,6 +130,9 @@ impl RepositoryRuntime {
         if restores_current {
             self.settle_pending_start();
         }
+        if restores_current && self.source_surface == SourceSurface::Diff {
+            self.settle_pending_reviewed_line();
+        }
     }
 
     /// Has the comparison of `path` the pane is about to be told to open
@@ -499,6 +502,7 @@ impl RepositoryRuntime {
         self.preview_scroll_seen.set(None);
         self.preview_user_scrolled.set(false);
         self.pending_preview_scroll = None;
+        self.pending_conflict_open = None;
         self.selected = Some(RepositoryFile {
             path: path.clone(),
             ..RepositoryFile::default()
@@ -692,9 +696,11 @@ impl RepositoryRuntime {
         self.trail.opening_preview = None;
         self.pending_editor_navigation = place;
         self.pending_line = None;
+        self.pending_conflict_open = None;
         self.pending_match = None;
         self.pending_editor_focus = None;
         self.pending_start = None;
+        self.pending_reviewed_line = None;
         if self.descriptor.selected_file.is_some() {
             // A line asked of the file before belongs to that file.
             if self.descriptor.selected_file.as_ref() != Some(&file.path) {
@@ -841,6 +847,7 @@ impl RepositoryRuntime {
         self.pending_fragment = None;
         self.pending_editor_navigation = None;
         self.pending_line = None;
+        self.pending_conflict_open = None;
         self.pending_match = None;
         self.pending_editor_focus = None;
         self.restored_navigation = None;
@@ -1054,6 +1061,7 @@ impl RepositoryRuntime {
 
     pub(super) fn reset_diff_viewports(&mut self) {
         self.pending_diff_source = None;
+        self.pending_reviewed_line = None;
         self.viewports.clear_diff();
         self.apply_diff_viewport(DiffViewportAnchor::FIRST_CHANGE);
     }
@@ -1124,6 +1132,7 @@ impl RepositoryRuntime {
         }
         // Rows have not yet placed the line Diff was entered from: return
         // to exactly that line. The editor has no lines of the old side.
+        self.pending_reviewed_line = None;
         let pending = self.pending_diff_source.take();
         let source = pending
             .filter(|source| source.side == ReviewDiffSide::Right)
@@ -1139,6 +1148,7 @@ impl RepositoryRuntime {
                     line,
                     fraction,
                     horizontal: self.live_diff_horizontal(),
+                    exact: false,
                 })
             });
         if let Some(source) = source {
@@ -1161,11 +1171,13 @@ impl RepositoryRuntime {
             return;
         }
         let position = self.viewports.editor;
+        self.pending_reviewed_line = None;
         self.pending_diff_source = Some(SourceLineAnchor {
             side: ReviewDiffSide::Right,
             line: self.source_for_editor_line(position.line),
             fraction: f64::from((position.vertical / self.editor_line_height()).clamp(0.0, 1.0)),
             horizontal: position.horizontal,
+            exact: false,
         });
         self.settle_pending_diff_source();
     }
@@ -1190,6 +1202,9 @@ impl RepositoryRuntime {
         };
         let Some(row) = self.diff_model().and_then(|model| match source.side {
             ReviewDiffSide::Left => model.row_at_old_line(self.diff_mode, source.line),
+            ReviewDiffSide::Right if source.exact => {
+                model.exact_row_at_new_line(self.diff_mode, source.line)
+            }
             ReviewDiffSide::Right => model.row_at_new_line(self.diff_mode, source.line),
         }) else {
             return false;
@@ -1672,6 +1687,7 @@ impl RepositoryRuntime {
         // was still waiting to be placed.
         self.pending_diff_anchor = None;
         self.pending_diff_source = None;
+        self.pending_reviewed_line = None;
         let anchor = self.current_diff_viewport();
         let basis = self.diff_basis.clone();
         let Some((_, DiffState::Ready(RenderedDiff::Text { model, .. }, layout))) = self

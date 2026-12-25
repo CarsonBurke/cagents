@@ -1625,6 +1625,7 @@ pub(super) fn start_publishing(
             .filter(|(_, _, origin)| login_registry.is_some() && origin.is_some())
             .and_then(|_| {
                 super::super::agent_execution::current_chat_limit(
+                    host,
                     record.session().launch.provider,
                     &record.handle(),
                 )

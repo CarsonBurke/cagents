@@ -253,6 +253,25 @@ fn an_interrupted_removal_is_undone_until_it_was_decided() {
     fixture.assert_gone();
 }
 
+/// Whoever clears abandoned locks holds one for as long as it takes to remove
+/// it, and Git can make the next one right afterwards.
+#[test]
+fn a_lock_that_something_holds_is_not_released() {
+    isolated!("a_lock_that_something_holds_is_not_released");
+    let fixture = Fixture::new();
+    fixture.interrupted(|_| {});
+    let lock = fixture.common.join("worktrees/linked/HEAD.lock");
+    let other = File::open(&lock).unwrap();
+    assert!(try_lock(&other).unwrap());
+    recover_now(&fixture.common);
+    assert!(lock.exists() && !fixture.settled());
+
+    drop(other);
+    recover_now(&fixture.common);
+    assert!(!lock.exists());
+    fixture.assert_whole();
+}
+
 #[test]
 fn a_decided_removal_never_takes_what_came_after_it() {
     isolated!("a_decided_removal_never_takes_what_came_after_it");
@@ -448,6 +467,36 @@ fn a_survey_can_be_given_up() {
 }
 
 #[test]
+fn a_survey_passes_over_what_is_deleted_meanwhile() {
+    // The file goes once it is listed, the folder before it is opened.
+    for (folder, at) in [(false, 2), (true, 3)] {
+        let root = tempfile::tempdir().unwrap();
+        let gone = root.path().join("gone");
+        if folder {
+            fs::create_dir(&gone).unwrap();
+        } else {
+            fs::write(&gone, "").unwrap();
+        }
+        let asked = std::cell::Cell::new(0);
+        survey_while(root.path(), SystemTime::now(), || {
+            asked.set(asked.get() + 1);
+            if asked.get() == at {
+                if folder {
+                    fs::remove_dir(&gone).unwrap();
+                } else {
+                    fs::remove_file(&gone).unwrap();
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!gone.exists());
+    }
+    let missing = tempfile::tempdir().unwrap().path().join("missing");
+    survey(&missing).unwrap_err();
+}
+
+#[test]
 fn a_worktree_that_was_being_made_goes_unless_it_is_whole() {
     isolated!("a_worktree_that_was_being_made_goes_unless_it_is_whole");
     let fixture = Fixture::new();
@@ -544,6 +593,32 @@ fn taking_back_a_worktree_can_be_cut_short_too() {
     }
 }
 
+/// Git goes on when the daemon that started it is killed.
+#[test]
+fn what_a_running_git_still_works_on_is_not_ended() {
+    isolated!("what_a_running_git_still_works_on_is_not_ended");
+    let fixture = Fixture::new();
+    let mut git = None;
+    let aside = fixture.interrupted(|removal| {
+        removal.set_aside().unwrap();
+        let command = CommandSpec::new("/bin/sh").args(["-c", "read line"]);
+        let mut command = removal
+            .to_share()
+            .shared_with(command)
+            .unwrap()
+            .to_command();
+        git = Some(command.stdin(std::process::Stdio::piped()).spawn().unwrap());
+    });
+    recover(&fixture.common);
+    assert!(aside.is_dir() && !fixture.worktree.exists());
+
+    let mut git = git.unwrap();
+    git.stdin.take().unwrap().write_all(b"done\n").unwrap();
+    git.wait().unwrap();
+    fixture.recover();
+    fixture.assert_whole();
+}
+
 #[test]
 fn a_worktree_someone_already_uses_stays_as_it_is() {
     isolated!("a_worktree_someone_already_uses_stays_as_it_is");
@@ -552,11 +627,11 @@ fn a_worktree_someone_already_uses_stays_as_it_is() {
     let error = make_whole(
         &fixture.repository,
         &made,
-        |lock| {
+        |lock, _| {
             fixture.make(lock);
             fs::write(made.join("mine"), "mine").map_err(|error| error.to_string())
         },
-        |_| panic!("nothing is written in there"),
+        |_, _| panic!("nothing is written in there"),
     )
     .unwrap_err();
     assert!(error.contains("Something wrote"), "{error}");
@@ -587,11 +662,11 @@ fn a_worktree_git_could_not_finish_making_leaves_nothing() {
         let error = make_whole(
             &fixture.repository,
             &made,
-            |lock| {
+            |lock, _| {
                 cut_short(lock, missing);
                 Err("stopped".into())
             },
-            |_| panic!("there is nothing to fill"),
+            |_, _| panic!("there is nothing to fill"),
         );
         assert_eq!(error, Err("stopped".into()));
         fixture.recover();
@@ -687,7 +762,8 @@ fn files_stay_unless_the_record_says_that_they_go() {
     fs::write(aside.join("notes.txt"), "all").unwrap();
     removal.undecide().unwrap();
     // The disk takes no more writes.
-    removal.file = File::open(records(&fixture.common).join(id.to_string())).unwrap();
+    let record = records(&fixture.common).join(id.to_string());
+    removal.file = Arc::new(File::open(record).unwrap());
     let error = removal.give_up(&made, "stopped".into());
     assert!(
         error.starts_with("stopped. What was made is left"),
@@ -962,7 +1038,7 @@ fn a_folder_that_cannot_go_back_keeps_its_record_unless_it_was_to_go() {
         let (id, aside) = (removal.id, removal.aside());
         let record = records(&fixture.common).join(id.to_string());
         // Nothing more can be written to it, nor can the folder go back.
-        removal.file = File::open(&record).unwrap();
+        removal.file = Arc::new(File::open(&record).unwrap());
         fs::create_dir(&fixture.worktree).unwrap();
         fs::write(fixture.worktree.join("later.txt"), "later").unwrap();
         let told = removal.put_back("stopped");
@@ -999,8 +1075,8 @@ fn a_lock_that_cannot_be_read_is_named_and_leaves_no_records() {
         let error = make_whole(
             &fixture.repository,
             &made,
-            |_| panic!("it couldn't be told apart"),
-            |_| panic!("there is nothing to fill"),
+            |_, _| panic!("it couldn't be told apart"),
+            |_, _| panic!("there is nothing to fill"),
         )
         .unwrap_err();
         assert!(error.contains(mark.to_str().unwrap()), "{error}");

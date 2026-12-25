@@ -71,7 +71,8 @@ use crate::terminal_ipc::MobileBridgeEndpoints;
 use crate::workspace_model::WorkspaceModel;
 use crate::{
     model::{
-        CardId, HostSessionProof, TerminalContinuity, TerminalExit, TerminalId, TerminalSession,
+        CardId, DaemonRun, DaemonTurn, HostSessionProof, TerminalContinuity, TerminalExit,
+        TerminalId, TerminalSession,
     },
     terminal::{RenderSnapshot, TerminalConfig, TerminalEvent, TerminalHandle, TerminalSendError},
     terminal_ipc::{
@@ -1105,6 +1106,7 @@ pub(crate) struct HostLock {
     claude_settings: Arc<super::chat::settings_watch::Watcher>,
     lifecycle: SharedLifecycle,
     device_id: SharedDeviceId,
+    turn: Option<DaemonTurn>,
 }
 
 impl HostLock {
@@ -1148,6 +1150,7 @@ impl HostLock {
         let claude_settings = Arc::clone(&state.claude_settings);
         let lifecycle = state.lifecycle.clone();
         let device_id = state.device_id.clone();
+        let turn = state.turn;
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             leaf_watch,
@@ -1190,6 +1193,7 @@ impl HostLock {
             claude_settings,
             lifecycle,
             device_id,
+            turn,
         }
     }
 
@@ -1266,6 +1270,17 @@ impl HostLock {
 
     pub(in crate::host) fn device_id(&self) -> Option<crate::device::DeviceId> {
         self.device_id.get()
+    }
+
+    pub(in crate::host) fn turn(&self) -> Option<DaemonTurn> {
+        self.turn
+    }
+
+    pub(in crate::host) fn run(&self) -> DaemonRun {
+        DaemonRun {
+            proof: self.proof.as_ref().clone(),
+            turn: self.turn,
+        }
     }
 
     #[cfg(test)]
@@ -2006,6 +2021,7 @@ pub(crate) struct HostState {
     /// subscriber's queue, and cloning three `String`s per subscriber per frame
     /// made per-frame allocation scale with the number of attached views.
     proof: Arc<HostSessionProof>,
+    turn: Option<DaemonTurn>,
     pub(super) leaf_watch: Arc<super::lock::LeafWatchSet>,
     pub(super) device_id: SharedDeviceId,
     /// Where this daemon allocates each Codex conversation's own listener.
@@ -2361,7 +2377,8 @@ impl HostState {
     pub(super) fn enable_holder_recovery(&mut self) {
         self.recover_holders = true;
     }
-    pub(crate) fn new(proof: HostSessionProof) -> Self {
+    pub(crate) fn new(run: impl Into<DaemonRun>) -> Self {
+        let DaemonRun { proof, turn } = run.into();
         let leaf_watch = super::lock::LeafWatchSet::new();
         let proof = Arc::new(proof);
         let mail_posted = Arc::<super::model::MailPosted>::default();
@@ -2391,6 +2408,7 @@ impl HostState {
             worktree_removals: Default::default(),
             worktree_restores: Default::default(),
             proof,
+            turn,
             device_id: SharedDeviceId::new(Arc::clone(&leaf_watch)),
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
                 super::chat::CodexListenerRoots::at(std::env::temp_dir()),

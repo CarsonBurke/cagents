@@ -1182,6 +1182,18 @@ pub fn find_executable(name: &str, search_path: Option<&OsStr>) -> Option<PathBu
         .find(|candidate| is_executable(candidate))
 }
 
+/// Whether `provider`'s CLI is where a terminal here finds it, as far as the
+/// shell has said, or on this process's own `PATH`.
+#[cfg(feature = "host")]
+pub fn finds_cli(provider: Provider) -> bool {
+    let found = |path: Option<OsString>| {
+        provider
+            .programs()
+            .any(|program| find_executable(program, path.as_deref()).is_some())
+    };
+    found(current_search_path()) || found(std::env::var_os("PATH"))
+}
+
 /// CLI availability from the search path on the machine that will launch it.
 pub fn provider_installations(
     search_path: Option<&OsStr>,

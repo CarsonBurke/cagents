@@ -21,7 +21,7 @@ use cosmic::{
 use crate::{
     agent::{ActivityState, standing::Standing},
     design::{self, space},
-    model::{HostSessionProof, TerminalId},
+    model::{DaemonRun, TerminalId},
     ui_controls::{
         Calendar, Close, Holds, Icon, icon_button, owned, placeholder, pointer_moves_focus,
         popover, popover_choice, popover_item,
@@ -155,10 +155,10 @@ impl Layout {
     }
 }
 
-/// A revision belongs to one daemon incarnation.
+/// A revision belongs to one run of the daemon.
 #[derive(Debug, Clone)]
 pub struct BoardVersion {
-    pub daemon: Arc<HostSessionProof>,
+    pub daemon: Arc<DaemonRun>,
     pub revision: u64,
 }
 
@@ -471,8 +471,8 @@ impl State {
     }
 
     /// Reconnects immediately if the last confirmed board came from a
-    /// different daemon incarnation than `bound`.
-    pub fn reconnect_if_daemon_changed(&mut self, bound: Option<&HostSessionProof>) {
+    /// different run of the daemon than `bound`.
+    pub fn reconnect_if_daemon_changed(&mut self, bound: Option<&DaemonRun>) {
         let daemon_changed = matches!(
             (&self.version, bound),
             (Some(version), Some(bound)) if version.daemon.as_ref() != bound

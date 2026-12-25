@@ -180,7 +180,11 @@ pub(super) fn execute_with_context(
 ) -> Result<CommandOutput, AppError> {
     match command {
         WorkCommand::List(arguments) => list(arguments, context),
-        WorkCommand::Show { subject, project } => show::show(&subject, project, context),
+        WorkCommand::Show {
+            subject,
+            project,
+            limit,
+        } => show::show(&subject, project, limit, context),
         WorkCommand::Pin {
             item,
             column,
@@ -719,6 +723,10 @@ fn remove(
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let mut daemon = Daemon::connect_to_remove(&arguments, context)?;
+    let named = arguments
+        .project
+        .as_ref()
+        .map(|project| project.display().to_string());
     let scope = daemon.scope(arguments.project)?;
     let item = item_argument(arguments.item.expect("clap requires one without --landed"));
     let request = Request::RemovalPlan {
@@ -788,7 +796,9 @@ fn remove(
         delete_branch: arguments.delete_branch,
     }));
     let Response::Removed(removed) =
-        Daemon::connect(context, true)?.send_with(request, REMOVE_TIMEOUT, unanswered)?
+        Daemon::connect(context, true)?.send_with(request, REMOVE_TIMEOUT, |error| {
+            unanswered(error, named.as_deref())
+        })?
     else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
@@ -799,15 +809,23 @@ fn remove(
     })
 }
 
+/// `--project` as a hint appends it to a command: `=` before a value starting
+/// with `-` so clap does not read a flag, shell-quoted when needed.
+fn format_project(value: &str) -> String {
+    let separator = if value.starts_with('-') { '=' } else { ' ' };
+    format!(" --project{separator}{}", super::format::shell_word(value))
+}
+
 /// A removal's failed request. Without an answer it may still be running.
-fn unanswered(error: ControlError) -> AppError {
+fn unanswered(error: ControlError, project: Option<&str>) -> AppError {
     match error {
         error if error.may_have_been_carried_out() => {
             let program = super::format::program();
+            let project = project.map(format_project).unwrap_or_default();
             AppError::new(
                 "work_removal_unanswered",
                 format!(
-                    "{error}. The removal may still finish. Check `{program} work list` and look for saved changes in `{program} work snapshots`."
+                    "{error}. The removal may still finish. Check `{program} work list{project}` and look for saved changes in `{program} work snapshots{project}`."
                 ),
             )
         }
@@ -823,8 +841,7 @@ fn snapshots(
     let mut daemon = Daemon::connect(context, false)?;
     let mut again = format!("{} work snapshots", super::format::program());
     if let Some(project) = &project {
-        again.push_str(" --project ");
-        again.push_str(&super::format::shell_word(&project.display().to_string()));
+        again.push_str(&format_project(&project.display().to_string()));
     }
     let request = Request::Snapshots {
         scope: daemon.scope(project)?,
@@ -1068,6 +1085,7 @@ fn list(
     let listing = Listing {
         column: arguments.column,
         limit: arguments.limit.unwrap_or(DEFAULT_LIMIT),
+        width: super::budget::line_width(),
         program: &program,
         project: named.as_deref(),
         all: arguments.all,
@@ -1134,6 +1152,7 @@ fn pin(
 struct Listing<'a> {
     column: Option<Column>,
     limit: usize,
+    width: usize,
     program: &'a str,
     /// `--project`'s value, as given to the command.
     project: Option<&'a str>,
@@ -1297,9 +1316,10 @@ fn unpushed(
 /// its worktree's path when the branch is another card's or there is none,
 /// and then `branch` names the branch it has. `base` appears only where it
 /// is not the project's. Its pull request carries its number, title, state
-/// unless open, check outcome and review, `unpushed` when the local head is
-/// not in it and, while it is open, `unpulled` when it has commits the
-/// local head lacks; neither is said while Git has not answered. Its
+/// unless open, `conflicts` when open with merge conflicts, check outcome
+/// and review, `unpushed` when the local head is not in it and, while it is
+/// open, `unpulled` when it has commits the local head lacks; neither is
+/// said while Git has not answered. Its
 /// `holder` is the session that last opened the pull request, pushed to its
 /// branch or edited files there, wherever it works; `sent_back` says what became
 /// of the pull request's problems, as the text listing does, and whether they
@@ -1332,6 +1352,10 @@ fn card_json(
                 pull.state == PullRequestState::Open,
             )
             .put("draft", pull.draft)
+            .put(
+                "conflicts",
+                pull_request_conflicts(pull.state, pull.mergeable),
+            )
             .put("checks", pull.checks.and_then(|checks| checks.outcome()))
             .put("review", pull.review)
             .put("unpushed", unpushed(pull, item.head_comparison))
@@ -1516,7 +1540,17 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
         sections.push(format!(
             "{} ({count})\n{}",
             column.label().to_uppercase(),
-            super::format::table_of(HEADERS, rows, kept, ""),
+            super::budget::fitted_table_of(
+                HEADERS,
+                rows,
+                kept,
+                super::budget::Fit {
+                    flex: 0,
+                    paths: &[9],
+                },
+                listing.width,
+                "",
+            ),
         ));
     }
     if sections.is_empty() {
@@ -1600,10 +1634,6 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             None => format!("(project {name})"),
         });
     }
-    let format_project = |value: &str| {
-        let separator = if value.starts_with('-') { '=' } else { ' ' };
-        format!(" --project{separator}{}", super::format::shell_word(value))
-    };
     let program = listing.program;
     let projects = match (listing.project, listing.all) {
         (Some(project), _) => format_project(project),
@@ -1707,13 +1737,25 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
     human
 }
 
-/// How a pull request stands: "open, checks pass, review required".
+/// Whether a pull request has merge conflicts with its base branch:
+/// `Some(true)` / `Some(false)` when open and GitHub has answered, `None`
+/// while open and unknown, and `Some(false)` once closed or merged.
+fn pull_request_conflicts(state: PullRequestState, mergeable: Option<bool>) -> Option<bool> {
+    match state {
+        PullRequestState::Open => mergeable.map(|clean| !clean),
+        PullRequestState::Closed | PullRequestState::Merged => Some(false),
+    }
+}
+
+/// How a pull request stands: "open, conflicts, checks pass, review required".
 fn pull_request_standing(
     state: PullRequestState,
     draft: bool,
+    mergeable: Option<bool>,
     checks: Option<CheckOutcome>,
     review: Option<Review>,
 ) -> String {
+    let conflicts = (pull_request_conflicts(state, mergeable) == Some(true)).then_some("conflicts");
     let state = match (state, draft) {
         (PullRequestState::Open, true) => "draft",
         (PullRequestState::Open, false) => "open",
@@ -1734,6 +1776,7 @@ fn pull_request_standing(
         Review::Required => "review required",
     });
     std::iter::once(state)
+        .chain(conflicts)
         .chain(checks)
         .chain(review)
         .collect::<Vec<_>>()
@@ -1779,12 +1822,19 @@ fn row(
     let pull_request = item.pull_request.as_ref().map_or_else(
         || "-".to_owned(),
         |pull_request| {
-            let standing = pull_request_standing(
+            let mut standing = pull_request_standing(
                 pull_request.state,
                 pull_request.draft,
+                pull_request.mergeable,
                 pull_request.checks.and_then(|checks| checks.outcome()),
                 pull_request.review,
             );
+            if unpushed(pull_request, item.head_comparison) == Some(true) {
+                standing.push_str(", unpushed");
+            }
+            if item.head_comparison.and_then(|compared| compared.unpulled) == Some(true) {
+                standing.push_str(", unpulled");
+            }
             let problems = sent_back
                 .and_then(SendBack::label)
                 .map(|label| format!(". {}", super::format::plain(&label)))

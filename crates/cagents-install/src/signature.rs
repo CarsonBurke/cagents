@@ -10,14 +10,30 @@
 //! A signature file may hold several signatures, one after another, so that a
 //! release can be signed by an outgoing and an incoming key while installed
 //! builds still trust only one of them. One by a trusted key is enough.
-use super::{UpdateError, invalid};
+use crate::{Error, invalid};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256, Sha512};
 
-/// What the signature is for, so no other SSH signature by the same key
-/// (a Git commit, a file) can stand in for a release's.
-pub(crate) const NAMESPACE: &str = "cagents-release";
+/// What a signature is for, so no other SSH signature by the same key (a Git
+/// commit, a file, an older statement about something else) can stand in for
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// A release's metadata.
+    Release,
+    /// Which releases are offered to whom, and which were taken back.
+    Status,
+}
+
+impl Purpose {
+    fn namespace(self) -> &'static str {
+        match self {
+            Self::Release => "cagents-release",
+            Self::Status => "cagents-status",
+        }
+    }
+}
 
 const MAGIC: &[u8; 6] = b"SSHSIG";
 const VERSION: u32 = 1;
@@ -30,15 +46,15 @@ const ARMOR_END: &str = "-----END SSH SIGNATURE-----";
 /// The keys that sign published releases, one OpenSSH public key per line.
 /// Replacing a key is a release signed by the old one whose build trusts the
 /// new one; dropping a compromised key is a release that no longer lists it.
-const RELEASE_KEYS: &str = include_str!("release-keys.pub");
+const RELEASE_KEYS: &str = include_str!("../../../src/update/release-keys.pub");
 
 /// A public key in SSH wire form, as `ssh-keygen` embeds it in a signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TrustedKey(Vec<u8>);
+pub struct TrustedKey(Vec<u8>);
 
 impl TrustedKey {
     /// One `authorized_keys`-style line: `TYPE BASE64 [COMMENT]`.
-    pub(crate) fn parse(line: &str) -> Result<Self, UpdateError> {
+    pub fn parse(line: &str) -> Result<Self, Error> {
         let mut fields = line.split_whitespace();
         let (Some(kind), Some(encoded)) = (fields.next(), fields.next()) else {
             return Err(invalid("malformed release signing key"));
@@ -56,7 +72,7 @@ impl TrustedKey {
 
 /// The keys this build trusts. A build made to rehearse updates adds the
 /// rehearsal key it was given at compile time; published builds have none.
-pub(crate) fn trusted_keys() -> Result<Vec<TrustedKey>, UpdateError> {
+pub fn trusted_keys() -> Result<Vec<TrustedKey>, Error> {
     RELEASE_KEYS
         .lines()
         .chain(
@@ -71,26 +87,27 @@ pub(crate) fn trusted_keys() -> Result<Vec<TrustedKey>, UpdateError> {
 }
 
 /// Whether this build was made to rehearse updates against a private feed.
-pub(crate) fn rehearsal_build() -> bool {
+pub fn rehearsal_build() -> bool {
     option_env!("CAGENTS_UPDATE_REHEARSAL_KEYS").is_some_and(|keys| !keys.trim().is_empty())
 }
 
 /// At most this many signatures in one file: an overlap of keys needs two.
 const MAX_SIGNATURES: usize = 4;
 
-/// Accepts `message` only when `armored` holds a `cagents-release` signature
-/// of it by one of `trusted`. Its other signatures, as by a key this build
+/// Accepts `message` only when `armored` holds a signature of it, made for
+/// `purpose`, by one of `trusted`. Its other signatures, as by a key this build
 /// does not know yet, are not needed. When none is, the first one's reason
 /// says why.
-pub(crate) fn verify(
+pub fn verify(
+    purpose: Purpose,
     message: &[u8],
     armored: &str,
     trusted: &[TrustedKey],
-) -> Result<(), UpdateError> {
+) -> Result<(), Error> {
     let blocks = split_armor(armored)?;
     let mut refusal = None;
     for block in blocks {
-        match verify_one(message, block, trusted) {
+        match verify_one(purpose, message, block, trusted) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 refusal.get_or_insert(error);
@@ -103,7 +120,7 @@ pub(crate) fn verify(
 /// The armored signatures in `armored`, in order, at most
 /// `MAX_SIGNATURES`. Anything but whitespace before, between or after them is
 /// refused, so a file is exactly a sequence of signatures.
-fn split_armor(armored: &str) -> Result<Vec<&str>, UpdateError> {
+fn split_armor(armored: &str) -> Result<Vec<&str>, Error> {
     let mut blocks = Vec::new();
     let mut rest = armored.trim();
     while !rest.is_empty() {
@@ -123,7 +140,13 @@ fn split_armor(armored: &str) -> Result<Vec<&str>, UpdateError> {
     Ok(blocks)
 }
 
-fn verify_one(message: &[u8], armored: &str, trusted: &[TrustedKey]) -> Result<(), UpdateError> {
+fn verify_one(
+    purpose: Purpose,
+    message: &[u8],
+    armored: &str,
+    trusted: &[TrustedKey],
+) -> Result<(), Error> {
+    let expected = purpose.namespace().as_bytes();
     let blob = dearmor(armored)?;
     let mut wire = Wire(&blob);
     if wire.take(MAGIC.len())? != MAGIC || wire.u32()? != VERSION {
@@ -135,7 +158,7 @@ fn verify_one(message: &[u8], armored: &str, trusted: &[TrustedKey]) -> Result<(
     let algorithm = wire.string()?;
     let signature = wire.string()?;
     wire.end()?;
-    if namespace != NAMESPACE.as_bytes() {
+    if namespace != expected {
         return Err(invalid(
             "the release signature is not a cagents release signature",
         ));
@@ -151,7 +174,7 @@ fn verify_one(message: &[u8], armored: &str, trusted: &[TrustedKey]) -> Result<(
         _ => return Err(invalid("the release signature uses an unsupported hash")),
     };
     let mut signed = MAGIC.to_vec();
-    for field in [NAMESPACE.as_bytes(), reserved, algorithm, &digest] {
+    for field in [expected, reserved, algorithm, &digest] {
         put_string(&mut signed, field);
     }
     let key = PublicKey::parse(public)?;
@@ -195,7 +218,7 @@ enum PublicKey<'a> {
 }
 
 impl<'a> PublicKey<'a> {
-    fn parse(blob: &'a [u8]) -> Result<Self, UpdateError> {
+    fn parse(blob: &'a [u8]) -> Result<Self, Error> {
         let mut wire = Wire(blob);
         let kind = wire.string()?;
         let key = <[u8; 32]>::try_from(wire.string()?).map_err(|_| malformed())?;
@@ -220,7 +243,7 @@ impl<'a> PublicKey<'a> {
     }
 }
 
-fn dearmor(armored: &str) -> Result<Vec<u8>, UpdateError> {
+fn dearmor(armored: &str) -> Result<Vec<u8>, Error> {
     let body = armored
         .trim()
         .strip_prefix(ARMOR_BEGIN)
@@ -230,7 +253,7 @@ fn dearmor(armored: &str) -> Result<Vec<u8>, UpdateError> {
     STANDARD.decode(encoded).map_err(|_| malformed())
 }
 
-fn malformed() -> UpdateError {
+fn malformed() -> Error {
     invalid("the release signature is malformed")
 }
 
@@ -243,7 +266,7 @@ fn put_string(out: &mut Vec<u8>, field: &[u8]) {
 struct Wire<'a>(&'a [u8]);
 
 impl<'a> Wire<'a> {
-    fn take(&mut self, length: usize) -> Result<&'a [u8], UpdateError> {
+    fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
         if self.0.len() < length {
             return Err(malformed());
         }
@@ -251,18 +274,18 @@ impl<'a> Wire<'a> {
         self.0 = rest;
         Ok(taken)
     }
-    fn byte(&mut self) -> Result<u8, UpdateError> {
+    fn byte(&mut self) -> Result<u8, Error> {
         Ok(self.take(1)?[0])
     }
-    fn u32(&mut self) -> Result<u32, UpdateError> {
+    fn u32(&mut self) -> Result<u32, Error> {
         let bytes = self.take(4)?;
         Ok(u32::from_be_bytes(bytes.try_into().expect("four bytes")))
     }
-    fn string(&mut self) -> Result<&'a [u8], UpdateError> {
+    fn string(&mut self) -> Result<&'a [u8], Error> {
         let length = self.u32()? as usize;
         self.take(length)
     }
-    fn end(&self) -> Result<(), UpdateError> {
+    fn end(&self) -> Result<(), Error> {
         if self.0.is_empty() {
             Ok(())
         } else {
@@ -271,20 +294,22 @@ impl<'a> Wire<'a> {
     }
 }
 
-/// A release signature by `key`, and the trusted entry for that key, as
+/// A signature by `key`, and the trusted entry for that key, as
 /// `ssh-keygen -Y sign` would make them.
-#[cfg(test)]
-pub(crate) fn sign_for_test(
+#[cfg(any(test, feature = "test-support"))]
+pub fn sign_for_test(
+    purpose: Purpose,
     key: &ed25519_dalek::SigningKey,
     message: &[u8],
 ) -> (TrustedKey, String) {
     use ed25519_dalek::Signer;
+    let namespace = purpose.namespace().as_bytes();
     let mut public = Vec::new();
     put_string(&mut public, ED25519);
     put_string(&mut public, key.verifying_key().as_bytes());
     let mut signed = MAGIC.to_vec();
     let digest = Sha512::digest(message);
-    for field in [NAMESPACE.as_bytes(), b"", b"sha512", &digest] {
+    for field in [namespace, b"", b"sha512", &digest] {
         put_string(&mut signed, field);
     }
     let mut signature = Vec::new();
@@ -292,20 +317,14 @@ pub(crate) fn sign_for_test(
     put_string(&mut signature, &key.sign(&signed).to_bytes());
     let mut blob = MAGIC.to_vec();
     blob.extend_from_slice(&VERSION.to_be_bytes());
-    for field in [
-        &public[..],
-        NAMESPACE.as_bytes(),
-        b"",
-        b"sha512",
-        &signature,
-    ] {
+    for field in [&public[..], namespace, b"", b"sha512", &signature] {
         put_string(&mut blob, field);
     }
     let armored = format!("{ARMOR_BEGIN}\n{}\n{ARMOR_END}\n", STANDARD.encode(blob));
     (TrustedKey(public), armored)
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
@@ -328,19 +347,35 @@ C3NzaC1lZDI1NTE5AAAAQN78ij9Uzlbw0snfB4xB3nG/5JxHYL+AGf36GrJFJIbn9j7/wU
 
     #[test]
     fn an_openssh_signature_by_a_trusted_key_verifies() {
-        verify(OPENSSH_MESSAGE, OPENSSH_SIGNATURE, &key()).unwrap();
+        verify(Purpose::Release, OPENSSH_MESSAGE, OPENSSH_SIGNATURE, &key()).unwrap();
     }
 
     #[test]
     fn changed_metadata_an_untrusted_key_or_a_damaged_signature_is_refused() {
-        assert!(verify(b"{\"version\":\"9.9.8\"}\n", OPENSSH_SIGNATURE, &key()).is_err());
+        assert!(
+            verify(
+                Purpose::Release,
+                b"{\"version\":\"9.9.8\"}\n",
+                OPENSSH_SIGNATURE,
+                &key()
+            )
+            .is_err()
+        );
         let other = SigningKey::from_bytes(&[7; 32]);
         let other = TrustedKey(ed25519_blob(&other));
-        assert!(verify(OPENSSH_MESSAGE, OPENSSH_SIGNATURE, &[other]).is_err());
-        assert!(verify(OPENSSH_MESSAGE, OPENSSH_SIGNATURE, &[]).is_err());
+        assert!(
+            verify(
+                Purpose::Release,
+                OPENSSH_MESSAGE,
+                OPENSSH_SIGNATURE,
+                &[other]
+            )
+            .is_err()
+        );
+        assert!(verify(Purpose::Release, OPENSSH_MESSAGE, OPENSSH_SIGNATURE, &[]).is_err());
         let damaged = OPENSSH_SIGNATURE.replace("QN78", "QN79");
-        assert!(verify(OPENSSH_MESSAGE, &damaged, &key()).is_err());
-        assert!(verify(OPENSSH_MESSAGE, "not a signature", &key()).is_err());
+        assert!(verify(Purpose::Release, OPENSSH_MESSAGE, &damaged, &key()).is_err());
+        assert!(verify(Purpose::Release, OPENSSH_MESSAGE, "not a signature", &key()).is_err());
     }
 
     #[test]
@@ -350,15 +385,21 @@ C3NzaC1lZDI1NTE5AAAAQN78ij9Uzlbw0snfB4xB3nG/5JxHYL+AGf36GrJFJIbn9j7/wU
         let message = b"metadata";
         let both = format!(
             "{}{}",
-            sign(&outgoing, message, NAMESPACE),
-            sign(&incoming, message, NAMESPACE)
+            sign(&outgoing, message, Purpose::Release.namespace()),
+            sign(&incoming, message, Purpose::Release.namespace())
         );
         for signer in [&outgoing, &incoming] {
-            verify(message, &both, &[TrustedKey(ed25519_blob(signer))]).unwrap();
+            verify(
+                Purpose::Release,
+                message,
+                &both,
+                &[TrustedKey(ed25519_blob(signer))],
+            )
+            .unwrap();
         }
         let stranger = TrustedKey(ed25519_blob(&SigningKey::from_bytes(&[13; 32])));
         assert!(
-            verify(message, &both, &[stranger])
+            verify(Purpose::Release, message, &both, &[stranger])
                 .unwrap_err()
                 .to_string()
                 .contains("does not trust")
@@ -366,27 +407,76 @@ C3NzaC1lZDI1NTE5AAAAQN78ij9Uzlbw0snfB4xB3nG/5JxHYL+AGf36GrJFJIbn9j7/wU
         // A damaged or foreign block beside a good one does not matter; the
         // good one is what is trusted.
         let trusted = [TrustedKey(ed25519_blob(&incoming))];
-        let damaged = sign(&outgoing, b"other", NAMESPACE);
+        let damaged = sign(&outgoing, b"other", Purpose::Release.namespace());
         verify(
+            Purpose::Release,
             message,
-            &format!("{damaged}\n{}", sign(&incoming, message, NAMESPACE)),
+            &format!(
+                "{damaged}\n{}",
+                sign(&incoming, message, Purpose::Release.namespace())
+            ),
             &trusted,
         )
         .unwrap();
         // Only signatures: no other text, and not too many of them.
-        let good = sign(&incoming, message, NAMESPACE);
-        assert!(verify(message, &format!("{good}trailing text"), &trusted).is_err());
-        assert!(verify(message, &format!("{good}text between{good}"), &trusted).is_err());
-        assert!(verify(message, &format!("leading text{good}"), &trusted).is_err());
-        assert!(verify(message, &format!("{good}{}", &good[..40]), &trusted).is_err());
-        assert!(verify(message, &good.repeat(MAX_SIGNATURES), &trusted).is_ok());
+        let good = sign(&incoming, message, Purpose::Release.namespace());
         assert!(
-            verify(message, &good.repeat(MAX_SIGNATURES + 1), &trusted)
-                .unwrap_err()
-                .to_string()
-                .contains("too many")
+            verify(
+                Purpose::Release,
+                message,
+                &format!("{good}trailing text"),
+                &trusted
+            )
+            .is_err()
         );
-        assert!(verify(message, "", &trusted).is_err());
+        assert!(
+            verify(
+                Purpose::Release,
+                message,
+                &format!("{good}text between{good}"),
+                &trusted
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                Purpose::Release,
+                message,
+                &format!("leading text{good}"),
+                &trusted
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                Purpose::Release,
+                message,
+                &format!("{good}{}", &good[..40]),
+                &trusted
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                Purpose::Release,
+                message,
+                &good.repeat(MAX_SIGNATURES),
+                &trusted
+            )
+            .is_ok()
+        );
+        assert!(
+            verify(
+                Purpose::Release,
+                message,
+                &good.repeat(MAX_SIGNATURES + 1),
+                &trusted
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("too many")
+        );
+        assert!(verify(Purpose::Release, message, "", &trusted).is_err());
     }
 
     #[test]
@@ -396,12 +486,19 @@ C3NzaC1lZDI1NTE5AAAAQN78ij9Uzlbw0snfB4xB3nG/5JxHYL+AGf36GrJFJIbn9j7/wU
         let message = b"metadata";
         let git = sign(&signer, message, "git");
         assert!(
-            verify(message, &git, &trusted)
+            verify(Purpose::Release, message, &git, &trusted)
                 .unwrap_err()
                 .to_string()
                 .contains("not a cagents release signature")
         );
-        verify(message, &sign(&signer, message, NAMESPACE), &trusted).unwrap();
+        let purposes = [Purpose::Release, Purpose::Status];
+        for made_for in purposes {
+            let signature = sign(&signer, message, made_for.namespace());
+            for wanted in purposes {
+                let accepted = verify(wanted, message, &signature, &trusted).is_ok();
+                assert_eq!(accepted, made_for == wanted, "{made_for:?} as {wanted:?}");
+            }
+        }
     }
 
     #[test]
@@ -415,7 +512,7 @@ C3NzaC1lZDI1NTE5AAAAQN78ij9Uzlbw0snfB4xB3nG/5JxHYL+AGf36GrJFJIbn9j7/wU
         let trusted = [TrustedKey(public.clone())];
         let message = b"metadata";
         for (flags, accepted) in [(USER_PRESENT, true), (0, false)] {
-            let signed = signed_data(message, NAMESPACE);
+            let signed = signed_data(message, Purpose::Release.namespace());
             let mut assertion = Sha256::digest(application).to_vec();
             assertion.push(flags);
             assertion.extend_from_slice(&9u32.to_be_bytes());
@@ -425,8 +522,11 @@ C3NzaC1lZDI1NTE5AAAAQN78ij9Uzlbw0snfB4xB3nG/5JxHYL+AGf36GrJFJIbn9j7/wU
             put_string(&mut signature, &signer.sign(&assertion).to_bytes());
             signature.push(flags);
             signature.extend_from_slice(&9u32.to_be_bytes());
-            let armored = armor(&public, NAMESPACE, &signature);
-            assert_eq!(verify(message, &armored, &trusted).is_ok(), accepted);
+            let armored = armor(&public, Purpose::Release.namespace(), &signature);
+            assert_eq!(
+                verify(Purpose::Release, message, &armored, &trusted).is_ok(),
+                accepted
+            );
         }
         let line = format!("sk-ssh-ed25519@openssh.com {}", STANDARD.encode(&public));
         assert_eq!(TrustedKey::parse(&line).unwrap(), trusted[0]);

@@ -323,7 +323,13 @@ impl Page {
             (CandidateState::Promoted { pull_request }, _) => actions.push(
                 crate::ui_controls::button::primary("View pull request")
                     .icon(Icon::PullRequest.handle())
-                    .on_press_maybe(self.gated(context, Action::OpenUrl(pull_request.clone())))
+                    .on_press_maybe(self.gated(
+                        context,
+                        Action::ViewPullRequest {
+                            number: None,
+                            url: pull_request.clone(),
+                        },
+                    ))
                     .into(),
             ),
             (_, Some(pull_request)) => actions.push(
@@ -332,7 +338,13 @@ impl Page {
                     pull_request.number
                 ))
                 .icon(Icon::PullRequest.handle())
-                .on_press_maybe(self.gated(context, Action::OpenUrl(pull_request.url.clone())))
+                .on_press_maybe(self.gated(
+                    context,
+                    Action::ViewPullRequest {
+                        number: Some(pull_request.number),
+                        url: pull_request.url.clone(),
+                    },
+                ))
                 .into(),
             ),
             (CandidateState::Discarded, None) => {}
@@ -786,7 +798,13 @@ impl Page {
                     muted("Opened a pull request").into(),
                     link(
                         pull_request_label(url),
-                        self.gated(context, Action::OpenUrl(url.clone())),
+                        self.gated(
+                            context,
+                            Action::ViewPullRequest {
+                                number: None,
+                                url: url.clone(),
+                            },
+                        ),
                     ),
                 ],
             ),
@@ -1026,18 +1044,16 @@ impl Page {
             picker,
             widget::Space::new().width(Length::Fill).into(),
         ];
-        if !self.drafts.is_empty() {
+        let review_comments = self.review_comment_count();
+        if review_comments > 0 {
             footer.push(
-                crate::ui_controls::button::secondary(format!(
-                    "Send review ({})",
-                    self.drafts.len()
-                ))
-                .on_press_maybe(
-                    (!sending)
-                        .then_some(Action::SendReview)
-                        .and_then(|action| self.gated(context, action)),
-                )
-                .into(),
+                crate::ui_controls::button::secondary(format!("Send review ({review_comments})"))
+                    .on_press_maybe(
+                        (!sending)
+                            .then_some(Action::SendReview)
+                            .and_then(|action| self.gated(context, action)),
+                    )
+                    .into(),
             );
         }
         footer.push(crate::interaction::tooltip(
@@ -1365,11 +1381,11 @@ impl Page {
                 design::muted_color,
             ));
         }
-        if !self.drafts.is_empty() {
+        let review_comments = self.review_comment_count();
+        if review_comments > 0 {
             summary.push(
                 crate::ui_controls::button::primary(format!(
-                    "Send review ({}) to {}",
-                    self.drafts.len(),
+                    "Send review ({review_comments}) to {}",
                     self.destination_object(_candidate, self.destination())
                 ))
                 .on_press_maybe(

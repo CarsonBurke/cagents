@@ -1088,57 +1088,61 @@ fn wait_on_agent_rechecks_a_live_turn_after_its_standing_run_settled() {
 
 #[test]
 fn agent_wait_reports_input_needed_ahead_of_an_unsent_prompt() {
-    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
-    let (_, response) = running();
-    let ObservedStatus { agent, mut run, .. } = status_reply(response).unwrap();
-    run.state = State::Accepted;
-    let target = WaitTarget::Agent {
-        agent: agent.id,
-        run: run.id,
-    };
-    let run_id = run.id;
-    let server = thread::spawn(move || {
-        answer(&mut server_stream, |_| true, connected());
-        answer(
-            &mut server_stream,
-            |request| matches!(request, ClientRequest::Agent { operation: Operation::Run(id), .. } if *id == run_id),
-            ServerResponse::Agent(Reply::Status {
-                agent: agent.clone(),
-                run,
-            }),
-        );
-        answer(
-            &mut server_stream,
-            |request| {
-                matches!(
-                    request,
-                    ClientRequest::Agent {
-                        operation: Operation::List,
-                        ..
-                    }
-                )
-            },
-            ServerResponse::Agent(Reply::Listed(vec![Summary {
-                agent,
-                run: run_id,
-                state: State::Waiting,
-            }])),
-        );
-    });
-    let mut client = ControlClient::from_stream(client_stream).unwrap();
-    let waited = client
-        .wait_agents(
-            Authority::default(),
-            &[target],
-            false,
-            false,
-            Duration::from_secs(3),
-        )
-        .unwrap();
-    assert_eq!(waited.ended_by(), "runs");
-    assert_eq!(waited.statuses[0].run.state, State::Accepted);
-    assert_eq!(waited.statuses[0].state, State::Waiting);
-    server.join().unwrap();
+    // Whether another prompt was queued behind it since the wait began.
+    for queued_since in [false, true] {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let (_, response) = running();
+        let ObservedStatus { agent, mut run, .. } = status_reply(response).unwrap();
+        run.state = State::Accepted;
+        let target = WaitTarget::Agent {
+            agent: agent.id,
+            run: run.id,
+        };
+        let run_id = run.id;
+        let newest = if queued_since { RunId::new() } else { run_id };
+        let server = thread::spawn(move || {
+            answer(&mut server_stream, |_| true, connected());
+            answer(
+                &mut server_stream,
+                |request| matches!(request, ClientRequest::Agent { operation: Operation::Run(id), .. } if *id == run_id),
+                ServerResponse::Agent(Reply::Status {
+                    agent: agent.clone(),
+                    run,
+                }),
+            );
+            answer(
+                &mut server_stream,
+                |request| {
+                    matches!(
+                        request,
+                        ClientRequest::Agent {
+                            operation: Operation::List,
+                            ..
+                        }
+                    )
+                },
+                ServerResponse::Agent(Reply::Listed(vec![Summary {
+                    agent,
+                    run: newest,
+                    state: State::Waiting,
+                }])),
+            );
+        });
+        let mut client = ControlClient::from_stream(client_stream).unwrap();
+        let waited = client
+            .wait_agents(
+                Authority::default(),
+                &[target],
+                false,
+                false,
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert_eq!(waited.ended_by(), "runs");
+        assert_eq!(waited.statuses[0].run.state, State::Accepted);
+        assert_eq!(waited.statuses[0].state, State::Waiting);
+        server.join().unwrap();
+    }
 }
 
 #[test]
@@ -1640,6 +1644,12 @@ fn prompt_and_message_files_share_bounded_reads_and_keep_path_errors() {
         read_text(None, Some(path.clone()), "prompt", "", 4).unwrap(),
         "éé"
     );
+    let dashed = directory.path().join("dashed.txt");
+    std::fs::write(&dashed, "--not-a-flag\n- item").unwrap();
+    assert_eq!(
+        read_text(None, Some(dashed), "message", "", 64).unwrap(),
+        "--not-a-flag\n- item"
+    );
     let error = read_text(None, Some(path.clone()), "message", "", 3).unwrap_err();
     assert!(error.message.contains("exceeds 3 bytes"));
     assert!(error.message.contains("input.txt"));
@@ -1751,14 +1761,24 @@ fn spawn_needs_only_a_prompt_and_keys_each_attempt() {
         .is_err(),
         "one placement"
     );
+    for refused in [
+        &["spawn", "--provider", "claude", "--fake-flag"][..],
+        &["spawn", "--flag-like", "--wait"],
+        &["spawn", "-z"],
+        &["send", "1a2b", "--bogus-flag"],
+        &["send", "1a2b", "-z"],
+    ] {
+        let error = Cli::try_parse_from(["cagents", "agent"].iter().chain(refused)).unwrap_err();
+        assert_eq!(error.exit_code(), 2, "{refused:?}");
+    }
     let AgentCommand::Spawn { prompt, wait, .. } =
-        parse(&["spawn", "--wait", "- fix the parser\n- add tests"])
+        parse(&["spawn", "--wait", "--", "- fix the parser\n- add tests"])
     else {
         panic!("agent spawn")
     };
     assert_eq!(read(prompt).unwrap(), "- fix the parser\n- add tests");
     assert!(wait.wait);
-    let AgentCommand::Spawn { prompt, wait, .. } = parse(&["spawn", "--flag-like", "--wait"])
+    let AgentCommand::Spawn { prompt, wait, .. } = parse(&["spawn", "--wait", "--", "--flag-like"])
     else {
         panic!("agent spawn")
     };
@@ -2639,7 +2659,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     let human = with_standing(status.into(), found, super::super::sessions::now_ms());
     assert_eq!(
         human,
-        "agent 1234 (claude) run 5678 Failed\nStopped by a usage limit: Claude weekly limit reached, resets 3pm\nAccount claude/system: allowance unknown\n\nActual result"
+        "agent 1234 (claude) run 5678 Failed\nStopped by a usage limit: Claude weekly limit reached, resets 3pm\nAccount claude/system: usage limit unknown\n\nActual result"
     );
     {
         let run = read_run(&human).unwrap();
@@ -3204,6 +3224,158 @@ fn a_person_is_told_that_problems_go_back_to_the_agent_they_handed_work() {
         (Origin::Child { parent }, Surface::Chat, true),
     ] {
         assert_eq!(human(origin, surface, on), plain);
+    }
+}
+
+#[test]
+fn has_pull_request_remote_filters_local_and_other_forge_remotes() {
+    let remote =
+        |name: &str, fetch: Option<&str>, push: Option<&str>| cagents::repository::RemoteRecord {
+            name: name.into(),
+            fetch_url: fetch.map(str::to_owned),
+            push_url: push.map(str::to_owned),
+            gh_resolved: None,
+        };
+    assert!(!has_pull_request_remote(&[]));
+    for rejected in [
+        remote("origin", Some("/tmp/bare.git"), None),
+        remote("origin", Some("file:///tmp/bare.git"), None),
+        remote("origin", Some("https://gitlab.com/org/repo.git"), None),
+        remote("origin", Some("git@gitlab.com:org/repo.git"), None),
+        remote(
+            "origin",
+            Some("ssh://git@altssh.gitlab.com:443/org/repo.git"),
+            None,
+        ),
+        remote("origin", Some("https://bitbucket.org/org/repo.git"), None),
+        remote("origin", Some("https://codeberg.org/org/repo.git"), None),
+    ] {
+        assert!(
+            !has_pull_request_remote(std::slice::from_ref(&rejected)),
+            "{rejected:?}"
+        );
+    }
+    for accepted in [
+        remote("origin", Some("https://github.com/org/repo.git"), None),
+        remote("origin", Some("git@github.com:org/repo.git"), None),
+        remote("origin", Some("https://github.acme.com/org/repo.git"), None),
+        remote(
+            "origin",
+            Some("/tmp/local-mirror"),
+            Some("git@github.com:org/repo.git"),
+        ),
+    ] {
+        assert!(
+            has_pull_request_remote(std::slice::from_ref(&accepted)),
+            "{accepted:?}"
+        );
+    }
+    assert!(has_pull_request_remote(&[
+        remote("local", Some("/tmp/bare.git"), None),
+        remote("upstream", Some("https://github.com/org/repo.git"), None),
+    ]));
+}
+
+#[test]
+fn pull_request_send_back_notice_requires_a_git_repository_with_a_pr_remote() {
+    use cagents::agent_execution::Origin;
+    use std::process::{Command, Stdio};
+
+    let plain = "Accepted agent 1a2b3c4d run 5e6f7a8b\nNext: wait";
+    let told = "Accepted agent 1a2b3c4d run 5e6f7a8b\nIf its pull request conflicts or a check fails, the agent is told and carries on.\nNext: wait";
+    let spawn_human = |repository: &Path, origin: Origin, surface: Surface, setting_on: bool| {
+        let output = CommandOutput {
+            command: "agent.spawn",
+            data: json!({
+                "agent": {
+                    "origin": origin,
+                    "spec": {
+                        "surface": surface,
+                        "target": {
+                            "repository": repository,
+                            "directory": repository,
+                        }
+                    }
+                }
+            }),
+            human: plain.into(),
+        };
+        with_problems_sent_back_for_workspace(output, setting_on).human
+    };
+
+    // A plain folder has no Git repository and must not print PR boilerplate.
+    let plain_folder = tempfile::tempdir().unwrap();
+    assert_eq!(
+        spawn_human(plain_folder.path(), Origin::User, Surface::Chat, true),
+        plain
+    );
+
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.as_encoded_bytes().starts_with(b"GIT_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    if !git(&["init", "--quiet"]).is_ok_and(|status| status.success()) {
+        return;
+    }
+    let git_dir = repo.path().join(".git");
+
+    // A local-only Git repository has no remote and must not print PR boilerplate.
+    for target in [repo.path(), git_dir.as_path()] {
+        assert_eq!(
+            spawn_human(target, Origin::User, Surface::Chat, true),
+            plain
+        );
+    }
+
+    // Local filesystem and non-GitHub remotes do not host GitHub pull requests.
+    assert!(
+        git(&["remote", "add", "local", "/tmp/bare.git"])
+            .unwrap()
+            .success()
+    );
+    assert!(
+        git(&["remote", "add", "gitlab", "https://gitlab.com/org/repo.git"])
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        spawn_human(&git_dir, Origin::User, Surface::Chat, true),
+        plain
+    );
+
+    // Once a GitHub remote exists, the notice is printed for the person's chat agent.
+    assert!(
+        git(&["remote", "add", "origin", "https://github.com/org/repo.git"])
+            .unwrap()
+            .success()
+    );
+    for target in [repo.path(), git_dir.as_path()] {
+        assert_eq!(spawn_human(target, Origin::User, Surface::Chat, true), told);
+    }
+    assert_eq!(
+        spawn_human(&git_dir, Origin::User, Surface::Chat, false),
+        plain
+    );
+    let parent = cagents::agent_execution::Lineage(cagents::model::TerminalId::new());
+    for (origin, surface) in [
+        (Origin::User, Surface::Terminal),
+        (Origin::Child { parent }, Surface::Chat),
+    ] {
+        assert_eq!(spawn_human(&git_dir, origin, surface, true), plain);
     }
 }
 

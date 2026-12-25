@@ -130,7 +130,7 @@ fn a_lock_made_since_the_start_stays() {
     let held = Held::default();
     held.clear(&fixture.root, true);
     assert!(lock.exists());
-    assert!(held.0.lock().unwrap().is_empty());
+    assert!(held.kept.lock().unwrap().is_empty());
     // Power that failed is often back within seconds.
     let started = SystemTime::now() + Duration::from_secs(15);
     assert_eq!(
@@ -220,20 +220,43 @@ fn a_lock_another_daemon_is_removing_is_left_to_it() {
 fn a_repository_whose_locks_were_kept_is_looked_at_again() {
     let fixture = Fixture::new();
     let held = Held::default();
-    let known = |held: &Held| held.0.lock().unwrap().contains_key(&fixture.root);
+    let known = |held: &Held| held.kept.lock().unwrap().contains_key(&fixture.root);
     held.clear(&fixture.root, false);
     assert!(!known(&held), "only a first look finds locks to keep");
     let long_ago = Instant::now().checked_sub(AGAIN).unwrap();
-    held.0
+    held.kept
         .lock()
         .unwrap()
         .insert(fixture.root.clone(), long_ago);
     held.clear(&fixture.root, false);
     assert!(!known(&held), "nothing is left to come back for");
-    held.0
+    held.kept
         .lock()
         .unwrap()
         .insert(fixture.root.clone(), Instant::now());
     held.clear(&fixture.root, false);
     assert!(known(&held), "not again so soon");
+}
+
+/// The app or the daemon was killed a moment ago, on a computer that runs on.
+#[test]
+fn locks_of_a_killed_cagents_go_at_any_scan_and_a_running_ones_stay() {
+    let fixture = Fixture::new();
+    let lock = |directory: &Path, name: &str| {
+        let directory = Root::open(directory).unwrap();
+        crate::repository::GitFileLock::acquire_beneath(&directory, OsStr::new(name)).unwrap()
+    };
+    let gits = fixture.lock(fixture.common.join("config.lock"));
+    for first in [true, false] {
+        lock(&fixture.common, "HEAD").leave_behind();
+        lock(&fixture.common.join("refs/heads"), "feature").leave_behind();
+        lock(&fixture.linked, "index").leave_behind();
+        let running = lock(&fixture.linked, "HEAD");
+        Held::default().clear(&fixture.root, first);
+        running.check().unwrap();
+        assert!(gits.exists());
+        assert!(!fixture.common.join("HEAD.lock").exists());
+        assert!(!fixture.common.join("refs/heads/feature.lock").exists());
+        assert!(!fixture.linked.join("index.lock").exists());
+    }
 }
