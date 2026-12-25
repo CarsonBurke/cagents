@@ -1428,7 +1428,9 @@ fn parse_from(
                     }
                     _ => turn_item(recorded),
                 };
-                if let Some(entry) = entry {
+                if let Some(entry) = entry
+                    && turn.shows(recorded, &entry.1)
+                {
                     let id = explicit.map_or_else(line_id, str::to_owned);
                     let mut entry = item(id, entry);
                     placing.place_item(&mut entry, false);
@@ -1649,13 +1651,6 @@ impl RawTurn {
             Some("CollabAgentToolCall") => Recorded::CollabAgentToolCall,
             Some("SubAgentActivity") => Recorded::SubAgentActivity,
             Some("McpToolCall") => Recorded::McpToolCall,
-            // These come of one call or of none, whose ID they then have.
-            Some("DynamicToolCall" | "ImageGeneration" | "Extension") => {
-                if let Some(index) = item["id"].as_str().and_then(|id| self.call_ids.get(id)) {
-                    self.calls[*index].represented = true;
-                }
-                return;
-            }
             _ => return,
         };
         // Direct tool items carry their invocation's call_id as their id.
@@ -1682,6 +1677,44 @@ impl RawTurn {
         {
             call.represented = true;
         }
+    }
+
+    /// Whether to show `item` as `content`. Some items come of one call or
+    /// of none, and then have its ID: the call is left out for one that says
+    /// what it did, and stays instead of one that doesn't, as a tool's without
+    /// its output, which may follow as the call's.
+    fn shows(&mut self, item: &Value, content: &ItemContent) -> bool {
+        if !matches!(
+            item["type"].as_str(),
+            Some("DynamicToolCall" | "ImageGeneration" | "Extension")
+        ) {
+            return true;
+        }
+        let Some(index) = item["id"].as_str().and_then(|id| self.call_ids.get(id)) else {
+            return true;
+        };
+        let call = &mut self.calls[*index];
+        let says = match content {
+            ItemContent::Tool { output, .. } if item["type"] == "DynamicToolCall" => {
+                !output.is_empty()
+            }
+            ItemContent::Tool {
+                name,
+                input,
+                output,
+                ..
+            } => name != kind_name(item) || !input.is_empty() || !output.is_empty(),
+            ItemContent::WebSearch { query, results } => !query.is_empty() || !results.is_empty(),
+            _ => true,
+        };
+        if says {
+            call.represented = true;
+        } else if let ItemContent::Tool { status: ended, .. } = content
+            && let ItemContent::Tool { status, .. } = &mut call.item.content
+        {
+            *status = *ended;
+        }
+        says
     }
 
     /// Ends this turn, keeping each raw call no turn item describes.
@@ -1979,7 +2012,13 @@ fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
         "ContextCompaction" => return None,
         // The agent gives the review's result in the message after it.
         "ExitedReviewMode" => return None,
-        "EnteredReviewMode" => return as_live(item, "enteredReviewMode"),
+        "EnteredReviewMode" => {
+            let reviewed = item["user_facing_hint"]
+                .as_str()
+                .filter(|hint| !hint.trim().is_empty())
+                .unwrap_or("Code review");
+            return said(Role::System, &reviewed.into(), &Value::Null);
+        }
         "HookPrompt" => return as_live(item, "hookPrompt"),
         "FunctionCallOutput" => return as_live(item, "functionCallOutput"),
         "ImageGeneration" => return as_live(item, "imageGeneration"),
@@ -1996,44 +2035,53 @@ fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
                 status()
             },
         },
-        "Extension" => match item["kind"].as_str().unwrap_or("extension") {
-            "image_gen.generation" => return as_live(item, "imageGeneration"),
-            "clock.sleep" => return as_live(item, "sleep"),
-            "web.search" => return as_live(item, "webSearch"),
-            other => ItemContent::Tool {
-                name: other.into(),
-                input: String::new(),
-                output: String::new(),
-                status: status(),
-            },
+        "Extension" => match item["kind"].as_str() {
+            Some("image_gen.generation") => return as_live(item, "imageGeneration"),
+            Some("clock.sleep") if item["durationMs"].is_u64() => return as_live(item, "sleep"),
+            Some("web.search") => return as_live(item, "webSearch"),
+            _ => named(item),
         },
-        // An item this version does not know still shows that something ran.
-        other => ItemContent::Tool {
-            name: other.into(),
-            input: String::new(),
-            output: String::new(),
-            status: status(),
-        },
+        _ => named(item),
     };
     Some((Role::Assistant, content))
+}
+
+/// An item this version can't read, which still shows that something ran.
+fn named(item: &Value) -> ItemContent {
+    ItemContent::Tool {
+        name: kind_name(item).into(),
+        input: String::new(),
+        output: String::new(),
+        status: item_status(item),
+    }
+}
+
+/// Codex's name for what kind of item it is.
+fn kind_name(item: &Value) -> &str {
+    match item["type"].as_str() {
+        Some("Extension") => item["kind"].as_str().unwrap_or("extension"),
+        kind => kind.unwrap_or_default(),
+    }
 }
 
 /// An item as the live chat shows one of type `kind`, which is the same item
 /// but for how Codex spells some of its fields.
 fn as_live(item: &Value, kind: &str) -> Option<(Role, ItemContent)> {
-    let mut item = item.clone();
-    let fields = item.as_object_mut()?;
+    let mut live = item.clone();
+    let fields = live.as_object_mut()?;
     for (recorded, live) in [
         ("revised_prompt", "revisedPrompt"),
         ("saved_path", "savedPath"),
-        ("user_facing_hint", "review"),
     ] {
         if let Some(value) = fields.remove(recorded) {
             fields.insert(live.into(), value);
         }
     }
     fields.insert("type".into(), kind.into());
-    let mut shown = super::parse_item(&item, true, "").ok()?.pop()?;
+    let Ok(mut shown) = super::parse_item(&live, true, "") else {
+        return Some((Role::Assistant, named(item)));
+    };
+    let mut shown = shown.pop()?;
     if let ItemContent::Tool { output, .. } = &mut shown.content {
         *output = bounded(output);
     }
@@ -2807,6 +2855,74 @@ mod tests {
             ("n1", "SomethingNew||"),
         ];
         assert_eq!(shown, expected.map(|(id, says)| (id, says.to_owned())));
+    }
+
+    #[test]
+    fn a_call_stays_where_its_item_does_not_say_what_it_did() {
+        let call = |id: &str| {
+            json!({"type":"response_item","payload":{"type":"function_call","name":"look",
+                "call_id":id,"arguments":format!("at {id}")}})
+        };
+        let answer = |id: &str| {
+            json!({"type":"response_item","payload":{"type":"function_call_output",
+                "call_id":id,"output":format!("saw {id}")}})
+        };
+        let extension =
+            |kind: &str, id: &str| completed(json!({"type":"Extension","kind":kind,"id":id}));
+        let items = parse(
+            lines(&[
+                json!({"type":"event_msg","payload":{"type":"task_started"}}),
+                call("new"),
+                extension("some.thing", "new"),
+                answer("new"),
+                // Without what this version reads of them.
+                call("search"),
+                answer("search"),
+                extension("web.search", "search"),
+                call("wait"),
+                answer("wait"),
+                extension("clock.sleep", "wait"),
+                call("tool"),
+                completed(json!({"type":"DynamicToolCall","id":"tool","tool":"look",
+                    "arguments":"at tool","status":"failed","success":false,
+                    "content_items":null})),
+                answer("tool"),
+                // Of no call.
+                extension("some.thing", "alone"),
+                extension("web.search", "lost"),
+                completed(json!({"type":"EnteredReviewMode","id":"review",
+                    "target":{"type":"uncommittedChanges"},"user_facing_hint":null})),
+            ])
+            .as_bytes(),
+        );
+        let shown: Vec<_> = items
+            .iter()
+            .map(|item| match &item.content {
+                ItemContent::Tool {
+                    name,
+                    input,
+                    output,
+                    status,
+                } => {
+                    assert_eq!(*status == ToolStatus::Failed, input == "at tool");
+                    format!("{name}|{input}|{output}")
+                }
+                ItemContent::Text { text, .. } => text.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "look|at new|saw new",
+                "look|at search|saw search",
+                "look|at wait|saw wait",
+                "look|at tool|saw tool",
+                "some.thing||",
+                "web.search||",
+                "Code review",
+            ]
+        );
     }
 
     #[test]
