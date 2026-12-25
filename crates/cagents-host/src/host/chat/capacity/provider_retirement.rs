@@ -994,7 +994,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     /// Codex saves its queue, and its next server runs that as soon as the
-    /// thread resumes, though the window gave it back to the person.
+    /// thread resumes, though the stopped chat still holds it for the person.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_crashed_codex_does_not_run_what_it_had_queued() {
@@ -1043,7 +1043,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             "the crashed chat never became ready to reopen",
         );
 
-        // A message to the agent doesn't give the queued one to anybody.
+        // A message to the agent gives the queued one to nobody.
         let prompt = agent_execution::submit(
             &host,
             &Authority::default(),

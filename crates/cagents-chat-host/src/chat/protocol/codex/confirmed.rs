@@ -7,8 +7,10 @@
 //! the server took up is checked before the thread gets any input.
 //!
 //! It also saves what was queued, and a new server runs that as soon as the
-//! thread resumes. The person was given those messages back when the last one
-//! stopped, to send or not, so they are taken out of the queue first.
+//! thread resumes. The stopped chat still holds those messages, and the window
+//! gives them back to the person once the chat runs again. So they are taken
+//! out of the queue before the thread resumes; should it then not, the stopped
+//! chat keeps them.
 use super::{Codex, Pending, SANDBOXES, Step, Value, array, json, string};
 use std::collections::BTreeSet;
 
@@ -149,8 +151,8 @@ pub(super) struct Restore {
     sandbox: &'static str,
     model: Option<String>,
     reasoning: Option<String>,
-    /// The queued messages the person was given back.
-    returned: BTreeSet<String>,
+    /// The queued messages the stopped chat still holds for the person.
+    held: BTreeSet<String>,
 }
 
 impl Restore {
@@ -158,14 +160,14 @@ impl Restore {
         policy: ThreadPolicy,
         model: Option<String>,
         reasoning: Option<String>,
-        returned: BTreeSet<String>,
+        held: BTreeSet<String>,
     ) -> Option<Self> {
         Some(Self {
             sandbox: policy.requested_sandbox()?,
             policy,
             model,
             reasoning,
-            returned,
+            held,
         })
     }
 
@@ -191,6 +193,16 @@ impl Restore {
             Err("Codex reopened this conversation with different permissions or speed, so it was closed again. No message was sent to it.".into())
         }
     }
+}
+
+/// Whether `error` says the server is too old to keep a queue. Codex answers a
+/// method it doesn't know as a request it can't read.
+pub(super) fn keeps_no_queue(error: &Value) -> bool {
+    error["code"] == -32601
+        || (error["code"] == -32600
+            && error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("unknown variant `thread/queue/list`")))
 }
 
 impl Codex {
@@ -219,11 +231,11 @@ impl Codex {
         }
         // Only Codex has a message that isn't among them, or that a deletion
         // didn't take out.
-        let returned = self.restore.as_mut().map(|restore| &mut restore.returned);
-        let Some(returned) = returned.filter(|returned| left.is_subset(returned)) else {
+        let held = self.restore.as_mut().map(|restore| &mut restore.held);
+        let Some(held) = held.filter(|held| left.is_subset(held)) else {
             return Err("Codex would run a message that was still queued when it stopped, so it was closed again. To let it, close this chat and open it again from its history.".into());
         };
-        returned.retain(|id| !left.contains(id));
+        held.retain(|id| !left.contains(id));
         for id in left {
             self.call(
                 step,
@@ -396,7 +408,8 @@ mod tests {
         attach(&mut next, standard).1.unwrap();
     }
 
-    /// An adapter for the thread of a crashed server, which gave back `one`
+    /// An adapter for the thread of a crashed server, whose stopped chat
+    /// holds `one`
     /// and `two`, once it was told that `left` is queued.
     fn restoring(left: &[&str]) -> (Codex, Result<Step, String>) {
         let policy = attached("on-request", "readOnly")
@@ -448,7 +461,7 @@ mod tests {
 
     #[test]
     fn a_thread_that_would_run_a_queued_message_is_not_resumed() {
-        // One nobody was given back, though another was.
+        // One the stopped chat never held, beside one it did.
         assert!(restoring(&["one", "three"]).1.is_err());
         // One that is still there after it was deleted.
         let (mut next, taken) = restoring(&["one"]);
@@ -480,7 +493,16 @@ mod tests {
             .stopped_continuity()
             .codex_policy()
             .unwrap();
-        for (code, resumes) in [(-32601, 1), (-32600, 0)] {
+        for (code, message, resumes) in [
+            (-32601, "Method not found", 1),
+            (
+                -32600,
+                "Invalid request: unknown variant `thread/queue/list`, expected one of `initialize`",
+                1,
+            ),
+            (-32600, "Invalid request: missing field `threadId`", 0),
+            (-32603, "failed to read thread", 0),
+        ] {
             let mut next = adapter();
             next.restore = Restore::new(policy.clone(), None, None, Default::default());
             let initialize = next.initialize().unwrap();
@@ -491,9 +513,9 @@ mod tests {
                 .unwrap();
             let request = sent(&step, "thread/queue/list").remove(0);
             let step = next
-                .receive(json!({"id":request["id"],"error":{"code":code,"message":"No"}}))
+                .receive(json!({"id":request["id"],"error":{"code":code,"message":message}}))
                 .unwrap();
-            assert_eq!(sent(&step, "thread/resume").len(), resumes);
+            assert_eq!(sent(&step, "thread/resume").len(), resumes, "{message}");
         }
     }
 
