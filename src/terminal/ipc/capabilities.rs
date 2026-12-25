@@ -93,6 +93,7 @@ pub enum Capability {
     AgentStandings,
     WatchFiles,
     SearchFiles,
+    SendOnce,
     RepositoryChange,
 }
 
@@ -178,6 +179,7 @@ impl Capability {
         Self::AgentStandings,
         Self::WatchFiles,
         Self::SearchFiles,
+        Self::SendOnce,
         Self::RepositoryChange,
     ];
 
@@ -265,7 +267,8 @@ impl Capability {
             Self::AgentStandings => "agent.standing.v1",
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
-            Self::RepositoryChange => "device.repository.change.v1",
+            Self::SendOnce => "agent.send_once.v1",
+            Self::RepositoryChange => "device.change.v1",
         }
     }
 

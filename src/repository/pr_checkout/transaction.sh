@@ -103,6 +103,27 @@ previous_hook() {
     fi
 }
 
+# Hand the paths of the changes that a diff filter selects to a check. Bound
+# both captured bytes and each xargs batch; preserve NUL paths.
+check_incoming() {
+    incoming="$CAGENTS_PR_PRIVATE/$1"
+    (
+        if read_git diff-tree --no-commit-id --name-only --diff-filter="$2" --no-renames -r -z \
+            "$CAGENTS_PR_OLD" "$CAGENTS_PR_NEW" 2> "$incoming-errors"; then
+            printf 0 > "$incoming-exit"
+        else
+            printf 1 > "$incoming-exit"
+        fi
+    ) | /usr/bin/head -c 16777217 > "$incoming"
+    [ "$(/bin/cat "$incoming-exit")" = 0 ]
+    [ ! -s "$incoming-errors" ]
+    [ "$(/usr/bin/wc -c < "$incoming")" -le 16777216 ]
+    if [ -s "$incoming" ]; then
+        [ "$(/usr/bin/tail -c 1 "$incoming" | /usr/bin/od -An -tu1 | /usr/bin/tr -d '[:space:]')" = 0 ]
+    fi
+    /usr/bin/xargs -0 -r -s 32768 /bin/sh "$CAGENTS_PR_PRIVATE/$3" < "$incoming"
+}
+
 if [ "$1" = preparing ]; then
     # Git 2.56 reports this before acquiring reference locks and resolving
     # symbolic HEAD. It cannot authorize checkout or supply prepared proof.
@@ -177,23 +198,10 @@ if [ "$1" = prepared ]; then
         # collisions and symlink ancestors, before starting native checkout.
         # This census is NOT authority to overwrite a later ignored file.
         # Unrelated ignored build directories remain intact.
-        # Bound both captured bytes and each xargs batch; preserve NUL paths.
-        (
-            if read_git diff-tree --no-commit-id --name-only --diff-filter=A --no-renames -r -z \
-                "$CAGENTS_PR_OLD" "$CAGENTS_PR_NEW" 2> "$CAGENTS_PR_PRIVATE/additions-errors"; then
-                printf 0 > "$CAGENTS_PR_PRIVATE/additions-exit"
-            else
-                printf 1 > "$CAGENTS_PR_PRIVATE/additions-exit"
-            fi
-        ) | /usr/bin/head -c 16777217 > "$CAGENTS_PR_PRIVATE/additions"
-        [ "$(/bin/cat "$CAGENTS_PR_PRIVATE/additions-exit")" = 0 ]
-        [ ! -s "$CAGENTS_PR_PRIVATE/additions-errors" ]
-        [ "$(/usr/bin/wc -c < "$CAGENTS_PR_PRIVATE/additions")" -le 16777216 ]
-        if [ -s "$CAGENTS_PR_PRIVATE/additions" ]; then
-            [ "$(/usr/bin/tail -c 1 "$CAGENTS_PR_PRIVATE/additions" | /usr/bin/od -An -tu1 | /usr/bin/tr -d '[:space:]')" = 0 ]
-        fi
-        /usr/bin/xargs -0 -r -s 32768 /bin/sh "$CAGENTS_PR_PRIVATE/check-new-paths" \
-            < "$CAGENTS_PR_PRIVATE/additions"
+        check_incoming additions A check-new-paths
+        # A submodule that turns into a file is no addition, but checkout deletes
+        # its folder with the repository in it.
+        check_incoming retypes T check-retyped-paths
         # A cancel takes this directory first or not at all: from here on the
         # checkout runs to its end, whatever becomes of whoever asked for it.
         /bin/mkdir "$CAGENTS_PR_PRIVATE/decided"

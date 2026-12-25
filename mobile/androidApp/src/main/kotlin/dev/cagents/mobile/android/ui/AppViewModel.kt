@@ -208,7 +208,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     internal fun startOn(target: NewWorkTarget, computer: String, project: String): NewWorkTarget? {
         val to = byId(computer) ?: return null
         val from = byId(target.computer)
-        val next = NewWorkTarget.of(project, computer = computer)
+        val next = NewWorkTarget.of(project, computer = computer, about = target.about)
         val left = from?.newWork(target)
         val run = to.newWork(next)
         // Back where a message hasn't left yet, it stays there.
@@ -220,7 +220,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (left != null) {
                 // A photo or file just chosen goes along.
                 snapshotFlow { left.attached.reading }.first { !it }
-                val written = left.prompt.isNotBlank() || !left.attached.isEmpty
+                val written = left.written.isNotEmpty() || !left.attached.isEmpty
                 if (written && run.take(left.prompt, left.attached)) left.handedOver()
             }
             from?.closeNewWork(target.sheet)

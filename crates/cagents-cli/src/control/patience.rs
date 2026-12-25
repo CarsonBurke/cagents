@@ -10,12 +10,20 @@ use cagents::control::REMOTE_HANDSHAKE_TIMEOUT;
 /// within about a minute, or longer where its chats are slow to close. After
 /// this nobody is likely to be bringing it back.
 const ABSENCE: Duration = Duration::from_secs(5 * 60);
+/// How long a change that may be asked again looks for the daemon that takes
+/// over. An update replaces it within about a minute, and the shells agents
+/// run commands in often end them after two.
+#[cfg(not(test))]
+const CHANGE: Duration = Duration::from_secs(90);
+#[cfg(test)]
+const CHANGE: Duration = Duration::from_secs(3);
 /// The pause before each attempt to reach the daemon that takes over.
 const RETRY: Duration = Duration::from_millis(500);
 
 /// Asks `question`, and asks it again of the daemon that takes over whenever
-/// the one `client` reached is stopping or gone, until `deadline`. That passing
-/// first is a timeout, as [`is_timeout_error`] tells.
+/// the one `client` reached is stopping or gone, or has yet to finish taking
+/// over, until `deadline`. That passing first is a timeout, as
+/// [`is_timeout_error`] tells.
 ///
 /// `question` may be asked any number of times, so it must only read, or do
 /// what repeating leaves as it was. This starts no daemon on this computer:
@@ -46,6 +54,15 @@ pub(super) fn patiently<T>(
     )
 }
 
+/// [`patiently`] for a change the daemon makes once however often it is asked,
+/// as one with a key or an ID of its own.
+pub(super) fn repeating<T>(
+    client: &mut ControlClient,
+    change: impl FnMut(&mut ControlClient) -> Result<T, ControlError>,
+) -> Result<T, ControlError> {
+    patiently(client, Some(Instant::now() + CHANGE), change)
+}
+
 #[derive(Clone, Copy)]
 struct Patience {
     absence: Duration,
@@ -60,7 +77,7 @@ fn ask<T>(
     mut question: impl FnMut(&mut ControlClient) -> Result<T, ControlError>,
 ) -> Result<T, ControlError> {
     let mut lost = match question(client) {
-        Err(error) if error.is_daemon_gone() => error,
+        Err(error) if error.is_daemon_changing() => error,
         answered => return answered,
     };
     let given_up = Instant::now() + patience.absence;
@@ -90,7 +107,7 @@ fn ask<T>(
             Err(_) => continue,
         }
         match question(client) {
-            Err(error) if error.is_daemon_gone() => lost = error,
+            Err(error) if error.is_daemon_changing() => lost = error,
             answered => return answered,
         }
     }
@@ -176,12 +193,17 @@ mod tests {
     }
 
     /// The connection breaks, then nothing listens, then the old daemon says
-    /// that it is stopping, and then its successor answers.
+    /// that it is stopping, then its successor that it is still taking over,
+    /// and then the successor answers.
     #[test]
     fn a_question_reaches_the_daemon_that_takes_over() {
         let mut client = daemon(None);
         let mut attempts = vec![
             Ok(daemon(listed())),
+            Ok(daemon(refused(
+                ProtocolErrorCode::TerminalUnavailable,
+                cagents::terminal::ipc::DAEMON_TAKING_OVER,
+            ))),
             Ok(daemon(refused(
                 ProtocolErrorCode::TerminalUnavailable,
                 cagents::terminal::ipc::DAEMON_DRAINING,
@@ -236,7 +258,7 @@ mod tests {
             ..QUICK
         };
         let lost = ask(&mut daemon(None), None, brief, |_| Err(absent()), list).unwrap_err();
-        assert!(lost.is_daemon_gone(), "{lost:?}");
+        assert!(lost.is_daemon_changing(), "{lost:?}");
         assert!(!is_timeout_error(&lost));
     }
 
