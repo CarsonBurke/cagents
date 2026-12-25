@@ -2675,7 +2675,7 @@ impl Runtime {
         // The bar's field names the row the list is at, so the list says
         // first how many it has room for.
         let find_list = self.find_list_view(pane_height, content_width);
-        content.extend(self.find_bar());
+        content.extend(self.find_bar(content_width));
         let covered = find_list.map_or(0.0, |(list, height)| {
             content.push(list);
             height + space::S

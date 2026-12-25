@@ -9702,7 +9702,7 @@ fn actual_web_search_find_indexes_visible_result_snippet() {
         target,
         "WEB_SEARCH_FIND_NEEDLE".into(),
     ));
-    drop(app.handle_chat_ui(Action::FindNext(target, true)));
+    drop(find_navigation::step_for_test(&mut app, target, true));
     let task = app.resume_current_find(target, false);
     let reply = find_navigation::finish_indexing_for_test(&mut app, task);
     drop(app.handle_chat_ui(reply));
