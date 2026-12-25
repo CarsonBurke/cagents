@@ -67,6 +67,8 @@ pub(in crate::app) struct Missing {
     label: String,
 }
 
+const RETRY_SHARING_ID: &str = "missing-checkout.retry-sharing";
+
 /// The most of a path the banner shows before eliding its middle.
 const SHORT_PATH_CHARS: usize = 40;
 
@@ -376,6 +378,27 @@ impl Cagents {
         }
     }
 
+    /// `content`, which holds the notice and the panes below it. Once sharing
+    /// works, Retry sharing is gone and the pane in front has the keyboard.
+    pub(in crate::app) fn hand_on_from_missing_checkout<'a>(
+        &self,
+        content: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let offered = self
+            .durable
+            .active_channel
+            .and_then(|id| self.missing_checkout(id))
+            .is_some_and(|missing| missing.refused);
+        let next = self.workspace.focused().map_or_else(
+            || widget::Id::new(TOOLBAR_FOCUS_ID),
+            |card| self.card_keyboard_focus(card),
+        );
+        crate::interaction::focus_fallbacks(
+            content,
+            vec![(offered.then(|| widget::Id::new(RETRY_SHARING_ID)), next)],
+        )
+    }
+
     /// Recovery controls for the selected channel's missing or refused checkout.
     pub(in crate::app) fn missing_checkout_banner(&self) -> Element<'_, Message> {
         let Some(id) = self.durable.active_channel else {
@@ -437,7 +460,7 @@ impl Cagents {
                 } else {
                     "Retry sharing"
                 })
-                .id(widget::Id::new("missing-checkout.retry-sharing"))
+                .id(widget::Id::new(RETRY_SHARING_ID))
                 .class(notice_surface_button())
                 .on_press_maybe(
                     (acts && !missing.retrying && !publishing)

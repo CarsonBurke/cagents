@@ -2418,6 +2418,22 @@ pub fn pressed<'a, Message: 'a>(
     .into()
 }
 
+/// Tells assistive technology whether what a button opens and closes is
+/// open. The button's name says what it opens, and the state says the rest,
+/// so the name needs no "Expand" or "Collapse".
+pub fn expanded<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    open: bool,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Expanded(open),
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
 /// Tells assistive technology that a button is one of a list's mutually
 /// exclusive choices, and whether it is the one chosen: a radio button,
 /// which the pinned COSMIC button can neither be nor say it is checked.
@@ -3534,6 +3550,8 @@ enum Kind {
     /// What a screen reader is told of the controls: see
     /// [`describe_controls`].
     DescribeControls(Option<String>),
+    /// Whether what a button opens is open: see [`expanded`].
+    Expanded(bool),
     KeyboardModal,
     /// A dialog to a screen reader: see [`dialog`].
     Dialog,
@@ -3884,6 +3902,7 @@ struct AnimationDriverTag;
 struct OpaqueTag;
 struct PressedTag;
 struct DescribeControlsTag;
+struct ExpandedTag;
 struct DialogTag;
 
 /// A dialog's node, the same for as long as one is shown, and the title it
@@ -4400,6 +4419,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::Opaque => tree::Tag::of::<OpaqueTag>(),
             Kind::Pressed { .. } => tree::Tag::of::<PressedTag>(),
             Kind::DescribeControls(_) => tree::Tag::of::<DescribeControlsTag>(),
+            Kind::Expanded(_) => tree::Tag::of::<ExpandedTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
             Kind::Dialog => tree::Tag::of::<DialogTag>(),
             Kind::FocusScope { .. } => tree::Tag::of::<FocusScopeTag>(),
@@ -5583,7 +5603,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if let Some(tip) = &self.tip {
             tip.describe(&mut accessible);
         }
-        if let Kind::Pressed { pressed, radio } = self.kind {
+        if matches!(self.kind, Kind::Pressed { .. } | Kind::Expanded(_)) {
             use iced_accessibility::accesskit::{Role, Toggled};
             let is_button =
                 |node: &iced_accessibility::A11yNode| node.node().role() == Role::Button;
@@ -5593,14 +5613,21 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 accessible.children_mut()
             };
             if let Some(button) = nodes.iter_mut().find(|node| is_button(node)) {
-                if radio {
-                    button.node_mut().set_role(Role::RadioButton);
+                let button = button.node_mut();
+                match self.kind {
+                    Kind::Expanded(open) => button.set_expanded(open),
+                    Kind::Pressed { pressed, radio } => {
+                        if radio {
+                            button.set_role(Role::RadioButton);
+                        }
+                        button.set_toggled(if pressed {
+                            Toggled::True
+                        } else {
+                            Toggled::False
+                        });
+                    }
+                    _ => {}
                 }
-                button.node_mut().set_toggled(if pressed {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                });
             }
         }
         if let Kind::DescribeControls(Some(words)) = &self.kind {

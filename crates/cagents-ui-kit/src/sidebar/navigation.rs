@@ -128,6 +128,12 @@ impl ProjectPrimary {
     }
 }
 
+/// Whether pressing a project's heading folds or unfolds what is under it,
+/// rather than opening the project or reading it again.
+pub(super) fn heading_folds(project: &SidebarProject, listed: Listed) -> bool {
+    ProjectPrimary::of(project, listed) == Some(ProjectPrimary::Fold)
+}
+
 impl Activation {
     pub fn open(current: Current<'_>) -> Self {
         Self {

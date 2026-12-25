@@ -147,7 +147,10 @@ impl TerminalRelaunch {
             | Self::Restart
             | Self::SignInAgain
             | Self::InstallAgain => Message::RetryCard(card),
-            Self::LookAgain => Message::Start(super::start_ui::Action::CheckAgain(None)),
+            Self::LookAgain => Message::Start(super::start_ui::Action::CheckAgain {
+                provider: None,
+                account: None,
+            }),
             Self::BackToChat | Self::Done => {
                 Message::AccountUi(super::account_ui::Action::LeaveSignIn(card))
             }

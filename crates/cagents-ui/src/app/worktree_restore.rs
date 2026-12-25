@@ -181,38 +181,53 @@ impl Cagents {
         ))
     }
 
+    /// Starts what the notice of `offer` was pressed for. Apart from it, where
+    /// the keyboard goes as that button does.
+    fn restore_offered(&mut self, offer: uuid::Uuid) -> (Task<Message>, Task<Message>) {
+        // Out of reach until it is answered, so it runs once. Nor does
+        // a deletion that ends meanwhile offer these again.
+        let Some(deleted) = self.project_ui.restorable.remove(&offer) else {
+            return (Task::none(), Task::none());
+        };
+        self.project_ui
+            .saved_work
+            .retain(|saved| !deleted.contains(saved));
+        self.status = Some(TransientNotice::progress(
+            Raised::Asked,
+            NoticeKey::WorktreeRestore(offer),
+            format!("Restoring {}…", named(&deleted)),
+        ));
+        // Its button is gone from the status bar. In Notices the list
+        // is still there to go on in.
+        let keyboard = if crate::interaction::pointer_pressed_last()
+            || self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices)
+        {
+            Task::none()
+        } else {
+            self.keyboard_after_answer()
+        };
+        let restored = cosmic::task::future(async move {
+            let asked = deleted.clone();
+            let results = tokio::task::spawn_blocking(move || {
+                restore_each(asked, crate::device_service::request_worktree_restore)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                deleted
+                    .into_iter()
+                    .map(|deleted| (deleted, Err(Unrestored::Unanswered(error.to_string()))))
+                    .collect()
+            });
+            Message::WorktreeRestore(Action::Finished { offer, results })
+        });
+        (keyboard, restored)
+    }
+
     pub(super) fn update_worktree_restore(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Restore(offer) => {
-                // Out of reach until it is answered, so it runs once. Nor does
-                // a deletion that ends meanwhile offer these again.
-                let Some(deleted) = self.project_ui.restorable.remove(&offer) else {
-                    return Task::none();
-                };
-                self.project_ui
-                    .saved_work
-                    .retain(|saved| !deleted.contains(saved));
-                self.status = Some(TransientNotice::progress(
-                    Raised::Asked,
-                    NoticeKey::WorktreeRestore(offer),
-                    format!("Restoring {}…", named(&deleted)),
-                ));
-                cosmic::task::future(async move {
-                    let asked = deleted.clone();
-                    let results = tokio::task::spawn_blocking(move || {
-                        restore_each(asked, crate::device_service::request_worktree_restore)
-                    })
-                    .await
-                    .unwrap_or_else(|error| {
-                        deleted
-                            .into_iter()
-                            .map(|deleted| {
-                                (deleted, Err(Unrestored::Unanswered(error.to_string())))
-                            })
-                            .collect()
-                    });
-                    Message::WorktreeRestore(Action::Finished { offer, results })
-                })
+                let (keyboard, restored) = self.restore_offered(offer);
+                Task::batch([keyboard, restored])
             }
             Action::Finished { offer, results } => {
                 self.status = Some(report(&results).with_key(NoticeKey::WorktreeRestore(offer)));

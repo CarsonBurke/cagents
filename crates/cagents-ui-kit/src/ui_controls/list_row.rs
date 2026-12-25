@@ -317,6 +317,7 @@ impl<'a, Message: Clone + 'a> From<ListRow<'a, Message>> for Element<'a, Message
                 crate::sidebar::sidebar_button_style(selected)
             })
             .selected(selected)
+            .current(selected)
             .padding(padding)
             .height(Length::Fixed(height))
             .width(Length::Fill)
