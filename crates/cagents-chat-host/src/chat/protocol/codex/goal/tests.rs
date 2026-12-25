@@ -954,7 +954,7 @@ fn a_refused_model_leaves_the_goal_its_earlier_one_and_keeps_the_choice() {
             .unwrap();
         assert!(refused.writes.is_empty());
         assert_eq!(status_text(&refused), Some(WAITS));
-        let told = "The goal's next turns keep the earlier model. Your choice waits for the next turn you start. Codex didn't take it for the goal: the disk is full";
+        let told = "The goal's next turns keep the earlier model and effort. Your choice waits for the next turn you start. Codex didn't take it for the goal: the disk is full";
         // A paused goal has no next turns to warn of.
         assert_eq!(
             errors(&refused),

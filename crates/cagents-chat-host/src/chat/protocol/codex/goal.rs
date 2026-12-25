@@ -247,7 +247,7 @@ impl Codex {
         if self.goal_goes_on() {
             step.events.push(Event::Error {
                 message: format!(
-                    "The goal's next turns keep the earlier model. Your choice waits for the next turn you start. Codex didn't take it for the goal: {reason}"
+                    "The goal's next turns keep the earlier model and effort. Your choice waits for the next turn you start. Codex didn't take it for the goal: {reason}"
                 ),
                 fatal: false,
             });
