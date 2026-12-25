@@ -258,11 +258,12 @@ fn kept_already(path: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Gives the logs still at `path` their second name too. Those that are gone
-/// have it already.
+/// have it already, and so do those whose place an empty one took, which even
+/// a reader leaves.
 fn keep_logs(path: &Path, kept: &Path) -> Result<()> {
     for suffix in ["-wal", "-journal"] {
         let log = sqlite_sidecar_path(path, suffix);
-        if log.exists() {
+        if fs::metadata(&log).is_ok_and(|log| log.len() > 0) {
             let kept = sqlite_sidecar_path(kept, suffix);
             remove_if_exists(&kept)?;
             fs::hard_link(log, kept)?;
