@@ -906,7 +906,11 @@ impl RepositoryRuntime {
     }
 
     pub(super) fn capture_diff_viewport(&mut self) {
-        let index = self.diff_mode_index();
+        self.viewports.diff[self.diff_mode_index()] = self.lasting_diff_viewport();
+    }
+
+    /// Where the reader is in the comparison, for coming back to it.
+    pub(super) fn lasting_diff_viewport(&self) -> Option<DiffViewportAnchor> {
         let anchor = self.current_diff_viewport();
         // Rows still on screen from before whitespace was ignored, or shown
         // again, are not those of the comparison this place is for.
@@ -914,7 +918,7 @@ impl RepositoryRuntime {
             || self.diff_model().is_none_or(|model| {
                 model.ignored_whitespace.is_some() == self.diff_ignore_whitespace
             });
-        self.viewports.diff[index] = lasts.then_some(anchor);
+        lasts.then_some(anchor)
     }
 
     pub(super) fn apply_diff_viewport(&mut self, anchor: DiffViewportAnchor) {

@@ -24,13 +24,23 @@ enum View {
         editor: Option<EditorNavigation>,
         preview: Option<f32>,
     },
-    /// Its staged or unstaged changes.
+    /// Its staged or unstaged changes, or the branch's or last commit's
+    /// chosen in their place, with the file itself at hand.
     Changes(DiffBasis),
     /// Its changes in a commit or on a branch, and the path they are from.
     Committed(DiffBasis, Option<PathBuf>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Where the reader was in a comparison of commits, whose rows are the same
+/// for as long as they are shown the same way.
+#[derive(Debug, Clone, Copy)]
+struct ReadTo {
+    mode: DiffMode,
+    ignore_whitespace: bool,
+    anchor: DiffViewportAnchor,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct Place {
     /// What the pane was on. One that holds a single file is given others,
     /// from other worktrees too, by the links that open in it.
@@ -39,9 +49,18 @@ pub(super) struct Place {
     view: View,
     /// How the pane came to show the comparison, if it went there by itself.
     followed: Option<Followed>,
+    read_to: Option<ReadTo>,
 }
 
 impl Place {
+    /// The comparison of commits chosen for the file in the toolbar.
+    fn chosen(&self) -> Option<&DiffBasis> {
+        match &self.view {
+            View::Changes(basis) if basis.is_immutable() => Some(basis),
+            _ => None,
+        }
+    }
+
     fn is_preview(&self) -> bool {
         matches!(
             self.view,
@@ -135,12 +154,7 @@ impl RepositoryRuntime {
             && followed.basis.is_immutable()
         {
             View::Committed(followed.basis.clone(), followed.old_path.clone())
-        } else if self.shows_diff()
-            && matches!(
-                self.diff_basis,
-                DiffBasis::HeadToIndex | DiffBasis::IndexToWorktree
-            )
-        {
+        } else if self.shows_diff() {
             View::Changes(self.diff_basis.clone())
         } else {
             View::File {
@@ -152,12 +166,21 @@ impl RepositoryRuntime {
                 }),
             }
         };
-        Some(Place {
+        let mut place = Place {
             pane: self.descriptor.clone(),
             path: self.selected.as_ref()?.path.clone(),
             view,
             followed: self.followed().cloned(),
-        })
+            read_to: None,
+        };
+        if place.chosen().is_some() {
+            place.read_to = self.lasting_diff_viewport().map(|anchor| ReadTo {
+                mode: self.diff_mode,
+                ignore_whitespace: self.diff_ignore_whitespace,
+                anchor,
+            });
+        }
+        Some(place)
     }
 
     /// Records that another file or comparison is about to take the place of
@@ -226,10 +249,10 @@ impl RepositoryRuntime {
                 .is_some_and(|place| !self.has_open(place))
     }
 
-    /// Whether `place` is in the buffer that is open, so going there only
-    /// moves in it.
+    /// Whether `place` is in the buffer that is open, or a comparison of
+    /// commits beside it, so going there keeps the buffer.
     fn has_open(&self, place: &Place) -> bool {
-        matches!(place.view, View::File { .. })
+        (matches!(place.view, View::File { .. }) || place.chosen().is_some())
             && self.committed_selection.is_none()
             && self.descriptor.worktree == place.pane.worktree
             && self.selected_path() == Some(place.path.as_path())
@@ -242,7 +265,7 @@ impl RepositoryRuntime {
             let task = if here.as_ref().is_some_and(|here| here.same_as(&target)) {
                 None
             } else if self.has_open(&target) {
-                match self.return_to(card, &target.view) {
+                match self.return_to(card, &target) {
                     Ok(task) => Some(task),
                     // A save or a comparison with the disk holds the view.
                     Err(RevealRefusal::Busy) => return Task::none(),
@@ -290,12 +313,18 @@ impl RepositoryRuntime {
             let task = self.retarget_file(
                 card,
                 RepositoryView {
-                    selected_file: Some(place.path),
+                    selected_file: Some(place.path.clone()),
                     reveal: None,
-                    ..place.pane
+                    ..place.pane.clone()
                 },
             );
             self.land_on(&place.view);
+            if let Some(basis) = place.chosen()
+                && self.selected_path() == Some(place.path.as_path())
+            {
+                let shown = self.show_chosen(card, basis, place.read_to);
+                return Some(Task::batch([task, shown]));
+            }
             return Some(task);
         }
         if let View::Committed(basis, old_path) = &place.view
@@ -317,6 +346,11 @@ impl RepositoryRuntime {
             });
         if let View::Committed(basis, _) = &place.view {
             return Some(self.open_comparison(card, file, basis.clone(), place.followed));
+        }
+        if let Some(basis) = place.chosen() {
+            let task = self.open_file_entry(card, file);
+            let shown = self.show_chosen(card, basis, place.read_to);
+            return Some(Task::batch([task, shown]));
         }
         if let View::Changes(basis) = &place.view {
             // Staging or unstaging a file moves its changes to the other
@@ -367,13 +401,52 @@ impl RepositoryRuntime {
         self.trail.opening_preview = *preview;
     }
 
-    /// Goes to a place in the buffer that is open.
+    /// Shows the comparison of commits that was chosen for the open file,
+    /// where the reader was in it. One taken at a `HEAD` that has moved since
+    /// is named again, as one on screen is.
+    fn show_chosen(
+        &mut self,
+        card: CardId,
+        basis: &DiffBasis,
+        read_to: Option<ReadTo>,
+    ) -> Task<RepositoryAction> {
+        self.capture_native_viewport();
+        self.basis_resolution = None;
+        self.followed = None;
+        self.departed = None;
+        self.pending_start = None;
+        self.pending_diff_source = None;
+        self.set_source_surface(SourceSurface::Diff);
+        if self.diff_basis != *basis {
+            self.diff_basis = basis.clone();
+            self.reset_diff_viewports();
+        }
+        if let Some(read_to) = read_to
+            && read_to.mode == self.diff_mode
+            && read_to.ignore_whitespace == self.diff_ignore_whitespace
+        {
+            self.apply_diff_viewport(read_to.anchor);
+        }
+        Task::batch([
+            self.ensure_current_diff(card),
+            self.restore_visible_scroll(),
+            self.refresh_head_basis(card),
+        ])
+    }
+
+    /// Goes to a place in the buffer that is open, or beside it.
     fn return_to(
         &mut self,
         card: CardId,
-        view: &View,
+        place: &Place,
     ) -> Result<Task<RepositoryAction>, RevealRefusal> {
-        let View::File { editor, preview } = view else {
+        if let Some(basis) = place.chosen() {
+            if self.is_saving() || self.current_disk_comparison().is_some() {
+                return Err(RevealRefusal::Busy);
+            }
+            return Ok(self.show_chosen(card, basis, place.read_to));
+        }
+        let View::File { editor, preview } = &place.view else {
             return Err(RevealRefusal::NotInBuffer);
         };
         if let Some(scroll) = preview {
@@ -615,6 +688,115 @@ mod tests {
         load(&mut runtime, card, "a.rs");
         assert_eq!(at(&runtime).0, "a.rs");
         assert!(!runtime.shows_diff());
+    }
+
+    /// The branch's changes to a file, as far as `head`.
+    fn branch(head: u8) -> DiffBasis {
+        DiffBasis::MergeBaseToHead {
+            base_ref: crate::repository::ValidatedRefName::parse("refs/heads/main").unwrap(),
+            head: super::super::tests::fixture_oid(head),
+            merge_base: super::super::tests::fixture_oid(9),
+        }
+    }
+
+    fn read_changes(runtime: &mut RepositoryRuntime, basis: DiffBasis, above: &str) {
+        let new = super::super::tests::numbered(1..=200);
+        let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+            old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+        });
+        let model = crate::diff_view::build_diff(&old, &format!("{above}{new}"));
+        runtime.set_diff_state(
+            basis,
+            DiffState::ready(super::super::tests::staged_text_diff(model)),
+        );
+    }
+
+    fn choose(runtime: &mut RepositoryRuntime, card: CardId, basis: DiffBasis) {
+        drop(runtime.update(RepositoryAction::ApplyDiffBasis {
+            card,
+            basis: basis.clone(),
+        }));
+        read_changes(runtime, basis, "");
+    }
+
+    /// The comparison is beside the file, so text not saved yet holds nobody
+    /// back from it.
+    #[test]
+    fn back_returns_to_a_comparison_chosen_in_the_toolbar() {
+        use super::super::{test_support::read_line, tests::top_text};
+        let card = CardId::new();
+        let mut runtime = browser(card, &["a.rs"]);
+        choose(&mut runtime, card, branch(1));
+        read_line(&mut runtime, card, 120);
+        drop(runtime.go_to_line(card, 4, None));
+        drop(runtime.update(RepositoryAction::EditorAction {
+            card,
+            action: text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+        }));
+        assert!(!runtime.shows_diff());
+        assert!(runtime.is_dirty());
+
+        assert!(!runtime.travel_needs_reader(Travel::Back));
+        travel(&mut runtime, card, Travel::Back);
+        assert!(runtime.shows_diff());
+        assert_eq!(runtime.diff_basis, branch(1));
+        assert_eq!(top_text(&runtime), "line 120");
+        assert!(runtime.is_dirty(), "the text is still there");
+        travel(&mut runtime, card, Travel::Forward);
+        assert!(!runtime.shows_diff());
+        assert_eq!(at(&runtime), ("a.rs".into(), 4));
+
+        // Another one looked at since does not lose the place in the first.
+        choose(
+            &mut runtime,
+            card,
+            DiffBasis::CommitToParent {
+                oid: super::super::tests::fixture_oid(1),
+                parent: None,
+            },
+        );
+        travel(&mut runtime, card, Travel::Back);
+        assert_eq!(runtime.diff_basis, branch(1));
+        assert_eq!(top_text(&runtime), "line 120");
+    }
+
+    /// From another file, the file itself is opened too, to edit. A commit
+    /// made meanwhile is in the branch's changes.
+    #[test]
+    fn back_from_another_file_returns_to_the_comparison_chosen() {
+        use super::super::{test_support::read_line, tests::top_text};
+        let card = CardId::new();
+        let mut runtime = browser(card, &["a.rs", "b.rs"]);
+        choose(&mut runtime, card, branch(1));
+        read_line(&mut runtime, card, 120);
+        open(&mut runtime, card, "b.rs");
+        assert!(!runtime.shows_diff());
+
+        runtime.list_head = Some(Some(
+            super::super::tests::fixture_oid(2).as_str().to_owned(),
+        ));
+        travel(&mut runtime, card, Travel::Back);
+        load(&mut runtime, card, "a.rs");
+        assert!(runtime.shows_diff());
+        assert_eq!(runtime.diff_basis, branch(1));
+        assert_eq!(at(&runtime).0, "a.rs");
+        assert!(runtime.committed_selection.is_none());
+        read_changes(&mut runtime, branch(1), "");
+        assert_eq!(top_text(&runtime), "line 120");
+
+        assert!(
+            (runtime.head_refresh.as_ref()).is_some_and(|refresh| refresh.running),
+            "the branch as it is now is asked for"
+        );
+        let identity = runtime.current_identity(card, "a.rs".into());
+        drop(runtime.update(RepositoryAction::DiffBasisRefreshed {
+            identity,
+            previous: branch(1),
+            result: Ok(ResolvedBasis::Ready(branch(2))),
+        }));
+        read_changes(&mut runtime, branch(2), "new\nnew\n");
+        assert_eq!(runtime.diff_basis, branch(2));
+        assert_eq!(top_text(&runtime), "line 120");
     }
 
     /// Links give a pane that holds one file others in its place, whose
