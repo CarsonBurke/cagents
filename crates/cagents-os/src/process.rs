@@ -1015,6 +1015,13 @@ pub trait ProcessExecutor: Send + Sync {
         command: &CommandSpec,
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, ProcessFailure>;
+
+    /// Whether the time for the request these commands serve is up. What
+    /// changes files itself asks before each one, as its commands are refused
+    /// from then on.
+    fn out_of_time(&self) -> bool {
+        false
+    }
 }
 
 /// Runs commands as real child processes.

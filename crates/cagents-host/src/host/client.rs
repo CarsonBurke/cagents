@@ -12,6 +12,7 @@ use std::{
 
 use crate::{
     model::{HostSessionProof, TerminalId},
+    process::clock::BootInstant,
     terminal_ipc::{
         ClientEnvelope, ClientRequest, DAEMON_DRAINING, FrameCodec, FrameError, LIST_PAGE_BYTES,
         MAX_CLIENT_FRAME_BYTES, MAX_FRAME_BYTES, MAX_INPUT_BYTES, MAX_RESUME_TERMINALS,
@@ -20,7 +21,7 @@ use crate::{
         ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
         WireTerminalEvent,
         capabilities::{Capabilities, Capability, Hello, read_hello},
-        named::Frame as RequestFrame,
+        named::{Frame as RequestFrame, Operation as _, RepositoryChange},
         validate_proof,
     },
 };
@@ -408,6 +409,9 @@ fn serve_connection_inner<R: Into<Answer>>(
     let mut negotiated = Capabilities::default();
     let mut person_shell = false;
     let mut pending_transcript = None;
+    // When this client was last told something: the earliest it can have asked
+    // for what comes next, as a window asks for one thing at a time.
+    let mut told = BootInstant::now();
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
     loop {
@@ -421,6 +425,11 @@ fn serve_connection_inner<R: Into<Answer>>(
             match frame {
                 Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None), None),
                 Ok(Some(RequestFrame::Named(frame))) => {
+                    if frame.capability() == Some(RepositoryChange::CAPABILITY) {
+                        host.client_standing().record_asked(client_id, told);
+                    }
+                    // No later than any answer to this.
+                    told = BootInstant::now();
                     if !named::serve(
                         &host,
                         client_id,
@@ -634,6 +643,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                 proof: proof.clone(),
                 resumed,
             };
+            told = BootInstant::now();
             if delivery
                 .push(
                     super::delivery::Outbound::response(
@@ -743,6 +753,9 @@ fn serve_connection_inner<R: Into<Answer>>(
         let transcript = pending_transcript
             .as_ref()
             .and_then(|recording| recording.for_request(&request));
+        if matches!(request, ClientRequest::DeviceOperation { .. }) {
+            host.client_standing().record_asked(client_id, told);
+        }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             handle(&host, client_id, request, &reader, transcript)
         }))
@@ -757,6 +770,8 @@ fn serve_connection_inner<R: Into<Answer>>(
         if releases_retention {
             crate::daemon::wake();
         }
+        // Before the answer, which the client hears later still.
+        told = BootInstant::now();
         match outcome {
             Ok((response, extras, shutdown)) => {
                 #[cfg(feature = "development")]

@@ -33,6 +33,8 @@ pub use device_review::{
 pub use history_mutations::HistoryMutations;
 pub use index::Index;
 
+#[cfg(feature = "ui")]
+use cagents::device_service::repository_change;
 use cagents::github::{
     BranchHead, BranchPullRequest, GitHubAvailability, GitHubRepoKey, GitHubService, PullRequest,
 };
@@ -496,7 +498,12 @@ pub fn answer_repository(
         return answer_here(request, cancellation);
     }
     if request.stoppable() {
-        return change_device(&request, cancellation);
+        return change_device(&request, |encoded| {
+            repository_change::change(encoded, cancellation)
+        });
+    }
+    if changes_whole(&request) {
+        return change_device(&request, repository_change::change_whole);
     }
     ask_device(request, cagents::device_service::request_for_reader)
 }
@@ -529,27 +536,42 @@ fn answer_here(
     .map_err(|error| error.to_string())
 }
 
-/// Has the device make a change that `cancellation` stops there. An error
-/// says that it wasn't made: one whose answer never came, or can't be read,
-/// is an outcome nobody knows.
+/// Whether a device makes this change of its checkout to the end, whatever
+/// its window does, and says what became of it.
+#[cfg(feature = "ui")]
+fn changes_whole(request: &RepositoryRequest) -> bool {
+    matches!(
+        request,
+        RepositoryRequest::StageWithConflictMarkers(_)
+            | RepositoryRequest::Unstage(_)
+            | RepositoryRequest::ApplyIndexPatch(_)
+            | RepositoryRequest::Discard(_)
+            | RepositoryRequest::DiscardUndoably(_)
+            | RepositoryRequest::RestoreDiscarded { .. }
+            | RepositoryRequest::Abort { .. }
+            | RepositoryRequest::DropStash { .. }
+    )
+}
+
+/// Has the device make a change by asking `send`. An error says that it wasn't
+/// made: one whose answer never came, or can't be read, is an outcome nobody
+/// knows.
 #[cfg(feature = "ui")]
 fn change_device(
     request: &RepositoryRequest,
-    cancellation: &CancellationToken,
+    send: impl FnOnce(String) -> Result<String, repository_change::Failure>,
 ) -> Result<RepositoryReply, String> {
-    use cagents::device_service::repository_change::change;
-
     let encoded = serde_json::to_string(request).map_err(|error| error.to_string())?;
-    device_changed(request, change(encoded, cancellation))
+    device_changed(request, send(encoded))
 }
 
 /// What the device's `answer` to `request` says became of it.
 #[cfg(feature = "ui")]
 fn device_changed(
     request: &RepositoryRequest,
-    answer: Result<String, cagents::device_service::repository_change::Failure>,
+    answer: Result<String, repository_change::Failure>,
 ) -> Result<RepositoryReply, String> {
-    use cagents::device_service::repository_change::Failure;
+    use repository_change::Failure;
 
     match answer {
         Ok(reply) => Ok(serde_json::from_str(&reply).unwrap_or_else(|error| {
@@ -563,10 +585,12 @@ fn device_changed(
     }
 }
 
-/// The reply to a stoppable `request` whose own was lost for `reason`.
+/// The reply to a changing `request` whose own was lost for `reason`.
 #[cfg(feature = "ui")]
 fn outcome_unknown(request: &RepositoryRequest, reason: String) -> RepositoryReply {
-    use cagents::repository::{CommitOutcome, MutationFailure, MutationOutcome, PushOutcome};
+    use cagents::repository::{
+        CommitOutcome, Discarded, MutationFailure, MutationOutcome, PushOutcome,
+    };
 
     let failure = MutationFailure::Rejected { reason };
     match request {
@@ -575,6 +599,11 @@ fn outcome_unknown(request: &RepositoryRequest, reason: String) -> RepositoryRep
         }
         RepositoryRequest::Push(_) | RepositoryRequest::PushCommit { .. } => {
             RepositoryReply::Push(PushOutcome::OutcomeUnknown { failure })
+        }
+        RepositoryRequest::DiscardUndoably(_) | RepositoryRequest::RestoreDiscarded { .. } => {
+            RepositoryReply::Discarded(Discarded::nothing_saved(MutationOutcome::OutcomeUnknown {
+                failure,
+            }))
         }
         _ => RepositoryReply::Mutation(MutationOutcome::OutcomeUnknown { failure }),
     }
@@ -634,3 +663,6 @@ fn ask_device<E: From<String>>(
 }
 
 cagents::test_binary_setup!();
+
+#[cfg(all(test, feature = "ui"))]
+mod device_answer_tests;

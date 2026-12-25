@@ -124,6 +124,12 @@ panel says that it may or may not have finished and reads the checkout again.
 Closing the window or losing the connection by itself cancels nothing. A device
 on an older cagents runs each to its end, and the window offers no **Cancel**.
 
+A window waits up to two minutes for a change of a checkout on the device, such
+as a discard. The device doesn't start one that its window may have given up on,
+however long the connection, another change or sleep held it up, and says so
+where it can. A device on an older cagents may still make the change later; the
+panel then says that it may or may not have finished.
+
 **Cancel checkout** stops checking a pull request out into a worktree that the
 device already has, as it does here. A new push to the pull request stops it
 too. The worktree and its branch are left as they were. A checkout that has

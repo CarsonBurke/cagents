@@ -3747,7 +3747,10 @@ impl Cagents {
                 recovery,
                 outcome,
             } => {
-                if let Ok(outcome) = &outcome {
+                // One that nobody knows the end of can be asked for again.
+                if let Ok(outcome) = &outcome
+                    && !matches!(outcome.outcome, MutationOutcome::OutcomeUnknown { .. })
+                {
                     self.sidebar_state
                         .settle_discard_undo(&key, &recovery, outcome);
                 }

@@ -21871,6 +21871,16 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         (Err("the device is unreachable".to_owned()), true),
         (
             Ok(Box::new(crate::repository::Discarded::nothing_saved(
+                MutationOutcome::OutcomeUnknown {
+                    failure: crate::repository::MutationFailure::Rejected {
+                        reason: "the connection closed".into(),
+                    },
+                },
+            ))),
+            true,
+        ),
+        (
+            Ok(Box::new(crate::repository::Discarded::nothing_saved(
                 MutationOutcome::Applied { paths: Vec::new() },
             ))),
             false,

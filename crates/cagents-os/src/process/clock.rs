@@ -8,8 +8,11 @@
 //! reads that clock. [`since_boot`] is the clock for ordering events: it keeps
 //! counting through sleep and no change of the wall clock moves it.
 
-use std::io;
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    ops::{Add, Sub},
+    time::{Duration, Instant},
+};
 
 /// The current time on the clock the kernel dates process starts by, in the
 /// units process records and lineage launches carry start times in. It is
@@ -108,6 +111,44 @@ impl SleepWatch {
     }
 }
 
+/// A moment on the clock of [`since_boot`]. [`Instant`]
+/// stands still while a computer sleeps, so a request that waited here
+/// overnight would look as if it had just been made. This one tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BootInstant(Duration);
+
+impl BootInstant {
+    /// # Panics
+    ///
+    /// Panics when the clock cannot be read, as
+    /// [`Instant::now`] does.
+    pub fn now() -> Self {
+        Self(since_boot().expect("the boot clock can be read"))
+    }
+
+    /// How long until this moment, or nothing once it has passed.
+    pub fn remaining(self) -> Duration {
+        self.0.saturating_sub(Self::now().0)
+    }
+}
+
+impl Add<Duration> for BootInstant {
+    type Output = Self;
+
+    fn add(self, duration: Duration) -> Self {
+        Self(self.0.saturating_add(duration))
+    }
+}
+
+impl Sub<Duration> for BootInstant {
+    type Output = Self;
+
+    /// No earlier than the boot.
+    fn sub(self, duration: Duration) -> Self {
+        Self(self.0.saturating_sub(duration))
+    }
+}
+
 /// When, by the wall clock, the process `pid` began, given the start time
 /// the kernel dated it by. Linux keeps no per-process wall-clock start, so
 /// the process's age on the boot clock is subtracted from the wall clock now,
@@ -195,6 +236,17 @@ mod tests {
         assert_eq!(watch.note((woke.0 + seconds(1), woke.1 + seconds(1))), None);
         // Looking now, nobody slept.
         assert_eq!(SleepWatch::new(seconds(5)).slept(), None);
+    }
+
+    #[test]
+    fn what_remains_until_a_moment_ends_with_it() {
+        let hour = Duration::from_secs(3600);
+        let now = BootInstant::now();
+        let remaining = (now + hour).remaining();
+        assert!(remaining <= hour && remaining > hour / 2, "{remaining:?}");
+        assert_eq!(now.remaining(), Duration::ZERO);
+        assert_eq!((now - hour).remaining(), Duration::ZERO);
+        assert!(now - hour < now && now < now + hour);
     }
 
     #[cfg(target_os = "macos")]

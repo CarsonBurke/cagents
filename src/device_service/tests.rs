@@ -525,6 +525,67 @@ fn git_output(root: &std::path::Path, arguments: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
+/// Device files' changes, whose window went on without them.
+#[test]
+fn a_git_change_asked_for_too_long_ago_is_not_made() {
+    use crate::process::clock::BootInstant;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "--template="]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(root.join("notes"), "committed\n").unwrap();
+    git_output(&root, &["add", "notes"]);
+    git_output(&root, &["commit", "-qm", "first"]);
+    std::fs::write(root.join("notes"), "staged\n").unwrap();
+    git_output(&root, &["add", "notes"]);
+    std::fs::write(root.join("notes"), "newer\n").unwrap();
+    let state = || {
+        [
+            git_output(&root, &["rev-parse", "HEAD"]),
+            git_output(&root, &["ls-files", "--stage"]),
+            git_output(&root, &["for-each-ref"]),
+        ]
+    };
+    let ask = |operation, asked| {
+        execute_asked(
+            Operation::Git {
+                root: root.clone(),
+                operation,
+            },
+            asked,
+        )
+    };
+    let before = state();
+    let long_ago = BootInstant::now() - DEVICE_GIT_STARTS_WITHIN;
+    let paths = || vec![PathBuf::from("notes")];
+    for change in [
+        GitOperation::Stage { paths: paths() },
+        GitOperation::Unstage { paths: paths() },
+        GitOperation::Commit {
+            message: "second".into(),
+        },
+        GitOperation::CreateWorktree {
+            name: "late".into(),
+            branch: "late".into(),
+        },
+    ] {
+        let shown = format!("{change:?}");
+        assert_eq!(
+            ask(change, long_ago),
+            Err(STARTED_TOO_LATE.to_owned()),
+            "{shown}"
+        );
+        assert_eq!(state(), before, "{shown}");
+    }
+
+    ask(GitOperation::Status, long_ago).unwrap();
+    ask(GitOperation::Stage { paths: paths() }, BootInstant::now()).unwrap();
+    assert_ne!(state(), before);
+}
+
 #[test]
 fn device_navigation_resolves_a_separate_primary_checkout() {
     let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(

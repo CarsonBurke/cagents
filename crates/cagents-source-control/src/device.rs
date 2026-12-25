@@ -7,9 +7,11 @@ use super::{
     CancellationToken, RepositoryReply, RepositoryRequest, RepositoryService, UNREADABLE_REQUEST,
     run,
 };
-use cagents::device_service::{MAX_DEVICE_IMAGE_BYTES, Reply, mutation_lock};
+use cagents::device_service::{MAX_DEVICE_IMAGE_BYTES, Reply, STARTED_TOO_LATE, mutation_lock};
 use cagents::fs_safety;
-use cagents::process::{CommandSpec, ProcessFailure, ProcessOutput, SystemProcessExecutor};
+use cagents::process::{
+    CommandSpec, ProcessFailure, ProcessOutput, SystemProcessExecutor, clock::BootInstant,
+};
 use cagents::repository::{
     MentionFilesRead, MentionFilesUnavailable, PullHow, ReviewFailure, editor_file::SaveExpectation,
 };
@@ -17,36 +19,45 @@ use std::{
     os::fd::BorrowedFd,
     path::PathBuf,
     sync::{Mutex, MutexGuard, PoisonError, TryLockError},
-    time::Instant,
 };
 
 pub fn execute(request: String) -> Result<Reply, String> {
-    execute_for_peer(request, None)
+    execute_for_peer(request, None, BootInstant::now())
 }
 
+/// Answers a request of a window that has waited since `asked` at the
+/// earliest. A change that the window may have given up on isn't started.
 pub fn execute_for_peer(
     request: String,
     output_peer: Option<BorrowedFd<'_>>,
+    asked: BootInstant,
 ) -> Result<Reply, String> {
-    serde_json::from_str(&request)
-        .map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))
-        .and_then(|request| execute_request_for_peer(request, output_peer))
+    let request =
+        serde_json::from_str(&request).map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))?;
+    repository(request, MAX_DEVICE_IMAGE_BYTES, output_peer, asked, None).map(Reply::Repository)
 }
 
 pub fn execute_request_for_peer(
     request: RepositoryRequest,
     output_peer: Option<BorrowedFd<'_>>,
 ) -> Result<Reply, String> {
-    repository(request, MAX_DEVICE_IMAGE_BYTES, output_peer, None).map(Reply::Repository)
+    repository(
+        request,
+        MAX_DEVICE_IMAGE_BYTES,
+        output_peer,
+        BootInstant::now(),
+        None,
+    )
+    .map(Reply::Repository)
 }
 
 /// Makes a change that `cancellation` stops, also while it waits for another
 /// change to the same worktree, and returns the reply as JSON. Refuses one
-/// that stopping could leave half done. Its window has waited for it since it
-/// `arrived`, so its time limits count from then.
+/// that stopping could leave half done. Its window has waited for it since
+/// `asked` at the earliest, so its time limits count from then.
 pub fn change(
     request: &str,
-    arrived: Instant,
+    asked: BootInstant,
     cancellation: &CancellationToken,
 ) -> Result<String, String> {
     let request: RepositoryRequest =
@@ -56,18 +67,13 @@ pub fn change(
             "{UNREADABLE_REQUEST}: this change can't be cancelled"
         ));
     }
-    let awaited = Awaited {
-        arrived,
-        cancellation,
-    };
-    repository(request, MAX_DEVICE_IMAGE_BYTES, None, Some(awaited))
-}
-
-/// A change that its window waits for and can cancel.
-#[derive(Clone, Copy)]
-struct Awaited<'a> {
-    arrived: Instant,
-    cancellation: &'a CancellationToken,
+    repository(
+        request,
+        MAX_DEVICE_IMAGE_BYTES,
+        None,
+        asked,
+        Some(cancellation),
+    )
 }
 
 /// The largest diff side a device sends. Two of them, escaped as JSON, stay
@@ -94,12 +100,14 @@ fn select_repository_worktree(request: &mut RepositoryRequest) -> Result<PathBuf
     Ok(worktree)
 }
 
-/// Answers a device window's source-control request, as JSON text.
+/// Answers a device window's source-control request, as JSON text. The window
+/// asked for it at `asked` or later.
 fn repository(
     mut request: RepositoryRequest,
     reply_limit: usize,
     output_peer: Option<BorrowedFd<'_>>,
-    awaited: Option<Awaited<'_>>,
+    asked: BootInstant,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<String, String> {
     if matches!(&request, RepositoryRequest::WriteFile(write)
         if !matches!(write.expected, SaveExpectation::Observed { .. }))
@@ -170,10 +178,14 @@ fn repository(
         RepositoryRequest::WriteFile(write) => Some(mutation_lock(worktree.join(&write.path))),
         _ => selected.as_ref().map(|_| mutation_lock(worktree)),
     };
-    // The window's wait began before this one's, so its limits do too.
-    let since = awaited.map_or_else(Instant::now, |awaited| awaited.arrived);
+    // The window's wait began before this one's, so a change's limits do too.
+    // A read does no harm late, and may come on a connection idle for long.
+    let since = if request.mutates() {
+        asked
+    } else {
+        BootInstant::now()
+    };
     let limits = DeadlineExecutor::for_request(&request, since);
-    let cancellation = awaited.map(|awaited| awaited.cancellation);
     let _guard = match (&lock, cancellation) {
         (Some(lock), Some(cancellation)) => match lock_unless(lock, cancellation) {
             Some(guard) => Some(guard),
@@ -187,10 +199,7 @@ fn repository(
             .as_ref()
             .is_some_and(DeadlineExecutor::waited_too_long)
     {
-        return preflight_failed(
-            "Another change in this worktree took too long, so this one wasn't started. Try again."
-                .into(),
-        );
+        return preflight_failed(STARTED_TOO_LATE.into());
     }
     if let Some(selected) = &selected
         && let Err(error) = cagents::repository::check_checkout_location(selected)
@@ -257,17 +266,19 @@ impl cagents::process::ProcessExecutor for MentionExecutor<'_> {
     }
 }
 
-/// Bounds a request that waits on the network or on hooks: a commit, whose
-/// window would otherwise stop waiting before Git's own limit ends it and
-/// never learn what a hook said, a push, which holds the
-/// device's mutation lock across it and every reconciliation command, even
-/// those that deliberately use a fresh cancellation token, and gh's GitHub
-/// reads and pull request creation, which would otherwise outlive the
-/// window's wait and pile up behind each other on the device.
+/// Bounds a change of the checkout, and what else waits on the network.
+///
+/// A window that hears nothing for two minutes says so and lets the person
+/// go on. A change it asked for must not be made after that: a discard would
+/// take whatever was written since. So a change that couldn't start in time
+/// is refused, and one that did is over, every reconciliation command
+/// included, while its window still waits to hear what a hook said. gh's
+/// GitHub reads and pull request creation would otherwise pile up behind each
+/// other on the device.
 struct DeadlineExecutor {
-    deadline: Instant,
+    deadline: BootInstant,
     /// A change that starts later than this would likely be cut off half way.
-    latest_start: Instant,
+    latest_start: BootInstant,
     /// The longest any one command may run.
     per_command: std::time::Duration,
     /// A review's: its output is capped to fit in the answer, and its Git
@@ -356,7 +367,7 @@ impl DeadlineExecutor {
     /// The limits for `request`, when it may take long. Each fits within the
     /// two minutes that the window waits for the device's answer, which it has
     /// done `since` then.
-    fn for_request(request: &RepositoryRequest, since: Instant) -> Option<Self> {
+    fn for_request(request: &RepositoryRequest, since: BootInstant) -> Option<Self> {
         use std::time::Duration;
         // A command is capped below the whole budget to leave room for a
         // follow-up check after one times out.
@@ -370,15 +381,9 @@ impl DeadlineExecutor {
             RepositoryRequest::Statuses { .. } => {
                 (Duration::from_secs(60), Duration::from_secs(20))
             }
-            RepositoryRequest::Commit { .. }
-            | RepositoryRequest::Continue { .. }
-            | RepositoryRequest::Skip { .. } => {
-                (Duration::from_secs(110), Duration::from_secs(105))
-            }
             RepositoryRequest::GitHub { .. } | RepositoryRequest::CreatePullRequest { .. } => {
                 (Duration::from_secs(90), Duration::from_secs(60))
             }
-            RepositoryRequest::Fetch { .. } => (Duration::from_secs(110), Duration::from_secs(105)),
             // What is left settles what became of it, and takes it off the list.
             RepositoryRequest::Stash { .. } | RepositoryRequest::RestoreStash { .. } => {
                 (Duration::from_secs(110), Duration::from_secs(60))
@@ -387,6 +392,9 @@ impl DeadlineExecutor {
             RepositoryRequest::Pull { .. } => (Duration::from_secs(110), Duration::from_secs(60)),
             // A review's operation may page through several reads.
             RepositoryRequest::Review { .. } => (Duration::from_secs(100), Duration::from_secs(60)),
+            // It replaces only what the window last read, however late it is.
+            RepositoryRequest::WriteFile(_) => return None,
+            request if request.mutates() => (Duration::from_secs(110), Duration::from_secs(105)),
             _ => return None,
         };
         let deadline = since + budget;
@@ -399,7 +407,7 @@ impl DeadlineExecutor {
     }
 
     fn waited_too_long(&self) -> bool {
-        Instant::now() > self.latest_start
+        BootInstant::now() > self.latest_start
     }
 }
 
@@ -410,7 +418,7 @@ impl cagents::process::ProcessExecutor for DeadlineExecutor {
         cancellation: &cagents::process::CancellationToken,
     ) -> Result<cagents::process::ProcessOutput, cagents::process::ProcessFailure> {
         use cagents::process::{ProcessFailureKind, SystemProcessExecutor, process_failure};
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let remaining = self.deadline.remaining();
         // A join that is cut off has to be undone, so it doesn't start without
         // time for that.
         let join = is_join(command);
@@ -436,5 +444,9 @@ impl cagents::process::ProcessExecutor for DeadlineExecutor {
             command.stderr_limit = command.stderr_limit.min(MAX_REVIEW_STDOUT_BYTES / 4);
         }
         SystemProcessExecutor.execute(&command, cancellation)
+    }
+
+    fn out_of_time(&self) -> bool {
+        self.deadline.remaining().is_zero()
     }
 }
