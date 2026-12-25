@@ -24,6 +24,16 @@ pub(super) fn ssh_exit_diagnostics(
     (unreachable, diagnostic)
 }
 
+/// The lines SSH and what it ran wrote to stderr, but not where SSH says
+/// that a shared connection's socket no longer answers: it goes on to connect
+/// on its own, so that explains nothing that follows.
+pub(super) fn telling_lines(stderr: &str) -> impl DoubleEndedIterator<Item = &str> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("Control socket connect("))
+}
+
 /// SSH's own complaint in what it wrote to stderr: its last line, without
 /// the `ssh: ` it starts with. Warnings it printed first are not the cause.
 /// SSH also exits 255 when the command it ran dies by a signal, after that
@@ -58,8 +68,6 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
     ];
     /// Lines that come between that reason and the end without explaining it.
     const PASSED_OVER: &[&str] = &[
-        // The user's own master left its socket behind, so SSH went on alone.
-        "Control socket connect(",
         "stdio forwarding failed",
         "kex_exchange_identification",
         "ssh_exchange_identification",
@@ -67,11 +75,7 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
         "**",
     ];
     let starts = |line: &str, with: &[&str]| with.iter().any(|start| line.starts_with(start));
-    let mut lines = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .rev();
+    let mut lines = telling_lines(stderr).rev();
     let mut line = lines.next()?;
     let mut before_login = false;
     if starts(line, PROXIED_END) {
@@ -198,6 +202,7 @@ mod tests {
     #[test]
     fn a_connection_through_a_proxy_fails_for_the_proxys_reason() {
         const ENDED: &str = "Connection closed by UNKNOWN port 65535\r\n";
+        const SOCKET: &str = "Control socket connect(/run/cm-studio): Permission denied\r\n";
         for (before, reason) in [
             (
                 "ssh: connect to host jump port 22: Connection refused\r\n",
@@ -253,6 +258,15 @@ mod tests {
         ] {
             assert_eq!(ssh_reason(stderr).as_deref(), Some(reason));
         }
+        // A dead socket is no refused login, and hides none of the rest.
+        assert_eq!(ssh_reason(SOCKET), None);
+        assert_eq!(
+            ssh_reason(&format!(
+                "ssh: connect to host studio port 22: No route to host\r\n{SOCKET}"
+            ))
+            .as_deref(),
+            Some("connect to host studio port 22: No route to host")
+        );
         // Without a proxy, an earlier warning is still not the cause.
         assert_eq!(
             ssh_reason("tunnel: slow\nConnection closed by 192.0.2.1 port 22").as_deref(),

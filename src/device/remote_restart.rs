@@ -3,7 +3,10 @@
 //! so this runs the device's own `cagents daemon restart` over SSH. What the
 //! device replies is shown to a person or handed back to it, never run here.
 
-use super::{Device, lone_ssh, remote_cli_command, ssh_diagnostics::ssh_reason};
+use super::{
+    Device, lone_ssh, remote_cli_command,
+    ssh_diagnostics::{ssh_reason, telling_lines},
+};
 use crate::daemon::restart::{CHECK_ARGUMENTS, CONFIRM_ARGUMENTS, Review};
 use serde_json::Value;
 use std::{
@@ -126,17 +129,10 @@ fn data(name: &str, reply: &Reply) -> Result<Value, String> {
             None => format!("The SSH connection to {name} closed before it answered."),
         });
     }
-    Err(
-        match reply
-            .stderr
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-        {
-            Some(line) => format!("{name} couldn't run cagents: {}", said(line)),
-            None => format!("{name} couldn't run cagents ({}).", reply.status),
-        },
-    )
+    Err(match telling_lines(&reply.stderr).next_back() {
+        Some(line) => format!("{name} couldn't run cagents: {}", said(line)),
+        None => format!("{name} couldn't run cagents ({}).", reply.status),
+    })
 }
 
 /// A device's own words, as one line a dialog can hold.
@@ -243,6 +239,15 @@ mod tests {
         assert_eq!(
             error(reply(127, "", "sh: cagents: not found\n")),
             "build-host couldn't run cagents: sh: cagents: not found"
+        );
+        let silent = error(reply(
+            1,
+            "",
+            "Control socket connect(/run/cm-build-host): Connection refused\n",
+        ));
+        assert!(
+            silent.starts_with("build-host couldn't run cagents ("),
+            "{silent}"
         );
         assert!(error(reply(0, "nothing\n", "")).contains("can't read"));
     }

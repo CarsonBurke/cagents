@@ -19,10 +19,14 @@
 //! directory, or a socket path SSH cannot bind, shares no master and
 //! connects on its own as before.
 //!
-//! The user's own multiplexing comes first. Where their SSH configuration
-//! sets a `ControlMaster` or `ControlPath` for the destination, sessions add
-//! only `ControlMaster=no`: they ride a master of the user's that listens and
-//! never become one, which would end with them.
+//! The user's own multiplexing comes first. While a master listens at the
+//! `ControlPath` their SSH configuration has for the destination, sessions
+//! add only `ControlMaster=no`: they ride it, and never become one, which
+//! would end with them. While none does, they share a master here as for any
+//! other destination, which leaves the user's socket alone. Theirs may open
+//! or close between that look and SSH's start. A session that found it open
+//! then connects on its own, and the next one shares; one that found it
+//! closed keeps to the master here.
 //!
 //! Generations. A master whose connection died without its knowing, as over
 //! a sleep or a network change, still accepts sessions on its socket until
@@ -144,7 +148,8 @@ pub(super) struct Plan {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) enum Route {
-    /// A connection of its own, or the user's own multiplexing.
+    /// Through the user's own master where one listens, or a connection of
+    /// its own.
     #[default]
     Alone,
     /// Through a shared master that listens.
@@ -184,11 +189,11 @@ pub(super) struct Destination {
     directory: PathBuf,
     host: String,
     name: String,
-    /// Whether the user multiplexes the destination themselves, in which case
-    /// its sessions share no master here. Asked only once a session is about
-    /// to connect and its route depends on the answer, since reading the
-    /// user's configuration runs `ssh -G`.
-    configured: fn(&str) -> bool,
+    /// Whether the user's own multiplexing carries sessions to the
+    /// destination now, in which case they share no master here. Asked only
+    /// once a session is about to connect and its route depends on the
+    /// answer, since reading the user's configuration runs `ssh -G`.
+    users_own: fn(&str) -> bool,
     lock: PathBuf,
     down: PathBuf,
     reached: PathBuf,
@@ -205,7 +210,7 @@ impl Destination {
         // As the daemon bridges prepare it.
         crate::secure_file::prepare_private_directory(&runtime).ok()?;
         Some(Self {
-            configured: configured_multiplexing,
+            users_own: users_own_carries,
             ..Self::in_directory(&runtime, host)?
         })
     }
@@ -223,31 +228,25 @@ impl Destination {
             reached: directory.join(format!("{name}.reached")),
             generation: directory.join(format!("{name}.generation")),
             host: host.to_owned(),
-            configured: |_| false,
+            users_own: |_| false,
             name,
             directory,
         })
     }
 
-    /// The same destination where `configured` says whether the user
-    /// multiplexes it themselves.
+    /// The same destination where `users_own` says whether the user's own
+    /// multiplexing carries sessions to it.
     #[cfg(test)]
-    pub(super) fn configured(mut self, configured: fn(&str) -> bool) -> Self {
-        self.configured = configured;
+    fn users_own(mut self, users_own: fn(&str) -> bool) -> Self {
+        self.users_own = users_own;
         self
-    }
-
-    /// The same destination where the user multiplexes it themselves.
-    #[cfg(test)]
-    pub(super) fn configured_by_user(self) -> Self {
-        self.configured(|_| true)
     }
 
     /// The current generation's master, when sessions may share one and SSH
     /// can bind its socket here.
     pub(super) fn master(&self) -> Option<Master> {
         self.generation_master()
-            .filter(|_| !(self.configured)(&self.host))
+            .filter(|_| !(self.users_own)(&self.host))
     }
 
     /// The current generation's master, where it listens and sessions may
@@ -255,11 +254,11 @@ impl Destination {
     fn listening(&self) -> Option<Master> {
         self.generation_master()
             .filter(|master| master_listening(&master.control))
-            .filter(|_| !(self.configured)(&self.host))
+            .filter(|_| !(self.users_own)(&self.host))
     }
 
     /// The current generation's master, if SSH can bind its socket here,
-    /// whether or not the user's configuration lets sessions share it.
+    /// whether or not the user's own carries sessions instead.
     fn generation_master(&self) -> Option<Master> {
         let generation = self.read_generation();
         let control =
@@ -677,27 +676,61 @@ fn private_directory(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether the user's own SSH configuration multiplexes `host`, as
-/// `ssh -G` resolves it. Read once per destination for the life of the
-/// process. When it cannot be read, the user's configuration is left to
-/// decide, as though it did.
-fn configured_multiplexing(host: &str) -> bool {
-    static CONFIGURED: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
-    if let Some(&configured) = CONFIGURED
+/// Whether the user's own multiplexing carries sessions to `host` now. Their
+/// configuration is read once per destination for the life of the process;
+/// whether a master of theirs listens is asked every time.
+fn users_own_carries(host: &str) -> bool {
+    static READ: LazyLock<Mutex<HashMap<String, Multiplexing>>> = LazyLock::new(Default::default);
+    let read = READ
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(host)
-    {
-        return configured;
+        .cloned();
+    let multiplexing = read.unwrap_or_else(|| {
+        let configuration = resolved_configuration(configuration_command(host, None));
+        let multiplexing = Multiplexing::of(configuration.as_deref());
+        READ.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(host.to_owned(), multiplexing.clone());
+        multiplexing
+    });
+    multiplexing.carries()
+}
+
+/// What the user's own SSH configuration says of multiplexing a destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Multiplexing {
+    /// It could not be read, so it is left to decide.
+    Unread,
+    /// It has no socket for a master, without which `ControlMaster` does
+    /// nothing.
+    Off,
+    /// Its `ControlPath`, where a master of the user's may listen, whatever
+    /// its `ControlMaster`.
+    At(String),
+}
+
+impl Multiplexing {
+    /// By what `ssh -G` printed, which has the path with its tokens replaced.
+    fn of(configuration: Option<&str>) -> Self {
+        let Some(configuration) = configuration else {
+            return Self::Unread;
+        };
+        configuration
+            .lines()
+            .find_map(|line| line.strip_prefix("controlpath "))
+            .filter(|path| *path != "none")
+            .map_or(Self::Off, |path| Self::At(path.to_owned()))
     }
-    let configured = resolved_configuration(configuration_command(host, None))
-        .as_deref()
-        .is_none_or(multiplexes);
-    CONFIGURED
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(host.to_owned(), configured);
-    configured
+
+    /// Whether sessions go by it now rather than share a master here.
+    fn carries(&self) -> bool {
+        match self {
+            Self::Unread => true,
+            Self::Off => false,
+            Self::At(path) => master_listening(path),
+        }
+    }
 }
 
 /// `ssh -G` for `host`, by the user's configuration or by `file`.
@@ -737,20 +770,6 @@ fn resolved_configuration(mut command: Command) -> Option<String> {
             None
         }
     }
-}
-
-/// Whether resolved SSH configuration multiplexes: a `ControlMaster` other
-/// than `no`, or any `ControlPath`, which the user may have a master of
-/// their own listening on.
-fn multiplexes(configuration: &str) -> bool {
-    configuration.lines().any(|line| {
-        let mut words = line.split_whitespace();
-        match (words.next(), words.next()) {
-            (Some("controlmaster"), Some(value)) => !matches!(value, "false" | "no"),
-            (Some("controlpath"), Some(value)) => value != "none",
-            _ => false,
-        }
-    })
 }
 
 /// The transient scope a shared master starts in.
@@ -1339,12 +1358,47 @@ mod tests {
         }
     }
 
-    /// Where the user multiplexes the destination themselves, sessions use
-    /// their settings: no shared master.
+    /// A master of the user's own carries sessions while it listens, even
+    /// beside one here. Before it opens and after it closes, they start and
+    /// join the one here, as for anyone who multiplexes nothing.
     #[test]
-    fn a_destination_the_user_multiplexes_shares_no_master() {
+    fn sessions_ride_the_users_own_master_only_while_it_listens() {
+        use std::{os::unix::net::UnixListener, sync::OnceLock};
+        static THEIRS: OnceLock<String> = OnceLock::new();
+        fn theirs(_: &str) -> bool {
+            Multiplexing::At(THEIRS.get().unwrap().clone()).carries()
+        }
         let root = tempfile::tempdir().unwrap();
-        let destination = destination(root.path()).configured_by_user();
+        let path = THEIRS.get_or_init(|| root.path().join("cm").to_str().unwrap().to_owned());
+        let destination = destination(root.path()).users_own(theirs);
+        let now = SystemTime::now();
+        let next = || route(destination.admission(false, None, || true, now));
+
+        // Configured, theirs closed.
+        let (Route::Lead(master), true) = next() else {
+            panic!("starts a master here")
+        };
+        // Theirs opens.
+        let open = UnixListener::bind(path).unwrap();
+        assert_eq!(destination.master(), None);
+        assert_eq!(next(), (Route::Alone, false));
+        let _here = UnixListener::bind(&master.control).unwrap();
+        assert_eq!(destination.listening(), None);
+        assert_eq!(next(), (Route::Alone, false));
+        // Theirs closes, and leaves its socket behind as one that is killed
+        // does.
+        drop(open);
+        assert!(Path::new(path).exists());
+        assert_eq!(destination.listening(), Some(master.clone()));
+        assert_eq!(next(), (Route::Join(master), false));
+    }
+
+    /// Where the user's configuration cannot be read, it decides: no shared
+    /// master.
+    #[test]
+    fn an_unread_configuration_shares_no_master() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = destination(root.path()).users_own(|_| Multiplexing::of(None).carries());
         assert_eq!(destination.master(), None);
         assert_eq!(
             route(destination.admission(false, None, || true, SystemTime::now())),
@@ -1357,11 +1411,11 @@ mod tests {
     /// the device may be down, one dial at a time finds out for all.
     #[test]
     fn connections_of_their_own_go_side_by_side_unless_the_device_may_be_down() {
-        for configured_by_user in [false, true] {
+        for users_own in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let destination = destination(root.path());
-            let destination = if configured_by_user {
-                destination.configured_by_user()
+            let destination = if users_own {
+                destination.users_own(|_| true)
             } else {
                 destination
             };
@@ -1423,8 +1477,8 @@ mod tests {
             false
         }
         let root = tempfile::tempdir().unwrap();
-        let window = destination(root.path()).configured(read);
-        let other = destination(root.path()).configured(read);
+        let window = destination(root.path()).users_own(read);
+        let other = destination(root.path()).users_own(read);
         let trials = std::cell::Cell::new(0);
         let leads = || {
             trials.set(trials.get() + 1);
@@ -1468,30 +1522,43 @@ mod tests {
     }
 
     #[test]
-    fn resolved_configuration_says_whether_the_user_multiplexes() {
-        let defaults =
-            "user marvin\nhostname studio\nport 22\ncontrolmaster false\ncontrolpersist no\n";
-        assert!(!multiplexes(defaults));
-        assert!(multiplexes(
-            "controlmaster auto\ncontrolpath /home/marvin/.ssh/cm-%C\ncontrolpersist 600\n"
-        ));
-        assert!(multiplexes("controlmaster true\n"));
-        assert!(multiplexes(
-            "controlmaster false\ncontrolpath /tmp/master\n"
-        ));
-        assert!(!multiplexes("controlmaster false\ncontrolpath none\n"));
+    fn resolved_configuration_says_where_the_users_master_listens() {
+        let at = |path: &str| Multiplexing::At(path.to_owned());
+        for (configuration, multiplexing) in [
+            (
+                "user me\nhostname studio\ncontrolmaster false\ncontrolpersist no\n",
+                Multiplexing::Off,
+            ),
+            // Without a socket, SSH shares nothing.
+            ("controlmaster auto\n", Multiplexing::Off),
+            ("controlmaster false\ncontrolpath none\n", Multiplexing::Off),
+            (
+                "controlmaster auto\ncontrolpath /home/me/.ssh/cm-0a1b\ncontrolpersist 600\n",
+                at("/home/me/.ssh/cm-0a1b"),
+            ),
+            // The user may start a master there by hand.
+            (
+                "controlmaster false\ncontrolpath /home/me/a folder/cm\n",
+                at("/home/me/a folder/cm"),
+            ),
+        ] {
+            assert_eq!(
+                Multiplexing::of(Some(configuration)),
+                multiplexing,
+                "{configuration}"
+            );
+        }
     }
 
-    /// OpenSSH's own resolution of a fixture configuration, never the user's:
-    /// one that multiplexes the destination keeps it for the user.
+    /// OpenSSH's own resolution of a fixture configuration, never the user's.
     #[test]
-    fn ssh_resolves_the_users_own_multiplexing() {
+    fn ssh_resolves_where_the_users_master_listens() {
         let root = tempfile::tempdir().unwrap();
         let configured = root.path().join("configured");
         fs::write(
             &configured,
             format!(
-                "Host studio\n  ControlMaster auto\n  ControlPath {}/cm-%C\n  ControlPersist 600\n",
+                "Host studio\n  User me\n  ControlMaster auto\n  ControlPath {}/cm-%r@%n\n  ControlPersist 600\n",
                 root.path().display()
             ),
         )
@@ -1499,17 +1566,20 @@ mod tests {
         let plain = root.path().join("plain");
         fs::write(&plain, "Host studio\n  User someone\n").unwrap();
         let resolve = |file: &Path, host: &str| {
-            resolved_configuration(configuration_command(host, Some(file)))
-                .as_deref()
-                .map(multiplexes)
+            Multiplexing::of(
+                resolved_configuration(configuration_command(host, Some(file))).as_deref(),
+            )
         };
-        assert_eq!(resolve(&configured, "studio"), Some(true));
-        assert_eq!(resolve(&configured, "elsewhere"), Some(false));
-        assert_eq!(resolve(&plain, "studio"), Some(false));
+        let path = root.path().join("cm-me@studio");
+        assert_eq!(
+            resolve(&configured, "studio"),
+            Multiplexing::At(path.to_str().unwrap().to_owned())
+        );
+        assert_eq!(resolve(&configured, "elsewhere"), Multiplexing::Off);
+        assert_eq!(resolve(&plain, "studio"), Multiplexing::Off);
         assert_eq!(
             resolve(&root.path().join("missing"), "studio"),
-            None,
-            "a configuration that cannot be read decides nothing"
+            Multiplexing::Unread
         );
     }
 }
