@@ -564,7 +564,10 @@ impl Cagents {
                 if matches!(key, Named::ArrowLeft | Named::ArrowRight) {
                     if let SelectionRow::Project(project) = row {
                         let expanded = self.sidebar_state.project_expanded(project);
-                        if expanded == (key == Named::ArrowLeft) {
+                        // A search shows its matches whether folded or not.
+                        if expanded == (key == Named::ArrowLeft)
+                            && !self.sidebar_state.has_search_query()
+                        {
                             return ControlFlow::Break(self.dispatch(Message::Sidebar(SidebarAction::ToggleProject(project))));
                         }
                     } else if key == Named::ArrowLeft

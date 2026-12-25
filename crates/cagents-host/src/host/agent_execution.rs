@@ -719,7 +719,9 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
                 spec: Some(&selected),
                 directory: Some(recorded),
                 attachments,
-                ..Default::default()
+                // The courier starts what waited, and knows nothing of a
+                // sandbox its parent keeps.
+                waits_for_slot: !inherit_sandbox,
             },
             None,
             now(),
@@ -1247,6 +1249,13 @@ fn start_with_interrupt(
         Some(Provider::Busy(None | Some(FollowUpInterrupt::Nothing(_))))
     ) {
         let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        // A new agent's channel may be gone since; it must not wait for good.
+        if agent.session.is_none()
+            && let Err(error) = store.require_agent_place(&agent)
+        {
+            drop(store);
+            return Err(fail(format!("Not started: {error}")));
+        }
         if !store.take_agent_slot(id)? {
             return Ok((Start::Queued { behind: None }, None));
         }
@@ -1780,6 +1789,11 @@ fn dispatch_accepted_with_options(
     directory: Option<Arc<std::fs::File>>,
     inherit_sandbox: bool,
 ) -> Result<(), String> {
+    // One that waits for an agent slot is the courier's to start, which may
+    // have begun to. Its account's reservation stays, for as long as one lasts.
+    if accepted.run.result.diagnostic.as_deref() == Some(crate::agent_execution::WAITS_FOR_SLOT) {
+        return Ok(());
+    }
     let registry = registry(host)
         .inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))?;
     let claimed = registry
@@ -5273,19 +5287,22 @@ fn console(
             let accepted = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .submit_agent(&agent.origin, &request, now())?;
+                .submit_agent_with_spec(
+                    &agent.origin,
+                    &request,
+                    Selection {
+                        waits_for_slot: true,
+                        ..Default::default()
+                    },
+                    None,
+                    now(),
+                )?;
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .claim_agent_interaction(id, Some(accepted.run.id))?;
             super::unfinished::wrote(host, terminal.id, Who::Person, stops);
-            // One that waits for an agent slot is the courier's to start, which
-            // may have begun to: a refused dispatch would call it unsent.
-            if accepted.run.result.diagnostic.as_deref()
-                != Some(crate::agent_execution::WAITS_FOR_SLOT)
-            {
-                dispatch_accepted(host, accepted.clone())?;
-            }
+            dispatch_accepted(host, accepted.clone())?;
             Ok(Reply::Accepted(accepted))
         }
         ConsoleCommand::Interrupt {

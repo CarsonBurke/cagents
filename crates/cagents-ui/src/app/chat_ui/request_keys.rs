@@ -456,28 +456,32 @@ mod tests {
         }
     }
 
-    /// The controls that lie in a plan's text.
-    #[derive(Default)]
-    struct PlanLinks {
+    /// Gives the keyboard to one of the links in a plan's text, by its place
+    /// among them. A link's identity lasts only as long as the frames that
+    /// follow each other.
+    struct FocusPlanLink {
+        link: usize,
         text: Option<iced::Rectangle>,
-        links: Vec<widget::Id>,
+        seen: usize,
     }
 
-    impl Operation for PlanLinks {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+    impl<T> Operation<T> for FocusPlanLink {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
             operate(self);
         }
         fn focusable(
             &mut self,
             id: Option<&widget::Id>,
             bounds: iced::Rectangle,
-            _state: &mut dyn operation::Focusable,
+            state: &mut dyn operation::Focusable,
         ) {
-            if let Some(id) = id
-                && self.text.is_some_and(|text| text.contains(bounds.center()))
-            {
-                self.links.push(id.clone());
+            let link = id.is_some() && self.text.is_some_and(|text| text.contains(bounds.center()));
+            if link && self.seen == self.link {
+                state.focus();
+            } else {
+                state.unfocus();
             }
+            self.seen += usize::from(link);
         }
         fn custom(
             &mut self,
@@ -489,6 +493,14 @@ mod tests {
                 self.text = Some(bounds);
             }
         }
+    }
+
+    fn focus_plan_link(link: usize) -> Task<Message> {
+        iced::runtime::task::widget(FocusPlanLink {
+            link,
+            text: None,
+            seen: 0,
+        })
     }
 
     const WINDOW: iced::Size = iced::Size::new(720.0, 800.0);
@@ -690,20 +702,6 @@ mod tests {
             above.text.iter().rev().map(start).collect()
         }
 
-        /// The links Tab stops at in a plan, in reading order.
-        fn plan_links(&self) -> Vec<widget::Id> {
-            let mut renderer = crate::app::tests::headless_renderer();
-            let mut ui = UserInterface::build(
-                self.app.card_view(self.card, true, false),
-                WINDOW,
-                Cache::new(),
-                &mut renderer,
-            );
-            let mut links = PlanLinks::default();
-            ui.operate(&renderer, &mut links);
-            links.links
-        }
-
         fn types(&mut self, text: &str) {
             let paste = text_editor::Edit::Paste(Arc::new(text.into()));
             self.does(Action::Composer(
@@ -881,13 +879,11 @@ mod tests {
         let mut chat = Chat::asked(&[plan]);
         chat.runtime_mut().request_cards.read_to_end_for_test();
         chat.types("A draft");
-        let links = chat.plan_links();
-        assert_eq!(links.len(), 2);
-        for (link, url) in links
-            .iter()
-            .zip(["https://notes.example", "https://board.example"])
+        for (link, url) in ["https://notes.example", "https://board.example"]
+            .into_iter()
+            .enumerate()
         {
-            let pressed = chat.presses_on(link.clone(), enter(false));
+            let pressed = chat.presses(focus_plan_link(link), enter(false));
             assert!(
                 matches!(
                     pressed.as_slice(),
@@ -897,8 +893,8 @@ mod tests {
                 "{:?}",
                 names(&pressed)
             );
-            assert!(chat.presses_on(link.clone(), enter(true)).is_empty());
-            let pressed = chat.presses_on(link.clone(), escape(false));
+            assert!(chat.presses(focus_plan_link(link), enter(true)).is_empty());
+            let pressed = chat.presses(focus_plan_link(link), escape(false));
             assert_eq!(names(&pressed), ["RefuseRequest"]);
         }
         assert_eq!(chat.written(), "A draft");
