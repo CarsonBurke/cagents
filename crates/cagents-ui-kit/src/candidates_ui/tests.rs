@@ -779,7 +779,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     };
     let mut item = branch("atlas", "feat/labels", "wip", 2);
     let local = name(&item);
-    assert!(local.starts_with("Open wip, local, "), "{local}");
+    assert!(local.starts_with("wip, local, "), "{local}");
 
     item.summary = Some("Labels stay upright while the map turns.".to_owned());
     item.pull_request = Some(work::PullRequest {
@@ -802,7 +802,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     let passing = name(&item);
     assert!(
         passing.starts_with(
-            "Open Keep labels upright, open pull request #48, Checks: 3 passed, \
+            "Keep labels upright, open pull request #48, Checks: 3 passed, \
              Labels stay upright while the map turns, \
              3 files, 40 lines added, 2 lines removed, "
         ),
@@ -929,7 +929,7 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
 
     let author = state(&item, &[(session(1), cut_off(None))]);
     let name = row_name(&author);
-    assert!(name.starts_with("Open Filed, local, Cut off, "), "{name}");
+    assert!(name.starts_with("Filed, local, Cut off, "), "{name}");
     let stranger = state(&item, &[(session(2), cut_off(None))]);
     assert!(!row_name(&stranger).contains("Cut off"));
 
@@ -3706,7 +3706,7 @@ fn a_row_is_as_tall_as_its_words() {
             width,
         )
         .into_iter()
-        .find(|(name, _)| name.starts_with("Open First, "))
+        .find(|(name, _)| name.starts_with("First, "))
         .map(|(_, bounds)| bounds.height)
         .expect("the row")
     };

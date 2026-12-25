@@ -1198,8 +1198,8 @@ impl<'a> View<'a> {
             .into()
     }
 
-    /// What a screen reader announces for a row: what pressing it opens, and
-    /// what the row says.
+    /// What a screen reader announces for a row: what the work is called and
+    /// how it stands, then the rest of what the row says.
     fn name(
         &self,
         entry: &Entry<'a>,
@@ -1209,12 +1209,9 @@ impl<'a> View<'a> {
     ) -> String {
         let state = self.state;
         let row = entry.row;
-        let mut name = vec![format!("Open {}", row.title)];
+        let mut name = vec![row.title.clone()];
         if state.unread.contains(&row.card) {
             name.push("unread".to_owned());
-        }
-        if state.several_projects {
-            name.push(state.facts.project_name(&row.card.project).into_owned());
         }
         match &entry.pull_request {
             Some(known) => name.push(format!(
@@ -1223,6 +1220,9 @@ impl<'a> View<'a> {
                 known.pull_request.number
             )),
             None => name.push("local".to_owned()),
+        }
+        if state.several_projects {
+            name.push(state.facts.project_name(&row.card.project).into_owned());
         }
         if let Some(item) = entry.item.filter(|_| row.namesake) {
             name.push(work_ui::name(item).to_owned());
