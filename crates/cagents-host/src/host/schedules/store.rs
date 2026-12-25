@@ -98,12 +98,18 @@ impl Store {
     }
 
     pub(super) fn save(&self, lineage: Lineage, schedule: &Schedule) -> Result<(), String> {
-        let record = serde_json::to_string(schedule).map_err(|error| error.to_string())?;
+        let lineage_key = key(lineage)?;
+        let record = crate::host::model::records::over_stored(
+            &self.db,
+            "SELECT record FROM schedules WHERE lineage = ?1",
+            &lineage_key,
+            schedule,
+        )?;
         self.db
             .execute(
                 "INSERT INTO schedules(lineage, record) VALUES (?1, ?2)
                  ON CONFLICT(lineage) DO UPDATE SET record = excluded.record",
-                params![key(lineage)?, record],
+                params![lineage_key, record],
             )
             .map_err(|error| error.to_string())?;
         Ok(())

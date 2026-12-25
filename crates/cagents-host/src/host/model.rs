@@ -113,7 +113,7 @@ mod page_titles;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
-mod records;
+pub(in crate::host) mod records;
 mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
