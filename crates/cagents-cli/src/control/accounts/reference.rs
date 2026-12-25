@@ -246,12 +246,17 @@ pub(super) fn resolve_in(
 /// only that provider's accounts, so a name it gives is qualified by that
 /// provider, which keeps it from naming another's account of that name.
 /// Only a name that reads as it is typed is offered, and not one that
-/// `account default` reads as its keyword; otherwise the ID is.
+/// `account default` reads as its keyword; otherwise the ID is. Names are
+/// looked up among accounts in use and the caller's own, so any other archived
+/// account goes by its ID.
 pub(in crate::control) fn typeable(
     account: &AccountInfo,
     accounts: &[AccountInfo],
     limited: Option<Provider>,
 ) -> String {
+    if account.archived && !account.selected_by_caller {
+        return account.id.to_string();
+    }
     let shortest = AccountRef::shortest(account, accounts, |form| {
         super::super::format::visible(form) == form && !form.eq_ignore_ascii_case("automatic")
     });

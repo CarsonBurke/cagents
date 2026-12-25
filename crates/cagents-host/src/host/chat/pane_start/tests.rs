@@ -1159,6 +1159,48 @@ fn prepare_omp_resume(host: &SharedHost, source: &Session) -> Result<Session, Pr
     Ok(session)
 }
 
+/// Looking for starts lost with an earlier daemon decides nothing about this
+/// conversation, so failing to look must not refuse it.
+#[test]
+fn a_resume_does_not_need_every_other_start_to_be_readable() {
+    let fixture = Fixture::new();
+    let stopped = stopped_omp_pane(&fixture);
+    let db = rusqlite::Connection::open(fixture._directory.path().join("model.sqlite3")).unwrap();
+    // Another pane's start of this boot, which this version cannot decode.
+    db.execute(
+        "INSERT INTO native_actor_ownerships(actor, ownership) VALUES(?1, ?2)",
+        [
+            uuid::Uuid::new_v4().to_string(),
+            serde_json::json!({
+                "source": {"id": TerminalId::new()},
+                "owner": {"boot": "boot"},
+            })
+            .to_string(),
+        ],
+    )
+    .unwrap();
+    assert!(
+        crate::host::agent_execution::registry(&fixture.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .native_actor_ownerships_in(
+                None,
+                128,
+                crate::host::model::ActorCensus::Boot(&BootId::new("boot")),
+            )
+            .is_err()
+    );
+    let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+    assert_eq!(prepared.launch, stopped.launch);
+
+    let fixture = Fixture::new();
+    let stopped = stopped_omp_pane(&fixture);
+    drop(fixture.host.services().take_execution_registry().unwrap());
+    let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+    assert_eq!(prepared.launch, stopped.launch);
+}
+
 #[test]
 fn raw_fresh_start_reclaims_its_pane_before_or_after_the_prepared_resume_is_refused() {
     for refused_first in [false, true] {
@@ -2385,4 +2427,78 @@ fn a_source_edit_read_before_a_succession_commits_still_sees_it() {
     // The successor never started, so the edit now goes through.
     crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &successor, &fresh)).unwrap();
     assert_eq!(binding(&fixture.host, fixture.request.card).current, next);
+}
+
+#[test]
+fn a_terminal_reports_its_own_details_while_its_chat_runs_on_behind_it() {
+    use crate::model::{TerminalContinuity, TerminalSession};
+
+    let fixture = Fixture::new();
+    let chat = fixture.candidate();
+    {
+        let _capacity = capacity::Reservation::new(&fixture.host, &chat).unwrap();
+        drop(Reservation::new(&fixture.host, &fixture.request, &chat).unwrap());
+    }
+    assert_eq!(
+        binding(&fixture.host, fixture.request.card).current,
+        chat.id
+    );
+    // Codex keeps its chat running under the ID its terminal takes over.
+    let terminal = TerminalSession {
+        id: chat.id,
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        launch: chat.launch.recipe.clone(),
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe: chat.launch.recipe.clone(),
+            last_exit: None,
+        },
+        resume_hint: None,
+        transcript_path: None,
+    };
+    let change = |after: CardKind| {
+        let before = fixture.model().views[0].panes[0].clone();
+        ModelEdit::ChangeView {
+            scope: fixture.scope.clone(),
+            expected_revision: fixture.model().views[0].revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update {
+                pane: Pane {
+                    kind: after,
+                    ..before.clone()
+                },
+                before,
+            },
+        }
+    };
+    let switched = change(CardKind::Terminal(terminal.clone()));
+    crate::host::workspace::edit(&fixture.host, 1, switched).unwrap();
+    let _running = capacity::Reservation::new(&fixture.host, &chat).unwrap();
+
+    let reported = TerminalSession {
+        transcript_path: Some(fixture._directory.path().join("rollout.jsonl")),
+        ..terminal.clone()
+    };
+    let report = change(CardKind::Terminal(reported.clone()));
+    crate::host::workspace::edit(&fixture.host, 1, report).unwrap();
+    assert_eq!(
+        fixture.model().views[0].panes[0].kind,
+        CardKind::Terminal(reported)
+    );
+
+    // Another launch still can't take the pane from the running chat.
+    let mut other = terminal;
+    other.launch.program = "/another-provider".into();
+    for replacement in [
+        CardKind::Terminal(other),
+        CardKind::Chat(with_account(&chat, "another-account")),
+    ] {
+        assert_eq!(
+            crate::host::workspace::edit(&fixture.host, 1, change(replacement))
+                .unwrap_err()
+                .message,
+            PANE_EDIT_BUSY
+        );
+    }
 }

@@ -17,6 +17,10 @@ use super::{
     span_label, status_for,
 };
 
+/// Why a check failed when Codex gave no reason: that it did is all this
+/// says.
+pub const USAGE_UNREAD: &str = "Codex could not read usage just now";
+
 /// The bucket `rateLimits` describes when it does not name one.
 const DEFAULT_LIMIT_ID: &str = "codex";
 /// JSON-RPC's code for a method the server does not have.
@@ -119,6 +123,9 @@ pub fn parse_rate_limits(result: &Value, observed_at: u64) -> UsageSnapshot {
         rate_limit_tier: None,
         detail,
         resets_unread: None,
+        key_setting: None,
+        off_plan: false,
+        shell_key: None,
     }
 }
 
@@ -170,6 +177,7 @@ pub fn parse_resets(result: &Value) -> Vec<super::UsageReset> {
             unused_limit_hold: None,
             restriction: None,
             claude_usage: None,
+            read_at: None,
         });
     }
     if count > available_details {
@@ -183,6 +191,7 @@ pub fn parse_resets(result: &Value) -> Vec<super::UsageReset> {
             unused_limit_hold: None,
             restriction: None,
             claude_usage: None,
+            read_at: None,
         });
     }
     resets
@@ -206,7 +215,7 @@ pub(super) fn probe_rate_limits(
         && snapshot.status != UsageStatus::Limited
         && !ordinary_quota
     {
-        Err("Codex could not read usage just now")
+        Err(USAGE_UNREAD)
     } else {
         Ok(snapshot)
     }
@@ -500,6 +509,7 @@ pub fn error_status(error: &Value) -> Option<UsageStatus> {
         "log in again",
         "not logged in",
         "login required",
+        "codex account authentication required",
         "token expired",
         "refresh token",
     ]
@@ -1165,6 +1175,12 @@ mod tests {
     fn an_unauthorized_rate_limit_read_asks_for_a_login() {
         let error = fixture("codex-rate-limits-401.json");
         assert_eq!(error_status(&error["error"]), Some(UsageStatus::NeedsLogin));
+        // Codex 0.177.1's answer when it finds no login to read them with.
+        assert_eq!(
+            error_status(&json!({"code": -32600,
+                "message": "codex account authentication required to read rate limits"})),
+            Some(UsageStatus::NeedsLogin)
+        );
         assert_eq!(
             error_status(&json!({"code": -32601, "message": "method not found"})),
             Some(UsageStatus::Unavailable)

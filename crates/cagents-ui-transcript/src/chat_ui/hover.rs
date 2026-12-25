@@ -656,7 +656,40 @@ where
         is_button_held: bool,
         /// One went down on `top`.
         is_top_pressed: bool,
+        /// Where the pointer last was over `base`.
+        left_base_at: Option<Point>,
         max_width: f32,
+    }
+
+    /// How far above or below `top` a way to it may lead, as no hand goes
+    /// quite straight.
+    const ASTRAY: f32 = 8.0;
+
+    /// Whether the pointer, last over `base` at `from`, is at `at` on its way
+    /// to `top`.
+    fn is_on_the_way(from: Point, at: Point, top: Rectangle) -> bool {
+        // The part of the line on from `at`, in steps of what it has come,
+        // that is within `top`'s sides, and then within its height as well.
+        let mut on = 0.0..f32::INFINITY;
+        for (step, at, start, end) in [
+            (at.x - from.x, at.x, top.x, top.x + top.width),
+            (
+                at.y - from.y,
+                at.y,
+                top.y - ASTRAY,
+                top.y + top.height + ASTRAY,
+            ),
+        ] {
+            if step == 0.0 {
+                if at < start || at > end {
+                    return false;
+                }
+                continue;
+            }
+            let (one, other) = ((start - at) / step, (end - at) / step);
+            on = on.start.max(one.min(other))..on.end.min(one.max(other));
+        }
+        on.start <= on.end
     }
 
     impl UnderState {
@@ -765,16 +798,9 @@ where
             });
         }
 
-        fn operate(
-            &mut self,
-            layout: Layout<'_>,
-            renderer: &Renderer,
-            operation: &mut dyn operation::Operation,
-        ) {
-            self.top
-                .as_widget_mut()
-                .operate(self.tree, layout, renderer, operation);
-        }
+        // No `operate`: `HoverUnder` reports `top` in its place in the
+        // conversation, shown or not. Reported from here too, it would be two
+        // stops with one focus, and Shift+Tab would never leave it.
 
         fn update(
             &mut self,
@@ -808,9 +834,18 @@ where
                     ..bounds
                 }
             };
+            if let Some(at) = cursor.position_over(self.anchor) {
+                self.state.left_base_at = Some(at);
+            }
+            // Beneath one end, they are also on the way from the other.
+            let on_the_way = self
+                .state
+                .left_base_at
+                .zip(cursor.position())
+                .is_some_and(|(from, at)| is_on_the_way(from, at, bounds));
             let over_top = cursor.is_over(bounds)
                 || ((self.state.is_base_hovered || self.state.is_top_hovered)
-                    && cursor.is_over(bridge));
+                    && (on_the_way || cursor.is_over(bridge)));
             if over_top != self.state.is_top_hovered {
                 self.state.is_top_hovered = over_top;
                 shell.request_redraw();
@@ -1510,6 +1545,112 @@ mod tests {
         }
     }
 
+    /// The actions show while they have the keyboard, so a frame after focus
+    /// moves to them they are both laid out in the row and raised over it.
+    /// Tab counts them once, or it comes back to them instead of moving on.
+    #[test]
+    fn shown_actions_are_one_stop_between_their_message_and_the_next_control() {
+        use iced::advanced::widget::{Id, Operation};
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        use iced::widget::{Space, column};
+
+        type Ui<'a> = UserInterface<'a, (), cosmic::Theme, cosmic::Renderer>;
+
+        /// Every focusable that has the keyboard, by its ID.
+        #[derive(Default)]
+        struct Focused(Vec<Option<Id>>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                _bounds: iced::Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0.push(id.cloned());
+                }
+            }
+        }
+
+        /// Moves focus as the app does, then draws a frame.
+        fn step(ui: &mut Ui<'_>, renderer: &mut cosmic::Renderer, walk: Box<dyn Operation>) {
+            let mut walk = walk;
+            loop {
+                ui.operate(renderer, walk.as_mut());
+                match walk.finish() {
+                    operation::Outcome::Chain(next) => walk = next,
+                    _ => break,
+                }
+            }
+            let _ = ui.update(
+                &[iced::Event::Window(window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                ))],
+                mouse::Cursor::Unavailable,
+                renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Vec::new(),
+            );
+        }
+        fn focused(ui: &mut Ui<'_>, renderer: &cosmic::Renderer) -> Vec<Option<Id>> {
+            let mut focused = Focused::default();
+            ui.operate(renderer, &mut focused);
+            focused.0
+        }
+
+        let [before, message, actions, after] =
+            ["before", "message", "actions", "after"].map(Id::new);
+        let button = |id: &Id| {
+            cosmic::widget::button::custom(Space::new().width(20.0).height(20.0))
+                .id(id.clone())
+                .on_press(())
+        };
+        let mut renderer = headless_renderer();
+        let mut ui: Ui<'_> = UserInterface::build(
+            column![
+                button(&before),
+                over_under(
+                    button(&message),
+                    button(&actions),
+                    false,
+                    Place::Beneath(iced::Alignment::Start),
+                    4.0,
+                ),
+                button(&after),
+            ],
+            Size::new(400.0, 400.0),
+            Cache::new(),
+            &mut renderer,
+        );
+
+        let to_actions = || Box::new(operation::focusable::focus::<()>(actions.clone()));
+        step(&mut ui, &mut renderer, to_actions());
+        assert_eq!(focused(&mut ui, &renderer), [Some(actions.clone())]);
+        let mut count = operation::focusable::count();
+        ui.operate(&renderer, &mut operation::black_box(&mut count));
+        let operation::Outcome::Some(count) = count.finish() else {
+            panic!("a count");
+        };
+        assert_eq!((count.focused, count.total), (Some(2), 4));
+
+        step(
+            &mut ui,
+            &mut renderer,
+            Box::new(operation::focusable::focus_previous::<()>()),
+        );
+        assert_eq!(focused(&mut ui, &renderer), [Some(message)], "Shift+Tab");
+        step(&mut ui, &mut renderer, to_actions());
+        step(
+            &mut ui,
+            &mut renderer,
+            Box::new(operation::focusable::focus_next::<()>()),
+        );
+        assert_eq!(focused(&mut ui, &renderer), [Some(after)], "Tab");
+    }
+
     #[test]
     fn under_overlay_preserves_base_height_and_only_reveals_when_hovered_or_pinned() {
         use iced::Alignment;
@@ -1719,6 +1860,79 @@ mod tests {
             let beneath = iced::Rectangle::new(Point::new(250.0, 44.0), Size::new(100.0, 24.0));
             assert_eq!(bounds, shown.then_some(beneath), "after {event:?}");
         }
+    }
+
+    /// Actions stand beneath the end of a long message, and the pointer comes to
+    /// them from anywhere in it, past the end of its last line.
+    #[test]
+    fn actions_stay_for_a_pointer_on_its_way_to_them() {
+        use iced::widget::Space;
+
+        let renderer = headless_renderer();
+        let viewport = iced::Rectangle::with_size(Size::new(400.0, 400.0));
+        let shown_after = |way: &[(f32, f32)]| {
+            let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
+                Space::new().width(350.0).height(40.0),
+                Space::new().width(100.0).height(24.0),
+                false,
+                Place::Beside,
+                4.0,
+            );
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(Size::ZERO, viewport.size()),
+            );
+            let layout = Layout::new(&node);
+            let mut shown = false;
+            // Each place twice, as the frame drawn there is told of it too.
+            for &(x, y) in way.iter().flat_map(|at| [at, at]) {
+                let position = Point::new(x, y);
+                let event = iced::Event::Mouse(mouse::Event::CursorMoved { position });
+                let cursor = mouse::Cursor::Available(position);
+                if let Some(mut overlay) = element.as_widget_mut().overlay(
+                    &mut tree,
+                    layout,
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                ) {
+                    let overlay = overlay.as_overlay_mut();
+                    let actions = overlay.layout(&renderer, viewport.size());
+                    overlay.update(
+                        &event,
+                        Layout::new(&actions),
+                        cursor,
+                        &renderer,
+                        &mut iced::advanced::clipboard::Null,
+                        &mut iced::advanced::Shell::new(&mut Vec::new()),
+                    );
+                }
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &event,
+                    layout,
+                    cursor,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut Vec::new()),
+                    &viewport,
+                );
+                shown = element
+                    .as_widget_mut()
+                    .overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+                    .is_some();
+            }
+            shown
+        };
+        // They are from 250 to 350 across, and from 44 to 68 down.
+        assert!(shown_after(&[(20.0, 20.0), (200.0, 45.0), (300.0, 56.0)]));
+        assert!(shown_after(&[(20.0, 39.0), (34.0, 41.0)]));
+        // On to the message beneath, or along its first line away from them.
+        assert!(!shown_after(&[(20.0, 20.0), (30.0, 50.0)]));
+        assert!(!shown_after(&[(200.0, 20.0), (100.0, 50.0)]));
+        assert!(!shown_after(&[(20.0, 20.0), (200.0, 45.0), (200.0, 80.0)]));
     }
 
     #[test]

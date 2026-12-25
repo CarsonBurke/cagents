@@ -177,7 +177,7 @@ private val CATCH_UP_GRACE = 1.5.seconds
 
 /**
  * What the screen shows is from before the connection went: which computer
- * is being reached again, as of when, and that actions wait for it.
+ * is being reached again, as of when, and that nothing can be sent until then.
  */
 @Composable
 private fun OutOfDateBanner(
@@ -230,7 +230,7 @@ private fun OutOfDateBanner(
                         style = MaterialTheme.typography.titleSmall,
                     )
                     Text(
-                        listOfNotNull(lastHeard?.let { "Last updated ${ageOf(it)}." }, "Actions wait until it's back.").joinToString(" "),
+                        listOfNotNull(lastHeard?.let { "Last updated ${ageOf(it)}." }, "Nothing can be sent until the connection is back.").joinToString(" "),
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     if (details) reason?.let { Text(it, style = MaterialTheme.typography.bodySmall) }

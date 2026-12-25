@@ -16,8 +16,8 @@ pub const FAILED: &str = "failed";
 /// to it, for the reason in [`Fact::detail`]. It has stopped nothing, so
 /// nobody marks it as done: opening the pane again reconnects it.
 pub const CONSOLE_DISCONNECTED: &str = "console_disconnected";
-/// The chat could not start, and its message is still to be sent. A window
-/// tells its own rows of it; the daemon hosts no such chat.
+/// The chat could not start, or not take a message, which is still to be
+/// sent. A window tells its own rows of it: only it holds the message.
 pub const START_REFUSED: &str = "start_refused";
 
 /// The one thing to know about a chat that has stopped. When several are
@@ -113,6 +113,17 @@ pub struct Reply {
     /// listing still names the failure of one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settled: Vec<TerminalId>,
+    /// Chats that were cut off and wait to go on by themselves, which are not
+    /// in `chats`: they leave nobody anything to do. The person can have one
+    /// stay stopped with
+    /// [`LimitWaitChange::Stop`](crate::terminal_ipc::named::LimitWaitChange::Stop).
+    /// None from a daemon that predates it, which would refuse that.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<Chat>,
+    /// Those of `waiting`, by their chat, that go on only once a later version
+    /// of cagents is back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_for_newer: Vec<TerminalId>,
 }
 
 /// Says that `commands` were still running, each by what it does where the
@@ -175,6 +186,18 @@ pub fn one_line(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window that predates it reads the rest, and a daemon that does sends
+    /// none.
+    #[test]
+    fn chats_that_wait_to_go_on_are_left_out_where_there_are_none() {
+        let none = serde_json::to_value(Reply::default()).unwrap();
+        assert!(none.get("waiting").is_none(), "{none}");
+        assert_eq!(
+            serde_json::from_value::<Reply>(none).unwrap(),
+            Reply::default()
+        );
+    }
 
     #[test]
     fn agents_without_their_consoles_are_named() {
