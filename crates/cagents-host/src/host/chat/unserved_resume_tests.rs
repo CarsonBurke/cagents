@@ -1847,6 +1847,23 @@ fn a_finished_codex_run_is_answered_after_a_restart() {
     if isolated(NAME).is_some() {
         return;
     }
+    answer_a_finished_codex_run(chat::NativeContinuity::ReconnectOnly);
+}
+
+/// One whose provider could have outlived its daemon ended all the same, and
+/// another version of Codex takes its thread up.
+#[test]
+fn a_finished_durable_codex_run_is_answered_after_a_restart() {
+    const NAME: &str = "host::chat::unserved_resume_tests::a_finished_durable_codex_run_is_answered_after_a_restart";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    answer_a_finished_codex_run(chat::NativeContinuity::Durable {
+        provider_version: "0.172.0".into(),
+    });
+}
+
+fn answer_a_finished_codex_run(continuity: chat::NativeContinuity) {
     use crate::{
         agent_execution::{Destination, HostedSession, State, Update},
         automations::{Definition, Schedule, SchedulePattern, SessionMode, Trigger, When},
@@ -1868,6 +1885,7 @@ fn a_finished_codex_run_is_answered_after_a_restart() {
     source.proof = Some(former.clone());
     assert!(listeners.claim(&mut source, &former));
     source.launch.session_id = Some(thread_id().into());
+    source.native_continuity = continuity;
 
     let Destination::New(mut spec) = request.destination else {
         unreachable!()

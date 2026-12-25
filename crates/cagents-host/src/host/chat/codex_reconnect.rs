@@ -267,9 +267,10 @@ pub(super) fn resume_finished_run(
         .unwrap_or_else(|p| p.into_inner())
         .finished_run_source(reader)
         .map_err(retryable_unavailable)?;
-    let Some(finished) = finished.filter(|finished| finished.proof != reader.proof) else {
+    let Some(mut finished) = finished.filter(|finished| finished.proof != reader.proof) else {
         return Ok(None);
     };
+    finished.native_continuity = chat::NativeContinuity::ReconnectOnly;
     validate_proof(reader.proof.as_ref(), host.proof())?;
     restore_managed(
         host,
@@ -295,7 +296,7 @@ pub(in crate::host) fn restore_under_start_gate(
 }
 
 /// `over_transcript` has the provider replace the saved transcript this daemon
-/// may show of the conversation. Anything else leaves that standing.
+/// may show of a finished run. Anything else leaves that standing.
 fn restore_managed(
     host: &SharedHost,
     source: &Session,
@@ -328,6 +329,13 @@ fn restore_managed(
     let Some(HostedSession::Chat(previous)) = &agent.session else {
         return Err(unavailable("The agent no longer has this conversation"));
     };
+    let mut previous = previous.clone();
+    if over_transcript {
+        // The run ended and its provider with it, so none is left to rejoin,
+        // and another version of Codex may take the thread up.
+        previous.native_continuity = chat::NativeContinuity::ReconnectOnly;
+    }
+    let previous = &previous;
     let allowed = if parked.is_some() {
         !agent.closed && agent.console.is_none() && previous == source
     } else {
