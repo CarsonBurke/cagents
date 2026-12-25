@@ -62,6 +62,8 @@ impl RepositoryRuntime {
             file_list_generation: 0,
             pdf_request: 0,
             document_tone: crate::editor::PdfTone::Original,
+            document_read_view: PdfView::opening(crate::editor::PdfTone::Original),
+            kept_view: None,
             file_list_loading: false,
             file_list_started: None,
             file_list_digest: None,
@@ -503,6 +505,85 @@ impl RepositoryRuntime {
             tone,
             zoom,
         })
+    }
+
+    /// Remembers how the reader has the image or document on screen, before a
+    /// read replaces it.
+    pub(super) fn keep_view(&mut self) {
+        let Some(selected) = &self.selected else {
+            return;
+        };
+        let view = match &self.document {
+            DocumentState::Image { source, zoom, .. } => KeptView::Image {
+                source: source.clone(),
+                zoom: *zoom,
+            },
+            DocumentState::Pdf {
+                page,
+                pages,
+                zoom,
+                chosen_tone,
+                ..
+            } => {
+                // A reader left on the last page of a version that ended
+                // sooner returns to their own once it is there again.
+                let page = match &self.kept_view {
+                    Some((path, KeptView::Pdf { page: kept, .. }))
+                        if *path == selected.path && *page + 1 == *pages =>
+                    {
+                        (*page).max(*kept)
+                    }
+                    _ => *page,
+                };
+                KeptView::Pdf {
+                    page,
+                    zoom: *zoom,
+                    chosen_tone: *chosen_tone,
+                }
+            }
+            _ => return,
+        };
+        self.kept_view = Some((selected.path.clone(), view));
+    }
+
+    fn kept_view(&self) -> Option<&KeptView> {
+        let (path, view) = self.kept_view.as_ref()?;
+        (self.selected_path() == Some(path.as_path())).then_some(view)
+    }
+
+    pub(super) fn kept_image_zoom(&self, image: &Path) -> Option<crate::editor::ImageZoom> {
+        match self.kept_view()? {
+            KeptView::Image { source, zoom } if source == image => Some(*zoom),
+            _ => None,
+        }
+    }
+
+    /// The page, tone and zoom the reader wants the open file's pages in, and
+    /// the tone if they chose it themselves.
+    pub(super) fn wanted_pdf_view(&self) -> (PdfView, Option<crate::editor::PdfTone>) {
+        match self.kept_view() {
+            Some(KeptView::Pdf {
+                page,
+                zoom,
+                chosen_tone,
+            }) => (
+                PdfView {
+                    page: *page,
+                    tone: chosen_tone.unwrap_or(self.document_tone),
+                    zoom: *zoom,
+                },
+                *chosen_tone,
+            ),
+            _ => (PdfView::opening(self.document_tone), None),
+        }
+    }
+
+    /// What a read that starts now draws a paged document as, so that it
+    /// brings the page the reader is on rather than one to turn from.
+    pub(super) fn document_view_to_read(&mut self) -> PdfView {
+        let (view, _) = self.wanted_pdf_view();
+        self.document_read_view = view;
+        view
     }
 
     /// The selection in the buffer on screen, including one a Reload keeps
@@ -1176,6 +1257,7 @@ impl RepositoryRuntime {
                 self.document = DocumentState::None;
             }
             self.kept_read_attested = false;
+            self.kept_view = None;
             self.selected = None;
             self.pending_preview_scroll = None;
             self.preview_user_scrolled.set(false);

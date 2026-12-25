@@ -555,7 +555,7 @@ fn a_file_that_changes_between_parts_is_read_again() {
         .read(
             Path::new(WORKTREE),
             Path::new("large.txt"),
-            crate::editor::PdfTone::Original,
+            crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
             None,
         )
         .unwrap();
@@ -583,7 +583,7 @@ fn an_outdated_device_says_to_update_it() {
         .read(
             Path::new(WORKTREE),
             Path::new("notes.md"),
-            crate::editor::PdfTone::Original,
+            crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
             None,
         )
         .unwrap();
@@ -885,7 +885,7 @@ async fn device_images_above_8mib_use_the_dedicated_image_limit() {
         &mut session,
         Path::new(WORKTREE),
         Path::new("too-big.png"),
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
     )
     .unwrap();
     assert!(matches!(

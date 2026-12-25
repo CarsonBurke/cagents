@@ -39,7 +39,7 @@ fn save_fixture_with_source(
     let read = crate::editor::read_file_at(
         directory.path(),
         Path::new(name),
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
         None,
     )
     .unwrap();
@@ -631,7 +631,7 @@ async fn unavailable_explicit_file_protection_replaces_pixels_and_fences_old_rea
     let old_read = crate::editor::read_file_at(
         &root,
         Path::new("old.png"),
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
         None,
     )
     .unwrap();
@@ -3247,7 +3247,7 @@ fn finish_reload_read(runtime: &mut RepositoryRuntime, identity: AsyncIdentity) 
     let result = crate::editor::read_file_at(
         &identity.worktree,
         &identity.path,
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
         runtime.original_editor_root.clone(),
     );
     drop(runtime.update(RepositoryAction::FileLoadedAt {
@@ -3288,7 +3288,7 @@ fn failed_or_noneditable_reload_keeps_unsaved_text_selection_and_history() {
         let stale_read = crate::editor::read_file_at(
             directory.path(),
             Path::new("notes.txt"),
-            crate::editor::PdfTone::Original,
+            crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
             runtime.original_editor_root.clone(),
         )
         .unwrap();
@@ -3475,7 +3475,7 @@ fn rejected_reload_preserves_foreground_focus_until_the_editor_is_visible() {
     let result = crate::editor::read_file_at(
         &identity.worktree,
         &identity.path,
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
         runtime.original_editor_root.clone(),
     );
     assert!(result.as_ref().unwrap().clone().into_parts().1.is_err());
@@ -8540,7 +8540,7 @@ fn a_theme_change_while_the_first_page_rendered_is_reconciled_when_it_arrives() 
     // The load was dispatched under the other shell and the reader changed
     // it while the first page rasterized, when there was no page to
     // re-render.
-    runtime.document_tone = other_document_tone(shell);
+    runtime.document_read_view = PdfView::opening(other_document_tone(shell));
     drop(runtime.update(RepositoryAction::FileLoaded {
         identity,
         result: Ok(LoadedFile {
@@ -8624,6 +8624,147 @@ fn a_tone_the_reader_chose_outlives_a_theme_change() {
         "neither shell may rasterize over the tone the reader asked for"
     );
     assert_eq!(document_view_state(&runtime).1, chosen);
+}
+
+/// Delivers what a read of the open file brought.
+fn deliver_read(runtime: &mut RepositoryRuntime, card: CardId, content: FileContent) {
+    let path = runtime.selected_path().unwrap().to_path_buf();
+    let identity = runtime.current_identity(card, path.clone());
+    let loaded = LoadedFile {
+        source: path,
+        content,
+    };
+    let read = crate::editor::FileRead::from_device(&identity.worktree, Ok((loaded, None)));
+    drop(runtime.update(RepositoryAction::DocumentReloaded {
+        identity,
+        result: Ok(Box::new(read)),
+    }));
+}
+
+/// Has the watch report that the open file changed, which starts a read.
+fn change_on_disk(runtime: &mut RepositoryRuntime, card: CardId) {
+    let watch = runtime.document_watch.as_ref().unwrap().id();
+    drop(runtime.update(RepositoryAction::DocumentChanged { card, watch }));
+    assert!(runtime.document_reading);
+}
+
+/// A report that is built again while it is open is read half written, empty
+/// or shorter before it is whole.
+#[test]
+fn a_document_written_again_stays_as_the_reader_has_it() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "book.pdf");
+    let pdf = |page, pages| FileContent::Pdf {
+        pages,
+        page: rendered_document_page(page, pages).page,
+        copy: None,
+    };
+    deliver_read(&mut runtime, card, pdf(0, 50));
+    let view = PdfView {
+        page: 39,
+        tone: other_document_tone(document_view_state(&runtime).1),
+        zoom: crate::editor::PdfZoom::Scaled(4),
+    };
+    let turn = |runtime: &mut RepositoryRuntime, page| {
+        drop(runtime.update(RepositoryAction::PdfPage {
+            card,
+            page,
+            tone: view.tone,
+            zoom: view.zoom,
+        }));
+    };
+    drop(runtime.update(RepositoryAction::PdfTone {
+        card,
+        tone: view.tone,
+    }));
+    turn(&mut runtime, view.page);
+    while let Some(requested) = document_view_state(&runtime).2 {
+        drop(runtime.update(RepositoryAction::PdfPageRendered {
+            card,
+            request: runtime.pdf_request,
+            result: Ok(rendered_document_page(requested.page, 50)),
+        }));
+    }
+    let rendered = runtime.pdf_request;
+
+    for unfinished in [
+        FileContent::ReadOnly(ReadOnlyReason::Document(
+            "This PDF could not be read".into(),
+        )),
+        FileContent::Editable {
+            text: String::new(),
+            content_hash: blake3::hash(b""),
+            markdown: false,
+        },
+        pdf(9, 10),
+    ] {
+        change_on_disk(&mut runtime, card);
+        assert_eq!(runtime.document_read_view, view);
+        deliver_read(&mut runtime, card, unfinished);
+    }
+    let (page, tone, requested, _) = document_view_state(&runtime);
+    assert_eq!((page, tone, requested), (9, view.tone, None));
+
+    change_on_disk(&mut runtime, card);
+    assert_eq!(runtime.document_read_view, view);
+    deliver_read(&mut runtime, card, pdf(39, 50));
+    let (page, tone, requested, message) = document_view_state(&runtime);
+    assert_eq!((page, tone), (view.page, view.tone));
+    assert_eq!(document_zoom(&runtime), view.zoom);
+    assert_eq!((requested, message), (None, None));
+    assert_eq!(
+        runtime.pdf_request, rendered,
+        "the read brings the page, so none is rendered after it"
+    );
+
+    // A page turned during the read is where the reader goes.
+    change_on_disk(&mut runtime, card);
+    turn(&mut runtime, 40);
+    deliver_read(&mut runtime, card, pdf(39, 50));
+    assert_eq!(
+        document_view_state(&runtime).2,
+        Some(PdfView { page: 40, ..view })
+    );
+
+    // Another document opens at its beginning.
+    drop(runtime.open_file(card, "other.txt".into()));
+    assert_eq!(
+        runtime.document_read_view,
+        PdfView::opening(runtime.document_tone)
+    );
+}
+
+#[test]
+fn an_image_read_half_written_keeps_its_zoom() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "plot.png");
+    let image = || FileContent::Image {
+        width: 1,
+        height: 1,
+        file_bytes: 0,
+        has_transparency: false,
+        tiles: vec![crate::editor::ImageTile {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255].into(),
+        }],
+    };
+    deliver_read(&mut runtime, card, image());
+    let chosen = crate::editor::ImageZoom::actual().larger().unwrap();
+    drop(runtime.update(RepositoryAction::ImageZoom { card, zoom: chosen }));
+    for content in [
+        FileContent::ReadOnly(ReadOnlyReason::Image("The file is truncated".into())),
+        image(),
+    ] {
+        change_on_disk(&mut runtime, card);
+        deliver_read(&mut runtime, card, content);
+    }
+    assert!(matches!(
+        runtime.document,
+        DocumentState::Image { zoom, .. } if zoom == chosen
+    ));
 }
 
 #[test]

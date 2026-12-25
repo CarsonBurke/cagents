@@ -687,6 +687,10 @@ impl RepositoryRuntime {
                 if let Some(input) = self.reload_input.take() {
                     self.last_editor_input = input;
                 }
+                // The reader may have turned pages while the file was read.
+                self.keep_view();
+                let (wanted, chosen_tone) = self.wanted_pdf_view();
+                let drawn = self.document_read_view;
                 self.original_read_attested = false;
                 if self.rejects_reload_replacement(&result) {
                     let DocumentState::Loading { predecessor } = &mut self.document else {
@@ -865,14 +869,9 @@ impl RepositoryRuntime {
                                 tiles,
                             },
                     }) => {
-                        let zoom = match &self.document {
-                            DocumentState::Image {
-                                source: existing,
-                                zoom,
-                                ..
-                            } if existing == &source => *zoom,
-                            _ => crate::editor::ImageZoom::default_for(width, height),
-                        };
+                        let zoom = self.kept_image_zoom(&source).unwrap_or_else(|| {
+                            crate::editor::ImageZoom::default_for(width, height)
+                        });
                         DocumentState::Image {
                             source,
                             image: crate::image_surface::TiledImage::from_tiles(
@@ -898,13 +897,11 @@ impl RepositoryRuntime {
                         height: page.height,
                         points_wide: page.points_wide,
                         page: page.index,
-                        // A freshly opened document is drawn at the pane's
-                        // width, which is the zoom the load rendered it for.
-                        zoom: crate::editor::PdfZoom::default(),
-                        // The tone the load baked into these pixels, not the
-                        // theme as it is now: the two differ when the reader
-                        // changed their shell while the document rendered.
-                        tone: self.document_tone,
+                        // What the load baked into these pixels, not what the
+                        // reader wants by now, which is rendered below if it
+                        // is something else.
+                        zoom: drawn.zoom,
+                        tone: drawn.tone,
                         // The same absolute path the load resolved, or the
                         // copy of a device's document, because every later
                         // page is read from the file again.
@@ -913,9 +910,7 @@ impl RepositoryRuntime {
                         pages,
                         rendering: None,
                         message: None,
-                        // A freshly opened document follows the theme until
-                        // the reader says otherwise.
-                        chosen_tone: None,
+                        chosen_tone,
                     },
                     // The notice is about the file that was classified: for
                     // a refused link the link that failed, which in a chain
@@ -965,6 +960,18 @@ impl RepositoryRuntime {
                 // server can serve, and `push_lsp_open` reports nothing for
                 // either of them.
                 self.push_lsp_open(&identity.worktree);
+                let turned = match &self.document {
+                    DocumentState::Pdf { pages, .. } => {
+                        let page = wanted.page.min(pages.saturating_sub(1));
+                        self.update_inner(RepositoryAction::PdfPage {
+                            card: identity.card,
+                            page,
+                            tone: wanted.tone,
+                            zoom: wanted.zoom,
+                        })
+                    }
+                    _ => Task::none(),
+                };
                 // A theme change while the document was rendering had no page
                 // to re-render, so the page reconciles with the shell as it is
                 // now. Nothing to reconcile renders nothing.
@@ -990,6 +997,7 @@ impl RepositoryRuntime {
                     .take()
                     .map_or_else(Task::none, |scroll| self.preview_at(identity.card, scroll));
                 Task::batch([
+                    turned,
                     retone,
                     self.restore_visible_scroll(),
                     reload,

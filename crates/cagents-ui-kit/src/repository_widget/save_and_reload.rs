@@ -836,6 +836,8 @@ impl RepositoryRuntime {
         let path = selected.path.clone();
         self.document_reload_pending = false;
         self.document_read_starts();
+        self.keep_view();
+        let view = self.document_view_to_read();
         let identity = self.current_identity(card, path);
         let retained_source = match &self.document {
             DocumentState::Editable(document)
@@ -847,7 +849,7 @@ impl RepositoryRuntime {
         file_task(
             self.host.clone(),
             identity,
-            self.document_tone,
+            view,
             self.original_editor_root.clone(),
             retained_source,
             watch,

@@ -1449,7 +1449,7 @@ async fn retained_read_failure_requires_a_current_editable_original_root_to_reat
     let read = crate::editor::read_file_at(
         other.path(),
         Path::new("live.txt"),
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
         None,
     );
     let task = runtime.update(RepositoryAction::FileLoadedAt {
@@ -1470,7 +1470,7 @@ async fn retained_read_failure_requires_a_current_editable_original_root_to_reat
     let fresh_root = crate::editor::read_file_at(
         root.path(),
         Path::new("live.txt"),
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
         None,
     );
     assert_eq!(
@@ -1492,7 +1492,7 @@ async fn retained_read_failure_requires_a_current_editable_original_root_to_reat
     let stale = crate::editor::read_file_at(
         root.path(),
         Path::new("live.txt"),
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
         Some(original.clone()),
     );
     drop(runtime.update(RepositoryAction::FileLoadedAt {
@@ -1700,7 +1700,7 @@ async fn a_read_from_before_a_save_never_replaces_what_was_saved() {
     let read = crate::editor::read_file_at(
         root.path(),
         Path::new("a.txt"),
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
         runtime.original_editor_root.clone(),
     )
     .unwrap();
@@ -1740,7 +1740,7 @@ async fn a_file_that_never_stops_changing_is_read_all_the_same() {
     let read = crate::editor::read_file_at(
         root.path(),
         Path::new("a.txt"),
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
         runtime.original_editor_root.clone(),
     )
     .unwrap();
@@ -1766,7 +1766,7 @@ async fn background_read_cannot_overwrite_edits_or_newer_selection() {
     let mut read = crate::editor::read_file_at(
         root.path(),
         Path::new("a.txt"),
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
         runtime.original_editor_root.clone(),
     )
     .unwrap();
@@ -1809,7 +1809,7 @@ async fn background_read_cannot_overwrite_edits_or_newer_selection() {
     let old = crate::editor::read_file_at(
         root.path(),
         Path::new("a.txt"),
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
         None,
     )
     .unwrap();

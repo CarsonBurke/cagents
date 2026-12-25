@@ -96,7 +96,7 @@ use crate::{
         styled_line_spans,
     },
     editor::{
-        FileContent, FileIoError, LinkRefusal, LoadedFile, OversizeKind, ReadOnlyReason,
+        FileContent, FileIoError, LinkRefusal, LoadedFile, OversizeKind, PdfView, ReadOnlyReason,
         SaveDurability, SaveOutcome,
         language::{self, DocumentLanguage},
     },
@@ -2689,17 +2689,17 @@ enum DocumentState {
     },
 }
 
-/// Everything about the open document that decides which raster belongs on
-/// screen.
-///
-/// One value rather than three fields compared pairwise, because every place
-/// that asks "is this the page the reader is looking at" has to ask about all
-/// three, and a comparison that forgets one silently accepts a stale raster.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PdfView {
-    page: usize,
-    tone: crate::editor::PdfTone,
-    zoom: crate::editor::PdfZoom,
+/// What outlives the pixels when an image or a paged document is read again.
+enum KeptView {
+    Image {
+        source: PathBuf,
+        zoom: crate::editor::ImageZoom,
+    },
+    Pdf {
+        page: usize,
+        zoom: crate::editor::PdfZoom,
+        chosen_tone: Option<crate::editor::PdfTone>,
+    },
 }
 
 /// The page turn a child process is rendering now.
@@ -3291,14 +3291,21 @@ pub struct RepositoryRuntime {
     /// Counter fencing PDF page renders. A page turn supersedes the render in
     /// flight, and the reader can turn faster than a page rasterizes.
     pdf_request: u64,
-    /// The tone the open file's load rendered its first document page with.
-    ///
-    /// Taken when the load is dispatched rather than when it completes,
-    /// because a document takes as long to rasterize as it takes and the
-    /// reader may change their shell theme while it does. Reading the theme
-    /// again at completion would record a tone the pixels do not have, and
-    /// the theme-change re-render would then decide there was nothing to do.
+    /// The tone the shell's theme last asked for, which a document is drawn
+    /// in unless the reader chose another.
     document_tone: crate::editor::PdfTone,
+    /// What the latest read draws a paged document as.
+    ///
+    /// Taken when the read is dispatched rather than when it completes,
+    /// because the reader may turn a page or change their shell theme while
+    /// it rasterizes. Taking it at completion would record a view the pixels
+    /// do not have, and the render that corrects them would then decide there
+    /// was nothing to do.
+    document_read_view: PdfView,
+    /// How the reader has the open file's image or pages, and which file that
+    /// is. Kept beside the document because a file being written again is
+    /// often read once while it is empty, partial or gone.
+    kept_view: Option<(PathBuf, KeptView)>,
     file_list_loading: bool,
     /// When the outstanding file-list read started.
     ///
@@ -3714,11 +3721,11 @@ fn page_edge(theme: &cosmic::Theme) -> cosmic::widget::container::Style {
     }
 }
 
-/// Reads the file, rendering a document's first page with `tone`.
+/// Reads the file, drawing a paged document as `view` says.
 fn file_task(
     host: FileHost,
     identity: AsyncIdentity,
-    tone: crate::editor::PdfTone,
+    view: PdfView,
     original: Option<Arc<crate::fs_safety::Root>>,
     retained_source: Option<PathBuf>,
     watch: Option<FileWatch>,
@@ -3745,7 +3752,7 @@ fn file_task(
             // Accept only a read whose actual source was already watched.
             for _ in 0..4 {
                 let revision = watch.as_ref().map(FileWatch::revision);
-                let mut result = host.read(&worktree, &path, tone, original.clone());
+                let mut result = host.read(&worktree, &path, view, original.clone());
                 if let (Some(watch), Ok(read)) = (&watch, &result)
                     && let Some(source) = read.source()
                     && let source = WatchTarget::File(worktree.join(source))

@@ -466,7 +466,7 @@ impl FileRead {
 pub(crate) fn read_file_at(
     worktree: &Path,
     relative: &Path,
-    tone: PdfTone,
+    view: PdfView,
     original: Option<std::sync::Arc<Root>>,
 ) -> Result<FileRead, FileIoError> {
     let root = match original {
@@ -474,7 +474,7 @@ pub(crate) fn read_file_at(
         None => std::sync::Arc::new(open_read_root(worktree)?),
     };
     let read = validate_read_root_for_worktree(&root, worktree)
-        .and_then(|()| load_file_at_original(&root, relative, tone))
+        .and_then(|()| load_file_at_original(&root, relative, view))
         .and_then(|read| {
             validate_read_root_for_worktree(&root, worktree)?;
             Ok(read)
@@ -543,13 +543,13 @@ pub(crate) fn load_file_at(
     tone: PdfTone,
 ) -> Result<LoadedFile, FileIoError> {
     validate_read_root_named(root)?;
-    load_file_at_original(root, relative_path, tone).map(|(loaded, _)| loaded)
+    load_file_at_original(root, relative_path, PdfView::opening(tone)).map(|(loaded, _)| loaded)
 }
 
 fn load_file_at_original(
     root: &Root,
     relative_path: &Path,
-    tone: PdfTone,
+    view: PdfView,
 ) -> Result<(LoadedFile, Option<fs_safety::FileRevision>), FileIoError> {
     use crate::repository::editor_file::{EditorSource, resolve_editor_source};
     validate_repo_path(relative_path)?;
@@ -568,7 +568,7 @@ fn load_file_at_original(
         )),
         EditorSource::Found { source, metadata } => {
             let (content, revision) =
-                load_regular_file(root, root.path(), &source, metadata, tone)?;
+                load_regular_file(root, root.path(), &source, metadata, view)?;
             Ok((LoadedFile { source, content }, revision))
         }
     }
@@ -589,7 +589,7 @@ fn load_regular_file(
     worktree: &Path,
     relative_path: &Path,
     metadata: fs::Metadata,
-    tone: PdfTone,
+    view: PdfView,
 ) -> Result<(FileContent, Option<fs_safety::FileRevision>), FileIoError> {
     if !metadata.is_file() {
         return Ok((FileContent::ReadOnly(ReadOnlyReason::NotRegularFile), None));
@@ -633,10 +633,8 @@ fn load_regular_file(
         // change the document itself.
         drop(file);
         let path = worktree.join(relative_path);
-        // Opening is always at the default zoom, because the reader has not
-        // had a chance to ask for anything else yet.
         return Ok((
-            match render_document_page(&path, 0, tone, PdfZoom::default()) {
+            match render_document_page(&path, view.page, view.tone, view.zoom) {
                 Ok(DocumentPage { pages, page, .. }) => FileContent::Pdf {
                     pages,
                     page,
@@ -956,6 +954,30 @@ pub enum PdfTone {
     /// shade as anything else on screen, and a reader who changed their theme
     /// changed this too.
     Inverted { paper: [u8; 3] },
+}
+
+/// Everything about an open document that decides which raster belongs on
+/// screen.
+///
+/// One value rather than three fields compared pairwise, because every place
+/// that asks "is this the page the reader is looking at" has to ask about all
+/// three, and a comparison that forgets one silently accepts a stale raster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PdfView {
+    pub page: usize,
+    pub tone: PdfTone,
+    pub zoom: PdfZoom,
+}
+
+impl PdfView {
+    /// A document nobody has read yet: its first page, at the pane's width.
+    pub fn opening(tone: PdfTone) -> Self {
+        Self {
+            page: 0,
+            tone,
+            zoom: PdfZoom::default(),
+        }
+    }
 }
 
 /// Logical pixels per PostScript point at 100% zoom.
