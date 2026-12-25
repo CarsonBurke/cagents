@@ -655,12 +655,24 @@ pub unsafe fn prepare_daemon_admission(
 ) -> Result<DaemonAdmission, HostError> {
     use crate::instance::DaemonAdmissionGuard;
     let mut passed = supervision.take_fence();
+    #[cfg(target_os = "macos")]
+    let supervised = if let Some(successor) = supervision.successor() {
+        let paths = RuntimePaths::discover()?;
+        successor.validate_lease(&paths)?;
+        true
+    } else {
+        false
+    };
     let acquire = || {
         #[cfg(target_os = "macos")]
         if let Some(standby) = standby {
             return DaemonAdmissionGuard::acquire_for_standby(standby);
         }
-        DaemonAdmissionGuard::acquire_after(passed.take())
+        #[cfg(target_os = "macos")]
+        if supervised {
+            return DaemonAdmissionGuard::acquire_supervised(&mut passed);
+        }
+        DaemonAdmissionGuard::acquire_after_retryable(&mut passed)
     };
     let admission = wait_for_daemon_admission(
         acquire,
@@ -1813,8 +1825,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let executable = crate::process::current_executable()?;
     let editor_requested =
         std::env::args_os().any(|arg| arg == crate::instance::CEDITOR_NOTIFICATION_ARGUMENT);
-    // Admission holds the launch fence through startup.
-    if editor_requested {
+    // Admission holds the launch fence through startup. A supervised trial or
+    // rollback was already handed over ahead of `current`.
+    if editor_requested && admission.supervision.successor().is_none() {
         crate::instance::validate_editor_daemon_version(&executable)?;
     }
     let notification_application =
