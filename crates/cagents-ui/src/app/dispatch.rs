@@ -1513,6 +1513,12 @@ impl Cagents {
                         return Task::none();
                     }
                     if let Some(reason) = self.window_update_blocker() {
+                        // The update asks again for a while, and was confirmed
+                        // in what may be another window.
+                        self.status = Some(TransientNotice::warning(
+                            Raised::Background,
+                            format!("An update is waiting for this window. {reason}"),
+                        ));
                         let _ = request.response.send(format!("error: {reason}"));
                         return Task::none();
                     }

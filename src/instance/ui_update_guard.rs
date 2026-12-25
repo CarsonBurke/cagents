@@ -122,17 +122,32 @@ pub(super) fn update_window(
     action: &str,
     timeout: Duration,
 ) -> io::Result<()> {
+    ask_window(runtime, slot, action, timeout)?
+        .map_err(|response| io::Error::other(format!("window {slot}: {response}")))
+}
+
+/// What the window in `slot` answers to `action`: `Err` if it refuses, with
+/// why.
+fn ask_window(
+    runtime: &Path,
+    slot: &str,
+    action: &str,
+    timeout: Duration,
+) -> io::Result<Result<(), String>> {
     let mut stream = connect_activation_socket(&runtime.join(slot_socket_name(slot)))?;
     stream.set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
     stream.set_write_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
     writeln!(stream, "{action}")?;
     let response = read_capped_line(&stream)?;
-    if response == "ok" {
+    Ok(if response == "ok" {
         Ok(())
     } else {
-        Err(io::Error::other(format!("window {slot}: {response}")))
-    }
+        Err(response)
+    })
 }
+
+/// How often a window that isn't ready to be saved for an update is asked again.
+const WINDOW_READY_POLL: Duration = Duration::from_millis(500);
 
 /// Holds a launch fence while a detached updater cooperatively drains windows.
 /// No signal is sent to UI processes. Preparation is reversible; a dirty editor
@@ -770,6 +785,19 @@ impl UiUpdateGuard {
     /// Flush and freeze windows while a candidate asks for destructive consent.
     /// Dropping the guard cancels preparation without closing a window.
     pub(crate) fn prepare_windows(&mut self, timeout: Duration) -> io::Result<Vec<String>> {
+        self.prepare_windows_waiting(timeout, |reason| {
+            Err(io::Error::other(format!("A window isn't ready. {reason}")))
+        })
+    }
+
+    /// [`Self::prepare_windows`], which asks a window that isn't ready, as
+    /// while a dialog is open in it, again until `timeout`. `waits` hears why
+    /// it isn't each time, and may end the wait.
+    pub(crate) fn prepare_windows_waiting<E: From<io::Error>>(
+        &mut self,
+        timeout: Duration,
+        mut waits: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<Vec<String>, E> {
         let deadline = std::time::Instant::now() + timeout;
         let slots = running_window_slots(&self.runtime)?;
         #[cfg(target_os = "linux")]
@@ -781,17 +809,45 @@ impl UiUpdateGuard {
         {
             return Err(io::Error::other(
                 "The windows changed after the desktop check. Existing windows are still open.",
-            ));
+            )
+            .into());
         }
-        for slot in &slots {
+        let mut ready = Vec::with_capacity(slots.len());
+        for slot in slots {
             self.prepared.push(slot.clone());
-            update_window(
-                &self.runtime,
-                slot,
-                "update-prepare",
-                deadline.saturating_duration_since(std::time::Instant::now()),
-            )?;
+            let mut waited = false;
+            loop {
+                let asked = ask_window(
+                    &self.runtime,
+                    &slot,
+                    "update-prepare",
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                );
+                let failed = match asked {
+                    Ok(Ok(())) => {
+                        ready.push(slot);
+                        break;
+                    }
+                    Ok(Err(response)) => {
+                        let reason = response.strip_prefix("error: ").unwrap_or(&response);
+                        waits(reason)?;
+                        waited = true;
+                        io::Error::other(format!("A window isn't ready. {reason}"))
+                    }
+                    // Waited for, it may have been closed instead.
+                    Err(_) if waited && !running_window_slots(&self.runtime)?.contains(&slot) => {
+                        self.prepared.pop();
+                        break;
+                    }
+                    Err(error) => error,
+                };
+                if !waited || std::time::Instant::now() + WINDOW_READY_POLL >= deadline {
+                    return Err(failed.into());
+                }
+                std::thread::sleep(WINDOW_READY_POLL);
+            }
         }
+        let slots = ready;
         // Pin each prepared process now, while its identity is reviewed. A
         // window that cannot be pinned is never forced closed later.
         match verified_window_lease_owners_in(&self.runtime, Path::new("/proc")) {

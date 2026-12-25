@@ -1,6 +1,11 @@
 use super::*;
 
 const CONFIRMATION_LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// How long a review waits for its first answer. Nothing is held meanwhile,
+/// and the person may have left the computer while the release downloaded.
+const REVIEW_LIFETIME: Duration = Duration::from_secs(20 * 60 * 60);
+/// A review this old is likely unattended, so it looks at the chats less often.
+const REVIEW_ATTENDED: Duration = Duration::from_secs(5 * 60);
 /// How long an update confirmed to wait for turns to finish holds new turns
 /// at most. Turns still finishing then leave the update uninstalled, which
 /// its record says with their names, and the held work goes on.
@@ -565,7 +570,7 @@ pub(super) fn wait_draining_with_notice(
         terminal,
         Opening::Review(DEFAULT_POLICY),
         review_notice,
-        CONFIRMATION_LIFETIME,
+        REVIEW_LIFETIME,
         DRAIN_LIMIT,
         start_drain,
         observe,
@@ -820,14 +825,17 @@ enum Opening {
 /// expires after its lifetime; once confirmed, the wait for turns to finish
 /// lasts up to its own limit from the confirmation.
 struct Lifetime {
+    began: Instant,
     deadline: Instant,
     expires_at_unix_ms: u64,
 }
 
 impl Lifetime {
     fn from_now(duration: Duration) -> Self {
+        let began = Instant::now();
         Self {
-            deadline: Instant::now() + duration,
+            began,
+            deadline: began + duration,
             expires_at_unix_ms: now_ms().saturating_add(duration.as_millis() as u64),
         }
     }
@@ -952,7 +960,11 @@ fn wait_for(
             }
             _ => {}
         }
-        if Instant::now() >= expiry.deadline {
+        // While the computer sleeps only the clock that answers are held to
+        // goes on, and a review nobody can answer is over.
+        if Instant::now() >= expiry.deadline
+            || review.approval == Approval::Required && now_ms() >= expiry.expires_at_unix_ms
+        {
             clear_park_idle_approval(state, &job.id);
             if let Some(refused) = refused(&review.preview, true) {
                 return Err(refused);
@@ -1150,7 +1162,16 @@ fn wait_for(
         }
         let current = observe(review.policy)?;
         if !review.can_finish_review(&current) {
-            thread::sleep(decision_poll());
+            let unattended =
+                review.approval == Approval::Required && expiry.began.elapsed() >= REVIEW_ATTENDED;
+            let answer = state.join(format!("{}.{}.decision", job.id, review.nonce));
+            // An answer is taken up as soon either way.
+            for _ in 0..if unattended { 20 } else { 1 } {
+                thread::sleep(decision_poll());
+                if answer.exists() || check_review_closed(state, job).is_err() {
+                    break;
+                }
+            }
         }
         observed = Some(current);
     }
