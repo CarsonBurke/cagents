@@ -559,6 +559,38 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
             );
         }
     }
+    // A chat this computer's last update left behind is no news of another's.
+    let record = fixture
+        .root
+        .path()
+        .join("data")
+        .join(cagents::instance::STORAGE_NAME)
+        .join("daemon-upgrade");
+    cagents::secure_file::prepare_private_directory(&record).unwrap();
+    let record = record.join("daemon-upgrade.unattached.json");
+    let left = serde_json::json!({
+        "version": 1,
+        "conversations": [{
+            "id": SESSION,
+            "provider": "claude",
+            "conversation": null,
+            "working_directory": "/fixture",
+            "reason": "Fixture left it behind",
+        }],
+    });
+    fs::write(&record, left.to_string()).unwrap();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+    for (device, reported) in [("local", true), ("fixture", false)] {
+        let start = ["--no-start", "--device", device, "daemon", "start"];
+        let output = fixture.run(fixture.command(&start).env("PATH", &path));
+        assert!(output.success, "{output:?}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            value["data"]["upgrade_attention"].is_object(),
+            reported,
+            "{device}: {value}"
+        );
+    }
     // The report listener may have gone away. Its address still names the
     // instance that served this terminal, but an explicit runtime wins.
     let mut reply = fixture
