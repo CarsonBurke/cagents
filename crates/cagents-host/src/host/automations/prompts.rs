@@ -1980,18 +1980,15 @@ fn context(
     before: Option<&Shown>,
     reference: String,
 ) -> Result<(shared::PromptContext, Shown), Undescribed> {
-    let (provider, directory, handle) = {
+    let (hosted, handle) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state
             .chats
             .get(&session)
             .ok_or_else(|| Undescribed::Gone("The session closed before it was answered".into()))?;
-        (
-            record.session().launch.provider,
-            record.session().launch.recipe.working_directory.clone(),
-            record.handle(),
-        )
+        (record.session().clone(), record.handle())
     };
+    let launch = &hosted.launch;
     let mail = mail(registry, session).map_err(Undescribed::Unread)?;
     let snapshot = newest(&handle).map_err(Undescribed::Unread)?;
     let conversation = snapshot.session_id.as_deref();
@@ -2027,7 +2024,8 @@ fn context(
             .unwrap_or_else(|| Asked::in_window(&snapshot.items, snapshot.has_earlier, since)),
         None => Asked::default(),
     };
-    let known = known(host, session, provider, &handle, mail).map_err(Undescribed::Unread)?;
+    let known =
+        known(host, session, launch.provider, &handle, mail).map_err(Undescribed::Unread)?;
     let (person, others, shown) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let (opened, wrote) = (asked.opening, !asked.messages.is_empty());
@@ -2061,8 +2059,9 @@ fn context(
     let described = shared::PromptContext {
         reference,
         request,
-        provider,
-        directory,
+        provider: launch.provider,
+        off: crate::host::chat::off_notice(host, &hosted),
+        directory: launch.recipe.working_directory.clone(),
         transcript: shared::excerpt(&snapshot.items),
         permission_mode: snapshot.permission_mode,
         // The opening message's short form is a title and no more.
@@ -2340,6 +2339,66 @@ mod tests {
         let [said] = notes().try_into().unwrap();
         assert_eq!((said.id, said.content), (note.id, note.content));
         assert_eq!(handle.requests(), [asked]);
+    }
+
+    /// A run that answers prompts starts in a project that is off, also where
+    /// command rules have other chats there ask: its mode never does.
+    #[test]
+    fn prompts_are_answered_in_a_project_that_is_off_with_command_rules() {
+        use crate::automations::builtin::PERMISSION_REVIEWER_ID;
+        if isolated(
+            "host::automations::prompts::tests::prompts_are_answered_in_a_project_that_is_off_with_command_rules",
+        )
+        .is_some()
+        {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let project = path.with_file_name("project");
+        let rules = project.join(".codex/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("default.rules"), "").unwrap();
+        let mut settings = crate::settings::AppSettings::default();
+        settings
+            .project_trust
+            .insert(project.to_str().unwrap().into(), false);
+        let file = crate::instance::settings_path().unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        crate::settings::save(&file, &settings).unwrap();
+
+        let _broker = crate::host::automations::start(&host).unwrap();
+        assert!(super::super::builtins::seed(&host));
+        let registry = agent_execution::registry(&host).unwrap();
+        {
+            let mut registry = registry.lock().unwrap();
+            let revision = registry
+                .automation(PERMISSION_REVIEWER_ID)
+                .unwrap()
+                .revision;
+            registry
+                .set_event_automation_enabled(
+                    PERMISSION_REVIEWER_ID,
+                    revision,
+                    true,
+                    true,
+                    now().unwrap(),
+                )
+                .unwrap();
+        }
+        let agent = start(&host, &Authority::default(), &request, "ASK_PERMISSION");
+        let (session, asked) = waiting(&host, agent);
+        let (told, _) = context(&host, &registry, session, &asked, None, "P1".into()).unwrap();
+        assert!(told.off.is_some(), "the project is off");
+
+        let answering = answering(&host, 0);
+        answering.tick(&host).unwrap();
+        assert!(answering.work().undecided.is_empty());
+        let history = registry
+            .lock()
+            .unwrap()
+            .automation_history(Some(PERMISSION_REVIEWER_ID), None, 10)
+            .unwrap();
+        assert_eq!(history.firings.len(), 1, "a run was started");
     }
 
     /// Answers prompts for `host` with no thread of its own, having kept what

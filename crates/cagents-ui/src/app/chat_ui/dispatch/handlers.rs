@@ -597,7 +597,11 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                if !self.chat_reconnects_quietly(target.card) {
+                if self.chat_reconnects_quietly(target.card) {
+                    // Between the end of the connection and this, the queue
+                    // reads its decision as one to look at again.
+                    self.sync_decision_inbox_summary();
+                } else {
                     self.chat_loss_shows(target.card);
                 }
                 rejoin
@@ -1003,6 +1007,7 @@ impl Cagents {
             self.forget_unsent_answers(target.card, chat);
             self.stash_unsent_chat(target.card);
         }
+        self.forget_terminal_chat_state(target.card);
         if preserve && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card) {
             runtime.deferred_hold = false;
             // Nothing follows a parked conversation back.

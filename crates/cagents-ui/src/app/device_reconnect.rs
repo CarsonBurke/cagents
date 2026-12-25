@@ -44,6 +44,10 @@ pub struct Request {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reachability: Option<Reachability>,
+    /// The device had answered by then, so another cause may have kept the
+    /// window from opening.
+    #[serde(default)]
+    pub answered: bool,
 }
 
 impl Request {
@@ -75,6 +79,9 @@ pub enum ReconnectMessage {
     OpenedHere(Result<(), String>),
     /// Copies a command the reason names.
     CopyCommand(String),
+    /// The window was asked for again: comes forward, with the activation
+    /// token that came with it.
+    Raise(Option<String>),
     Close,
 }
 
@@ -96,6 +103,9 @@ struct Reconnect {
     core: Core,
     request: Request,
     phase: Phase,
+    /// The connection isn't known to be what kept the window from opening the
+    /// last time it was tried.
+    unrelated: bool,
     /// The update under way, as far as cancelling it goes.
     cancel: Cancel,
     /// Closing waits for the update to be cancelled.
@@ -119,6 +129,12 @@ struct Reconnect {
 }
 
 impl Reconnect {
+    /// Whether the window failed for want of a connection to the device.
+    fn lost_connection(&self, reason: &str, reachability: Option<Reachability>) -> bool {
+        reachability.is_some()
+            || Reachability::from_legacy_message(&self.request.device, reason).is_some()
+    }
+
     fn diagnose(
         &mut self,
         reason: String,
@@ -208,10 +224,11 @@ impl Reconnect {
 
     fn failed_title(&self) -> String {
         let device = &self.request.device;
-        if self.retries == 0 {
-            format!("Couldn't reconnect to {device}")
-        } else {
-            format!("Still couldn't reconnect to {device}")
+        match (self.unrelated, self.retries) {
+            (false, 0) => format!("Couldn't reconnect to {device}"),
+            (false, _) => format!("Still couldn't reconnect to {device}"),
+            (true, 0) => format!("Couldn't open this window on {device}"),
+            (true, _) => format!("Still couldn't open this window on {device}"),
         }
     }
 
@@ -290,6 +307,7 @@ impl cosmic::Application for Reconnect {
             core,
             request,
             phase: Phase::Checking,
+            unrelated: false,
             cancel: Cancel::default(),
             closing: false,
             opening_here: false,
@@ -301,7 +319,14 @@ impl cosmic::Application for Reconnect {
             retries: 0,
             last_retry: None,
         };
-        let task = screen.diagnose(reason, reachability);
+        // A device that has just answered needs no checking.
+        let task = if screen.request.answered && !screen.lost_connection(&reason, reachability) {
+            screen.unrelated = true;
+            screen.phase = Phase::Failed(crate::ui_controls::sentence(&reason));
+            screen.look_later()
+        } else {
+            screen.diagnose(reason, reachability)
+        };
         (screen, task)
     }
 
@@ -321,11 +346,14 @@ impl cosmic::Application for Reconnect {
         match message {
             ReconnectMessage::Diagnosed(failure) => {
                 self.phase = match failure {
-                    OpenFailure::Needs { need, blocked } => Phase::Needs {
-                        need,
-                        blocked,
-                        status: None,
-                    },
+                    OpenFailure::Needs { need, blocked } => {
+                        self.unrelated = false;
+                        Phase::Needs {
+                            need,
+                            blocked,
+                            status: None,
+                        }
+                    }
                     OpenFailure::Other(error) => Phase::Failed(error),
                 };
                 self.look_later()
@@ -366,6 +394,10 @@ impl cosmic::Application for Reconnect {
             }
             ReconnectMessage::Connected(Ok(())) => iced::exit(),
             ReconnectMessage::Connected(Err((reason, reachability))) => {
+                // Whether the device had answered this time, the window doesn't
+                // say, so the title claims a lost connection only where the
+                // failure is one.
+                self.unrelated = !self.lost_connection(&reason, reachability);
                 self.diagnose(reason, reachability)
             }
             ReconnectMessage::StartUpdate => {
@@ -477,6 +509,17 @@ impl cosmic::Application for Reconnect {
                 self.closing = true;
                 Task::none()
             }
+            ReconnectMessage::Raise(token) => {
+                self.core
+                    .main_window_id()
+                    .map_or_else(Task::none, |window| {
+                        super::window_lifecycle::raise_window(
+                            window,
+                            cosmic::app::cosmic::windowing_system(),
+                            token,
+                        )
+                    })
+            }
             ReconnectMessage::Close => iced::exit(),
             ReconnectMessage::OpenedHere(result) => {
                 if !std::mem::take(&mut self.opening_here) {
@@ -512,9 +555,7 @@ impl cosmic::Application for Reconnect {
         match &self.phase {
             Phase::Checking => {
                 rows.push(waiting(format!("Checking {device}…")));
-                rows.push(
-                    design::body(format!("This window couldn't reconnect to {device}.")).into(),
-                );
+                rows.push(design::body(format!("{}.", self.failed_title())).into());
             }
             Phase::Connecting => {
                 rows.push(waiting(format!("Connecting to {device}…")));
@@ -635,6 +676,15 @@ pub fn run_device_reconnect(request: Request) -> Result<(), Box<dyn std::error::
     let Some(_showing) = crate::instance::hold_device_reconnect(&request.slot)? else {
         return Ok(());
     };
+    let (raise, raised) = async_channel::unbounded();
+    let _raises = crate::instance::UiActivationListener::bind_device_reconnect(
+        &request.slot,
+        raise,
+    )
+    .inspect_err(|error| {
+        tracing::warn!(%error, "opening this window again won't raise the reconnect screen");
+    })
+    .ok();
     type Shell = Cosmic<Reconnect>;
     cosmic::icon_theme::set_default(cosmic::config::icon_theme());
     let request = std::cell::RefCell::new(Some(request));
@@ -663,7 +713,11 @@ pub fn run_device_reconnect(request: Request) -> Result<(), Box<dyn std::error::
                     .take()
                     .expect("reconnect screen initialized once"),
             ));
-            (shell, iced::Task::batch([open.discard(), task]))
+            let raises =
+                iced::Task::stream(raised.clone().map(|activation| {
+                    cosmic::Action::App(ReconnectMessage::Raise(activation.token))
+                }));
+            (shell, iced::Task::batch([open.discard(), task, raises]))
         },
         Shell::update,
         Shell::view,
@@ -693,8 +747,10 @@ mod tests {
                 slot: crate::device::scoped_window_slot("build-host", "primary"),
                 reason: "could not connect".into(),
                 reachability: None,
+                answered: false,
             },
             phase,
+            unrelated: false,
             cancel: Cancel::default(),
             closing: false,
             opening_here: false,
@@ -737,13 +793,14 @@ mod tests {
         assert!(matches!(screen.phase, Phase::Connecting));
         let _ = screen.update(ReconnectMessage::Connected(Err(("refused".into(), None))));
         assert!(matches!(screen.phase, Phase::Checking));
-        // A device that refuses at once still shows the attempt was made.
+        // A device that refuses at once still shows the attempt was made. That
+        // it was the connection again isn't known.
         let _ = screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(
             "refused".into(),
         )));
         assert_eq!(
             screen.failed_title(),
-            "Still couldn't reconnect to build-host"
+            "Still couldn't open this window on build-host"
         );
         assert!(
             screen
@@ -756,6 +813,122 @@ mod tests {
                 .tried_again()
                 .is_some_and(|tried| tried.starts_with("Tried again 2 times"))
         );
+    }
+
+    /// A display that can't be used, say, isn't the device's doing: no check
+    /// of the device can explain it.
+    #[test]
+    fn a_failure_after_the_device_answered_is_not_told_as_a_lost_connection() {
+        let request = |answered, reachability| Request {
+            reason: "no graphics device could be used".into(),
+            reachability,
+            answered,
+            ..screen(Phase::Checking).request
+        };
+        let open = |request| {
+            let (screen, task) = <Reconnect as cosmic::Application>::init(Core::default(), request);
+            drop(task);
+            screen
+        };
+        let mut unrelated = open(request(true, None));
+        assert!(
+            matches!(&unrelated.phase, Phase::Failed(reason) if reason == "No graphics device could be used.")
+        );
+        assert_eq!(
+            unrelated.failed_title(),
+            "Couldn't open this window on build-host"
+        );
+        // Tried again, it fails for the same reason, or for want of an update.
+        drop(unrelated.update(ReconnectMessage::Retry));
+        assert!(matches!(unrelated.phase, Phase::Connecting));
+        let reason = String::from("no graphics device could be used");
+        drop(unrelated.update(ReconnectMessage::Connected(Err((reason.clone(), None)))));
+        drop(unrelated.update(ReconnectMessage::Diagnosed(OpenFailure::Other(reason))));
+        assert_eq!(
+            unrelated.failed_title(),
+            "Still couldn't open this window on build-host"
+        );
+        drop(
+            unrelated.update(ReconnectMessage::Diagnosed(OpenFailure::Needs {
+                need: Need::Update(Some(1)),
+                blocked: None,
+            })),
+        );
+        assert_eq!(
+            unrelated.failed_title(),
+            "Still couldn't reconnect to build-host"
+        );
+
+        // The device is still the first suspect before it answers, and once
+        // the connection is lost again.
+        for lost in [
+            request(false, None),
+            request(true, Some(Reachability::Unreachable)),
+        ] {
+            let screen = open(lost);
+            assert!(matches!(screen.phase, Phase::Checking));
+            assert_eq!(screen.failed_title(), "Couldn't reconnect to build-host");
+        }
+    }
+
+    /// Each try can fail in its own way, whatever the first one met.
+    #[test]
+    fn the_title_follows_the_latest_try() {
+        for answered in [false, true] {
+            let mut screen = screen(Phase::Failed("could not connect".into()));
+            screen.request.answered = answered;
+            screen.unrelated = answered;
+            for (reason, reachability, title) in [
+                (
+                    "connect to host build-host port 22: No route to host",
+                    Some(Reachability::Unreachable),
+                    "Still couldn't reconnect to build-host",
+                ),
+                (
+                    "no graphics device could be used",
+                    None,
+                    "Still couldn't open this window on build-host",
+                ),
+                (
+                    "Connection timed out",
+                    Some(Reachability::Unresponsive),
+                    "Still couldn't reconnect to build-host",
+                ),
+            ] {
+                drop(screen.update(ReconnectMessage::Retry));
+                drop(screen.update(ReconnectMessage::Connected(Err((
+                    reason.into(),
+                    reachability,
+                )))));
+                drop(
+                    screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(
+                        reason.into(),
+                    ))),
+                );
+                assert_eq!(screen.failed_title(), title);
+            }
+        }
+    }
+
+    #[test]
+    fn opening_the_window_again_brings_the_screen_forward() {
+        use iced::runtime::{Action, window::Action as WindowAction};
+        let mut screen = screen(Phase::Failed("refused".into()));
+        let window = window::Id::unique();
+        screen.core.set_main_window_id(Some(window));
+        let task = screen.update(ReconnectMessage::Raise(None));
+        let raised = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(
+                iced::runtime::task::into_stream(task)
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+            );
+        assert!(
+            matches!(raised.last(), Some(Action::Window(WindowAction::GainFocus(id))) if *id == window)
+        );
+        assert!(matches!(screen.phase, Phase::Failed(_)));
     }
 
     /// A laptop that was asleep when this computer restarted gets its window

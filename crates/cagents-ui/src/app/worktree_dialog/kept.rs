@@ -50,6 +50,40 @@ impl Cagents {
         })
     }
 
+    pub(in crate::app) fn hash_kept_worktree_dialog(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let Some(dialog) = self.dialogs.worktree.as_ref() else {
+            false.hash(state);
+            return;
+        };
+        let draft = &dialog.draft;
+        if draft.pr_checkout.is_some() || dialog.checkout_notice.is_some() {
+            false.hash(state);
+            return;
+        }
+        let Some(repository) = dialog.repository.to_str() else {
+            false.hash(state);
+            return;
+        };
+        true.hash(state);
+        dialog.project_id.hash(state);
+        repository.hash(state);
+        dialog
+            .setup_source
+            .as_ref()
+            .and_then(|path| path.to_str())
+            .hash(state);
+        dialog.branch_prefix.hash(state);
+        draft.branch.hash(state);
+        draft.base.hash(state);
+        draft.destination.hash(state);
+        draft.recreates.hash(state);
+        dialog.advanced.hash(state);
+        (dialog.skips_setup || matches!(dialog.setup, WorktreeSetupView::Ready { skip: true, .. }))
+            .hash(state);
+        dialog.replaces.hash(state);
+    }
+
     pub(in crate::app) fn reopen_worktree_dialog(
         &mut self,
         kept: KeptWorktreeDialog,

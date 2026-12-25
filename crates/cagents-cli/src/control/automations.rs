@@ -1474,6 +1474,7 @@ mod tests {
                 account: "claude/system".parse().unwrap(),
                 reason: cagents::automations::AccountReason::Default,
                 instead_of: None,
+                billed: None,
             }),
             ..succeeded
         };

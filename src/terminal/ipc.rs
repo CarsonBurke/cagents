@@ -643,7 +643,10 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 330 appends `Prompts` to `TerminalScroll`.
 /// Version 331 appends `returned_draft` to `chat::Snapshot`; see
 /// `RETURNED_DRAFTS`.
-pub const PROTOCOL_VERSION: u16 = 331;
+/// Version 332 appends `next_permission_mode`, `refused_permission_mode`,
+/// `left_to_do` and `fork_made` to `chat::Snapshot`; see
+/// `NEXT_PERMISSION_MODE`.
+pub const PROTOCOL_VERSION: u16 = 332;
 /// The oldest protocol whose clients this daemon serves in full, each in its
 /// own number.
 ///
@@ -653,7 +656,7 @@ pub const PROTOCOL_VERSION: u16 = 331;
 /// over yet rely on it. From this protocol on a request, reply or
 /// notification is added by name (see `capabilities`), never as a variant,
 /// and an added field is left out for an older peer (see `peer_encoding`).
-pub const OLDEST_PROTOCOL: u16 = 331;
+pub const OLDEST_PROTOCOL: u16 = 332;
 
 /// Whether this version and one whose service answers `theirs` understand each
 /// other, whichever of them is the client: the newer one speaks the number of
@@ -735,10 +738,10 @@ pub use peer_encoding::{
     CHECK_READS, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES,
     CONVERSATION_PULL_REQUEST_FILES, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS,
     FILE_OPENS, HISTORY_EXTENTS, IMAGE_REFUSAL, IMAGE_STEERS, INTERNAL_CHANNELS, KEPT_SCHEDULES,
-    MERGED_WORKTREE_NOTICES, NOT_RESUMED_NOTICES, OWNED_SCHEDULES, PATCH_LINE_ORIGIN,
-    PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN, PLAN_WAITS, PROJECT_ORDER,
-    PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STEERS,
-    READER_STOP_ATTRIBUTION, REQUEST_SUBJECTS, RESUMED_PANE_MOVES, RETURNED_DRAFTS,
+    MERGED_WORKTREE_NOTICES, NEXT_PERMISSION_MODE, NOT_RESUMED_NOTICES, OWNED_SCHEDULES,
+    PATCH_LINE_ORIGIN, PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN,
+    PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT,
+    READER_STEERS, READER_STOP_ATTRIBUTION, REQUEST_SUBJECTS, RESUMED_PANE_MOVES, RETURNED_DRAFTS,
     SAVED_CONVERSATIONS, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS, STEWARD_QUEUE,
     TERMINAL_CLIPBOARD_WRITES, TERMINAL_HOOKS, TERMINAL_MINIMUM_CONTRAST, TERMINAL_PRUNED_ROWS,
     TERMINAL_SCHEDULED_RUNS, UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS,
@@ -747,12 +750,13 @@ pub use peer_encoding::{
     before_browser_agents, before_check_reads, before_choices_only, before_compaction_status,
     before_conversation_issues, before_conversation_pull_request_files, before_conversation_taking,
     before_file_opens, before_history_extents, before_image_refusal, before_image_steers,
-    before_kept_schedules, before_owned_schedules, before_plan_turn, before_project_order,
-    before_provider_parking, before_pruned_rows, before_pull_request_reads, before_queue_holds,
-    before_reader_stop_attribution, before_request_subjects, before_resumed_pane_moves,
-    before_returned_drafts, before_schedules, before_send_queued_now, before_side_questions,
-    before_terminal_minimum_contrast, before_terminal_scheduled_runs, before_work_descriptions,
-    before_worktree_head_comparison, decoding_before, decoding_from, encoding_before, encoding_for,
+    before_kept_schedules, before_next_permission_mode, before_owned_schedules, before_plan_turn,
+    before_project_order, before_provider_parking, before_pruned_rows, before_pull_request_reads,
+    before_queue_holds, before_reader_stop_attribution, before_request_subjects,
+    before_resumed_pane_moves, before_returned_drafts, before_schedules, before_send_queued_now,
+    before_side_questions, before_terminal_minimum_contrast, before_terminal_scheduled_runs,
+    before_work_descriptions, before_worktree_head_comparison, decoding_before, decoding_from,
+    encoding_before, encoding_for,
 };
 
 fn terminal_minimum_contrast_wire<'de, D: serde::Deserializer<'de>>(

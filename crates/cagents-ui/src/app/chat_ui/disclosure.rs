@@ -52,6 +52,7 @@ pub(super) enum Elapsed {
         start_ms: u64,
         clock: SharedSourceClock,
     },
+    LiveSince(std::time::Instant),
 }
 
 impl Elapsed {
@@ -59,10 +60,14 @@ impl Elapsed {
         Self::Live { start_ms, clock }
     }
 
+    pub(super) fn live_since(started: std::time::Instant) -> Self {
+        Self::LiveSince(started)
+    }
+
     pub(super) fn static_text(&self) -> Option<&str> {
         match self {
             Self::Static(text) => Some(text),
-            Self::Live { .. } => None,
+            Self::Live { .. } | Self::LiveSince(_) => None,
         }
     }
     /// The time as a caption in the timeline's ink: a live one counts on by
@@ -73,7 +78,12 @@ impl Elapsed {
                 .class(cosmic::theme::Text::Custom(design::timeline_text))
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
-            Self::Live { start_ms, clock } => Element::new(ElapsedLabel { start_ms, clock }),
+            Self::Live { start_ms, clock } => Element::new(ElapsedLabel {
+                source: ElapsedSource::Clock { start_ms, clock },
+            }),
+            Self::LiveSince(started) => Element::new(ElapsedLabel {
+                source: ElapsedSource::Since(started),
+            }),
         }
     }
 }
@@ -395,12 +405,33 @@ fn elapsed_visible(bounds: iced::Rectangle, viewport: &iced::Rectangle) -> bool 
     }
 }
 
-/// Self-updating elapsed caption that ticks on whole-second boundaries from
-/// [`SharedSourceClock`] without triggering an application update, view
-/// rebuild, or `Tree::diff`.
+enum ElapsedSource {
+    Clock {
+        start_ms: u64,
+        clock: SharedSourceClock,
+    },
+    Since(std::time::Instant),
+}
+
+impl ElapsedSource {
+    fn elapsed_ms(&self, now: std::time::Instant) -> Option<u64> {
+        match self {
+            Self::Clock { start_ms, clock } => {
+                clock.at(now).map(|now_ms| now_ms.saturating_sub(*start_ms))
+            }
+            Self::Since(started) => Some(
+                now.saturating_duration_since(*started)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+            ),
+        }
+    }
+}
+
+/// Self-updating elapsed caption that ticks on whole-second boundaries
+/// without triggering an application update, view rebuild, or `Tree::diff`.
 struct ElapsedLabel {
-    start_ms: u64,
-    clock: SharedSourceClock,
+    source: ElapsedSource,
 }
 
 struct ElapsedLabelState {
@@ -430,18 +461,10 @@ impl Default for ElapsedLabelState {
 }
 
 impl ElapsedLabelState {
-    fn sync(
-        &mut self,
-        start_ms: u64,
-        clock: &SharedSourceClock,
-        now: std::time::Instant,
-    ) -> iced::Size {
+    fn sync(&mut self, source: &ElapsedSource, now: std::time::Instant) -> iced::Size {
         use iced::advanced::text::Paragraph as _;
 
-        let elapsed_ms = clock
-            .at(now)
-            .map(|now_ms| now_ms.saturating_sub(start_ms))
-            .unwrap_or(0);
+        let elapsed_ms = source.elapsed_ms(now).unwrap_or(0);
         let next_secs = (elapsed_ms >= 1_000).then_some(elapsed_ms / 1_000);
         let font_version = font_system_version();
         let font = cosmic::font::default();
@@ -508,7 +531,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> f
             .pending_layout_now
             .take()
             .unwrap_or_else(std::time::Instant::now);
-        let size = state.sync(self.start_ms, &self.clock, now);
+        let size = state.sync(&self.source, now);
         state.laid_out_size = size;
         if size == iced::Size::ZERO {
             iced::advanced::layout::Node::new(iced::Size::ZERO)
@@ -545,15 +568,14 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> f
             if !elapsed_visible(layout.bounds(), viewport) {
                 return;
             }
-            let Some(now_ms) = self.clock.at(*now) else {
+            let Some(elapsed_ms) = self.source.elapsed_ms(*now) else {
                 return;
             };
-            let elapsed_ms = now_ms.saturating_sub(self.start_ms);
             let rem = elapsed_ms % 1_000;
             shell.request_redraw_at(*now + std::time::Duration::from_millis(1_000 - rem));
 
             let state = tree.state.downcast_mut::<ElapsedLabelState>();
-            let size = state.sync(self.start_ms, &self.clock, *now);
+            let size = state.sync(&self.source, *now);
             let width_changed = size.width > state.laid_out_size.width
                 || (size.width - state.laid_out_size.width).abs() > 0.25;
             let height_changed = size.height > state.laid_out_size.height
@@ -1151,8 +1173,10 @@ mod tests {
         clock.set(Some(chat::client::SourceClock::for_test(10_000, t0)));
 
         let mut element: Element<'static, Message> = Element::new(ElapsedLabel {
-            start_ms: 10_000,
-            clock: clock.clone(),
+            source: ElapsedSource::Clock {
+                start_ms: 10_000,
+                clock: clock.clone(),
+            },
         });
         let mut tree = Tree::new(element.as_widget());
 
@@ -1311,5 +1335,53 @@ mod tests {
             t_60s + Duration::from_secs(6),
         );
         assert_eq!(req_zero_off, window::RedrawRequest::Wait);
+    }
+
+    #[test]
+    fn elapsed_live_since_ticks_from_monotonic_start() {
+        use iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
+        use iced::{Event, Point, Rectangle, Size, window};
+        use std::time::{Duration, Instant};
+
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+        let limits = layout::Limits::new(Size::ZERO, Size::new(200.0, 40.0));
+        let started = Instant::now();
+        let mut element = Elapsed::live_since(started).view();
+        let mut tree = Tree::new(element.as_widget());
+        let mut node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits)
+            .move_to(Point::new(10.0, 10.0));
+
+        let t_5s = started + Duration::from_secs(5);
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(t_5s)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        assert!(messages.is_empty());
+        assert!(shell.is_layout_invalid());
+        assert_eq!(
+            shell.redraw_request(),
+            window::RedrawRequest::At(t_5s + Duration::from_secs(1))
+        );
+        node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits)
+            .move_to(Point::new(10.0, 10.0));
+        let a11y =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let label = a11y.root().first().and_then(|entry| entry.node().label());
+        assert_eq!(label, Some("5s"));
     }
 }
