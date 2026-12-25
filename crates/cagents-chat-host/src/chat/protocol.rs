@@ -1660,6 +1660,14 @@ pub fn create_unread_claude(
     claude::create_unread(launch, settings).map(|created| pinned(launch, created))
 }
 
+/// See [`claude::create_anew`].
+pub fn create_claude_anew(
+    launch: &Launch,
+    settings: Option<claude::ResumeSettings>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    claude::create_anew(launch, settings).map(|created| pinned(launch, created))
+}
+
 /// Starts `launch`, where an Antigravity conversation `follows_choice` of a
 /// mode the person chose for it after it started, over its launch's.
 fn create_for_start_following(

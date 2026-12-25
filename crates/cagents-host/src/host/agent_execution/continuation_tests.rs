@@ -109,6 +109,37 @@ struct Limited {
     courier: Option<Courier>,
     /// Keeps the modes somebody picked, where the daemon does.
     picks: Option<unfinished::Writer>,
+    daemon: Option<Daemon>,
+}
+
+/// What a daemon has while it runs, which must outlast the conversations it
+/// runs in helpers: its lease, and through what their runs learn how a turn
+/// ended.
+struct Daemon {
+    _notifications: crate::host::notifications::Broker,
+    _lease: crate::daemon::HostLease,
+}
+
+impl Daemon {
+    /// That of `host`, where a test runs conversations [as
+    /// installed](isolated_retained).
+    fn of(host: &SharedHost) -> Option<Self> {
+        std::env::var_os("CAGENTS_RETAINED_ACTOR_FIXTURE")?;
+        let proof = host.lock().unwrap().proof().clone();
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let notifications = crate::host::notifications::Broker::start(
+            host,
+            crate::notifications::Application::Cagents,
+        )
+        .unwrap();
+        host.services()
+            .set_notifications(Some(notifications.handle()));
+        Some(Self {
+            _notifications: notifications,
+            _lease: lease,
+        })
+    }
 }
 
 /// Whether a limit stopped the turn. The failure is on record before the turn
@@ -272,6 +303,7 @@ impl Limited {
             conversation: OnceLock::new(),
             courier,
             picks: None,
+            daemon: None,
         }
     }
 
@@ -543,6 +575,7 @@ impl Limited {
             conversation: OnceLock::new(),
             courier: None,
             picks: None,
+            daemon: None,
         };
         chat.save_pane(chat.chat.clone());
         let wait = LimitWait::new(
@@ -819,9 +852,12 @@ impl Limited {
     fn reboot_after(&mut self, boot: &str, between: impl FnOnce()) {
         self.courier = None;
         crate::host::finish_chat_shutdown(&self.host).unwrap();
+        self.daemon = None;
         between();
         let (next, _, path) = match self.chat.launch.provider {
             Provider::Codex => fixture(),
+            // So does Claude's, where a test runs it with one.
+            _ if std::env::var_os("CAGENTS_RETAINED_ACTOR_FIXTURE").is_some() => fixture(),
             _ => fixture_served("execution-fixture", boot.into()),
         };
         crate::host::model::Registry::at(&path)
@@ -829,6 +865,7 @@ impl Limited {
             .interrupt_unproven_agent_runs(now())
             .unwrap();
         next.lock().unwrap().register_client(WINDOW);
+        self.daemon = Daemon::of(&next);
         self.host = next;
         if self.picks.take().is_some() {
             self.keep_picks();
@@ -2415,24 +2452,11 @@ fn a_paused_wait_on_a_removed_account_moves_to_one_with_room() {
     assert_eq!(chat.starts(&chat.accounts.default), starts);
 }
 
-/// What a daemon has while it runs, which must outlast its conversations.
-type Daemon = (crate::host::notifications::Broker, crate::daemon::HostLease);
-
-/// A paused agent whose account was removed, and its daemon.
-fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
+/// A paused agent whose account was removed.
+fn paused_on_a_removed_account() -> (Limited, Begin, AgentId) {
     let (host, request, root, accounts) = Limited::installation();
     accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
-    let proof = host.lock().unwrap().proof().clone();
-    let paths = crate::daemon::RuntimePaths::discover().unwrap();
-    let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
-    // How a helper's turn ended reaches its run through this.
-    let notifications = crate::host::notifications::Broker::start(
-        &host,
-        crate::notifications::Application::Cagents,
-    )
-    .unwrap();
-    host.services()
-        .set_notifications(Some(notifications.handle()));
+    let daemon = Daemon::of(&host);
     let run = submitted(&host, request);
     assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
     let id = session(&host, run.agent);
@@ -2446,6 +2470,7 @@ fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
         conversation: OnceLock::new(),
         courier,
         picks: None,
+        daemon,
     };
     let history = chat.history(&chat.accounts.default);
     std::fs::create_dir_all(history.parent().unwrap()).unwrap();
@@ -2472,7 +2497,7 @@ fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
         pick: None,
         saved: true,
     };
-    ((notifications, lease), chat, begin, run.agent)
+    (chat, begin, run.agent)
 }
 
 /// A process with a helper of its own leaves that when it is paused, which
@@ -2482,7 +2507,7 @@ fn a_paused_agent_whose_account_was_removed_opens_under_another() {
     if isolated_retained() {
         return;
     }
-    let (_daemon, chat, begin, agent) = paused_on_a_removed_account();
+    let (chat, begin, agent) = paused_on_a_removed_account();
     let courier = chat.continuations();
     let source = &begin.wait.session;
     let replacement = replacement(&chat, source);
@@ -2503,7 +2528,7 @@ fn a_conversation_is_not_opened_under_an_account_that_has_begun_to_bill() {
     if isolated_retained() {
         return;
     }
-    let (_daemon, chat, mut begin, agent) = paused_on_a_removed_account();
+    let (chat, mut begin, agent) = paused_on_a_removed_account();
     // Whether what stopped it was carried on isn't what this is about.
     begin.pressed = true;
     begin.saved = false;
@@ -5389,9 +5414,11 @@ impl LimitedAgent {
         // Out only once the agent is under way there.
         accounts.keep(&accounts.default, UsageStatus::Ok, 0.9);
         prepare(&accounts, &mut request);
+        let daemon = Daemon::of(&host);
         let courier = Some(Courier::start(&host).unwrap());
         let run = submitted(&host, request);
-        assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
+        let ended = run_ended(&host, run.id);
+        assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
         let agent = run.agent;
         let id = session(&host, agent);
         let chat = {
@@ -5410,6 +5437,7 @@ impl LimitedAgent {
             conversation: OnceLock::new(),
             courier,
             picks: None,
+            daemon,
         };
         let history = chat.history(&chat.accounts.default);
         std::fs::create_dir_all(history.parent().unwrap()).unwrap();
@@ -5725,6 +5753,8 @@ struct Loses {
     to: Goes,
     /// What Claude's file has of the prompt afterwards, given its row.
     saved: fn(String) -> String,
+    /// Whether Claude has a file of the conversation at all afterwards.
+    keeps_conversation: bool,
     /// Whether the file that came with the prompt is still there.
     keeps_file: bool,
 }
@@ -5773,7 +5803,10 @@ impl LimitedAgent {
             "message": {"role": "user", "content": "HOLD_UNTIL_INTERRUPT"},
         });
         let kept = std::fs::read_to_string(&path).unwrap() + &(loses.saved)(format!("{row}\n"));
-        std::fs::write(path, kept).unwrap();
+        std::fs::write(&path, kept).unwrap();
+        if !loses.keeps_conversation {
+            std::fs::remove_file(path).unwrap();
+        }
         // What names the conversation once its process is gone.
         self.chat.save_pane(self.chat.session(self.chat.chat.id));
         self.chat.courier = None;
@@ -5842,6 +5875,7 @@ fn goes_again(name: &str, to: Goes, saved: fn(String) -> String, keeps_file: boo
         key: "follow-up".into(),
         to,
         saved,
+        keeps_conversation: true,
         keeps_file,
     });
     let frame: serde_json::Value = serde_json::from_str(&prompt).unwrap();
@@ -5899,6 +5933,66 @@ fn a_prompt_half_written_when_the_power_went_goes_to_its_agent_again() {
     );
 }
 
+/// A young conversation can be gone altogether, as Claude Code doesn't flush
+/// its file either. It begins anew under the ID it had, says what was lost, and
+/// the agent gets its prompt there.
+fn begins_anew(to: Goes) {
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let (run, prompt) = agent.asked_after(Loses {
+        key: "follow-up".into(),
+        to,
+        saved: |_| String::new(),
+        keeps_conversation: false,
+        keeps_file: true,
+    });
+    assert!(prompt.contains("HOLD_UNTIL_INTERRUPT"), "{prompt}");
+    assert!(prompt.contains(chat::CONTINUE_AFTER_CUT), "{prompt}");
+    let conversation = agent.chat.history(&agent.chat.accounts.default);
+    let conversation = conversation.file_stem().unwrap().to_str().unwrap();
+    let arguments = std::fs::read_to_string(agent.chat.root.join("claude-arguments")).unwrap();
+    assert!(
+        arguments.contains(&format!("--session-id={conversation}")),
+        "{arguments}"
+    );
+    assert!(!arguments.contains("--resume"), "{arguments}");
+    let handle = agent.chat.handle(session(&agent.chat.host, agent.agent));
+    assert_eq!(handle.confirmed_session_id().as_deref(), Some(conversation));
+    let shown = handle.snapshot(None).unwrap().items;
+    assert!(
+        shown.iter().any(|item| matches!(
+            &item.content,
+            chat::ItemContent::Delivery { summary, .. } if summary.contains("were lost")
+        )),
+        "{shown:?}"
+    );
+    agent.stops(run);
+}
+
+#[test]
+fn a_conversation_lost_with_the_power_begins_anew_with_its_prompt() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_lost_with_the_power_begins_anew_with_its_prompt").is_some() {
+        return;
+    }
+    begins_anew(Goes::Power);
+}
+
+#[test]
+fn a_conversation_lost_with_the_power_during_an_update_begins_anew_with_its_prompt() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_lost_with_the_power_during_an_update_begins_anew_with_its_prompt").is_some() {
+        return;
+    }
+    begins_anew(Goes::ProcessThenPower);
+}
+
+/// As installed, where whoever opens it waits for its name before the prompt.
+#[test]
+fn a_conversation_lost_with_the_power_begins_anew_in_a_helper_of_its_own() {
+    if isolated_retained() {
+        return;
+    }
+    begins_anew(Goes::Power);
+}
+
 /// It stays the message of whoever sent it.
 #[test]
 fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
@@ -5911,6 +6005,7 @@ fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
         key: crate::agent_execution::owner_run_key(sender, "next"),
         to: Goes::Power,
         saved: |_| String::new(),
+        keeps_conversation: true,
         keeps_file: true,
     });
     assert!(
@@ -5939,6 +6034,7 @@ fn goes_on_alone(name: &str, to: Goes, saved: fn(String) -> String) {
         key: "follow-up".into(),
         to,
         saved,
+        keeps_conversation: true,
         keeps_file: true,
     });
     assert!(prompt.contains(chat::CONTINUE_AFTER_CUT), "{prompt}");
@@ -6006,6 +6102,7 @@ impl LimitedAgent {
             conversation: OnceLock::new(),
             courier,
             picks: None,
+            daemon: None,
         };
         chat.choose_mode_unadmitted("workspaceWrite");
         let mut opens: serde_json::Value = serde_json::from_str(CODEX_FULL_ACCESS_CONFIG).unwrap();
