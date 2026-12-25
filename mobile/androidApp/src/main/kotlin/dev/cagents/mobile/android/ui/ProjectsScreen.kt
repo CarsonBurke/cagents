@@ -137,6 +137,7 @@ fun ProjectsScreen(
     val now = rememberNow()
     var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
     val list = rememberLazyListState()
+    ScrollToTopWhenAsked(Destination.Projects, list)
     val inFull by remember { derivedStateOf { list.atTop || list.endIsClear } }
     val finding = rememberSaveable(saver = Finding.Saver) { Finding() }
     var chosen by rememberSaveable(stateSaver = SavedChat.Saver) { mutableStateOf<SavedChat?>(null) }

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Check
@@ -263,7 +264,10 @@ private fun WorkList(
                 modifier = Modifier.clearOfSides().padding(horizontal = 16.dp),
             )
         }
+        val list = rememberLazyListState()
+        ScrollToTopWhenAsked(Destination.Work, list)
         LazyColumn(
+            state = list,
             contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + 16.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
