@@ -11459,8 +11459,49 @@ mod repository_clone_navigation {
         assert!(
             app.status
                 .as_ref()
-                .is_some_and(|notice| notice.message.contains("no diff of “other.txt”"))
+                .is_some_and(|notice| notice.message.contains("No uncommitted changes"))
         );
+    }
+
+    /// A wait for a worktree's changes ends whether they are read or not, or
+    /// as its reader scrolls on.
+    #[tokio::test]
+    async fn an_edit_waits_only_so_long_for_changes_to_be_read() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let target = super::chat_ui::Target {
+            card: first,
+            generation: 0,
+        };
+        let press = |app: &mut Cagents| {
+            app.sidebar_model.source_control = Some(SourceControlModel::loading(key.clone()));
+            app.refresh_ui.source_cancel = Some(Default::default());
+            drop(app.open_edited_file(target, fixture.root.join("other.txt"), None));
+            assert!(app.held_edit_due().is_none());
+            assert!(app.input_focus.held_edit.is_some(), "it waits");
+        };
+
+        press(&mut app);
+        let held = app.input_focus.held_edit.as_mut().unwrap();
+        held.wait_out();
+        assert!(app.held_edit_due().is_some());
+        app.status = None;
+        drop(app.open_held_edit());
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("Still reading"))
+        );
+
+        press(&mut app);
+        app.input_focus.input_trace.record(&iced::Event::Mouse(
+            iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            },
+        ));
+        assert!(app.held_edit_due().is_none());
+        assert!(app.input_focus.held_edit.is_none(), "they scrolled on");
     }
 
     /// The file whose row in `card`'s inspector has the keyboard once `task`

@@ -484,7 +484,8 @@ where the change is now; cagents asks again. A file you come back to opens on th
 line you left it at, even when lines were added or removed above it meanwhile.
 
 An edit you press in a chat opens as a diff once its worktree's changes are read.
-If there is no diff to show any more, the file itself opens and a notice says so.
+If the file has no uncommitted changes, or reading them takes more than a few
+seconds, the file itself opens and a notice says why.
 
 The Source control, Files and Search views:
 

@@ -1256,8 +1256,8 @@ impl Runtime {
     }
 }
 
-/// How long an edit waits for changes that were read before to be read again.
-const LONGEST_REREAD: Duration = Duration::from_secs(3);
+/// How long an edit waits for its worktree's changes before the file opens.
+const LONGEST_WAIT: Duration = Duration::from_secs(3);
 
 /// An edited file someone asked to open while its worktree's changes are
 /// read, which decide whether there is a diff of it to show.
@@ -1273,6 +1273,14 @@ pub(in crate::app) struct HeldEdit {
     since: Instant,
     /// The wait is over, and the message that opens it is on its way.
     released: bool,
+}
+
+#[cfg(test)]
+impl HeldEdit {
+    /// Has it wait since long ago.
+    pub(in crate::app) fn wait_out(&mut self) {
+        self.since -= LONGEST_WAIT;
+    }
 }
 
 impl Cagents {
@@ -1360,13 +1368,19 @@ impl Cagents {
             since: Instant::now(),
             released: false,
         });
-        Some(if self.reads_changes(&worktree) == Some(true) {
+        let read = if self.reads_changes(&worktree) == Some(true) {
             Task::none()
         } else if self.source_control_is_active(&worktree) {
             self.reload_source_control(&worktree)
         } else {
             self.sync_inspector_sources()
-        })
+        };
+        // Wakes the window for `held_edit_due` when nothing else does.
+        let longest = cosmic::task::future(async {
+            tokio::time::sleep(LONGEST_WAIT).await;
+            Message::ChatUi(Action::OpenHeldEdit)
+        });
+        Some(Task::batch([read, longest]))
     }
 
     /// Whether the changes of `key` or its branch's are being read, and if so,
@@ -1388,20 +1402,19 @@ impl Cagents {
     }
 
     /// Once the changes a held edit waits on are read, what opens it. Someone
-    /// who went on typing, pressing or to another pane is not brought back.
+    /// who went on typing, pressing, scrolling or to another pane is not
+    /// brought back.
     pub(in crate::app) fn held_edit_due(&mut self) -> Option<Task<Message>> {
         let held = (self.input_focus.held_edit.as_ref()).filter(|held| !held.released)?;
         if self.workspace.focused() != held.focused
             || self.workspace_inputs_blocked()
             || self.input_focus.input_trace.pressed_since(held.since)
+            || self.input_focus.input_trace.scrolled_since(held.since)
         {
             self.input_focus.held_edit = None;
             return None;
         }
-        if self
-            .reads_changes(&held.worktree)
-            .is_some_and(|first| first || held.since.elapsed() < LONGEST_REREAD)
-        {
+        if self.reads_changes(&held.worktree).is_some() && held.since.elapsed() < LONGEST_WAIT {
             return None;
         }
         self.input_focus.held_edit.as_mut()?.released = true;
@@ -1427,17 +1440,22 @@ impl Cagents {
         if let Some(task) = self.try_open_worktree_diff(target.card, &path, line) {
             return task;
         }
-        if self.source_control_model(&worktree).is_some_and(|source| {
-            matches!(source.data_state, crate::sidebar::SidebarDataState::Ready)
-                && source.failure().is_none()
-        }) && let Some(name) = path.file_name()
-        {
+        let name = path.file_name().unwrap_or_default();
+        let name = name.to_string_lossy().into_owned();
+        let reason = if self.reads_changes(&worktree).is_some() {
+            Some(format!("Still reading the changes to “{name}”"))
+        } else {
+            self.source_control_model(&worktree)
+                .is_some_and(|source| {
+                    matches!(source.data_state, crate::sidebar::SidebarDataState::Ready)
+                        && source.failure().is_none()
+                })
+                .then(|| format!("No uncommitted changes to “{name}”"))
+        };
+        if let Some(reason) = reason {
             self.status = Some(TransientNotice::success(
                 Raised::Asked,
-                format!(
-                    "There is no diff of “{}” to show, so this is the file itself.",
-                    name.to_string_lossy()
-                ),
+                format!("{reason}, so this is the file itself."),
             ));
         }
         self.chat_open_changed_file_at(target, path, line, true)
