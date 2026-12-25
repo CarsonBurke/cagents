@@ -1498,42 +1498,141 @@ mod action_tests {
         assert_eq!(app.page_opener(window), Some(page));
     }
 
+    /// Runs `test`, of this module, in a process of its own whose window is
+    /// a device's: a process chooses its device once. Answers whether this is
+    /// that process, where the test goes on.
+    #[cfg(feature = "browser-protocol-fixture")]
+    fn in_device_window(test: &str) -> bool {
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_BROWSER_LOCALHOST";
+        if std::env::var_os(CHILD).is_some() {
+            crate::device::save(crate::device::Device {
+                name: "links-test".into(),
+                host: "fixture.invalid".into(),
+                executable: "cagents".into(),
+            })
+            .unwrap();
+            crate::device::select(Some("links-test")).unwrap();
+            return true;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let test = format!("app::browser_backend::action_tests::{test}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        false
+    }
+
+    /// A browser pane saves the device's own address, not the port that
+    /// stands for it here until the window closes, and reaches the device
+    /// again when it is restored or duplicated.
+    #[cfg(feature = "browser-protocol-fixture")]
+    #[test]
+    fn a_restored_panes_localhost_is_the_devices_in_its_window() {
+        if !in_device_window("a_restored_panes_localhost_is_the_devices_in_its_window") {
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let spawns = BrowserHandle::record_spawns();
+        let (mut app, page, parent) = app();
+        app.browser_factory = Some(RawWaylandSubsurfaceFactory::prepared_registry_fixture());
+        app.browser_backend.parent = Some(parent);
+        app.browser_backend.phase = Phase::Available;
+        let opened = recording(&mut app);
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let there = taken.local_addr().unwrap().port();
+        let at =
+            |port: u16, path: &str| Url::parse(&format!("http://localhost:{port}/{path}")).unwrap();
+        let session = |app: &Cagents, card: CardId| {
+            let CardKind::Browser(session) = &app.card_state(card).unwrap().kind else {
+                panic!("{card:?} is no browser pane")
+            };
+            session.clone()
+        };
+        let last = || spawns.spawns().last().unwrap().0.clone();
+
+        // As the window that saved it left it.
+        let CardKind::Browser(saved) = &mut app.card_state_mut(page).unwrap().kind else {
+            unreachable!()
+        };
+        saved.current_url = at(there, "b");
+        saved.history = vec![at(there, "a"), at(there, "b")];
+        saved.history_index = 1;
+        let saved = saved.clone();
+        app.remember_persons_browser(saved.id);
+        let _carried = app.retry_card(page);
+        let here = last().url.port().unwrap();
+        assert_ne!(here, there, "that port is this computer's own server");
+        assert_eq!(last().url, at(here, "b"));
+        assert_eq!(last().history, [at(here, "a"), at(here, "b")]);
+        assert_eq!(session(&app, page), saved);
+
+        // Where its page goes is saved as the device writes it too, while the
+        // address bar shows where it is here.
+        drop(app.handle_browser_event(page, BrowserEvent::UrlChanged(at(here, "c"))));
+        drop(app.handle_browser_event(
+            page,
+            BrowserEvent::HistoryChanged {
+                entries: vec![at(here, "a"), at(here, "b"), at(here, "c")],
+                current: 2,
+            },
+        ));
+        let moved = session(&app, page);
+        assert_eq!(moved.current_url, at(there, "c"));
+        assert_eq!(
+            moved.history,
+            [at(there, "a"), at(there, "b"), at(there, "c")]
+        );
+        assert_eq!(moved.history_index, 2);
+        let Some(CardRuntime::Browser(browser)) = app.cards.get(&page) else {
+            panic!("the restored pane has no page")
+        };
+        assert_eq!(browser.address.editable_str(true), at(here, "c").as_str());
+
+        let source = app.card_state(page).unwrap().clone();
+        drop(app.duplicate_pane_in_scope(source, None));
+        let copy = app.durable.focused.unwrap();
+        assert_ne!(copy, page);
+        assert_eq!(last().url, at(here, "c"));
+        assert_eq!(session(&app, copy).current_url, at(there, "c"));
+
+        // A new pane saves the same, and the system browser gets a port that
+        // reaches the device.
+        drop(app.update(Message::OpenBrowserFromPage(at(here, "d"))));
+        let new = app.durable.focused.unwrap();
+        assert_eq!(last().url, at(here, "d"));
+        assert_eq!(session(&app, new).current_url, at(there, "d"));
+        assert_eq!(session(&app, new).history, [at(there, "d")]);
+        let task = app.open_browser_in_system(new);
+        runtime.block_on(settle(&mut app, task));
+        assert_eq!(*opened.lock().unwrap(), [at(here, "d")]);
+    }
+
     /// In a device's window, `localhost` typed in a browser pane or opened
     /// from the page of one means the device, as in a chat's link. The port
     /// that stands here for one of the device's is not taken for another.
     #[cfg(feature = "browser-protocol-fixture")]
     #[test]
     fn a_browser_panes_localhost_is_the_devices_in_its_window() {
-        const CHILD: &str = "CAGENTS_TEST_DEVICE_BROWSER_LOCALHOST";
-        const TEST: &str = "app::browser_backend::action_tests::a_browser_panes_localhost_is_the_devices_in_its_window";
-        if std::env::var_os(CHILD).is_none() {
-            let root = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, "1")
-                .env("XDG_CONFIG_HOME", root.path().join("config"))
-                .env("XDG_DATA_HOME", root.path().join("data"))
-                .env("XDG_STATE_HOME", root.path().join("state"))
-                .env("XDG_CACHE_HOME", root.path().join("cache"))
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        if !in_device_window("a_browser_panes_localhost_is_the_devices_in_its_window") {
             return;
         }
-        crate::device::save(crate::device::Device {
-            name: "links-test".into(),
-            host: "fixture.invalid".into(),
-            executable: "cagents".into(),
-        })
-        .unwrap();
-        crate::device::select(Some("links-test")).unwrap();
-
         let spawns = BrowserHandle::record_spawns();
         let (mut app, page, parent) = app();
         app.browser_factory = Some(RawWaylandSubsurfaceFactory::prepared_registry_fixture());

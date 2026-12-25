@@ -649,7 +649,9 @@ impl Cagents {
                                 continue;
                             }
                         };
-                        let (session, draft) = self.browser_start(card, &session, profile.as_ref());
+                        let (mut session, draft) =
+                            self.browser_start(card, &session, profile.as_ref());
+                        tasks.push(Self::carry_saved_pages(&mut session));
                         match spawn_browser(
                             BrowserStart {
                                 session: &session,
@@ -1185,6 +1187,7 @@ impl Cagents {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.address.report_location(&url);
                 }
+                let url = super::pane_startup::saved_address(url);
                 if let Some(session) = self.browser_session_mut(id)
                     && session.current_url != url
                 {
@@ -1202,6 +1205,10 @@ impl Cagents {
                 }
             }
             BrowserEvent::HistoryChanged { entries, current } => {
+                let entries: Vec<_> = entries
+                    .into_iter()
+                    .map(super::pane_startup::saved_address)
+                    .collect();
                 #[cfg(target_os = "linux")]
                 self.browser_history_moved(id, &entries, current);
                 // The engine reports its history again with each address
