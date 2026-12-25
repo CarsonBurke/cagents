@@ -1060,9 +1060,9 @@ fn utility_controls<'a>(
         automation_attention,
     );
     let work = crate::ui_controls::icon_button(
-        Icon::Board,
-        crate::interaction::RichTip::new("Work board")
-            .note("Every worktree and branch in progress"),
+        Icon::DraftPullRequest,
+        crate::interaction::RichTip::new("Candidates")
+            .note("Your pull requests and branches in progress"),
     )
     .on_press_maybe(gated(SidebarAction::OpenWork, modal_open))
     .id(stable_id("work"))

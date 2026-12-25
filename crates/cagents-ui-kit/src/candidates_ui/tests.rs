@@ -521,7 +521,7 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     assert_eq!(shown(&state).len(), 6);
 
     state.show_board(Some(&Arc::new(with_a_pull_request())));
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
     assert_eq!(shown(&state), ["Keep labels upright"]);
 
@@ -541,7 +541,7 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     assert_eq!(shown(&state), ["Third"]);
     // The window hands over what the settings keep after every change.
     state.set_pull_request_filter(PullRequestFilter::With);
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(shown(&state), ["Third"]);
     state.update(Action::Query(String::new()));
 
@@ -550,7 +550,7 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     state.update(Action::PullRequests(PullRequestFilter::With));
     assert!(says(&state, "No open pull requests in atlas"));
     state.show_board(Some(&Arc::new(two_projects())));
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
 
     // GitHub may still have some.
@@ -679,10 +679,10 @@ fn rows_hold_their_places_until_the_person_comes_back() {
 
     // Left with some selected, they are found as they were.
     state.update(Action::ToggleCurrent);
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(shown(&state)[..3], ["# atlas", "First", "Fourth"]);
     state.update(Action::ClearSelection);
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(shown(&state)[..3], ["# atlas", "Fourth", "First"]);
 }
 
@@ -1785,16 +1785,6 @@ fn the_pull_request_filter_is_remembered() {
 }
 
 #[test]
-fn a_worktree_links_to_its_open_candidate_over_a_closed_one() {
-    let mut old = candidate(1, "Old", 100);
-    old.state = CandidateState::Discarded;
-    let mut new = candidate(2, "New", 50);
-    new.worktree = old.worktree.clone();
-    let linked = by_worktree(&[old.clone(), new]);
-    assert_eq!(linked[&old.worktree].title, "New");
-}
-
-#[test]
 fn an_answer_for_a_page_since_left_never_lands_on_another() {
     let first = candidate(1, "First", 100);
     let second = candidate(2, "Second", 200);
@@ -2801,11 +2791,11 @@ fn reading_what_was_opened_holds_the_rows() {
     state.touched = None;
     state.show_board(Some(&listing(2, 1)));
     assert_eq!(shown(&state), ["First", "Second"]);
-    state.shown_again(false);
+    state.shown_again();
     assert_eq!(shown(&state), ["First", "Second"]);
 
     state.done_reading();
-    state.shown_again(false);
+    state.shown_again();
     assert_eq!(shown(&state), ["Second", "First"]);
 }
 
@@ -3730,7 +3720,7 @@ fn a_failed_change_of_the_queue_is_said_where_it_was_asked() {
         let error = "It is running.".into();
         Action::Answer(visit, page::Action::StewardFailed { what, error })
     };
-    assert!(failed().is_reply() && failed().answers_change());
+    assert!(failed().is_reply());
     assert!(state.update(failed()).is_empty());
     state.update(Action::Back);
     assert!(matches!(

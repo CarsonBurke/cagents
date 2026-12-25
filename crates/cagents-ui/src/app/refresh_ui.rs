@@ -185,7 +185,7 @@ pub(super) struct State {
     /// so one that comes into view catches up then rather than at the
     /// next tick.
     shown_reviews: Vec<CardId>,
-    /// Whether a Work pane listing candidates was on screen then.
+    /// Whether a Candidates pane was on screen then.
     shown_candidates: bool,
     /// Whether the Accounts pane was on screen then.
     pub(super) shown_accounts: bool,
@@ -1185,7 +1185,7 @@ impl Cagents {
             });
             self.refresh_ui.shown_reviews.extend_from_slice(&newly);
         }
-        let candidates = self.candidates_on_screen();
+        let candidates = self.work_pane_visible();
         let candidates_newly = candidates && !self.refresh_ui.shown_candidates;
         self.refresh_ui.shown_candidates = candidates;
         let accounts = self.accounts_pane_on_screen();

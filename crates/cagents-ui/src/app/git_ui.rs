@@ -955,15 +955,8 @@ impl Cagents {
         self.start_git_reads()
     }
 
-    /// The checkouts whose rows are drawn: in the sidebar, and every one
-    /// while a Worktrees pane is on screen.
+    /// The checkouts whose rows the sidebar draws.
     fn shown_worktrees(&self) -> HashSet<(ProjectId, WorktreeId)> {
-        let pane = self.work_ui.shows_worktrees()
-            && self.durable.cards.iter().any(|card| {
-                card.kind == CardKind::Work
-                    && card.existence.is_open()
-                    && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-            });
         self.sidebar_model
             .projects
             .iter()
@@ -972,7 +965,7 @@ impl Cagents {
                     .worktrees
                     .iter()
                     .filter(move |worktree| {
-                        pane || self.sidebar_state.draws_worktree_row(project, worktree)
+                        self.sidebar_state.draws_worktree_row(project, worktree)
                     })
                     .map(move |worktree| (project.id, worktree.id))
             })

@@ -942,7 +942,6 @@ pub enum Message {
     /// `Live`) whose new reading is already stored in `device_ui.load`; wakes
     /// the view to rebuild without overwriting newer live readings.
     DeviceLoadTransition,
-    WorktreesUi(crate::worktrees_ui::Action),
     CandidatesUi(crate::candidates_ui::Action),
     DecisionInbox(decision_inbox::Way),
     AutomationApproval(automation_approval::Action),

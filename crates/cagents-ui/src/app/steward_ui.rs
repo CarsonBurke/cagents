@@ -247,7 +247,6 @@ impl Cagents {
         let queue = &self.steward.queue;
         self.candidates_ui.set_steward(queue.clone());
         self.automation_ui.offer_steward_queue(queue.is_some());
-        self.worktrees_ui.offer_steward_queue(queue.is_some());
         self.sidebar_model.steward_queue = queue.is_some();
         for runtime in self.cards.values_mut() {
             if let CardRuntime::PullRequests(pane) = runtime {

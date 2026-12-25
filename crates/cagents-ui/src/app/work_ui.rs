@@ -9,21 +9,18 @@ use std::sync::Condvar;
 
 pub(super) mod transport;
 
-/// How often relative times on the board are redrawn.
+/// How often relative times in Candidates are redrawn.
 const CLOCK: Duration = Duration::from_secs(30);
 
 impl Cagents {
-    /// Whether an open Work pane is showing what is on the board, in one of
-    /// its own layouts or as the candidates, on screen in a visible window.
+    /// Whether Candidates, which lists what is on the board, is on screen in a
+    /// visible window.
     pub(super) fn work_board_watched(&self) -> bool {
-        self.refresh_ui.watching()
-            && self.work_ui.layout().reads_board()
-            && self.work_pane_visible()
+        self.refresh_ui.watching() && self.work_pane_visible()
     }
 
-    /// Only a Work pane the user can see keeps the daemon's listings fresh.
+    /// Only a Candidates pane the user can see keeps the daemon's listings fresh.
     pub(super) fn work_subscription(&self) -> Subscription<Message> {
-        // The checkouts come from the window's own project model.
         if !self.work_board_watched() {
             return Subscription::none();
         }
@@ -35,30 +32,9 @@ impl Cagents {
         ])
     }
 
-    /// Opens the Work pane on its checkouts or its board.
-    pub(super) fn open_work(&mut self, worktrees: bool) -> Task<Message> {
-        self.work_ui.show(worktrees);
-        self.fold_worktrees_filter(true);
-        let opened = self.open_utility_card(CardKind::Work);
-        if !worktrees {
-            return opened;
-        }
-        Task::batch([opened, self.candidates_shown()])
-    }
-
-    /// Folds the checkouts' empty filter where its field went away without
-    /// the blur that would fold it: when the board replaces the checkouts,
-    /// or, `reopened`, when the pane is opened again.
-    fn fold_worktrees_filter(&mut self, reopened: bool) {
-        if reopened || !self.work_ui.shows_worktrees() {
-            self.worktrees_ui.fold_filter();
-        }
-    }
-
     pub(super) fn update_work_ui(&mut self, action: Action) -> Task<Message> {
-        let is_retry = matches!(&action, Action::Retry)
-            || matches!(&action, Action::Rendered(_, inner) if matches!(inner.as_ref(), Action::Retry));
-        if is_retry && (!self.work_board_watched() || self.modal_is_open()) {
+        if matches!(&action, Action::Retry) && (!self.work_board_watched() || self.modal_is_open())
+        {
             return Task::none();
         }
         if let Action::Watched(generation, Watch::Board { board, .. }) = &action
@@ -68,67 +44,18 @@ impl Cagents {
             self.work_ui
                 .take_pull_requests(&self.pull_request_observations);
         }
-        let shown = self.work_ui.layout();
         let had_row = self.candidates_ui.keyboard_focus().is_some();
         let effect = self.work_ui.update(action);
         self.show_candidates_board();
         let keyboard = self.hand_keyboard_to_candidates(had_row);
-        self.fold_worktrees_filter(false);
-        // The candidates are read as they or the checkouts, which link to
-        // them, come on screen; the poll keeps them fresh after.
-        let layout_changed = shown != self.work_ui.layout();
-        let follow_up = if layout_changed
-            && (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
-        {
-            self.candidates_shown()
-        } else {
-            Task::none()
-        };
-        let Some(effect) = effect else {
-            return Task::batch([follow_up, keyboard]);
-        };
-        let effect = self.work_effect(effect);
-        Task::batch([follow_up, keyboard, effect])
+        let effect = effect.map_or_else(Task::none, |effect| self.work_effect(effect));
+        Task::batch([keyboard, effect])
     }
 
     pub(super) fn work_effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
-            Effect::Focus(control) => {
-                iced::widget::operation::focus(control).map(cosmic::Action::App)
-            }
             Effect::ReturnFocus(opener) => {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
-            }
-            Effect::Pin {
-                ticket,
-                project,
-                item,
-                column,
-            } => {
-                // A new choice supersedes the failure of an earlier one.
-                self.resolve_notice(NoticeKey::WorkPin);
-                mutation(
-                    move |client| {
-                        let revision = work_client::pin_work_card(client, project, item, column)?;
-                        Ok(BoardVersion {
-                            daemon: Arc::new(client.proof().clone()),
-                            revision,
-                        })
-                    },
-                    move |result| Action::Pinned(ticket, result),
-                )
-            }
-            Effect::PinFailed(error) => {
-                let (sentence, report) = design::failure_parts(&error);
-                let notice = TransientNotice::error(Raised::Asked, sentence);
-                self.status = Some(
-                    match report {
-                        Some(report) => notice.with_details(report),
-                        None => notice,
-                    }
-                    .with_key(NoticeKey::WorkPin),
-                );
-                Task::none()
             }
             Effect::OpenWorktree { project, path } => {
                 let project = self
@@ -176,15 +103,6 @@ impl Cagents {
             Effect::OpenFolder => {
                 self.dispatch(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
             }
-            // Session links find the session in whichever window shows it.
-            Effect::FocusSession(session) => {
-                self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string()))
-            }
-            Effect::StartAgent {
-                project,
-                number,
-                worktree,
-            } => self.draft_agent_for(&project, number, worktree),
             Effect::Copy(text) => {
                 chat_ui::invalidate_copy_intent();
                 self.status = Some(TransientNotice::success(
@@ -195,87 +113,6 @@ impl Cagents {
             }
         }
     }
-
-    /// Drafts a chat to take over pull request `number` of `project` from an
-    /// agent the person closed: in its worktree's channel, or else in a new
-    /// channel of the project. Nothing starts until the person sends it.
-    pub(super) fn draft_agent_for(
-        &mut self,
-        project: &Path,
-        number: u64,
-        worktree: Option<PathBuf>,
-    ) -> Task<Message> {
-        let mut text = format!(
-            "Pull request #{number} needs work and its agent is closed. Read its conflicts, failed checks and reviews on GitHub, put them right and push."
-        );
-        let (directory, shown) = if let Some(path) = worktree {
-            let (opened, shown) = self.open_checkout(path, false, DurableChange::Content);
-            if !opened {
-                return shown;
-            }
-            let directory = self.active_workspace.clone().expect("opened checkout");
-            (directory, shown)
-        } else {
-            let Some((id, checkout)) = self
-                .sidebar_model
-                .projects
-                .iter()
-                .find(|candidate| candidate.repository == project)
-                .map(|project| (project.id, worktree_ui::project_main_checkout(project)))
-            else {
-                self.status = Some(TransientNotice::warning(
-                    Raised::Asked,
-                    "Open the pull request's project here to start an agent for it.",
-                ));
-                return Task::none();
-            };
-            let Some(channel) = self.create_channel(id, String::new(), Default::default(), None)
-            else {
-                return Task::none();
-            };
-            let shown = self.show_channel(channel, DurableChange::Navigation);
-            if self.durable.active_channel != Some(channel) {
-                return shown;
-            }
-            // The project's own checkout is the person's.
-            text.push_str(" Work in a worktree of its own.");
-            (checkout, shown)
-        };
-        let drafted = self.draft_native_thread_at(directory, &text);
-        Task::batch([shown, drafted])
-    }
-}
-
-/// Runs one blocking daemon mutation off the UI thread.
-fn mutation<T: Send + 'static>(
-    request: impl FnOnce(&mut crate::control::ControlClient) -> Result<T, crate::control::ControlError>
-    + Send
-    + 'static,
-    answer: impl FnOnce(Result<T, String>) -> Action + Send + 'static,
-) -> Task<Message> {
-    let context = transport::Context::capture();
-    let scoped = context.is_scoped();
-    cosmic::task::future(async move {
-        let result = tokio::task::spawn_blocking(move || {
-            let mut client = context.connect(true, transport::Purpose::Mutation)?;
-            request(&mut client).map_err(|error| {
-                super::request_failure::message(
-                    error,
-                    super::request_failure::Activity::PinWork,
-                    scoped,
-                )
-            })
-        })
-        .await
-        .unwrap_or_else(|error| {
-            Err(super::request_failure::Failure::of(
-                super::request_failure::Activity::PinWork,
-                error,
-            )
-            .into_text())
-        });
-        Message::WorkUi(answer(result))
-    })
 }
 
 #[derive(Default)]
@@ -286,7 +123,7 @@ struct WatchStop {
 
 /// The daemon's boards, from a thread that holds the subscription.
 ///
-/// Dropping the stream — when Work is hidden, the window loses focus, or a
+/// Dropping the stream — when Candidates is hidden, the window loses focus, or a
 /// reconnect/Retry bumps `generation` — closes the receiver, marks `stopped`,
 /// hangs up the socket, and wakes the backoff wait under one mutex so the
 /// thread exits without lingering or missing a hangup, and the daemon forgets
@@ -341,7 +178,7 @@ fn watch_board(generation: &u64) -> impl cosmic::iced::futures::Stream<Item = Ac
                     generation,
                     Watch::Lost(
                         super::request_failure::Failure::of(
-                            super::request_failure::Activity::ViewWork,
+                            super::request_failure::Activity::ViewCandidates,
                             error,
                         )
                         .into_text(),
@@ -387,9 +224,17 @@ fn watch(
     // as it needs one, and this reconnects then.
     let scoped = context.is_scoped();
     let format_error = |error| {
-        super::request_failure::message(error, super::request_failure::Activity::ViewWork, scoped)
+        super::request_failure::message(
+            error,
+            super::request_failure::Activity::ViewCandidates,
+            scoped,
+        )
     };
-    let mut client = context.connect(false, transport::Purpose::Read)?;
+    let mut client = context.connect_for(
+        false,
+        transport::Purpose::Read,
+        super::request_failure::Activity::ViewCandidates,
+    )?;
     let handle = client.hangup().map_err(format_error)?;
     // Atomically check shutdown while installing the hangup handle so a drop
     // during `connect` can never miss hanging up this socket.
@@ -406,7 +251,7 @@ fn watch(
     let send = |watch| {
         sender
             .send_blocking(watch)
-            .map_err(|_| "the Work pane closed".to_owned())
+            .map_err(|_| "the Candidates pane closed".to_owned())
     };
     let (mut revision, mut board) = work_client::watch_work(&mut client).map_err(format_error)?;
     *delivered = true;
@@ -667,55 +512,18 @@ mod tests {
         }
     }
 
-    /// A failed pin is said as the app says any other failure, where it can
-    /// be dismissed, and pinning again withdraws it.
-    #[test]
-    fn a_failed_pin_is_a_notice_until_the_next_choice() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        push_board(&mut app, 1, &["fix/seam"]);
-        let pin = Action::Pin(card("fix/seam"), Some(crate::work::Column::Stale));
-        let Some(Effect::Pin { ticket, .. }) = app.work_ui.update(pin.clone()) else {
-            panic!("pin")
-        };
-        drop(app.update_work_ui(Action::Pinned(
-            ticket,
-            Err("Couldn't pin this card.\nTry again once cagents reconnects.".into()),
-        )));
-        let notice = app.status.clone().expect("the failure is said");
-        assert_eq!(notice.severity, NoticeSeverity::Error);
-        assert_eq!(notice.message, "Couldn't pin this card.");
-        assert_eq!(
-            notice.details.as_deref(),
-            Some("Try again once cagents reconnects.")
-        );
-        // Boards arrive whenever work changes, too often to take it away.
-        push_board(&mut app, 2, &["fix/seam"]);
-        assert_eq!(app.status, Some(notice));
-        drop(app.update_work_ui(pin));
-        assert_eq!(app.status, None);
-    }
-
-    /// The candidates are the board's work, so they follow it as the board
-    /// itself does. The checkouts do not.
+    /// Candidates lists the board's work, so it follows the board over the one
+    /// watch.
     #[test]
     fn the_candidates_follow_the_board() {
-        use crate::work_ui::Layout;
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.candidates_enabled = true;
         // None of the work pushed here has a pull request.
         app.settings.candidates_pull_request_filter = crate::settings::PullRequestFilter::Any;
         app.refresh_ui.focused = true;
-        drop(app.open_utility_card(CardKind::Work));
+        drop(app.open_candidates(None));
         app.workspace.resize_viewport(1200.0);
         app.workspace.native_scroll(0.0, 1200.0);
-        for (layout, followed) in [
-            (Layout::Worktrees, 0),
-            (Layout::Board, 2),
-            (Layout::Candidates, 2),
-        ] {
-            drop(app.update_work_ui(Action::Layout(layout)));
-            assert_eq!(subscriptions(&app), followed, "{layout:?}");
-        }
+        assert_eq!(subscriptions(&app), 2);
 
         let watched = subscription_ids(&app);
         push_board(&mut app, 1, &["fix/seam"]);

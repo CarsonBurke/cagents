@@ -759,14 +759,11 @@ impl Cagents {
             }
         }
         if self.feedback_close_blocker().is_some() {
-            // Turned off, candidates are nowhere to return to.
-            if self.candidates_enabled() {
-                controls.push(
-                    crate::ui_controls::button::primary("Return to feedback")
-                        .on_press(Message::ReturnToFeedbackBeforeClose)
-                        .into(),
-                );
-            }
+            controls.push(
+                crate::ui_controls::button::primary("Return to feedback")
+                    .on_press(Message::ReturnToFeedbackBeforeClose)
+                    .into(),
+            );
             if self.candidates_ui.close_blocker().is_none() {
                 controls.push(
                     crate::ui_controls::button::destructive(

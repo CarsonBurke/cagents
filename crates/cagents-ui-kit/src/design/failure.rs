@@ -132,13 +132,13 @@ mod tests {
     fn a_surface_that_retries_gives_one_word_on_it_and_leaves_the_report_as_written() {
         assert_eq!(
             failure_retrying(
-                &format!("Couldn't view Work.\n{RECONNECT_ADVICE}\nconnection closed"),
+                &format!("Couldn't view candidates.\n{RECONNECT_ADVICE}\nconnection closed"),
                 "Retrying…"
             ),
             "Retrying…\nconnection closed"
         );
         assert_eq!(
-            failure_retrying("Couldn't view Work.\ndatabase is locked", "Retrying…"),
+            failure_retrying("Couldn't view candidates.\ndatabase is locked", "Retrying…"),
             "Retrying…\ndatabase is locked"
         );
         assert_eq!(
@@ -155,7 +155,7 @@ mod tests {
         );
         assert_eq!(
             failure_retrying(
-                &format!("Couldn't view Work.\n{RECONNECT_ADVICE}"),
+                &format!("Couldn't view candidates.\n{RECONNECT_ADVICE}"),
                 "Retrying…"
             ),
             "Retrying…"

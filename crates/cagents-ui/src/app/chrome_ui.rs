@@ -1872,55 +1872,11 @@ impl Cagents {
         widget::row::with_children(
             self.all_inspectors_control()
                 .into_iter()
-                .chain([self.commands_control(), self.worktrees_control()])
-                .chain(self.candidates_control())
+                .chain([self.commands_control(), self.candidates_control()])
                 .chain(self.notice_control()),
         )
         .spacing(space::XXS)
         .into()
-    }
-
-    /// Opens the project checkouts, and says so while they are the pane in
-    /// focus.
-    fn worktrees_control(&self) -> Element<'_, Message> {
-        let shown = self.work_ui.shows_worktrees()
-            && self
-                .workspace
-                .focused()
-                .and_then(|id| self.card_state(id))
-                .is_some_and(|card| card.kind == CardKind::Work);
-        // Each project's pull requests open from Worktrees, which counts the
-        // ones that need the user's review; so does its control.
-        let reviews = self.review_requests_waiting();
-        let name = match reviews {
-            0 => Cow::Borrowed("Worktrees"),
-            1 => Cow::Borrowed("Worktrees, 1 pull request needs your review"),
-            count => Cow::Owned(format!("Worktrees, {count} pull requests need your review")),
-        };
-        let label = workspace_widget::shortcut_tooltip_named(
-            workspace_widget::GlobalShortcut::OpenWorktrees,
-            &self.settings.keyboard_shortcuts,
-            name,
-        );
-        crate::ui_controls::counted(
-            crate::ui_controls::icon_button(Icon::Worktree, label)
-                .id(widget::Id::new("worktrees.control"))
-                .selected(shown)
-                .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
-                    workspace_widget::GlobalShortcut::OpenWorktrees,
-                ))),
-            reviews,
-        )
-    }
-
-    /// Open pull requests across the projects whose review is requested of
-    /// the user.
-    fn review_requests_waiting(&self) -> usize {
-        self.sidebar_model
-            .projects
-            .iter()
-            .map(|project| project.reviews_requested())
-            .sum()
     }
 
     /// Opens the palette on the saved commands, and says so while it shows
@@ -1940,33 +1896,22 @@ impl Cagents {
             .into()
     }
 
-    /// Opens the work agents filed for review, and says so while it is the
-    /// pane in focus; none while the window does not offer candidates.
-    pub(super) fn candidates_control(&self) -> Option<Element<'_, Message>> {
-        if !self.candidates_enabled() {
-            return None;
-        }
-        let shown = self.work_ui.shows_candidates()
-            && self
-                .workspace
-                .focused()
-                .and_then(|id| self.card_state(id))
-                .is_some_and(|card| card.kind == CardKind::Work);
+    /// Opens the work there is to go through, and says so while it is the pane
+    /// in focus.
+    pub(super) fn candidates_control(&self) -> Element<'_, Message> {
         let label = workspace_widget::shortcut_tooltip_named(
             workspace_widget::GlobalShortcut::OpenCandidates,
             &self.settings.keyboard_shortcuts,
             "Candidates",
         )
-        .note("Work agents have put up for your review");
-        Some(
-            crate::ui_controls::icon_button(Icon::DraftPullRequest, label)
-                .id(widget::Id::new("candidates.control"))
-                .selected(shown)
-                .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
-                    workspace_widget::GlobalShortcut::OpenCandidates,
-                )))
-                .into(),
-        )
+        .note("Your pull requests and branches in progress");
+        crate::ui_controls::icon_button(Icon::DraftPullRequest, label)
+            .id(widget::Id::new("candidates.control"))
+            .selected(self.work_card_focused())
+            .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
+                workspace_widget::GlobalShortcut::OpenCandidates,
+            )))
+            .into()
     }
 
     fn notice_control(&self) -> Option<Element<'_, Message>> {
@@ -2292,7 +2237,6 @@ impl Cagents {
         } else {
             0.0
         };
-        let worktrees = design::PRIMARY_CONTROL_SIZE + 2.0;
         let commands = design::PRIMARY_CONTROL_SIZE + 2.0;
         // Same controls `header_controls` mounts.
         let candidates = design::PRIMARY_CONTROL_SIZE + 2.0;
@@ -2319,7 +2263,7 @@ impl Cagents {
         } else {
             0.0
         };
-        controls + update + notice + worktrees + commands + candidates + inspectors + slots + 16.0
+        controls + update + notice + commands + candidates + inspectors + slots + 16.0
     }
 
     fn workspace_header_width(&self) -> f32 {

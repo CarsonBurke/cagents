@@ -251,7 +251,7 @@ pub(super) fn workers_on(subject: Subject) -> impl Future<Output = Vec<TerminalI
 /// the one that has the work now first.
 pub(in crate::app) fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
     // With no daemon running there is no agent to ask either.
-    let mut client = context.connect_for(false, Purpose::Read, Activity::ViewWork)?;
+    let mut client = context.connect_for(false, Purpose::Read, Activity::ViewCandidates)?;
     let shown = client
         .work_show(context.authority(), asked, LOOKUP)
         .map_err(|error| error.to_string())?

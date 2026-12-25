@@ -3191,7 +3191,6 @@ impl Cagents {
                 open_from,
             ),
             Message::WorkUi(action) => self.update_work_ui(action),
-            Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
             Message::DecisionInbox(way) => self.open_agent_beside(way),
             Message::GitUi(git_ui::Action::Changed) => {
@@ -3785,17 +3784,15 @@ impl Cagents {
         }
         let projected = match &projection {
             Projection::Unchanged => self.reconcile_notice_popup(),
-            // A reported title reaches the tabs, the window title, the
-            // Attention list's pane rows and the Worktrees view's pane chips;
-            // nothing else in the sidebar, nor worktree ownership or
-            // protections, reads it.
+            // A reported title reaches the tabs, the window title and the
+            // Attention list's pane rows; nothing else in the sidebar, nor
+            // worktree ownership or protections, reads it.
             Projection::Chrome | Projection::ScopedChrome(_) => {
                 #[cfg(test)]
                 if model_update {
                     self.shared_views.chrome_tail_count += 1;
                 }
                 projection_stage!("attention_card_rows", self.refresh_attention_card_rows());
-                projection_stage!("worktrees_pane_titles", self.retitle_worktrees_pane());
                 let notices = self.reconcile_notice_popup();
                 let mut phase = WorkspaceProjectionTiming::new(timed);
                 let chrome = match &projection {

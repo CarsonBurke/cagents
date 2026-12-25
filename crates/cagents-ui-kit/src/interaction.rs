@@ -770,24 +770,6 @@ pub fn horizontal_wheel<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(WheelInput {
         content: content.into(),
-        route: WheelRoute::Horizontal,
-    })
-}
-
-/// Treat a vertical mouse wheel as horizontal motion, except over a nested
-/// scrollable that moves vertically, which keeps it.
-///
-/// A row of vertically scrolling lanes inside a horizontal scrollable wants
-/// both: the wheel scrolls the lane under the pointer, and over the headings
-/// and gaps between lanes it moves the row sideways. A lane already at its
-/// end keeps the wheel too, so the row never slides out from under a pointer
-/// that is scrolling a lane; a sideways trackpad swipe still moves the row.
-pub fn horizontal_wheel_around_vertical<'a, Message: 'a>(
-    content: impl Into<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    Element::new(WheelInput {
-        content: content.into(),
-        route: WheelRoute::AroundVertical,
     })
 }
 
@@ -1004,7 +986,7 @@ pub fn clipped_inert<'a, Message: 'a>(
 /// that jitter. A tie goes to the horizontal axis.
 fn wheel_as_horizontal(delta: mouse::ScrollDelta) -> Event {
     fn horizontal(x: f32, y: f32) -> f32 {
-        if mostly_vertical(x, y) { y } else { x }
+        if y.abs() > x.abs() { y } else { x }
     }
     let x = match delta {
         mouse::ScrollDelta::Lines { x, y } => horizontal(x, y) * 60.0,
@@ -1248,30 +1230,6 @@ pub fn context_menu_lazy<'a, Message: Clone + 'static>(
 ) -> Element<'a, Message> {
     Effect {
         content: layer(content.into(), context_menu::lazy_surface(builder)),
-        kind: Kind::ContextMenu,
-        tip: None,
-        on_focused_key: None,
-    }
-    .into()
-}
-
-/// `row`, which opens its own menu with `menu`: on a right click, and on the
-/// Menu key or Shift+F10 while the row or a control in it has the keyboard.
-/// For a menu the application draws beside the row itself, such as a
-/// [`crate::ui_controls::popover`]; [`context_menu`] draws one at the press.
-///
-/// `None` while the row offers no menu keeps the row's state as it is.
-pub fn row_menu<'a, Message: Clone + 'a>(
-    row: impl Into<Element<'a, Message>>,
-    menu: Option<Message>,
-) -> Element<'a, Message> {
-    let row = widget::mouse_area(row);
-    Effect {
-        content: match menu {
-            Some(menu) => row.on_right_press(menu),
-            None => row,
-        }
-        .into(),
         kind: Kind::ContextMenu,
         tip: None,
         on_focused_key: None,
@@ -2811,162 +2769,9 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
 
 struct WheelInput<'a, Message> {
     content: Element<'a, Message>,
-    route: WheelRoute,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WheelRoute {
-    /// Every wheel moves the content sideways.
-    Horizontal,
-    /// A wheel moving mostly vertically stays as it is over a scrollable
-    /// that moves vertically, even one already at its end; any other wheel
-    /// moves the content sideways.
-    AroundVertical,
-}
-
-/// The wheel gesture in progress, and whether it keeps its vertical motion.
-///
-/// iced's scrollable keeps a gesture on the scrollable it started on until
-/// the pointer moves well after the last wheel, a button changes, or the
-/// wheel rests; ending ours by the same rules keeps the two agreeing. A
-/// gesture that moved the content sideways therefore goes on doing so when
-/// that motion brings a lane under the pointer.
-#[derive(Default)]
-struct WheelGesture {
-    current: Option<(bool, Instant)>,
-    /// Shift asks iced's scrollables for sideways motion, so a wheel with it
-    /// held never keeps its vertical motion.
-    shift: bool,
-}
-
-impl WheelGesture {
-    /// iced's scrollable: a pointer motion this soon after a wheel belongs
-    /// to the gesture.
-    const MOTION_GRACE: Duration = Duration::from_millis(100);
-    /// iced's scrollable: a wheel at rest this long has ended its gesture.
-    const REST: Duration = Duration::from_millis(1500);
-
-    fn observe(&mut self, event: &Event) {
-        let ended = match event {
-            Event::Keyboard(cosmic::iced::keyboard::Event::ModifiersChanged(modifiers)) => {
-                let changed = modifiers.shift() != self.shift;
-                self.shift = modifiers.shift();
-                changed
-            }
-            Event::Mouse(
-                mouse::Event::ButtonPressed(_)
-                | mouse::Event::ButtonReleased(_)
-                | mouse::Event::CursorLeft,
-            ) => true,
-            Event::Mouse(mouse::Event::CursorMoved { .. }) => self
-                .current
-                .is_some_and(|(_, at)| at.elapsed() > Self::MOTION_GRACE),
-            _ => false,
-        };
-        if ended {
-            self.current = None;
-        }
-    }
-
-    /// Whether this wheel keeps its vertical motion: as the gesture decided
-    /// if one is in progress, otherwise as `decide` says. Only the first
-    /// wheel of a gesture pays for deciding.
-    fn keeps_vertical(&mut self, decide: impl FnOnce() -> bool) -> bool {
-        let keep = match self.current {
-            Some((keep, at)) if at.elapsed() <= Self::REST => keep,
-            _ => !self.shift && decide(),
-        };
-        self.current = Some((keep, Instant::now()));
-        keep
-    }
-}
-
-/// Finds whether a scrollable taller than its bounds - one that moves
-/// vertically - lies under a point given in the operated layout's
-/// coordinates.
-///
-/// Only the content of a scrollable under the point is visited, so a
-/// scrollable scrolled out of its parent's sight is never found, and the
-/// search costs about one visit per scrollable on the way to the point
-/// rather than one per widget: on a board, the lanes, not their cards.
-struct VerticalScrollableAt {
-    point: Point,
-    /// Scrolled distance of the content being visited.
-    offset: Vector,
-    /// What the next traversal, a just visited scrollable's content, does.
-    next: Enter,
-    found: bool,
-}
-
-enum Enter {
-    /// Not a scrollable's content: visited as it is.
-    Plain,
-    /// The content of a scrollable under the point, scrolled this far.
-    Scrolled(Vector),
-    /// The content of a scrollable away from the point.
-    Skip,
-}
-
-impl VerticalScrollableAt {
-    fn new(point: Point) -> Self {
-        Self {
-            point,
-            offset: Vector::ZERO,
-            next: Enter::Plain,
-            found: false,
-        }
-    }
-}
-
-impl Operation for VerticalScrollableAt {
-    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-        let outer = self.offset;
-        match std::mem::replace(&mut self.next, Enter::Plain) {
-            _ if self.found => return,
-            Enter::Skip => return,
-            Enter::Scrolled(translation) => self.offset = outer + translation,
-            Enter::Plain => {}
-        }
-        operate(self);
-        self.offset = outer;
-    }
-
-    fn container(&mut self, _id: Option<&Id>, _bounds: Rectangle) {
-        self.next = Enter::Plain;
-    }
-
-    fn scrollable(
-        &mut self,
-        _id: Option<&Id>,
-        bounds: Rectangle,
-        content_bounds: Rectangle,
-        translation: Vector,
-        _state: &mut dyn operation::Scrollable,
-    ) {
-        if self.found {
-            return;
-        }
-        if bounds.contains(self.point + self.offset) {
-            self.found = content_bounds.height > bounds.height;
-            self.next = Enter::Scrolled(translation);
-        } else {
-            self.next = Enter::Skip;
-        }
-    }
-}
-
-/// Whether a wheel moves more vertically than horizontally.
-fn mostly_vertical(x: f32, y: f32) -> bool {
-    y.abs() > x.abs()
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for WheelInput<'_, Message> {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<WheelGesture>()
-    }
-    fn state(&self) -> tree::State {
-        tree::State::new(WheelGesture::default())
-    }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
@@ -3011,34 +2816,15 @@ impl<Message> Widget<Message, Theme, Renderer> for WheelInput<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let gesture = tree.state.downcast_mut::<WheelGesture>();
-        gesture.observe(event);
         let remapped;
-        let event = match (event, cursor.position_over(layout.bounds())) {
-            (Event::Mouse(mouse::Event::WheelScrolled { delta }), Some(point)) => {
-                let keep = self.route == WheelRoute::AroundVertical
-                    && gesture.keeps_vertical(|| {
-                        let mut under = VerticalScrollableAt::new(point);
-                        let (mouse::ScrollDelta::Lines { x, y }
-                        | mouse::ScrollDelta::Pixels { x, y }) = *delta;
-                        mostly_vertical(x, y) && {
-                            self.content.as_widget_mut().operate(
-                                &mut tree.children[0],
-                                layout.with_virtual_offset(layout.virtual_offset()),
-                                renderer,
-                                &mut under,
-                            );
-                            under.found
-                        }
-                    });
-                if keep {
-                    event
-                } else {
-                    remapped = wheel_as_horizontal(*delta);
-                    &remapped
-                }
+        let event = match event {
+            Event::Mouse(mouse::Event::WheelScrolled { delta })
+                if cursor.is_over(layout.bounds()) =>
+            {
+                remapped = wheel_as_horizontal(*delta);
+                &remapped
             }
-            (other, _) => other,
+            other => other,
         };
         self.content.as_widget_mut().update(
             &mut tree.children[0],

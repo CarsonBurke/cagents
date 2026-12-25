@@ -118,9 +118,7 @@ impl Cagents {
         if !self.live_panes_active() {
             return Task::none();
         }
-        if self.candidates_enabled() {
-            self.candidates_ui.owe();
-        }
+        self.candidates_ui.owe();
         self.candidates_caught_up()
     }
 

@@ -1,14 +1,11 @@
 //! Work board requests and subscriptions over an authenticated control connection.
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use cagents::{
     control::{ControlClient, ControlError, unexpected_response},
     model::TerminalId,
     terminal_ipc::{ClientRequest, ServerMessage, ServerResponse},
-    work::{Board, Column, ConversationPullRequests, ItemKey, Request, Response},
+    work::{Board, ConversationPullRequests, Request, Response},
 };
 
 /// How long a board may wait on its first scan or a fresh rescan, on top of
@@ -24,30 +21,6 @@ pub fn request(
     match client.request_with_deadline(ClientRequest::Work(request), Instant::now() + timeout)? {
         ServerResponse::Work(response) => Ok(response),
         response => Err(unexpected_response("Work board", &response)),
-    }
-}
-
-/// Pins the exact card selected on the board and returns the saved revision.
-pub fn pin_work_card(
-    client: &mut ControlClient,
-    repository: PathBuf,
-    key: ItemKey,
-    column: Option<Column>,
-) -> Result<u64, ControlError> {
-    match request(
-        client,
-        Request::PinCard {
-            repository,
-            key,
-            column,
-        },
-        BOARD_TIMEOUT,
-    )? {
-        Response::PinSaved { through_revision } => Ok(through_revision),
-        response => Err(unexpected_response(
-            "Pin Work card",
-            &ServerResponse::Work(response),
-        )),
     }
 }
 

@@ -33,7 +33,7 @@ pub use cagents_ui_kit::{
     question, reorder, repository_widget, section_reorder, separator, settings_widgets,
     shortcut_hints, sidebar, splitter, startup_window, steward_ui, tab_history, tab_strip,
     text_selection, theme, ui_controls, ui_memory, ui_trace, usage_limit, window_system, work_ui,
-    workspace, workspace_widget, worktrees_ui,
+    workspace, workspace_widget,
 };
 pub(crate) use cagents_ui_kit::{
     desktop_cursor_blink, editor_assistance, editor_history, fingerprint, revision,

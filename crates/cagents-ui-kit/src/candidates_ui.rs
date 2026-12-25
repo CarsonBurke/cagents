@@ -1,4 +1,4 @@
-//! The Candidates view of the Work pane: every branch in progress and every
+//! Candidates: every branch in progress and every
 //! open pull request, as one list across projects to go through, pick from
 //! and act on. What an agent filed for review is the same work under a title
 //! and description of its own, and has a page, where the user reads what
@@ -412,8 +412,8 @@ pub enum Action {
     /// visit. A page closed or replaced since never sees it, so a slow read
     /// cannot land on another page.
     Answer(u64, page::Action),
-    /// What the parts this view takes from the Work board do: switching to
-    /// another of the pane's views, and what the board says of itself.
+    /// What the parts this view takes from the Work board do: what the board
+    /// says of itself.
     Work(Box<work_ui::Action>),
 }
 
@@ -436,17 +436,6 @@ impl Action {
                 | Self::MarkedRead(..)
                 | Self::LookKept(..)
         ) || matches!(self, Self::Page(action) if action.is_reply())
-    }
-
-    /// Whether this answers a change the person asked for, such as a
-    /// dismissal, rather than a read. What it still owes them, such as
-    /// deleting a dismissed candidate's worktree or saying a dismissal
-    /// failed, follows even once the view that asked is gone.
-    pub fn answers_change(&self) -> bool {
-        matches!(
-            self,
-            Self::Dismissed { .. } | Self::MarkedRead(..) | Self::LookKept(..)
-        ) || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.answers_change())
     }
 }
 
@@ -1367,11 +1356,11 @@ impl State {
         }
     }
 
-    /// What the view needs read when it is shown: what was filed, and when
-    /// `include_page` is true, the open page's candidate. Someone who comes
-    /// back to it finds the latest work first, unless they left a selection
-    /// among the rows or are reading what they opened from one.
-    pub fn shown_again(&mut self, include_page: bool) -> Vec<Effect> {
+    /// What the view needs read when it is shown: what was filed, and the
+    /// open page's candidate. Someone who comes back to it finds the latest
+    /// work first, unless they left a selection among the rows or are reading
+    /// what they opened from one.
+    pub fn shown_again(&mut self) -> Vec<Effect> {
         self.now_ms = now_ms();
         self.touched = Some(Instant::now());
         if self.selection.is_empty() && !self.reads_on(Instant::now()) {
@@ -2848,20 +2837,4 @@ impl State {
             page.age(by);
         }
     }
-}
-
-/// Shared for the Worktrees view: the candidate filed from each worktree,
-/// the open one first.
-pub fn by_worktree(candidates: &[Candidate]) -> HashMap<PathBuf, Arc<Candidate>> {
-    let mut by_worktree: HashMap<PathBuf, Arc<Candidate>> = HashMap::new();
-    for candidate in candidates {
-        let replace = by_worktree.get(&candidate.worktree).is_none_or(|known| {
-            (rows::is_open(&candidate.state), candidate.created_ms)
-                > (rows::is_open(&known.state), known.created_ms)
-        });
-        if replace {
-            by_worktree.insert(candidate.worktree.clone(), Arc::new(candidate.clone()));
-        }
-    }
-    by_worktree
 }

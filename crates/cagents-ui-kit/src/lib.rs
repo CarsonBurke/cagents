@@ -106,6 +106,5 @@ pub mod window_system;
 pub mod work_ui;
 pub mod workspace;
 pub mod workspace_widget;
-pub mod worktrees_ui;
 
 cagents::test_binary_setup!();

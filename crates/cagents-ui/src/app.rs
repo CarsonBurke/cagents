@@ -210,7 +210,6 @@ mod update_resume;
 mod update_ui;
 mod work_ui;
 mod workspace_model_sync;
-mod worktrees_pane;
 #[cfg(test)]
 use workspace_model_sync::{TestModelRequests, test_model_channel};
 mod slots;
@@ -596,7 +595,6 @@ pub struct Cagents {
     commands: command_ui::Commands,
     prompt_answering: crate::prompt_answering_ui::State,
     work_ui: crate::work_ui::State,
-    worktrees_ui: crate::worktrees_ui::State,
     candidates_ui: crate::candidates_ui::State,
     /// Whether this window opens again by itself once closed, with what it
     /// saved: see [`instance::window_comes_back`].
@@ -1723,7 +1721,6 @@ impl Application for Cagents {
             commands: command_ui::Commands::default(),
             prompt_answering: crate::prompt_answering_ui::State::default(),
             work_ui: crate::work_ui::State::default(),
-            worktrees_ui: crate::worktrees_ui::State::default(),
             candidates_ui: crate::candidates_ui::State::default(),
             window_comes_back: instance::window_comes_back(),
             automation_approval: automation_approval::State::default(),
@@ -1870,10 +1867,6 @@ impl Application for Cagents {
         app.sidebar_state
             .set_worktree_sort(app.settings.worktree_sort);
         app.sync_sidebar_checkouts();
-        // Nothing shows candidates yet, so the views only learn whether to
-        // offer them.
-        app.work_ui.offer_candidates(app.candidates_enabled());
-        app.worktrees_ui.offer_candidates(app.candidates_enabled());
         app.sidebar_state
             .set_show_worktree_changes_icons(app.settings.show_worktree_changes_icons);
         app.sidebar_state

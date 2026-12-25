@@ -704,19 +704,7 @@ impl Cagents {
                 self.command_pane_view()
             }
             Some(CardRuntime::Automations) => self.automation_ui.view().map(Message::AutomationUi),
-            Some(CardRuntime::Work) if self.work_ui.shows_worktrees() => self
-                .worktrees_ui
-                .view(
-                    &self.sidebar_model.projects,
-                    &self.sidebar_model.external_editors,
-                    self.sidebar_model.device.as_deref(),
-                    self.worktrees_current(),
-                    self.modal_is_open(),
-                    card_focused,
-                    &self.settings.keyboard_shortcuts,
-                )
-                .map(Message::WorktreesUi),
-            Some(CardRuntime::Work) if self.work_ui.shows_candidates() => self
+            Some(CardRuntime::Work) => self
                 .candidates_ui
                 .view(
                     &self.work_ui,
@@ -724,14 +712,6 @@ impl Cagents {
                     &self.daemon_health_ui.health,
                 )
                 .map(Message::CandidatesUi),
-            Some(CardRuntime::Work) => self
-                .work_ui
-                .view(
-                    self.modal_is_open(),
-                    &self.settings.keyboard_shortcuts,
-                    &self.daemon_health_ui.health,
-                )
-                .map(Message::WorkUi),
             Some(CardRuntime::Completed) => {
                 self.ended_terminal_placeholder(id, self.ended_terminal(id))
             }

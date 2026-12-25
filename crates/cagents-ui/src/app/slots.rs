@@ -573,9 +573,8 @@ impl Cagents {
 
     /// The shortcuts the window does not offer now, so their chords reach
     /// the panes as before: the workspace's while its experiment is off,
-    /// Put in slot N while the window shows no slots, the checkouts toggle
-    /// while the sidebar's checkouts experiment is off, and Open candidates
-    /// while candidates are turned off.
+    /// Put in slot N while the window shows no slots, and the checkouts toggle
+    /// while the sidebar's checkouts experiment is off.
     pub(super) fn withheld_shortcuts(&self) -> workspace_widget::ShortcutSet {
         use workspace_widget::GlobalShortcut;
         let mut withheld = workspace_widget::ShortcutSet::EMPTY;
@@ -589,9 +588,6 @@ impl Cagents {
         }
         if !self.sidebar_checkouts_enabled() {
             withheld.insert(GlobalShortcut::ToggleCheckouts);
-        }
-        if !self.candidates_enabled() {
-            withheld.insert(GlobalShortcut::OpenCandidates);
         }
         withheld
     }

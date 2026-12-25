@@ -11881,8 +11881,8 @@ fn a_hidden_query_is_neither_saved_nor_restored() {
     assert_eq!(restored.saved_view().query, "");
 }
 
-/// The sidebar once had a Pull requests filter; that list now opens from
-/// each project's Worktrees pane header. A view saved with it, the search
+/// The sidebar once had a Pull requests filter; it no
+/// longer has. A view saved with it, the search
 /// controls open or not, restores the rest of the view under All.
 #[test]
 fn a_saved_pull_request_filter_restores_as_all() {
@@ -17069,8 +17069,8 @@ fn live_and_reopened_pull_request_rows_keep_review_and_check_status() {
     assert!(!row.chrome.accessible_name.contains("review re-requested"));
 }
 
-/// A checkout's pull request opens from the project's pull request list in
-/// the Worktrees pane; the sidebar row always opens the checkout.
+/// A checkout's pull request opens from the project's pull request list;
+/// the sidebar row always opens the checkout.
 #[test]
 fn worktree_rows_open_their_worktree_with_or_without_a_pull_request() {
     let project = project();

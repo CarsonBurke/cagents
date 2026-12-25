@@ -24,7 +24,6 @@ mod find_options;
 mod first_fit;
 pub use first_fit::first_fit;
 pub mod gallery;
-pub mod search_toggle;
 pub use find_options::{FindOption, find_options};
 mod gauge;
 pub mod hover_reveal;
@@ -88,7 +87,7 @@ pub use icon_button::{
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::labelled;
-pub use leading::{empty_icon_slot, icon_slot, leading, leading_first_line, on_label_column};
+pub use leading::{empty_icon_slot, icon_slot, leading, on_label_column};
 pub use list_row::{ListRow, list_row, row_label};
 pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row_style};
 pub use owned::owned;

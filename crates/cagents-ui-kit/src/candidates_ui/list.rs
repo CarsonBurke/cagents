@@ -44,7 +44,7 @@ use crate::{
         mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
     },
     work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _},
-    work_ui::{self, Layout, Toned, sized_glyph},
+    work_ui::{self, Toned, sized_glyph},
 };
 
 /// The narrowest the filter field may be before the controls after it wrap
@@ -162,10 +162,6 @@ impl<'a> View<'a> {
             ui_controls::field_toolbar(self.filter_field(), FILTER_MIN_WIDTH)
         };
         toolbar = toolbar
-            .push(
-                work_ui::layout_switch(Layout::Candidates, true)
-                    .map(|action| Action::Work(Box::new(action))),
-            )
             .spacing(space::S)
             .line_spacing(space::XS)
             .line_height(design::PRIMARY_CONTROL_SIZE);

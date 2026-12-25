@@ -140,7 +140,7 @@ pub fn count_badge_width_bound(count: &str) -> f32 {
 /// count in the accessible name of the control it labels.
 ///
 /// Leave the badge out at zero when the body beneath already says it is
-/// empty, as an empty Work board lane does; show "0" when the zero is the
+/// empty; show "0" when the zero is the
 /// news, as for a search that found nothing.
 ///
 /// A single figure is a circle, whatever its glyph's width, so a column of

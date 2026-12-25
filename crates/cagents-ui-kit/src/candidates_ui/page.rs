@@ -440,17 +440,6 @@ impl Action {
                 | Self::ChannelReady(_)
         )
     }
-
-    /// Whether this answers a change the person asked for, not a read.
-    pub(super) fn answers_change(&self) -> bool {
-        matches!(
-            self,
-            Self::Sent(..)
-                | Self::StewardFailed { .. }
-                | Self::Discarded(..)
-                | Self::ChannelReady(_)
-        )
-    }
 }
 
 /// What only the application can do for a page.
