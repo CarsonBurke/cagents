@@ -674,12 +674,17 @@ impl Journal {
             .optional()
             .map_err(|error| error.to_string())?;
         let Some(ordinal) = ordinal else {
-            if matches!(event.target, Target::SessionInbox(_)) {
-                // Same arrival, potentially a successor terminal. Keep
+            if matches!(
+                event.target,
+                Target::SessionInbox(_) | Target::MergedWorktree(_)
+            ) {
+                // Same arrival, potentially a successor terminal, or a merged
+                // worktree back in a state it was in before. Keep
                 // notice identity/dismissal/delivery; refresh routing
-                // metadata without publishing the backlog again.
+                // metadata and words without publishing the backlog again.
                 tx.execute(
-                    "UPDATE attention_notices SET event = ?1 WHERE session = ?2",
+                    "UPDATE attention_notices SET event = ?1 \
+                     WHERE session = ?2 AND event <> ?1",
                     params![&serialized, &session],
                 )
                 .map_err(|error| error.to_string())?;
