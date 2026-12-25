@@ -373,6 +373,48 @@ fn repository_loaded_preserves_the_owner_avatar_and_project_count_on_reload() {
     });
 }
 
+/// A load lists the checkouts before GitHub answers, so a missing GitHub CLI
+/// is still what the menus say until it does.
+#[test]
+fn a_github_refusal_stands_until_github_answers_again() {
+    removal_callback_test(|| {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let project = ProjectId::new();
+        let loaded = load_project(
+            directory.path(),
+            Some(project),
+            CancellationToken::new(),
+            true,
+            Some(ProjectKind::Folder),
+            |_| None,
+        )
+        .unwrap();
+        let missing = GitHubAvailability::MissingCli.refusal();
+        assert!(missing.is_some());
+        for (generation, github, refusal) in [
+            (1, GitHubAvailability::MissingCli, missing),
+            (2, GitHubAvailability::Loading { confirmed: None }, missing),
+            (3, GitHubAvailability::NotAssociated, None),
+        ] {
+            let mut loaded = loaded.clone();
+            loaded.github = github;
+            app.repository_load.generations.insert(project, generation);
+            drop(app.update(Message::RepositoryLoaded {
+                open_cards: false,
+                project_id: project,
+                generation,
+                result: Ok(Box::new(loaded)),
+            }));
+            assert_eq!(
+                app.sidebar_model.project(project).unwrap().github_refusal,
+                refusal,
+                "load {generation}"
+            );
+        }
+    });
+}
+
 fn removal_receipt_app() -> (
     Cagents,
     PathBuf,
@@ -1688,7 +1730,8 @@ fn a_new_pane_requires_confirmation_even_if_a_held_deletion_was_also_blocked() {
         }),
     });
     durable.card_scopes.insert(pane, linked.path.clone());
-    app.sidebar_model.projects[0].worktrees[1].locked = true;
+    // Without a session nothing can be saved, which blocks a deletion.
+    let session = app.session.take();
     app.set_workspace_reopening(None);
 
     assert_eq!(app.resume_workspace_worktree_deletions().units(), 0);
@@ -1699,7 +1742,7 @@ fn a_new_pane_requires_confirmation_even_if_a_held_deletion_was_also_blocked() {
             .unwrap()
             .reconfirm
     );
-    app.sidebar_model.projects[0].worktrees[1].locked = false;
+    app.session = session;
     drop(app.handle_project_action(Action::RetryDelete(linked.id)));
     assert!(app.project_ui.dialog.is_some());
     assert!(!app.project_ui.is_deleting(linked.id));
@@ -1905,15 +1948,8 @@ fn checking_again_lifts_a_blocker_that_ended() {
     let (mut app, _directory, project, [first, _]) = two_worktrees();
     app.project_ui
         .answer_deletion_check(first.id, Answer::clean());
-    let lock = |app: &mut Cagents, locked| {
-        app.sidebar_model.projects[0]
-            .worktrees
-            .iter_mut()
-            .find(|worktree| worktree.id == first.id)
-            .unwrap()
-            .locked = locked;
-    };
-    lock(&mut app, true);
+    // Without a session nothing can be saved, which blocks a deletion.
+    let session = app.session.take();
     drop(app.handle_project_action(Action::Command {
         project_id: project,
         worktree_id: Some(first.id),
@@ -1922,12 +1958,55 @@ fn checking_again_lifts_a_blocker_that_ended() {
     let blocker = |app: &Cagents| app.project_ui.dialog.as_ref().unwrap().blocker.clone();
     assert!(blocker(&app).is_some());
     drop(app.handle_project_action(Action::CheckDeletionAgain));
-    assert!(blocker(&app).is_some(), "still locked");
-    lock(&mut app, false);
+    assert!(blocker(&app).is_some(), "still can't save");
+    app.session = session;
     drop(app.handle_project_action(Action::CheckDeletionAgain));
     assert_eq!(blocker(&app), None);
     drop(app.handle_project_action(Action::ConfirmDelete));
     assert!(!app.project_ui.is_deleting(first.id), "not reviewed yet");
+    app.project_ui
+        .answer_deletion_check(first.id, Answer::clean());
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(app.project_ui.is_deleting(first.id));
+}
+
+/// A creation that was interrupted leaves its worktree locked, which the
+/// check may clear, so a locked row is checked like any other and only the
+/// answer refuses it.
+#[test]
+fn a_locked_worktree_is_checked_and_refused_only_while_its_lock_stays() {
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    let ask = |app: &mut Cagents| {
+        app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(first.id),
+            command: ProjectCommand::Delete,
+        })
+        .units()
+    };
+    let unlocked = ask(&mut app);
+    app.sidebar_model.projects[0]
+        .worktrees
+        .iter_mut()
+        .find(|worktree| worktree.id == first.id)
+        .unwrap()
+        .locked = true;
+    assert_eq!(ask(&mut app), unlocked, "the check starts");
+    assert_eq!(app.project_ui.dialog.as_ref().unwrap().blocker, None);
+
+    let Answer::Reviewed(review) = Answer::clean() else {
+        unreachable!()
+    };
+    let mut review = Arc::unwrap_or_clone(review);
+    if let crate::worktree_deletion::Content::Inspected(inspection) = &mut review.content {
+        inspection.verdict =
+            crate::worktree_content::Verdict::Blocked(crate::worktree_content::Blocker::Locked);
+    }
+    app.project_ui
+        .answer_deletion_check(first.id, Answer::Reviewed(Arc::new(review)));
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(!app.project_ui.is_deleting(first.id), "still locked");
+
     app.project_ui
         .answer_deletion_check(first.id, Answer::clean());
     drop(app.handle_project_action(Action::ConfirmDelete));

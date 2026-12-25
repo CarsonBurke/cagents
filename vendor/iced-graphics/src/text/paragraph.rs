@@ -256,13 +256,21 @@ impl core::text::Paragraph for Paragraph {
     }
 
     fn hit_test(&self, point: Point) -> Option<Hit> {
-        let cursor = self.internal().buffer.hit(point.x, point.y)?;
+        let buffer = &self.internal().buffer;
+        let cursor = buffer.hit(point.x, point.y)?;
+        // cagents: the buffer counts from the start of the line hit.
+        let line_start: usize = buffer
+            .lines
+            .iter()
+            .take(cursor.line)
+            .map(|line| line.text().len() + line.ending().as_str().len())
+            .sum();
         let affinity = match cursor.affinity {
             cosmic_text::Affinity::Before => Affinity::Before,
             cosmic_text::Affinity::After => Affinity::After,
         };
 
-        Some(Hit::CharOffset(cursor.index, affinity))
+        Some(Hit::CharOffset(line_start + cursor.index, affinity))
     }
 
     fn hit_span(&self, point: Point) -> Option<usize> {

@@ -5404,6 +5404,69 @@ fn an_option_named_cancel_is_read_by_its_kind() {
     );
 }
 
+/// The card names a control by the answer's id, and the answer goes back by it.
+#[test]
+fn an_answer_offered_twice_is_offered_once_and_an_unclear_one_not_at_all() {
+    let ask = |options: Value| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "permission");
+        acp.receive(
+            json!({"jsonrpc": "2.0", "id": 5, "method": "session/request_permission",
+            "params": {"sessionId": session, "toolCall": {"toolCallId": "x"},
+                "options": options}}),
+        )
+        .unwrap()
+    };
+    let allow = json!({"optionId": "ok", "name": "Allow", "kind": "allow_once"});
+    let step = ask(json!([allow, allow]));
+    let request = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(request.actions.len(), 1);
+    assert!(request.subject.as_ref().unwrap().notes.is_empty());
+    let step = ask(json!([
+        allow,
+        {"optionId": "ok", "name": "Reject", "kind": "reject_once"}
+    ]));
+    assert_eq!(
+        only_write(&step)["result"]["outcome"],
+        json!({"outcome": "cancelled"})
+    );
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Request(_)))
+    );
+    assert!(
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::Error { fatal: false, .. }))
+    );
+}
+
+#[test]
+fn a_mode_the_agent_lists_twice_is_offered_once() {
+    let mut acp = adapter(&[], None);
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    let mut session = muse_new();
+    let modes = session["configOptions"][0]["options"]
+        .as_array_mut()
+        .unwrap();
+    modes.push(modes[0].clone());
+    acp.receive(reply(only_write(&opened), session)).unwrap();
+    assert_eq!(mode_choices(&acp), ["allowAll", "onRequest"]);
+}
+
 #[test]
 fn an_approval_the_agent_withdraws_leaves_the_reader() {
     let mut acp = adapter(&[], None);

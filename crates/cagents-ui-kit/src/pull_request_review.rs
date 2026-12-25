@@ -39,8 +39,8 @@ use crate::{
         line_change_counts,
     },
     sidebar::{
-        CheckStatus, FileListMode, WorktreePullRequestState, is_folded, sidebar_button_style,
-        toggle_folded,
+        CheckStatus, FileListMode, WorktreePullRequestState, is_folded, pinning_row_style,
+        sidebar_button_style, toggle_folded,
     },
     ui_controls::{CheckState, Holds, Icon, field, icon_button},
 };
@@ -586,8 +586,7 @@ impl ListedPullRequest {
         let checks_until = (matches!(
             state,
             WorktreePullRequestState::Open | WorktreePullRequestState::Draft
-        ) && CheckStatus::from_checks(&self.pull_request.check_summaries())
-            != CheckStatus::Unknown)
+        ) && CheckStatus::of(&self.pull_request) != CheckStatus::Unknown)
             .then(|| state.holds_until(Some(self.read_at)));
         [Some(state_until), checks_until]
             .into_iter()
@@ -761,14 +760,10 @@ impl BrowserFilter {
             Self::Drafts => pull_request.is_draft,
             Self::Ready => !pull_request.is_draft,
             Self::Passing => {
-                checks_confirmed
-                    && CheckStatus::from_checks(&pull_request.check_summaries())
-                        == CheckStatus::Passing
+                checks_confirmed && CheckStatus::of(pull_request) == CheckStatus::Passing
             }
             Self::Failing => {
-                checks_confirmed
-                    && CheckStatus::from_checks(&pull_request.check_summaries())
-                        == CheckStatus::Failing
+                checks_confirmed && CheckStatus::of(pull_request) == CheckStatus::Failing
             }
             Self::NeedsReview => request.is_some(),
             Self::ReRequested => request.is_some_and(|request| {
@@ -1360,7 +1355,7 @@ impl State {
                     cached_host == host && *cached_at == ready_at && *deadline > now
                 });
         if !reuse {
-            let deadline = now + Duration::from_secs(ready_at - wall_now);
+            let deadline = now + crate::github::polling::wait_for(ready_at, wall_now);
             self.host_ready_cache = Some((host.to_owned(), ready_at, deadline));
         }
         self.host_ready_cache.as_ref().map(|(_, _, at)| *at)
@@ -1602,6 +1597,8 @@ impl State {
             ask_agent: None,
             marks_refused: None,
         };
+        // Before the file an effect opens is shown, or not, for them.
+        runtime.set_discussed_files(self.discussed_files());
         for effect in self.take_effects() {
             match effect {
                 Effect::OpenFile {
@@ -4046,7 +4043,7 @@ impl State {
         .align_y(Alignment::Center)
         .height(Length::Fill);
         let folder = button::custom(content)
-            .class(sidebar_button_style(false))
+            .class(pinning_row_style(false))
             .name(format!(
                 "{} folder {}",
                 if collapsed { "Expand" } else { "Collapse" },
@@ -4809,7 +4806,7 @@ fn browser_row<'a>(
         .map(|state| state.label_in_sentence().to_owned())
         .or_else(|| last_state.map(|state| state_holds.lapsed_words_in_sentence(Some(state))));
     let checks = if open && checks_holds.shows(WorktreePullRequestState::Open) {
-        CheckStatus::from_checks(&pull_request.check_summaries())
+        CheckStatus::of(pull_request)
     } else {
         CheckStatus::Unknown
     };

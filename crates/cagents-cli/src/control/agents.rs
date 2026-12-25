@@ -1301,9 +1301,28 @@ impl Session {
     /// one's usage limit and account. A listing is context for a status, so
     /// one that fails leaves the status as it was rather than failing it.
     fn members(&mut self, agents: &[AgentId]) -> Vec<Member> {
-        let Ok(Reply::Sessions(listing)) = self.call(Operation::Sessions(Scope::All)) else {
+        let Ok(Reply::Sessions(mut listing)) = self.call(Operation::Sessions(Scope::All)) else {
             return Vec::new();
         };
+        let authority = self.context.authority.clone();
+        let standings = self
+            .client()
+            .and_then(|client| client.agent_standings(authority).map_err(protocol_error));
+        match standings {
+            Ok(standings) => super::sessions::tell_standings(
+                &mut listing.caller,
+                &mut listing.sessions,
+                &standings,
+            ),
+            Err(error) => {
+                tracing::debug!(
+                    error = error.message,
+                    "cannot read what each agent is doing"
+                );
+                // Its reply may still come, and is no answer to what is asked next.
+                self.connection = None;
+            }
+        }
         listing
             .caller
             .into_iter()
@@ -2702,6 +2721,10 @@ fn with_standing_once(
         return lines;
     };
     let mut standing = String::new();
+    if let Some(line) = provider_line(member) {
+        standing.push('\n');
+        standing.push_str(line);
+    }
     if let Some(limit) = &member.limit {
         standing.push_str(&format!(
             "\nStopped by a usage limit: {}",
@@ -2742,6 +2765,32 @@ fn with_standing_once(
     }
 }
 
+/// What the agent's provider is doing, where neither its run's state nor the
+/// limit said beside it tells.
+fn provider_line(member: &Member) -> Option<&'static str> {
+    use cagents::{
+        agent::standing::{Failure, Standing},
+        agent_execution::directory::Shown,
+    };
+    if member.standing == Some(Standing::NotConnected) && !member.exited {
+        return Some("The provider can't be reached. It may still be working.");
+    }
+    let run_failed = member
+        .session
+        .delegation
+        .as_ref()
+        .is_some_and(|delegation| delegation.run_state == Some(State::Failed));
+    match member.shown()? {
+        Shown::Starting => Some("The provider is starting."),
+        Shown::Stopping => Some("It was told to stop, and its turn hasn't ended yet."),
+        // One that was cut off or crashed is told of with what it lost.
+        Shown::Failed(Failure::Failed) if !run_failed => {
+            Some("The agent failed and hasn't been tried again.")
+        }
+        _ => None,
+    }
+}
+
 /// Whether an account's standing is worth a line in a run's status: its
 /// allowance is past the warning mark, used up, or needs a new sign-in.
 /// Once one of the reading's windows has reset, its Warning or Limited
@@ -2769,6 +2818,9 @@ fn account_needs_attention(account: &cagents::agent_execution::directory::Sessio
 fn standing_json(data: &mut Value, member: Option<&Member>, now: u64) {
     data["limit"] = json!(member.and_then(|member| member.limit.as_ref()));
     data["account"] = json!(member.and_then(|member| member.account.as_ref()));
+    if let Some(standing) = member.and_then(|member| member.standing) {
+        data["standing"] = json!(standing.name());
+    }
     if let Some(member) = member.filter(|member| member.cold_context(now).is_some()) {
         data["cache"] = super::sessions::cache_json(member, now, super::fields::Detail::Sparse);
     }

@@ -1049,6 +1049,13 @@ impl Codex {
                 *event = session_notice(std::mem::take(message));
             }
         }
+        // A block is the conversation's to show, whoever it stopped.
+        step.events.extend(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::PermissionDenied(_)))
+                .cloned(),
+        );
         step.events.extend(chat::child_events(id, events));
     }
     pub(super) fn remove_unloaded_notice(&mut self, id: &str, step: &mut Step) {
@@ -1113,9 +1120,9 @@ impl Codex {
                 step.events
                     .extend(parse_item(value, true, id)?.into_iter().map(Event::Item));
             }
-            if let Some(message) = turn["error"]["message"].as_str() {
+            if turn["error"]["message"].is_string() {
                 step.events.push(Event::Error {
-                    message: message.into(),
+                    message: errors::error_report(&turn["error"]),
                     fatal: false,
                 });
             }
@@ -1472,16 +1479,95 @@ impl Codex {
         let cwd = self.cwd.clone();
         self.call(step, "skills/list", json!({"cwds":[cwd]}), Pending::Skills)
     }
+    /// Asks for the chosen model and effort in the running turn as well.
+    ///
+    /// The choice is staged for the next turn whatever comes of this: Codex
+    /// takes it into a turn only where its `step_model_switching` feature is
+    /// on and the turn allows it. Until it says so, the running turn is shown
+    /// with the model it started with.
+    pub(super) fn change_running_model(&mut self, step: &mut Step) {
+        let (Some(turn), Some(model)) = (
+            self.confirmed_turn().map(str::to_owned),
+            self.selected.clone(),
+        ) else {
+            return;
+        };
+        let reasoning = self
+            .reasoning
+            .clone()
+            .or_else(|| self.default_reasoning.get(&model).cloned());
+        // Codex reads no effort as the one the turn has, so a default it
+        // hasn't named can't be asked for.
+        if reasoning.is_none()
+            && self
+                .models
+                .iter()
+                .any(|known| known.id == model && !known.reasoning.is_empty())
+        {
+            return;
+        }
+        let asked = self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::TurnModel { .. }));
+        if !asked
+            && self.running_model.as_ref() == Some(&model)
+            && self.running_reasoning == reasoning
+        {
+            return;
+        }
+        let mut params = json!({"threadId":self.thread,"turnId":turn,"model":model});
+        if let Some(effort) = &reasoning {
+            params["effort"] = json!(effort);
+        }
+        if let Err(error) = self.call(
+            step,
+            "turn/settings/update",
+            params,
+            Pending::TurnModel {
+                turn,
+                model,
+                reasoning,
+            },
+        ) {
+            tracing::debug!(error, "Could not ask for the model in the running turn");
+        }
+    }
+    /// Codex took `model` into the rest of `turn`.
+    pub(super) fn running_model_changed(
+        &mut self,
+        turn: &str,
+        model: String,
+        reasoning: Option<String>,
+        step: &mut Step,
+    ) {
+        if let Some((_, priced, _)) = self.turn_pricing.iter_mut().find(|(id, _, _)| id == turn) {
+            *priced = Some(model.clone());
+        }
+        if self.confirmed_turn() != Some(turn) || self.model_turn.as_deref() != Some(turn) {
+            return;
+        }
+        self.running_model = Some(model);
+        self.running_reasoning = reasoning;
+        self.active_model_event(step);
+        step.events.push(Event::Status {
+            busy: true,
+            detail: "The chosen model applies to the rest of this turn".into(),
+        });
+    }
+    /// What the model picker calls the model `id`.
+    pub(super) fn model_label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.models
+            .iter()
+            .find(|model| model.id == id)
+            .map_or(id, |model| model.label.as_str())
+    }
     pub(super) fn active_model_event(&self, step: &mut Step) {
         step.events
             .push(Event::ActiveModel(self.running_model.as_ref().map(|id| {
                 chat::ActiveModel {
                     id: id.clone(),
-                    label: self
-                        .models
-                        .iter()
-                        .find(|model| &model.id == id)
-                        .map_or_else(|| id.clone(), |model| model.label.clone()),
+                    label: self.model_label(id).to_owned(),
                     reasoning: self.running_reasoning.clone(),
                     default_reasoning: self.default_reasoning.get(id).cloned(),
                     aliases: Vec::new(),
@@ -1985,6 +2071,7 @@ impl Codex {
         }
         self.submissions = Default::default();
         self.stop_active_items(step);
+        self.outage_unanswered(None, step);
         self.compaction_starting = false;
         if scoped
             && self
@@ -2220,7 +2307,7 @@ impl Codex {
             return Ok(());
         }
         let mut actions = BTreeMap::new();
-        let mut fields = Vec::new();
+        let mut fields: Vec<Field> = Vec::new();
         let mut description = params["reason"].as_str().unwrap_or("").to_owned();
         let agent = if child { "A Codex subagent" } else { "Codex" };
         let mut subject = chat::Subject {
@@ -2393,6 +2480,19 @@ impl Codex {
                 }
                 .into();
                 for question in array(params, "questions")? {
+                    // Answers go back by question id, so two with one id can't
+                    // both be answered. Refusing them keeps the session.
+                    let id = string(question, "id")?;
+                    if fields.iter().any(|field| field.id == id) {
+                        step.writes.push(json!({"id":frame["id"],"error":{
+                            "code":-32602,"message":"Two questions have the same id"
+                        }}));
+                        step.events.push(Event::Error {
+                            message: "Codex asked two questions under one name, so they can't be answered.".into(),
+                            fatal: false,
+                        });
+                        return Ok(());
+                    }
                     fields.push(Field {
                         id: string(question, "id")?.into(),
                         label: string(question, "header")?.into(),
@@ -2429,9 +2529,25 @@ impl Codex {
                 actions.insert("decline".into(), json!("decline"));
                 actions.insert("cancel".into(), json!("cancel"));
                 match params["mode"].as_str() {
+                    // Accepting says the page is done with, as Codex's own
+                    // client does once the person confirms it.
                     Some("url") => {
-                        step.events.push(Event::OpenUrl { url: string(params, "url")?.into(), instructions: description.clone() });
-                        // URL elicitation completion is provider-managed, not an invented form acceptance.
+                        asked = terms::Asked::Page;
+                        match params["url"].as_str().filter(|url| {
+                            url::Url::parse(url)
+                                .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+                        }) {
+                            Some(url) => {
+                                step.events.push(Event::OpenUrl {
+                                    url: url.into(),
+                                    instructions: description.clone(),
+                                });
+                                actions.insert("accept".into(), json!("accept"));
+                            }
+                            None => description.push_str(
+                                "\nThe server gave no web address cagents can open. Decline/cancel remain available.",
+                            ),
+                        }
                     }
                     Some("form") => {
                         match super::super::elicitation::form(&params["requestedSchema"], super::super::elicitation::Dialect::Mcp) {
@@ -2552,7 +2668,12 @@ impl Codex {
                 json!({"answers":response})
             }
             RequestKind::Elicitation => {
-                if action == "accept" {
+                if action == "accept" && request.frame["params"]["mode"] == "url" {
+                    if !answers.is_empty() {
+                        return Err("A web page's request takes no form fields".into());
+                    }
+                    json!({"action":"accept"})
+                } else if action == "accept" {
                     let (form, _) = super::super::elicitation::form(
                         &request.frame["params"]["requestedSchema"],
                         super::super::elicitation::Dialect::Mcp,

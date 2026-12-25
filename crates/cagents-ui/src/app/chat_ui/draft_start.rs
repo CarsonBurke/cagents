@@ -218,6 +218,7 @@ impl Cagents {
                 && (channel.title_source == crate::model::ChannelTitleSource::Manual
                     && !channel.title.is_empty()
                     || channel.title == title && channel.title_source == source
+                    || !channel.title.is_empty() && self.agent_leads(channel, target.card)
                     // One that names no task is only for a channel with none.
                     || source == crate::model::ChannelTitleSource::Prompt
                         && !channel.title.is_empty()
@@ -247,12 +248,20 @@ impl Cagents {
     }
 
     /// The name channel `id`'s conversation has given it, as this window's
-    /// copy of that conversation knows it.
+    /// copy of that conversation knows it. None where an agent in a terminal
+    /// names the channel first: only the daemon knows what it is called.
     pub(in crate::app) fn automatic_channel_name(
         &self,
         id: crate::model::ChannelId,
     ) -> Option<&str> {
         let target = self.channel_naming_chat(id)?;
+        let channels = &self.durable.channels;
+        if channels
+            .iter()
+            .any(|channel| channel.id == id && self.agent_leads(channel, target.card))
+        {
+            return None;
+        }
         self.chat_ui
             .channel_names
             .get(&target)?
@@ -1949,6 +1958,11 @@ impl Cagents {
             // holds them: a turn that runs long is no reason to give up.
             runtime.restored_wait = None;
         }
+        // What the person has finished first begins before what waits here.
+        let chat = runtime.session.id;
+        if let Some(looks_again) = self.queue_waits_for_start(target, chat, &latest) {
+            return looks_again;
+        }
         if self.queue_leaves_spent_account(target)
             && !self.chat_submit_blocked(&Action::Submit(target, PromptMode::Send))
         {
@@ -2611,6 +2625,12 @@ impl Cagents {
         {
             return Task::none();
         }
+        if runtime.goes_to_own_message() {
+            return self.go_on_to_own_message(target);
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
         let scroll = runtime.settled_history_scroll();
         let edge = runtime.scroll_memory.edge(None);
         // A hidden pane with follow-ups still receives updates. Otherwise
@@ -2656,7 +2676,11 @@ impl Cagents {
         {
             return Task::none();
         }
-        let page = match runtime.deferred_page.take() {
+        // One who has gone elsewhere reads on there, beside what is loaded.
+        let deferred = runtime.deferred_page.take().filter(|page| {
+            *page != HistoryNavigation::CatchUp || runtime.scroll_memory.catching_up()
+        });
+        let page = match deferred {
             Some(page) => page,
             // A reader held at the start while its history is fetched is
             // what asks for the next page. A refresh, a reconnect or a
@@ -2691,13 +2715,18 @@ impl Cagents {
                 self.handle_chat_action(Action::Latest(target))
             }
             // The fetch survives Home, Find, or a wheel; its original snap does not.
-            HistoryNavigation::Latest if runtime.needs_latest_history() => self.chat_send_step(
-                target,
-                Command::Refresh,
-                Carrying::Nothing,
-                None,
-                LatestReader::Preserve,
-            ),
+            HistoryNavigation::Latest | HistoryNavigation::CatchUp
+                if runtime.needs_latest_history() =>
+            {
+                self.chat_send_step(
+                    target,
+                    Command::Refresh,
+                    Carrying::Nothing,
+                    None,
+                    LatestReader::Preserve,
+                )
+            }
+            HistoryNavigation::CatchUp => Task::none(),
             // Home since: the reader waits at the start instead.
             HistoryNavigation::Latest if edge != Some(scroll::Edge::Start) => Task::none(),
             HistoryNavigation::NewerEdge

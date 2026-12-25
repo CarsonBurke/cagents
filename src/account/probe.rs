@@ -898,6 +898,31 @@ pub fn shell_search_path() -> Option<OsString> {
         .or_else(|| SHELL_PATH.get().cloned().flatten())
 }
 
+/// The `PATH` for what Git runs in the person's name, such as a hook: what
+/// only this process's own names, then the shell's, if it has been read.
+pub fn shell_tool_path() -> Option<OsString> {
+    login_path::added_to_own(std::env::var_os("PATH").as_deref(), &shell_search_path()?)
+}
+
+/// Reads the shell's `PATH` unless it has been, for [`shell_tool_path`].
+/// Waits seconds for a shell that hangs, and panics when called from async
+/// code, so call it only on a thread of its own or in `spawn_blocking`.
+pub fn ask_shell() {
+    // What a test's Git runs is found on the `PATH` the test was given.
+    if shell_asked() || crate::test_binary::is_test_binary() {
+        return;
+    }
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => {
+            runtime.block_on(search_path());
+        }
+        Err(error) => tracing::warn!(%error, "could not ask the shell for its PATH"),
+    }
+}
+
 /// Re-read shell startup for setup discovery and fresh native launches.
 /// Concurrent requests share one result and failures keep the last usable path.
 pub async fn refresh_search_path() -> Option<OsString> {
@@ -2477,6 +2502,19 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, Fa
         .and_then(|models| codex_catalog(models, config.as_ref()));
     let identity = match account_read.value {
         Ok(result) => match super::codex::parse_account(&result) {
+            // Asked for a plan's limits, Codex answers a key with an error,
+            // which would read as a check that failed.
+            Ok(identity) if !super::codex::on_a_plan(&result) => {
+                return Ok(Probed {
+                    identity: Some(identity),
+                    ..Probed::state(
+                        UsageStatus::Unavailable,
+                        "Codex isn't using a ChatGPT plan here, so there are no plan limits to show",
+                        account_read.observed_at,
+                        catalog,
+                    )
+                });
+            }
             Ok(identity) => Some(identity),
             Err(state) => {
                 let detail = match state {
@@ -2622,9 +2660,15 @@ async fn codex_exchange(
         // quota so a signed-out or unverifiable account cannot look usable.
         let value = codex_response(session, 2).await?;
         let observed_at = now_ms();
+        // A key or a cloud account names nobody, and has no limits to ask for.
+        let planless = value
+            .as_ref()
+            .is_ok_and(|read| !super::codex::on_a_plan(read));
         match value.as_ref().ok().map(super::codex::parse_account) {
             Some(Ok(identity)) if identity.email.is_some() => {}
-            Some(Ok(_)) => return Err("Codex did not identify the signed-in account".into()),
+            Some(Ok(_)) if !planless => {
+                return Err("Codex did not identify the signed-in account".into());
+            }
             _ => {
                 return Ok(CodexSession {
                     account: Observed { value, observed_at },

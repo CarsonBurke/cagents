@@ -792,6 +792,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
         title: None,
         state: ActivityState::Question,
         background: None,
+        standing: None,
     }];
     let asking = name(&item);
     assert!(
@@ -876,6 +877,7 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
         title: None,
         state,
         background: None,
+        standing: None,
     };
     // A limit is told from work even where the provider still says it works.
     item.sessions = vec![agent(2, ActivityState::Working)];
@@ -943,6 +945,7 @@ fn a_stop_marks_only_the_work_its_agent_was_last_on() {
         title: None,
         state: ActivityState::Idle,
         background: None,
+        standing: None,
     };
     let edited = |item: &mut Item, at| {
         item.dirty = Some(work::Dirty {
@@ -1029,6 +1032,7 @@ fn an_agent_that_went_on_is_not_said_to_have_stopped() {
             title: None,
             state: activity,
             background: None,
+            standing: None,
         }];
         let mut state = viewing(
             board(&["atlas"], vec![labels.clone(), home]),
@@ -1095,6 +1099,7 @@ fn a_row_says_both_that_its_agent_stopped_and_what_blocks_the_work() {
         title: None,
         state: ActivityState::Idle,
         background: None,
+        standing: None,
     }];
     let name = |change: fn(&mut work::PullRequest), halt: Halt| {
         let mut item = item.clone();
@@ -2603,6 +2608,7 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         title: None,
         state: ActivityState::Working,
         background: None,
+        standing: None,
     }];
     let mut board = two_projects();
     board.items.push(opened);

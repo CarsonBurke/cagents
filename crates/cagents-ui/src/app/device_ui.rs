@@ -192,6 +192,7 @@ pub(super) struct State {
     /// they come back by themselves within seconds of the connection.
     pub(super) disconnected: HashSet<ProjectId>,
     pub(super) probe: LostProbe,
+    pub(super) statuses: super::device_statuses::State,
     /// What the device has said about the worktrees it is creating.
     pub(super) creations: worktree_operations::DeviceCreations,
 }
@@ -274,6 +275,7 @@ impl State {
         self.disconnected.remove(&project);
         self.probe.forget(project);
         self.probe.retain(&self.disconnected);
+        self.statuses.forget(project);
     }
 }
 
@@ -663,6 +665,7 @@ impl Default for State {
             repositories_read: HashSet::new(),
             disconnected: HashSet::new(),
             probe: LostProbe::default(),
+            statuses: super::device_statuses::State::default(),
             creations: worktree_operations::DeviceCreations::default(),
         }
     }
@@ -933,13 +936,13 @@ impl Cagents {
                 entry.repository == repository && entry.kind != ProjectEntryKind::CreatedWorktree
             })
             .map(|entry| &entry.path)
-            .or_else(|| project.and_then(|project| project.device_primary.as_ref()))
+            .or_else(|| project.and_then(|project| project.primary.as_ref()))
             .filter(|path| kind == ProjectKind::Git && **path != repository)
             .cloned();
         let saved_checkouts = project
             .filter(|_| kind == ProjectKind::Git)
             .map(|project| {
-                if let Some(path) = &project.device_primary {
+                if let Some(path) = &project.primary {
                     vec![path.clone()]
                 } else {
                     project
@@ -1157,7 +1160,7 @@ impl Cagents {
                 };
             }
         };
-        project.device_primary = navigation.worktrees.first().map(|row| row.path.clone());
+        project.primary = navigation.worktrees.first().map(|row| row.path.clone());
         // An unresolved read must leave a previously learned name in place.
         let name = navigation
             .separate_primary_checkout()
@@ -1171,7 +1174,7 @@ impl Cagents {
             .into_iter()
             // A non-bare main row still naming the common directory means
             // Git had no checkout location to report. Keep its place in
-            // device_primary so a linked row cannot take over as main.
+            // `primary` so a linked row cannot take over as main.
             .filter(|row| {
                 project.kind == ProjectKind::Folder || row.bare || row.path != project.repository
             })
@@ -1205,9 +1208,26 @@ impl Cagents {
                 existence: Existence::Open,
             }));
         }
+        // A row keeps the changes and commits last read for it until they
+        // are read again.
+        let mut shown = std::mem::take(&mut project.worktrees)
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect::<HashMap<_, _>>();
+        // One that appeared or changed branch is read without a rest.
+        let mut unread = false;
         project.worktrees = records
             .iter()
-            .map(|record| SidebarWorktree::from_repository(record, None))
+            .map(|record| {
+                let Some(mut row) = shown.remove(&record.id) else {
+                    unread = true;
+                    return SidebarWorktree::from_repository(record, None);
+                };
+                let was_on = row.branch.clone();
+                row.apply_repository(record, None, None);
+                unread |= row.branch != was_on;
+                row
+            })
             .collect();
         project.unreachable = None;
         let asked = std::mem::take(&mut project.reloading);
@@ -1240,6 +1260,10 @@ impl Cagents {
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
         let github = self.device_checkouts_listed(project_id, records, asked);
+        if unread {
+            self.device_ui.statuses.wake(project_id);
+        }
+        let statuses = self.read_device_statuses(project_id, asked);
         let pull_requests = if was_disconnected {
             // Reconnecting lifts transient transport backoff for this device
             // without touching any active GitHub rate-limit cooldown.
@@ -1260,6 +1284,7 @@ impl Cagents {
             reconciled,
             creations,
             github,
+            statuses,
             pull_requests,
             self.enter_chosen_device_project(),
         ])
@@ -1294,8 +1319,7 @@ impl Cagents {
         let Some(project) = self.sidebar_model.projects.iter().find(|project| {
             project.repository == entry.repository
                 && !project.reloading
-                && (entry.kind == ProjectEntryKind::CreatedWorktree
-                    || project.device_primary.is_some())
+                && (entry.kind == ProjectEntryKind::CreatedWorktree || project.primary.is_some())
         }) else {
             return Task::none();
         };
@@ -3252,7 +3276,7 @@ impl Cagents {
                 project.repository == *key
                     && kind == ProjectKind::Git
                     && !project.reloading
-                    && (project.device_primary.is_none()
+                    && (project.primary.is_none()
                         || !project.worktrees.iter().any(|row| row.path == path))
             })
             .map(|project| {

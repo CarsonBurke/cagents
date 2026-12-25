@@ -2520,6 +2520,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             skipped_occurrences: None,
             account: None,
             said: None,
+            stopped_by: None,
             diagnostic: None,
         },
         agent: Some(automated),
@@ -8180,7 +8181,10 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
     assert_eq!(unavailable.repository, repository);
     assert_eq!(
         unavailable.reason,
-        format!("No folder found at {}", repository.display())
+        format!(
+            "{} isn't there. If it's on another drive, connect the drive, then try again.",
+            repository.display()
+        )
     );
     assert!(app.durable.channels.is_empty());
     assert_ne!(
@@ -8268,7 +8272,7 @@ fn a_shared_git_project_retries_on_a_refresh_tick_without_losing_focus() {
     assert_eq!(
         app.sidebar_model.unavailable_projects[0].reason,
         format!(
-            "Could not read Git metadata for the checkout at {}",
+            "Git couldn't read the project at {}. Run git status there in a terminal to see why.",
             checkout.path().canonicalize().unwrap().display()
         )
     );

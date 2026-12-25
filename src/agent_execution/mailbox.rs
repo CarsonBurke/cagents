@@ -3,8 +3,10 @@
 //! A session that needs another's attention, or the user at their own CLI,
 //! leaves a message for that session's lineage, so it still arrives after the
 //! session is relaunched or recovered. The daemon hands a message to a live
-//! conversation as a prompt once it is idle; a session that runs in a terminal
-//! reads its messages with `cagents inbox`.
+//! conversation as a prompt once it is idle, or steers it into the running turn
+//! where the agent takes messages mid-turn. A session that runs in a terminal
+//! reads its messages with `cagents inbox`, or gets them through cagents' hook
+//! where its provider runs it.
 //!
 //! A delivered message is ordinary prompt text, framed so that the agent knows
 //! who sent it and how to answer. The daemon records delivery evidence apart
@@ -180,7 +182,8 @@ pub struct Message {
 /// How a sent message will reach its recipient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Reach {
-    /// A live conversation receives it as a prompt once it is idle.
+    /// A live conversation receives it as a prompt once it is idle, or in its
+    /// running turn where its agent takes messages mid-turn.
     Conversation,
     /// A session in a terminal reads it with `cagents inbox`.
     Inbox,

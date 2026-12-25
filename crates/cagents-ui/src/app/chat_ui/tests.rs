@@ -3801,6 +3801,41 @@ fn a_picture_loading_into_an_empty_draft_follows_all_that_returns() {
     });
 }
 
+/// The editor begins a line at a carriage return on its own, so what comes
+/// back holding one leaves the caret where typing goes on.
+#[test]
+fn typing_goes_on_after_text_that_came_back_with_a_lone_carriage_return() {
+    let exclaim = |runtime: &mut Runtime| {
+        runtime
+            .composer
+            .perform(text_editor::Action::Edit(text_editor::Edit::Insert('!')));
+        runtime.composer.text()
+    };
+    for (draft, expected) in [("", "100%\rDone!"), ("later", "100%\rDone!\nlater")] {
+        let (mut app, card, target) = draft_app();
+        write(&mut app, card, draft);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.prepend_to_draft("100%\rDone", Vec::new());
+        assert_eq!(exclaim(runtime), expected);
+    }
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = provider_queue(
+        &mut app,
+        vec![
+            provider_message("a", "100%\rDone"),
+            provider_message("b", "beta"),
+        ],
+    );
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    for _ in 0..2 {
+        settle(&mut app, card, Ok(()));
+    }
+    provider_drops(&mut app, target, &handle, "a", Some(true));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(exclaim(runtime), "100%\rDone!");
+}
+
 /// A Send that waits for a picture was for the draft as it stood: whatever
 /// comes back meanwhile, even without words of its own, asks for another.
 #[test]
@@ -4422,7 +4457,10 @@ fn upgrade_gate_requires_all_hundred_saved_panes_and_preserves_their_composers()
     runtime.disconnected = true;
     runtime.error = Some("Upgrade replacement changed configuration".into());
     let reason = app.startup_pane_check().unwrap_err();
-    let title = app.card_display_title(app.card_state(card).unwrap());
+    // As its tab does, which numbers panes titled alike.
+    let title = app
+        .repository_chrome(app.card_state(card).unwrap())
+        .into_owned();
     assert!(
         reason.starts_with(&format!(
             "1 saved pane could not reconnect: \u{201c}{title}\u{201d}."
@@ -6353,6 +6391,37 @@ fn a_new_seek_runs_after_an_earlier_seek_fails() {
     assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Start));
     assert_eq!(runtime.sought, Some(0));
     assert!(runtime.commands.in_flight().unwrap().seeks());
+}
+
+/// The newest window comes for one the chat went on without, unless they
+/// went to read elsewhere before it was asked for.
+#[test]
+fn the_newest_window_comes_only_for_one_who_still_catches_up() {
+    for stays in [true, false] {
+        let (mut app, card, target, handle) = history_app();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_later = true;
+            snapshot.history.before = 40;
+            snapshot.history.after = 20;
+        });
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.scroll_memory.request_edge(None, scroll::Edge::End);
+        runtime.scroll_memory.catch_up();
+        runtime.deferred_page = Some(HistoryNavigation::CatchUp);
+        if !stays {
+            runtime.scroll_memory.land(45, 0.0);
+        }
+        drop(app.resume_history_navigation(target));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.deferred_page, None);
+        assert_eq!(
+            runtime
+                .commands
+                .in_flight()
+                .and_then(|pending| pending.page),
+            stays.then_some(view::Page::Latest)
+        );
+    }
 }
 
 #[test]
@@ -15944,6 +16013,18 @@ fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
         runtime.attachment_loading_caption().as_deref(),
         Some("Pasting…")
     );
+    // Send pressed meanwhile says the message waits, on this computer too.
+    assert!(
+        runtime
+            .attachment_inserts
+            .admission
+            .defer_send(PromptMode::Send, 0)
+    );
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Pasting… Your message sends when it's done.")
+    );
+    runtime.attachment_inserts.admission.cancel_send();
     let _ = app.handle_chat_ui(Action::AttachmentProgress(ticket.id(), 1 << 20, 4 << 20));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(
@@ -18767,20 +18848,26 @@ fn a_conversations_activity_projects_nothing() {
     let card = live_chat(&mut app, Some("session"));
     app.open_pane_inspector_now(card);
     let conversation = chat_runtime(&app, card).session.id;
-    let listing = Arc::new(crate::app::chat_activity::Listing {
-        children_truncated: true,
-        ..Default::default()
-    });
+    let read = |app: &mut Cagents, children_truncated| {
+        let listing = Arc::new(crate::app::chat_activity::Listing {
+            children_truncated,
+            ..Default::default()
+        });
+        let before = projections();
+        drop(
+            app.update(Message::ChatActivity(crate::app::chat_activity::Read {
+                conversation,
+                listing: listing.clone(),
+            })),
+        );
+        assert!(Arc::ptr_eq(&chat_runtime(app, card).activity, &listing));
+        projections() - before
+    };
 
-    let before = projections();
-    drop(
-        app.update(Message::ChatActivity(crate::app::chat_activity::Read {
-            conversation,
-            listing: listing.clone(),
-        })),
-    );
-    assert!(Arc::ptr_eq(&chat_runtime(&app, card).activity, &listing));
-    assert_eq!(projections(), before);
+    // Opening the inspector outside an update left its projection owed, which
+    // the first update of any kind pays.
+    assert_eq!(read(&mut app, false), 1);
+    assert_eq!(read(&mut app, true), 0);
 }
 
 #[test]
@@ -19386,6 +19473,85 @@ fn a_refused_first_prompt_name_is_offered_again_from_a_chat_on_no_screen() {
     );
 }
 
+/// An agent working in a terminal left of the chat names a named channel, so
+/// the window neither offers nor promises the chat's name. Beside a terminal
+/// whose agent may be stopped, only the daemon's answer renames the row, and
+/// beside one in an unnamed channel the chat's name shows at once.
+#[test]
+fn a_terminals_agent_left_of_the_chat_names_the_channel_first() {
+    use crate::model::{
+        ChannelId,
+        ChannelTitleSource::{Manual, Provider as FromProvider},
+        ProjectChannel, ProjectId,
+    };
+    use crate::workspace_model::{
+        ModelEdit,
+        views::{Pane, Scope, View},
+    };
+    const NAME: &str = "Plan the quarterly roadmap review";
+    for (title, agent) in [
+        ("", false),
+        ("Fix the parser", false),
+        ("Fix the parser", true),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let terminal = app.durable.cards[0].id;
+        let chat = live_chat_for_provider(&mut app, Provider::Claude, None);
+        let target = chat_runtime(&app, chat).target;
+        let id = ChannelId::new();
+        Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
+            id,
+            project_id: ProjectId::new(),
+            title: title.into(),
+            title_source: if title.is_empty() {
+                Manual
+            } else {
+                FromProvider
+            },
+            ordinal: 0,
+            shared: true,
+            cards: vec![terminal, chat],
+            focused: Some(chat),
+            checkout: None,
+        }];
+        let panes = [terminal, chat].map(|card| {
+            Pane::from_card(app.card_state(card).unwrap(), Some("/repo".into())).unwrap()
+        });
+        app.workspace_model.views = vec![View {
+            scope: Scope::Channel(id),
+            revision: 1,
+            panes: panes.to_vec(),
+            retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        }];
+        if agent {
+            app.sidebar_state.set_card_activity(
+                terminal,
+                crate::agent::Activity::new(Provider::Claude, crate::agent::ActivityState::Idle),
+            );
+        }
+        let (tx, requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = tx;
+        app.chat_ui.channel_names.insert(
+            target,
+            ChannelNameObservation {
+                title: Some((NAME.into(), FromProvider)),
+                pending: true,
+                ..Default::default()
+            },
+        );
+        app.publish_observed_channel_name(target, NAME.into(), FromProvider);
+        let offered = std::iter::from_fn(|| requests.try_recv().ok())
+            .filter(|edit| matches!(edit, ModelEdit::SuggestConversationTitle { .. }))
+            .count();
+        assert_eq!(offered, usize::from(!agent), "{title:?}");
+        let shown = if title.is_empty() { NAME } else { title };
+        assert_eq!(app.durable.channels[0].title, shown);
+        let promised = (!agent).then_some(NAME);
+        assert_eq!(app.automatic_channel_name(id), promised);
+    }
+}
+
 #[test]
 fn a_cleared_channel_name_takes_its_conversation_name_again() {
     use super::super::chrome_ui::Action as Chrome;
@@ -19454,7 +19620,7 @@ fn a_cleared_channel_name_takes_its_conversation_name_again() {
         (placeholder.as_ref(), caption, submit),
         (
             NAME,
-            "The channel takes its chat's name.",
+            "The channel takes its conversation's name.",
             Some("Use automatic name")
         )
     );
@@ -44867,4 +45033,56 @@ fn an_opened_step_is_drawn_again_once_its_colours_are_read() {
     let moved = app.chat_ui.next_target(card);
     app.chat_runtime_mut(target).unwrap().retarget(moved);
     assert!(colours(&app).is_some());
+}
+
+/// Switching a chat to its terminal ends its turn, so one that is working
+/// asks first. An idle chat, and a Codex thread, which goes on in its
+/// terminal, switch at once.
+#[test]
+fn switching_a_working_chat_to_its_terminal_asks_before_ending_its_turn() {
+    let returning = |app: &Cagents, card: CardId| {
+        matches!(app.chat_ui.phases.get(&card), Some(Phase::Returning { .. }))
+    };
+    let app = || crate::app::tests::context_inspector_test_app(false);
+
+    let mut asked = app();
+    let card = working_chat(&mut asked, KNOWN_THREAD);
+    drop(asked.update(Message::ChatUi(Action::Switch(card))));
+    assert!(asked.chat_close_dialog_visible());
+    assert!(!returning(&asked, card));
+    drop(asked.update(Message::CancelChatClose));
+    assert!(!asked.chat_close_dialog_visible());
+    assert!(!returning(&asked, card), "it stays in chat");
+    drop(asked.update(Message::ChatUi(Action::Switch(card))));
+    drop(asked.update(Message::ConfirmChatClose));
+    assert!(!asked.chat_close_dialog_visible());
+    assert!(returning(&asked, card));
+
+    let mut idle = app();
+    let card = live_chat_for_provider(&mut idle, Provider::Claude, Some(KNOWN_THREAD));
+    drop(idle.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!idle.chat_close_dialog_visible());
+    assert!(returning(&idle, card));
+
+    let mut codex = app();
+    let card = live_chat_for_provider(&mut codex, Provider::Codex, Some(KNOWN_THREAD));
+    let handle = chat_runtime(&codex, card).handle().unwrap();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.busy = true;
+    handle.publish_snapshot_for_test(snapshot);
+    drop(codex.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!codex.chat_close_dialog_visible());
+    assert!(returning(&codex, card));
+
+    // Out of the daemon's reach it can't be handed over, and nobody can say
+    // whether its turn is still running.
+    let mut lost = app();
+    let card = live_chat_for_provider(&mut lost, Provider::Codex, Some(KNOWN_THREAD));
+    let target = chat_runtime(&lost, card).target;
+    lost.chat_runtime_mut(target).unwrap().disconnected = true;
+    drop(lost.chat_connection_lost(card, std::time::Instant::now()));
+    assert!(lost.chat_out_of_reach(card));
+    drop(lost.update(Message::ChatUi(Action::Switch(card))));
+    assert!(lost.chat_close_dialog_visible());
+    assert!(!returning(&lost, card));
 }

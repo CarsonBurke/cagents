@@ -476,14 +476,24 @@ fn spawn_spec(
     host: &SharedHost,
     registry: &SharedRegistry,
     authority: &Authority,
+    destination: &Destination,
     spec: &Spec,
 ) -> Result<SpawnSpec, String> {
     let mut selected = spec.clone();
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
-    selected.target.repository =
-        crate::project_location::resolve(&spec.target.repository, Some(&model))?.key;
+    let project = crate::project_location::resolve(&spec.target.repository, Some(&model))?;
     selected.target.directory =
         std::fs::canonicalize(&spec.target.directory).map_err(|e| e.to_string())?;
+    // A saved conversation goes on where it was, which its provider files it
+    // under.
+    if matches!(destination, Destination::New(_)) {
+        selected.target.directory = crate::project_location::start_directory(
+            selected.target.directory,
+            &project,
+            &project.key,
+        )?;
+    }
+    selected.target.repository = project.key;
     if !selected.target.directory.is_dir() {
         return Err("The agent working directory is not a directory".into());
     }
@@ -593,7 +603,14 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         directory,
         inherit_sandbox,
         person,
-    } = spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
+    } = spawn_spec(
+        host,
+        &execution_registry,
+        authority,
+        &request.destination,
+        spec,
+    )
+    .map_err(invalid)?;
     // A saved conversation goes on as its provider has it: it is no new chat.
     let starting = if person && matches!(request.destination, Destination::New(_)) {
         starting::Starting::of(&selected, unnamed).map_err(invalid)?
@@ -635,7 +652,14 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
             return Ok(previous.into());
         }
-        let current = spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
+        let current = spawn_spec(
+            host,
+            &execution_registry,
+            authority,
+            &request.destination,
+            spec,
+        )
+        .map_err(invalid)?;
         if current.spec.target.repository != selected.target.repository
             || current.spec.target.directory != selected.target.directory
             || working_directory::identity(&current.directory).map_err(invalid)? != recorded
@@ -4184,6 +4208,14 @@ pub(in crate::host) fn session_listing(
     answerers: bool,
 ) -> Result<crate::agent_execution::directory::ListingWithAnswerers, String> {
     directory::listing_with_answerers(host, authority, listed, answerers)
+}
+
+/// What every hosted agent is doing; see
+/// [`crate::terminal_ipc::named::AgentStandings`].
+pub(in crate::host) fn standings(
+    host: &SharedHost,
+) -> Vec<(TerminalId, crate::agent::standing::Standing)> {
+    directory::standings(host)
 }
 
 pub(super) fn process(

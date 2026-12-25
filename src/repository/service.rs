@@ -20,7 +20,7 @@ impl RepositoryService<SystemProcessExecutor> {
     pub fn system(git: impl Into<PathBuf>) -> Self {
         Self {
             indexes: PrivateIndexes::enabled(),
-            ..Self::new(git, Arc::new(SystemProcessExecutor))
+            ..Self::new(git, Arc::new(SystemProcessExecutor)).with_shell_tools()
         }
     }
 
@@ -111,6 +111,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             executor,
             indexes: None,
             waits_for_hooks: false,
+            tool_path: || None,
             accepts_git_directories: true,
         }
     }
@@ -122,6 +123,31 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Self {
             waits_for_hooks: true,
             ..self
+        }
+    }
+
+    /// Runs changes with the `PATH` a terminal has, once the person's shell
+    /// has said it: hooks and filters name tools that only its startup files
+    /// add. Only for a service whose Git runs on this computer.
+    pub fn with_shell_tools(self) -> Self {
+        #[cfg(any(feature = "ui", feature = "host"))]
+        {
+            Self {
+                tool_path: crate::account::probe::shell_tool_path,
+                ..self
+            }
+        }
+        // The command line has its terminal's already.
+        #[cfg(not(any(feature = "ui", feature = "host")))]
+        {
+            self
+        }
+    }
+
+    fn with_tools(&self, command: CommandSpec) -> CommandSpec {
+        match (self.tool_path)() {
+            Some(path) => command.env("PATH", path),
+            None => command,
         }
     }
 
@@ -657,6 +683,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             executor: Arc::clone(&self.executor),
             indexes: self.indexes.clone(),
             waits_for_hooks: self.waits_for_hooks,
+            tool_path: self.tool_path,
             accepts_git_directories: folder.file_name() == Some(OsStr::new(".git")),
         }
         .discover_worktree_root(folder, cancellation)
@@ -1917,7 +1944,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 // index read, even if that pathname is replaced afterward.
                 let root = fs_safety::Root::open(worktree);
                 let stages = self.index_entries(worktree, old_path, cancellation)?;
-                let worktree_side = match root {
+                let mut worktree_side = match root {
                     Ok(root) => read_worktree_side(&root, &request.path),
                     Err(error) => DiffSide::Unreadable {
                         reason: error.to_string(),
@@ -1935,8 +1962,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         worktree: worktree_side,
                     });
                 }
+                let staged = self.entry_side(worktree, stage(0), cancellation)?;
+                if let (
+                    DiffSide::Text {
+                        executable: recorded,
+                        ..
+                    },
+                    DiffSide::Text { executable, .. },
+                ) = (&staged, &mut worktree_side)
+                    && recorded != executable
+                    && !self.trusts_file_modes(worktree, cancellation)?
+                {
+                    *executable = *recorded;
+                }
                 Ok(DiffContent::Comparison {
-                    old: self.entry_side(worktree, stage(0), cancellation)?,
+                    old: staged,
                     new: worktree_side,
                     old_label: "Index".into(),
                     new_label: "Working tree".into(),
@@ -2000,6 +2040,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 cancellation,
             ),
         }
+    }
+
+    /// Whether Git takes a file's own mode for whether it can be run. Where
+    /// the file system doesn't keep modes, it leaves that as recorded.
+    fn trusts_file_modes(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        let command = self.git_read(
+            worktree,
+            ["config", "--type=bool", "--get", "core.fileMode"],
+        );
+        let output = self.run(&command, cancellation)?;
+        Ok(!output.success || output.stdout.trim_ascii() != b"false")
     }
 
     /// Index entries for exactly one path, including every conflict stage.
@@ -3437,9 +3492,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .ok_or(ValidationError::DestinationOutsideRoot)?;
             (root.clone(), root.join(leaf))
         };
-        if inspect_destination(&destination) != DestinationResidualState::Absent {
-            return Err(ValidationError::DestinationOccupied.into());
-        }
         // A worktree deleted without Git stays registered at its missing
         // folder, still holding its branch. Recreating it in that same folder
         // takes the registration over; any other checkout of the branch, or a
@@ -3451,12 +3503,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             worktree.branch.as_deref() == Some(branch.full_ref().as_str())
                 && !missing_registration(worktree, &destination)
         }) {
-            return Err(ValidationError::InvalidBranch(format!(
-                "{} is already checked out at {}; use that worktree or switch its branch first",
-                branch.as_str(),
-                worktree.path.display()
-            ))
+            return Err(ValidationError::BranchCheckedOut {
+                branch: branch.as_str().to_owned(),
+                path: worktree.path.clone(),
+                missing: !worktree.path.exists(),
+            }
             .into());
+        }
+        // Said after it, as the folder in the way is often that worktree's.
+        if inspect_destination(&destination) != DestinationResidualState::Absent {
+            return Err(ValidationError::DestinationOccupied.into());
         }
         Ok(CreateWorktreeRequest {
             replaces_missing,
@@ -3843,7 +3899,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        self.git_base(repository, false).args(arguments)
+        self.with_tools(self.git_base(repository, false))
+            .args(arguments)
     }
 
     /// A mutation that receives a [`RepoPath`].
@@ -3853,7 +3910,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        self.git_base(repository, true).args(arguments)
+        self.with_tools(self.git_base(repository, true))
+            .args(arguments)
     }
 
     /// `command`, a mutation that runs the repository's hooks. They may print

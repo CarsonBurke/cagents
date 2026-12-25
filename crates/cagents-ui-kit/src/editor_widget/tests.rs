@@ -1140,6 +1140,54 @@ fn native_overscan_leaves_scrolling_and_measurement_alone() {
     }
 }
 
+/// Lays `editor` out over `height` px and highlights it, as one frame does.
+fn draw_frame(editor: &mut NativeEditor, height: f32, line_height: LineHeight) {
+    let mut plain = highlighter::PlainText::new(&());
+    editor.update(
+        Size::new(500.0, height),
+        cosmic::iced::Font::MONOSPACE,
+        Pixels(14.0),
+        line_height,
+        Wrapping::Word,
+        &mut plain,
+    );
+    editor.highlight(cosmic::iced::Font::MONOSPACE, &mut plain, |_| {
+        highlighter::Format::default()
+    });
+}
+
+/// Joining two lines brings one up from below that was never laid out, and
+/// moving the caret before the next frame lays the joined line out again.
+#[test]
+fn an_edit_followed_by_a_move_lays_out_what_it_brought_into_view() {
+    let rows = LineHeight::Absolute(Pixels(20.0));
+    let mut editor = NativeEditor::with_text(&"token\n".repeat(400));
+    draw_frame(&mut editor, 250.0, rows);
+    editor.move_to(Cursor {
+        position: Position { line: 2, column: 0 },
+        selection: None,
+    });
+    draw_frame(&mut editor, 250.0, rows);
+    editor.perform(Action::Edit(Edit::Backspace));
+    editor.perform(Action::Move(Motion::Up));
+    draw_frame(&mut editor, 250.0, rows);
+    assert!(
+        editor.buffer().lines[..13]
+            .iter()
+            .all(|line| line.layout_opt().is_some())
+    );
+}
+
+/// Layout adds up row heights, which are not exact, so a pane can hold a row
+/// fewer than its height divided by one says.
+#[test]
+fn every_pane_height_draws_at_a_fractional_line_height() {
+    let mut editor = NativeEditor::with_text(&"token\n".repeat(200));
+    for height in 300_u16..=1200 {
+        draw_frame(&mut editor, height.into(), LineHeight::Relative(1.3));
+    }
+}
+
 /// iced's own text editor, which the chat composer uses, lays its native
 /// editor out the same way: construction, then `update` at its bounds.
 /// A restored or recalled long draft must not shape lines it never shows

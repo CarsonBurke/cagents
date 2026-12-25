@@ -2469,6 +2469,27 @@ impl State {
         }
     }
 
+    /// The files with a discussion or a draft in them, for the comparison that
+    /// shows their lines.
+    pub(crate) fn discussed_files(&self) -> crate::repository_widget::DiscussedFiles {
+        crate::repository_widget::DiscussedFiles {
+            paths: self
+                .discussion
+                .threads
+                .keys()
+                .map(String::as_str)
+                .chain(self.draft_path())
+                .map(str::to_owned)
+                .collect(),
+            everywhere: self.discussion.composer.as_ref().is_some_and(|composer| {
+                matches!(
+                    composer.destination,
+                    Destination::Line(_) | Destination::File(_)
+                ) && self.composer_stale(composer)
+            }),
+        }
+    }
+
     /// Whether a comment is being written on a line `path` had before.
     pub(super) fn writes_on_old_line_of(&self, path: &RepoPath) -> bool {
         self.discussion.composer.as_ref().is_some_and(|composer| {

@@ -116,6 +116,13 @@ impl Cagents {
             action,
             Action::ImageSaved(..) | Action::AttachmentsPrepared(..) | Action::DropPrepared(..)
         );
+        let answers = matches!(
+            action,
+            Action::Field(..)
+                | Action::Choice(..)
+                | Action::DenialNote(..)
+                | Action::CloseDenialNote(..)
+        );
         let recovery_target = match &action {
             Action::CommandFinished(target, ..)
             | Action::StopCameLate(target, _)
@@ -218,6 +225,11 @@ impl Cagents {
                 Task::batch([task, save])
             }
             _ => task,
+        };
+        let task = if answers {
+            Task::batch([task, self.save_unsent_text_soon()])
+        } else {
+            task
         };
         let task = match reattach_answer {
             Some((target, refused, current)) => Task::batch([
@@ -2125,6 +2137,9 @@ impl Cagents {
                 return self.find_whole(target, epoch, ask, found);
             }
             Action::FindFrom(target, seen) => return self.find_from(target, seen),
+            Action::OwnMessage(target, intent, side, found) => {
+                return self.own_message_found(target, intent, side, found);
+            }
             Action::FindAvailable => return self.find_available(),
             Action::FindGroups(target, epoch, query_epoch, run, result) => {
                 return self.find_groups(target, epoch, query_epoch, run, result);
@@ -2399,6 +2414,7 @@ impl Cagents {
                     // What the provider holds has waited longer: the turn it
                     // starts sends these when it ends.
                     if !runtime.snapshot.send_now_askable() {
+                        self.chat_ui.start_first.remove(&target.card);
                         let sent = self.dispatch_queued(target);
                         return Task::batch([sent, self.follow_sent_message(target)]);
                     }
@@ -3090,7 +3106,10 @@ impl Cagents {
                             due = commands_due(target);
                         }
                         if pending.page == Some(view::Page::Latest)
-                            && runtime.deferred_page == Some(HistoryNavigation::Latest)
+                            && matches!(
+                                runtime.deferred_page,
+                                Some(HistoryNavigation::Latest | HistoryNavigation::CatchUp)
+                            )
                         {
                             runtime.deferred_page = None;
                         }
@@ -3241,6 +3260,7 @@ impl Cagents {
                             runtime.earlier_asked = None;
                             runtime.later_asked = None;
                             runtime.sought = None;
+                            runtime.own_message_seek_failed();
                             // Stop the failed request's own continuation.
                             // A newer gesture still gets to choose the next window.
                             if runtime.deferred_page != Some(HistoryNavigation::Seek) {
@@ -3935,7 +3955,16 @@ impl Cagents {
                 }
             }
             Action::ContinueOn(target, account) => return self.continue_chat_on(target, account),
-            Action::ContinuedOn(card, result) => self.chat_continued_on(card, result),
+            Action::ContinuedOn(card, result) => {
+                let goes_on = matches!(
+                    result,
+                    Ok(crate::terminal_ipc::named::ChatContinueOnReply::Continued)
+                );
+                self.chat_continued_on(card, result);
+                if !goes_on {
+                    return self.start_was_refused(card);
+                }
+            }
             Action::ToggleContinueOn(target) => self.toggle_continue_on(target),
             Action::ChangeLimitWait(target, change) => {
                 return self.change_limit_wait(target, change);

@@ -5,7 +5,7 @@ use std::{fs::File, sync::Arc};
 use uuid::Uuid;
 
 use crate::{
-    automations::{Automation, Definition},
+    automations::{Automation, Definition, StartProblem},
     host::{agent_execution, state::SharedHost},
 };
 
@@ -97,7 +97,7 @@ fn process_user(
         &request,
         Request::Edit { .. } | Request::Remove { .. } | Request::SetEnabled { enabled: true, .. }
     );
-    let response = match request {
+    let mut response = match request {
         Request::Propose { .. } => {
             return Err(
                 "Prepare automation approval requests from a live hosted conversation".into(),
@@ -179,13 +179,10 @@ fn process_user(
                 .map_err(Into::into);
         }
         Request::Show { id } => {
-            return registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .automation(id)
-                .map(Box::new)
-                .map(Response::Automation)
-                .map_err(Into::into);
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let mut automation = registry.automation(id)?;
+            registry.explain_pause(&mut automation);
+            return Ok(Response::Automation(Box::new(automation)));
         }
         Request::History { id, before, limit } => {
             return registry
@@ -268,6 +265,12 @@ fn process_user(
     };
     if resolves_attention && let Some(broker) = host.services().notifications() {
         broker.reconcile_automation_attention();
+    }
+    if let Response::Automation(automation) = &mut response {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .explain_pause(automation);
     }
     super::wake(host);
     Ok(response)
@@ -362,7 +365,7 @@ fn process_hosted(
                 &definition.agent.target.repository, Some(&model),
             )?.key;
             require_scope(&project)?;
-            let (definition, identity) = prepare(host, definition)?;
+            let (definition, identity) = prepare(host, definition, None)?;
             require_scope(&definition.agent.target.repository)?;
             let channel_title = definition.agent.target.channel().map(|channel| {
                 let channel = model.channel(channel).ok_or("The selected channel is unavailable")?;
@@ -378,8 +381,10 @@ fn process_hosted(
         Request::List { after, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
             .project_automations(&repository, after, limit).map(Response::Listed).map_err(Into::into),
         Request::Show { id } => {
-            let automation = registry.lock().unwrap_or_else(|p| p.into_inner()).automation(id)?;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let mut automation = registry.automation(id)?;
             require_scope(&automation.definition.agent.target.repository)?;
+            registry.explain_pause(&mut automation);
             Ok(Response::Automation(Box::new(automation)))
         }
         Request::History { id: Some(id), before, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
@@ -413,7 +418,7 @@ pub(in crate::host) fn create(
     host: &SharedHost,
     definition: Definition,
 ) -> Result<Automation, String> {
-    let (definition, identity) = prepare(host, definition)?;
+    let (definition, identity) = prepare(host, definition, None)?;
     agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -426,12 +431,13 @@ pub(super) fn edit(
     revision: u64,
     definition: Definition,
 ) -> Result<Automation, String> {
-    let (mut definition, identity) = prepare(host, definition)?;
     let registry = agent_execution::registry(host)?;
     let (previous, previous_target) = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .automation_for_start(id)?;
+    let (mut definition, identity) =
+        prepare(host, definition, Some(&previous.definition.agent.target))?;
     let target_changed = !previous_target.matches(&identity);
     definition.visibility = definition.visibility.or(previous.definition.visibility);
     definition.settle_account(Some(&previous.definition));
@@ -620,6 +626,7 @@ pub(super) fn enabled(
         }
         automation.definition.startable()?;
         validate_target(host, &automation.definition, &identity)?;
+        refuse_without_checkout(host, &automation.definition.agent.target)?;
         // Resolving an explicit saved account fails if that account was removed;
         // enabling never silently substitutes a project's new default account.
         agent_execution::selected_account(&automation.definition.agent)?;
@@ -633,6 +640,21 @@ pub(super) fn enabled(
     } else {
         registry.set_automation_enabled(id, revision, next, confirmed, now)
     }
+}
+
+/// Refuses to turn on work in a Git directory whose checkout can't be found,
+/// where a built-in is still added, off.
+fn refuse_without_checkout(
+    host: &SharedHost,
+    target: &crate::agent_execution::Target,
+) -> Result<(), String> {
+    let model = agent_execution::registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .model()?;
+    let project = crate::project_location::resolve(&target.repository, Some(&model))?;
+    crate::project_location::start_directory(target.directory.clone(), &project, &project.key)
+        .map(drop)
 }
 
 /// Where an automation added to, or moved to, the open project at
@@ -699,7 +721,7 @@ pub(super) fn move_stranded(host: &SharedHost) -> Result<Moves, String> {
             retire_reuse_under_control(host, &automation, automation.revision).and_then(|()| {
                 let mut definition = automation.definition.clone();
                 definition.agent.target = project_target(project.repository.clone());
-                let (definition, identity) = prepare_builtin(host, definition)?;
+                let (definition, identity) = prepare_builtin(host, definition, None)?;
                 registry
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -742,8 +764,9 @@ const ANSWERING_IS_PERSONS: &str = "Only you can set up an automation that answe
 fn prepare(
     host: &SharedHost,
     definition: Definition,
+    saved: Option<&crate::agent_execution::Target>,
 ) -> Result<(Definition, target::Identity), String> {
-    let prepared = prepare_builtin(host, definition)?;
+    let prepared = prepare_builtin(host, definition, saved)?;
     // Names none where each of its runs is to be routed as it starts.
     agent_execution::selected_account(&prepared.0.agent)?;
     Ok(prepared)
@@ -751,9 +774,14 @@ fn prepare(
 
 /// As [`prepare`], for a built-in added off or moved: one whose account was
 /// removed is refused only once it is to start.
+///
+/// One that keeps its `saved` target stays where it is, even at a Git
+/// directory whose checkout is known by now: moving it would pause it over an
+/// edit of something else.
 pub(super) fn prepare_builtin(
     host: &SharedHost,
     mut definition: Definition,
+    saved: Option<&crate::agent_execution::Target>,
 ) -> Result<(Definition, target::Identity), String> {
     definition.validate()?;
     next_after(&definition.when, now()?)?;
@@ -761,26 +789,48 @@ pub(super) fn prepare_builtin(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .model()?;
-    definition.agent.target.repository =
-        crate::project_location::resolve(&definition.agent.target.repository, Some(&model))?.key;
-    definition.agent.target.directory =
-        std::fs::canonicalize(&definition.agent.target.directory)
-            .map_err(|error| format!("Cannot open the automation directory: {error}"))?;
+    let unmoved = saved == Some(&definition.agent.target);
+    let project =
+        crate::project_location::resolve(&definition.agent.target.repository, Some(&model))?;
+    let directory = std::fs::canonicalize(&definition.agent.target.directory)
+        .map_err(|error| format!("Cannot open the automation directory: {error}"))?;
+    definition.agent.target.directory = if unmoved {
+        directory
+    } else {
+        match crate::project_location::start_directory(directory.clone(), &project, &project.key) {
+            Ok(directory) => directory,
+            // The project still gets its built-ins.
+            Err(_) if definition.builtin.is_some() => directory,
+            Err(error) => return Err(error),
+        }
+    };
+    definition.agent.target.repository = project.key;
     let directory = target::open(&definition.agent.target.directory).map_err(|e| e.to_string())?;
     let identity = target::Identity::capture(&directory).map_err(|e| e.to_string())?;
-    validate_open_target(host, &definition, &directory, &identity)?;
+    validate_open_target(host, &definition, &directory, &identity).map_err(|(why, _)| why)?;
     Ok((definition, identity))
 }
 
-/// The retained descriptor is passed to the execution service's actual spawn
-/// boundary. Providers that re-resolve paths also validate it before commands.
 pub(super) fn validate_target(
     host: &SharedHost,
     definition: &Definition,
     identity: &target::Identity,
 ) -> Result<(Arc<File>, target::Identity), String> {
-    let (directory, current) =
-        target::verify(&definition.agent.target.directory, identity).map_err(|e| e.to_string())?;
+    target_to_start(host, definition, identity).map_err(|(why, _)| why)
+}
+
+/// As [`validate_target`], with what a refusal says is wrong: only the folder
+/// itself is a problem with the folder.
+///
+/// The retained descriptor is passed to the execution service's actual spawn
+/// boundary. Providers that re-resolve paths also validate it before commands.
+pub(super) fn target_to_start(
+    host: &SharedHost,
+    definition: &Definition,
+    identity: &target::Identity,
+) -> Result<(Arc<File>, target::Identity), (String, StartProblem)> {
+    let (directory, current) = target::verify(&definition.agent.target.directory, identity)
+        .map_err(|error| (error.to_string(), StartProblem::Folder))?;
     validate_open_target(host, definition, &directory, &current)?;
     Ok((directory, current))
 }
@@ -790,22 +840,37 @@ fn validate_open_target(
     definition: &Definition,
     directory: &File,
     identity: &target::Identity,
-) -> Result<(), String> {
-    let projects = agent_execution::registry(host)?
+) -> Result<(), (String, StartProblem)> {
+    let other = |error: String| (error, StartProblem::Other);
+    let projects = agent_execution::registry(host)
+        .map_err(other)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .projects()?;
+        .projects()
+        .map_err(other)?;
+    let place = &definition.agent.target;
     agent_execution::working_directory::ensure_in_project(
-        &definition.agent.target.directory,
-        &definition.agent.target.repository,
+        &place.directory,
+        &place.repository,
         &projects,
-    )?;
+    )
+    .map_err(|error| {
+        let open = projects
+            .iter()
+            .any(|project| project.repository == place.repository);
+        let problem = if open {
+            StartProblem::Folder
+        } else {
+            StartProblem::Other
+        };
+        (error, problem)
+    })?;
     // Detect replacement during discovery too; retain the original descriptor.
-    target::reopen(&definition.agent.target.directory, identity.raw())
-        .map_err(|e| e.to_string())?;
+    target::reopen(&place.directory, identity.raw())
+        .map_err(|error| (error.to_string(), StartProblem::Folder))?;
     // Prechecks run here directly; accepted work is refused again at launch.
     crate::host::worktree_removal::ensure_outside_directory(host, directory)
-        .map_err(|error| error.message)
+        .map_err(|error| other(error.message))
 }
 
 pub(super) fn now() -> Result<u64, String> {

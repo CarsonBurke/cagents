@@ -86,6 +86,9 @@ pub struct Flags {
     pub launch_requests: Option<async_channel::Receiver<crate::launch::Handoff>>,
     /// Why this editor runs apart from the one that keeps the saved tabs.
     pub launch_notice: Option<String>,
+    /// Keeps worktree cleanup away from the folders of these paths, before
+    /// any of them opens.
+    pub protect_folders: fn(&[PathBuf]) -> std::io::Result<()>,
     /// The size, in logical pixels, and maximized state main opened the
     /// window with; see [`opening_window`].
     pub window: (iced::Size, bool),
@@ -255,30 +258,23 @@ impl<E: ProcessExecutor> OpenBatch<E> {
         };
         let token = CancellationToken::default();
         // A repository can appear between tabs, even for the same directory.
-        // Failed discovery still permits editing an ordinary directory.
-        let repository_root = if is_directory {
+        // One that can't be found or read still permits editing an ordinary
+        // directory.
+        let repository = if is_directory {
             self.git.discover_worktree_root(&directory, &token)
         } else {
             self.git.discover_file_worktree_root(&directory, &token)
         }
         .ok()
-        .flatten();
-        let snapshot = repository_root
-            .as_ref()
-            .map(|root| {
-                if let Some(snapshot) = self.snapshots.get(root) {
-                    return Ok(Arc::clone(snapshot));
-                }
-                let snapshot = Arc::new(
-                    self.git
-                        .snapshot(root, &token)
-                        .map_err(|error| error.to_string())?,
-                );
-                self.snapshots.insert(root.clone(), Arc::clone(&snapshot));
-                Ok::<_, String>(snapshot)
-            })
-            .transpose()?;
-        let root = repository_root.unwrap_or(directory);
+        .flatten()
+        .and_then(|root| {
+            let snapshot = self.snapshot(&root, &token)?;
+            Some((root, snapshot))
+        });
+        let (root, snapshot) = match repository {
+            Some((root, snapshot)) => (root, Some(snapshot)),
+            None => (directory, None),
+        };
         let file = (!is_directory)
             .then(|| path.strip_prefix(&root).map(Path::to_path_buf))
             .transpose()
@@ -290,6 +286,29 @@ impl<E: ProcessExecutor> OpenBatch<E> {
             language: None,
             symlinks,
         })
+    }
+
+    /// The repository at `root`, or `None` when Git can't read it.
+    fn snapshot(
+        &mut self,
+        root: &Path,
+        token: &CancellationToken,
+    ) -> Option<Arc<RepositorySnapshot>> {
+        if let Some(snapshot) = self.snapshots.get(root) {
+            return Some(Arc::clone(snapshot));
+        }
+        match self.git.snapshot(root, token) {
+            Ok(snapshot) => {
+                let snapshot = Arc::new(snapshot);
+                self.snapshots
+                    .insert(root.to_path_buf(), Arc::clone(&snapshot));
+                Some(snapshot)
+            }
+            Err(error) => {
+                tracing::warn!(root = %root.display(), %error, "opening a folder without its repository");
+                None
+            }
+        }
     }
 
     fn restore(&mut self, paths: Vec<crate::preferences::StartupPath>) -> Vec<RestoredTab> {
@@ -305,6 +324,14 @@ impl<E: ProcessExecutor> OpenBatch<E> {
             })
             .collect()
     }
+}
+
+/// Adds a line to the window's notices, keeping the ones not yet read.
+fn add_notice(notices: &mut Option<String>, added: String) {
+    *notices = Some(match notices.take() {
+        Some(previous) => format!("{previous}\n{added}"),
+        None => added,
+    });
 }
 
 /// A saved tab, reopened at startup.
@@ -1161,8 +1188,8 @@ pub struct Editor {
     operation_recovery: cagents_ui_kit::operation_recovery::Shared,
     restoring_session: bool,
     saved_session: crate::preferences::Session,
-    /// Whether this editor reopens and saves the saved tabs; see
-    /// [`Flags::owns_session`].
+    /// Whether this editor reopens and saves the saved tabs: it was opened
+    /// to, as [`Flags::owns_session`] says, and could when it started.
     owns_session: bool,
     launch_requests: Option<async_channel::Receiver<crate::launch::Handoff>>,
     /// Identifiers for external handoffs whose targets are resolving off the
@@ -1738,6 +1765,13 @@ fn overlay_over_backdrop(placed: Element<'_, Message>, dismiss: Message) -> Elem
     let backdrop =
         cagents_ui_kit::interaction::opaque(widget::mouse_area(background).on_press(dismiss));
     cagents_ui_kit::interaction::layer(backdrop, placed)
+}
+
+/// Git for something that changes a checkout, whose hooks and filters find
+/// what a terminal's do. May wait for the shell, so not on the thread that draws.
+fn changing_git() -> RepositoryService {
+    cagents::account::probe::ask_shell();
+    RepositoryService::system("git")
 }
 
 mod actions;

@@ -284,7 +284,8 @@ impl Preview {
     /// Bounded response text for a live outcome.
     pub fn response(&self, error: Option<&str>, kind: Kind) -> String {
         if matches!(kind, Kind::Failed | Kind::Interrupted) {
-            presentation::preview(error.unwrap_or_default())
+            // In the provider's words, without an adapter's code above them.
+            presentation::preview(super::failure::reported_text(error.unwrap_or_default()))
         } else {
             let text = presentation::preview(&self.text);
             presentation::plain_preview(if text.is_empty() {
