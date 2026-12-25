@@ -782,6 +782,10 @@ pub enum DaemonCommand {
     /// Print this executable's wire protocol version.
     #[command(after_help = "Contacts no background service.")]
     ProtocolVersion,
+    /// Print this installation's latest update and how it is going, for the
+    /// computer that started it.
+    #[command(hide = true)]
+    LatestUpdate,
     /// Print the schema of the shared-model store on disk.
     #[command(
         after_help = "Prints nothing if there is no store. Refuses while a background service runs."
@@ -835,12 +839,23 @@ pub enum TerminalCommand {
         #[arg(last = true, num_args = 1.., value_name = "COMMAND")]
         argv: Vec<String>,
     },
-    /// Write UTF-8 text to a terminal.
+    /// Type text into a terminal. Only --enter, or a line break in the text,
+    /// submits it.
     Write {
         #[arg(help = "The terminal's ID, or at least four characters of it.")]
         terminal_id: Handle<TerminalId>,
-        #[arg(help = "UTF-8 text to write.")]
-        text: String,
+        #[arg(
+            allow_hyphen_values = true,
+            required_unless_present_any = ["file", "enter"],
+            help = "The text, which may begin with `-`; a lone `-` reads standard input."
+        )]
+        text: Option<String>,
+        /// Read the text from this file, or from standard input for `-`.
+        #[arg(long, value_name = "FILE", conflicts_with = "text")]
+        file: Option<PathBuf>,
+        /// Press Enter after the text, or alone without any.
+        #[arg(long)]
+        enter: bool,
     },
     /// Explicitly terminate a terminal.
     Close {

@@ -235,7 +235,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `sidebar_width` | float | `260.0` | `180.0` through `420.0` |
 | `inspector_width` | float | `380.0` | `200.0` through `480.0`. The widest an inspector gets, in a pane with room for it; see [Inspector width](#inspector-width) |
 | `inspector_fit` | table | empty | Widths chosen by dragging an inspector in a narrower pane; see [Inspector width](#inspector-width) |
-| `inspector_open_by_default` | boolean | `true` | Opens each new pane's inspector with it |
+| `inspector_open_by_default` | boolean | `true` | Opens each new pane's inspector with it, except beside a pane whose open inspector shows the same worktree |
 | `inspector_show_work` | boolean | `true` | Lists the pull requests and worktrees a chat worked on in its inspector |
 | `inspector_show_activity` | boolean | `true` | No longer used; kept for older versions sharing the file |
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New panes take**) |
@@ -293,7 +293,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `delete_finished_worktrees` | boolean | `false` | On Linux, deletes a worktree a day after its pull request merged if it holds no unsaved work and nothing in cagents uses it, and keeps its branch; see [Delete finished worktrees by themselves](user-guide.md#delete-finished-worktrees-by-themselves). Set it under **Settings → Projects → Work** for the computer the window runs on; the daemon reads it from this file |
 | `candidates_enabled` | boolean | `true` | Offers [candidates](user-guide.md#candidates), your open pull requests and branches in progress as one list to go through. When `false`, the window removes the Candidates view, its header button, its links on worktrees and pull request chats, the **Open candidates** palette entry and shortcut, and stops reading candidates from the daemon. The `open_candidates` chords then go to any other action you bind them to, and come back when candidates are turned on if they are still free. The `cagents candidates` commands still work. Set it under **Settings → Projects → Work** |
 | `work_pull_request_filter` | string | `"any"` | Which work the Worktrees view lists by its pull request: `"any"`, `"with"` or `"without"` |
-| `candidates_pull_request_filter` | string | `"with"` | The tab the Candidates view opens on: `"with"` for **Pull requests**, as `"any"` also does, or `"without"` for **Branches** |
+| `candidates_pull_request_filter` | string | `"with"` | The same for the Candidates view. With `"with"`, a project that has branches and no pull request lists its branches |
 | `terminal_keeps_shell_keys` | boolean | `true` | While a terminal has focus, gives the program in it the default shortcuts that shells and terminal programs use too. When `false`, those shortcuts act in cagents. Set it under **Settings → Keyboard**; see [Keys a terminal keeps](#keys-a-terminal-keeps) |
 | `check_for_updates` | boolean | `true` | Looks for a new release at startup, every six hours, and on opening **Settings → About** when the last check is over 15 minutes old. A check that cannot reach the release server is retried with backoff, and About offers **Try again**. With this off, About's **Check for updates** checks on request |
 | `update_providers_automatically` | boolean | `true` | Lets the daemon check enrolled provider CLIs at startup and every four hours. Run `cagents provider status` for the last result |

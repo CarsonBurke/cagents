@@ -30,7 +30,7 @@ pub use composer_popover::composer_popover;
 mod pair;
 pub use pair::{footed, with_inspector};
 mod hover_card;
-pub use hover_card::{HoverCard, place_for_anchor};
+pub use hover_card::{HoverCard, OPEN_DELAY as HOVER_CARD_DELAY, place_for_anchor};
 pub mod hover_hold;
 pub use hover_hold::hover_region;
 mod context_menu;
@@ -67,8 +67,14 @@ mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
 pub use reveal_start::reveal_start;
+mod second_press;
+pub use second_press::closes_whole;
+#[cfg(any(test, feature = "test-support"))]
+pub use second_press::outwait_double_click;
 mod keycap;
-pub use keycap::{CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height};
+pub use keycap::{
+    CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height, spoken_chords,
+};
 mod rich_tip;
 pub use rich_tip::{RichTip, TipBody, TipRow, TipTone, find as find_tips};
 mod surface_tip;
@@ -280,6 +286,25 @@ pub fn control_unclaimed_key<'a, Message: 'a>(
         kind: Kind::UnclaimedKey(Focus::Control),
         tip: None,
         on_focused_key: Some(Box::new(on_key)),
+    }
+    .into()
+}
+
+/// `content`, each of whose controls a screen reader describes as `words`: what
+/// a key does from there besides pressing it, which a sighted reader finds
+/// elsewhere. A field and a text to select in are controls too. One that is
+/// off, or whose description names that key, keeps what it says, and any other
+/// description comes before `words`.
+/// Pass `None` rather than leave it out, which would start `content` afresh.
+pub fn describe_controls<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    words: Option<String>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::DescribeControls(words),
+        tip: None,
+        on_focused_key: None,
     }
     .into()
 }
@@ -525,6 +550,25 @@ pub fn keyed_list_rows_with_spacing<'a, Message: 'a>(
     spacing: f32,
 ) -> Element<'a, Message> {
     keyed_list::view(rows, spacing)
+}
+
+/// A column `width` wide whose rows keep their state under any key: a page of
+/// a long list, whose rows change places as others mount and unmount.
+pub fn keyed_column<'a, Key, Message: 'a>(
+    rows: Vec<(Key, Element<'a, Message>)>,
+    width: impl Into<Length>,
+) -> Element<'a, Message>
+where
+    Key: Copy + Eq + std::hash::Hash + 'static,
+{
+    keyed_list::vertical_observed(
+        rows,
+        0.0,
+        cosmic::iced::Padding::ZERO,
+        width.into(),
+        None,
+        None,
+    )
 }
 
 /// Keyed horizontal controls retain native focus when their order changes.
@@ -1099,8 +1143,10 @@ pub fn fade<'a, Message: 'a>(
 
 /// Delayed, stationary tooltips that do not hide their control from assistive
 /// technology (the pinned upstream Tooltip does not forward a11y nodes).
-/// Give the control its own accessible name/description as well. The dwell clock
-/// follows the control, not its label, so live status text cannot postpone it.
+/// Give the control its own accessible name. What the tip says beyond that name
+/// becomes the control's description, unless the control describes itself. The
+/// dwell clock follows the control, not its label, so live status text cannot
+/// postpone it.
 pub fn tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     label: impl Into<TipBody<'a>>,
@@ -1114,6 +1160,37 @@ pub fn tooltip_above<'a, Message: 'a>(
     label: impl Into<TipBody<'a>>,
 ) -> Element<'a, Message> {
     tooltip_positioned(content, label, TipPlacement::Above)
+}
+
+/// A tooltip that a screen reader hears as `description` rather than as what
+/// it shows, for a control whose name already says most of the tip in other
+/// words. The description holds only what the name leaves out, and is empty
+/// when that is nothing.
+pub fn tooltip_described<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<TipBody<'a>>,
+    description: impl Into<Cow<'a, str>>,
+) -> Element<'a, Message> {
+    tooltip_with(
+        content,
+        label,
+        TipPlacement::Below,
+        Some(description.into()),
+    )
+}
+
+/// [`tooltip_described`], placed as [`tooltip_above`] is.
+pub(crate) fn tooltip_above_described<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<TipBody<'a>>,
+    description: impl Into<Cow<'a, str>>,
+) -> Element<'a, Message> {
+    tooltip_with(
+        content,
+        label,
+        TipPlacement::Above,
+        Some(description.into()),
+    )
 }
 
 /// [`tooltip_above`] for the control of a menu that opens above it too, such
@@ -1150,6 +1227,7 @@ pub fn tooltip_above_live<'a, Message: 'a>(
             },
             placement: TipPlacement::Above,
             explains_disabled: false,
+            spoken: None,
             content: None,
         }),
         on_focused_key: None,
@@ -1174,7 +1252,7 @@ pub fn tooltip_beside<'a, Message: 'a>(
 /// [`tooltip`] names a control and hides on a disabled one, whose name is no
 /// longer an offer. This one shows on a disabled control, so wrap a control
 /// with it only while the control is disabled, and with [`tooltip`]
-/// otherwise; give the control the reason as its accessible description too.
+/// otherwise. The reason is the control's description too, as a tooltip's is.
 pub fn disabled_tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     reason: impl Into<TipBody<'a>>,
@@ -1186,6 +1264,7 @@ pub fn disabled_tooltip<'a, Message: 'a>(
             source: TipSource::Static(reason.into()),
             placement: TipPlacement::Below,
             explains_disabled: true,
+            spoken: None,
             content: None,
         }),
         on_focused_key: None,
@@ -1257,6 +1336,15 @@ fn tooltip_positioned<'a, Message: 'a>(
     label: impl Into<TipBody<'a>>,
     placement: TipPlacement,
 ) -> Element<'a, Message> {
+    tooltip_with(content, label, placement, None)
+}
+
+fn tooltip_with<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<TipBody<'a>>,
+    placement: TipPlacement,
+    spoken: Option<Cow<'a, str>>,
+) -> Element<'a, Message> {
     Effect {
         content: content.into(),
         kind: Kind::Tooltip,
@@ -1264,6 +1352,7 @@ fn tooltip_positioned<'a, Message: 'a>(
             source: TipSource::Static(label.into()),
             placement,
             explains_disabled: false,
+            spoken,
             content: None,
         }),
         on_focused_key: None,
@@ -1375,13 +1464,23 @@ thread_local! {
     /// Whether the last key pressed has closed or answered something: see
     /// [`spend_answer_key`].
     static ANSWER_KEY_SPENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the last key pressed is one that rests: see
+    /// [`answer_key_pressed_again`].
+    static ANSWER_KEY_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What does nothing for now: see [`rest_answer_key`].
     static ANSWER_KEY_RESTS: std::cell::Cell<Option<AnswerKeyRest>> =
         const { std::cell::Cell::new(None) };
+    /// [`SECOND_PRESS`], which a test may lengthen.
+    static MENU_SECOND_PRESS: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(SECOND_PRESS) };
     /// The keys held down whose presses a menu took: see [`follows_menu_key`].
     static MENU_KEYS: RefCell<Vec<cosmic::iced::keyboard::key::Physical>> =
         const { RefCell::new(Vec::new()) };
 }
+
+/// How long after a key did something a second press of it is taken for the
+/// same one.
+pub const SECOND_PRESS: Duration = Duration::from_millis(500);
 
 /// Which presses do nothing, and until when.
 #[derive(Clone, Copy)]
@@ -1389,6 +1488,16 @@ struct AnswerKeyRest {
     /// The key pressed again, or else Enter and Escape both.
     key: Option<AnswerKey>,
     until: Instant,
+}
+
+impl AnswerKeyRest {
+    /// Whether a press of `key`, held down if `repeat`, does nothing. A Space
+    /// does nothing only where one was pressed before it: else it is typing.
+    fn rests(&self, key: AnswerKey, repeat: bool) -> bool {
+        self.key
+            .map_or(key != AnswerKey::Space, |resting| resting == key)
+            && (repeat || Instant::now() < self.until)
+    }
 }
 
 /// A key that answers or closes what has the keyboard. Pressed twice, it
@@ -1426,14 +1535,21 @@ fn note_answer_key(event: &Event) {
         | Event::A11y(..) => {
             ANSWER_KEY_LAST.set(None);
             ANSWER_KEY_SPENT.set(false);
+            ANSWER_KEY_AGAIN.set(false);
             ANSWER_KEY_RESTS.set(None);
         }
         Event::Keyboard(key @ keyboard::Event::KeyPressed { .. }) if !is_modifier_press(event) => {
-            ANSWER_KEY_LAST.set(AnswerKey::pressed(key).map(|key| (key, Instant::now())));
-            if !matches!(key, keyboard::Event::KeyPressed { repeat: true, .. }) {
+            let repeat = matches!(key, keyboard::Event::KeyPressed { repeat: true, .. });
+            let pressed = AnswerKey::pressed(key);
+            ANSWER_KEY_LAST.set(pressed.map(|key| (key, Instant::now())));
+            if !repeat {
                 ANSWER_KEY_SPENT.set(false);
             }
-            if !answer_key_rests(key) {
+            let again = pressed
+                .zip(ANSWER_KEY_RESTS.get())
+                .is_some_and(|(key, rest)| rest.rests(key, repeat));
+            ANSWER_KEY_AGAIN.set(again);
+            if !again {
                 ANSWER_KEY_RESTS.set(None);
             }
         }
@@ -1471,6 +1587,13 @@ pub fn answer_key_spent() -> bool {
     ANSWER_KEY_SPENT.get()
 }
 
+/// Whether the key being pressed is one that [`rest_answer_key`] has do
+/// nothing: the one that closed something, pressed again. Unlike
+/// [`answer_key_rests`], it speaks of a Space too, for what Space presses.
+pub fn answer_key_pressed_again() -> bool {
+    ANSWER_KEY_AGAIN.get()
+}
+
 /// Makes the last press `age` older, as time does or a window that hangs.
 #[cfg(any(test, feature = "test-support"))]
 pub fn age_answer_key_for_test(age: Duration) {
@@ -1505,11 +1628,16 @@ pub fn answer_key_rests(event: &cosmic::iced::keyboard::Event) -> bool {
     let Some(key) = AnswerKey::pressed(event).filter(|key| *key != AnswerKey::Space) else {
         return false;
     };
-    ANSWER_KEY_RESTS.get().is_some_and(|rest| {
-        rest.key.is_none_or(|resting| resting == key)
-            && (matches!(event, Event::KeyPressed { repeat: true, .. })
-                || Instant::now() < rest.until)
-    })
+    let repeat = matches!(event, Event::KeyPressed { repeat: true, .. });
+    ANSWER_KEY_RESTS
+        .get()
+        .is_some_and(|rest| rest.rests(key, repeat))
+}
+
+/// Has a second press count as one for `second_press`, on a test's thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_second_press_for_test(second_press: Duration) {
+    MENU_SECOND_PRESS.set(second_press);
 }
 
 /// Forgets which press came last and what it has rest, as for someone new at
@@ -1520,6 +1648,7 @@ pub fn forget_presses_for_test() {
     POINTER_PRESSED_LAST.set(false);
     ANSWER_KEY_LAST.set(None);
     ANSWER_KEY_SPENT.set(false);
+    ANSWER_KEY_AGAIN.set(false);
     ANSWER_KEY_RESTS.set(None);
 }
 
@@ -1582,6 +1711,22 @@ pub(crate) fn note_menu_key(event: &Event) {
                 keys.push(*physical_key);
             }
         });
+    }
+}
+
+/// [`note_menu_key`] for a menu that a key closes or chooses in. The window
+/// never sees that press, and what is behind the menu is to take it for the
+/// same one if it comes twice. The menu itself goes on taking it.
+pub(crate) fn rest_menu_key(event: &Event) {
+    use cosmic::iced::keyboard;
+    note_menu_key(event);
+    if let Event::Keyboard(key @ keyboard::Event::KeyPressed { repeat: false, .. }) = event {
+        note_answer_key(event);
+        // What it chooses counts, though the same key opened a submenu first.
+        ANSWER_KEY_AGAIN.set(false);
+        if AnswerKey::pressed(key).is_some() {
+            rest_answer_key(MENU_SECOND_PRESS.get());
+        }
     }
 }
 
@@ -1951,12 +2096,26 @@ pub fn focus_scope<'a, Message: 'a>(
 /// again when another dialog takes this one's place, whose controls may be the
 /// ones the keyboard was on. It is kept in the dialog while the keyboard is on
 /// none of its controls.
-pub fn dialog<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+///
+/// Escape is the dialog's whatever in it has the keyboard, ahead of a field
+/// that would only blur itself and of everything beneath the dialog. A menu
+/// or picker open in it takes the key first. `on_escape` answers a press; one
+/// held down, as from the menu it closed, answers nothing more.
+pub fn dialog<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    on_escape: impl Fn() -> Message + 'a,
+) -> Element<'a, Message> {
     Effect {
         content: content.into(),
         kind: Kind::Dialog,
         tip: None,
-        on_focused_key: None,
+        on_focused_key: Some(Box::new(move |event| {
+            matches!(
+                event,
+                cosmic::iced::keyboard::Event::KeyPressed { repeat: false, .. }
+            )
+            .then(&on_escape)
+        })),
     }
     .into()
 }
@@ -3431,6 +3590,9 @@ enum Kind {
         pressed: bool,
         radio: bool,
     },
+    /// What a screen reader is told of the controls: see
+    /// [`describe_controls`].
+    DescribeControls(Option<String>),
     KeyboardModal,
     /// A dialog to a screen reader: see [`dialog`].
     Dialog,
@@ -3502,6 +3664,51 @@ impl TipSource<'_> {
             Self::Dynamic { built, .. } => &built.as_ref().expect("dynamic tip refreshed").1,
         }
     }
+
+    /// Hands `read` what the tip says now, whether or not it has been open.
+    fn read_current<R>(&self, read: impl FnOnce(&TipBody<'_>) -> R) -> R {
+        match self {
+            Self::Static(body) => read(body),
+            Self::Dynamic {
+                generation,
+                build,
+                built,
+            } => match built {
+                Some((seen, body)) if *seen == generation() => read(body),
+                _ => read(&build()),
+            },
+        }
+    }
+}
+
+/// Whether a control's `name` already says `line` of its tip: the whole line,
+/// but for a closing full stop and its capitals, as a phrase of its own.
+/// "Close" is one in "Close, unsaved" and not in "Close other tabs", which
+/// says something else.
+fn name_says(name: &str, line: &str) -> bool {
+    const SEPARATORS: [char; 7] = [',', ';', ':', '.', '·', '—', '–'];
+
+    let name = name.to_ascii_lowercase();
+    let line = line.trim();
+    let phrase = line.strip_suffix('.').unwrap_or(line).to_ascii_lowercase();
+    let starts = |before: &str| match before.chars().next_back() {
+        None | Some('\n' | '(') => true,
+        Some(last) => last.is_whitespace() && before.trim_end().ends_with(SEPARATORS),
+    };
+    let ends = |after: &str| {
+        let mut rest = after.chars();
+        match rest.next() {
+            None | Some('\n' | ')') => true,
+            Some(' ') => after.trim_start().starts_with(['·', '—', '–', '(']),
+            Some(first) => {
+                SEPARATORS.contains(&first) && rest.next().is_none_or(char::is_whitespace)
+            }
+        }
+    };
+    phrase.is_empty()
+        || name
+            .match_indices(phrase.as_str())
+            .any(|(at, _)| starts(&name[..at]) && ends(&name[at + phrase.len()..]))
 }
 
 struct Tip<'a, Message> {
@@ -3510,10 +3717,70 @@ struct Tip<'a, Message> {
     /// Whether the label says why the control is disabled, so it shows while
     /// the control is; see [`disabled_tooltip`].
     explains_disabled: bool,
+    /// What a screen reader is told in place of what the tip shows; see
+    /// [`tooltip_described`].
+    spoken: Option<Cow<'a, str>>,
     /// The tip's surface, built when it first opens. A view names a tooltip
     /// for nearly every control and shows at most one of them, so the text,
     /// its container and their widget state are not built until then.
     content: Option<Element<'a, Message>>,
+}
+
+impl<Message> Tip<'_, Message> {
+    /// Describes the control the tip is on by what the tip says, for a screen
+    /// reader, which never opens it. The control is the only thing in
+    /// `accessible`, or the only thing in it that can be used; a tip over
+    /// several describes none of them.
+    ///
+    /// Nothing is said twice: a control that describes itself keeps its own
+    /// words, and a line its name already has is left out, unless the tip
+    /// came with the words to say. As the tip itself does, a disabled
+    /// control's keeps quiet unless it says why.
+    fn describe(&self, accessible: &mut iced_accessibility::A11yTree) {
+        use iced_accessibility::accesskit::Action;
+
+        let nodes = accessible.root_mut();
+        let control = if nodes.len() == 1 {
+            nodes.first_mut()
+        } else {
+            let mut controls = nodes.iter_mut().filter(|node| {
+                let node = node.node();
+                node.supports_action(Action::Click) || node.supports_action(Action::Focus)
+            });
+            let first = controls.next();
+            first.filter(|_| controls.next().is_none())
+        };
+        let Some(control) = control else {
+            return;
+        };
+        let node = control.node();
+        // libcosmic's own buttons have an empty description unless given one.
+        if node
+            .description()
+            .is_some_and(|said| !said.trim().is_empty())
+            || !node.described_by().is_empty()
+            || (node.is_disabled() && !self.explains_disabled)
+        {
+            return;
+        }
+        let description = if let Some(spoken) = &self.spoken {
+            spoken.to_string()
+        } else {
+            let name = node.label().unwrap_or_default();
+            self.source.read_current(|body| {
+                let more = body.description().unwrap_or_default();
+                body.title()
+                    .lines()
+                    .chain(more.lines())
+                    .filter(|line| !name_says(name, line))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        };
+        if !description.is_empty() {
+            control.node_mut().set_description(description);
+        }
+    }
 }
 
 impl<'a, Message: 'a> Tip<'a, Message> {
@@ -3667,6 +3934,7 @@ pub(crate) fn open_tooltips(tree: &tree::Tree) -> usize {
 struct AnimationDriverTag;
 struct OpaqueTag;
 struct PressedTag;
+struct DescribeControlsTag;
 struct DialogTag;
 
 /// A dialog's node, the same for as long as one is shown, and the title it
@@ -4179,6 +4447,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::DriveAnimation(_) => tree::Tag::of::<AnimationDriverTag>(),
             Kind::Opaque => tree::Tag::of::<OpaqueTag>(),
             Kind::Pressed { .. } => tree::Tag::of::<PressedTag>(),
+            Kind::DescribeControls(_) => tree::Tag::of::<DescribeControlsTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
             Kind::Dialog => tree::Tag::of::<DialogTag>(),
             Kind::FocusScope { .. } => tree::Tag::of::<FocusScopeTag>(),
@@ -4358,6 +4627,31 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 return;
             }
         }
+        // Held until the press has been passed on.
+        let _press_under_way = if matches!(
+            self.kind,
+            Kind::NotesInput { .. } | Kind::WindowInput { .. }
+        ) && !shell.is_event_captured()
+        {
+            let verdict = second_press::judge(event, cursor, layout.bounds(), |question| {
+                second_press::asks(
+                    &mut self.content,
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    question,
+                )
+            });
+            match verdict {
+                second_press::Verdict::Stray => {
+                    shell.capture_event();
+                    return;
+                }
+                second_press::Verdict::Pass(under_way) => under_way,
+            }
+        } else {
+            None
+        };
         if matches!(self.kind, Kind::A11yTarget)
             && let Event::A11y(id, request) = event
         {
@@ -4407,6 +4701,22 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     return;
                 }
             }
+        }
+        if matches!(self.kind, Kind::Dialog)
+            && !shell.is_event_captured()
+            && let Event::Keyboard(key) = event
+            && crate::ui_controls::is_escape(key)
+            && let Some(on_escape) = &self.on_focused_key
+            && !any_raised(&mut self.content, &mut tree.children[0], layout, renderer)
+        {
+            // The window doesn't see a key its dialog took, and whoever closed
+            // a dialog with one is on the keyboard.
+            POINTER_PRESSED_LAST.set(false);
+            if let Some(message) = on_escape(key) {
+                shell.publish(message);
+            }
+            shell.capture_event();
+            return;
         }
         if let Kind::KeyOutOfView { controls } = &self.kind
             && !shell.is_event_captured()
@@ -5257,6 +5567,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             &tree.children[0],
             cursor,
         );
+        if let Some(tip) = &self.tip {
+            tip.describe(&mut accessible);
+        }
         if let Kind::Pressed { pressed, radio } = self.kind {
             use iced_accessibility::accesskit::{Role, Toggled};
             let is_button =
@@ -5276,6 +5589,32 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     Toggled::False
                 });
             }
+        }
+        if let Kind::DescribeControls(Some(words)) = &self.kind {
+            use iced_accessibility::accesskit::Action;
+            let key = words
+                .split_once(": ")
+                .map_or(words.as_str(), |(key, _)| key);
+            let describe = |node: &mut iced_accessibility::A11yNode| {
+                let control = node.node();
+                let takes_keys = [Action::Click, Action::Focus]
+                    .into_iter()
+                    .any(|action| control.supports_action(action));
+                if !takes_keys || control.is_disabled() {
+                    return;
+                }
+                // What it says of itself comes first. A description that names
+                // the key says what that does from there, and libcosmic gives
+                // its buttons an empty one.
+                let described = match control.description() {
+                    None | Some("") => words.clone(),
+                    Some(said) if said.lines().any(|line| line.starts_with(key)) => return,
+                    Some(said) => format!("{said}\n{words}"),
+                };
+                node.node_mut().set_description(described);
+            };
+            accessible.root_mut().iter_mut().for_each(describe);
+            accessible.children_mut().iter_mut().for_each(describe);
         }
         if matches!(self.kind, Kind::Dialog) {
             use iced_accessibility::accesskit::{Live, Node, Rect, Role};

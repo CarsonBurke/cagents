@@ -1875,7 +1875,11 @@ impl<'a> View<'a> {
         .class(crate::ui_controls::control_style(false, None))
         .padding([space::XXS, space::XS])
         .on_press_maybe(self.gated(Action::OpenCandidate(candidate.id)));
-        crate::interaction::tooltip(button, format!("{state} candidate: {}", candidate.title))
+        crate::interaction::tooltip_described(
+            button,
+            format!("{state} candidate: {}", candidate.title),
+            state,
+        )
     }
 
     /// The sessions working in a checkout, the first few of them unless
@@ -2011,10 +2015,14 @@ impl<'a> View<'a> {
         .width(Length::Fill)
         .on_press_maybe(self.gated(Action::FocusPane(session.lead)));
         // As wide as the others, or as the pane when it is narrower.
-        widget::container(crate::interaction::tooltip(button, description))
-            .width(Length::Fill)
-            .max_width(SESSION_WIDTH)
-            .into()
+        widget::container(crate::interaction::tooltip_described(
+            button,
+            description,
+            "",
+        ))
+        .width(Length::Fill)
+        .max_width(SESSION_WIDTH)
+        .into()
     }
 
     /// The way to a worktree's pull request, or to creating one, which is

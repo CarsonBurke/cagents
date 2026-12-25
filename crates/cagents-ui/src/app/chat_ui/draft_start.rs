@@ -1990,6 +1990,14 @@ impl Cagents {
         if latest.ready
             && !latest.busy
             && !latest.exited
+            && !runtime.followups.is_empty()
+            && let Some(wait) = runtime.commands.wait_for_command_turn(target, &latest)
+        {
+            return wait;
+        }
+        if latest.ready
+            && !latest.busy
+            && !latest.exited
             && runtime.commands.outgoing().next().is_none()
         {
             match runtime.settle_restored_prompts(target, &latest) {
@@ -2098,7 +2106,9 @@ impl Cagents {
                     return Task::none();
                 }
             }
-            let (text, attachments) = combine_followups(runtime.going_followups());
+            let next = runtime.next_followups(&latest);
+            let ids = next.iter().map(|followup| followup.id).collect();
+            let (text, attachments) = combine_followups(next.into_iter());
             if !attachments.is_empty()
                 && let Some(device) = elsewhere
             {
@@ -2106,8 +2116,8 @@ impl Cagents {
                 hold_followups_with_note(runtime, &error);
                 return Task::none();
             }
-            // A queued message remains a prompt. Resolving it as an idle
-            // slash command could discard everything combined after /compact.
+            // A queued message remains a prompt, which the provider's own
+            // commands run from too.
             let command = match submission(&text, &latest, &attachments, PromptMode::Queue) {
                 Ok(Command::Prompt {
                     text, attachments, ..
@@ -2124,10 +2134,6 @@ impl Cagents {
                     return Task::none();
                 }
             };
-            let ids = runtime
-                .going_followups()
-                .map(|followup| followup.id)
-                .collect();
             let message =
                 commands::Outgoing::new(text, attachments, PromptMode::Send, &runtime.snapshot);
             return self.chat_send_step(
@@ -2709,6 +2715,18 @@ impl Cagents {
         }) {
             runtime.sought = None;
         }
+        runtime
+            .scroll_memory
+            .window_came(history.before, runtime.window_on_its_way());
+        if runtime.awaits_own_place() {
+            let task = self.go_on_to_own_message(target);
+            if !(self.chat_runtime(target)).is_some_and(Runtime::awaits_own_place) {
+                return task;
+            }
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
         if !runtime.commands.is_idle()
             || runtime.queued.is_some()
             || !runtime.can_page()
@@ -2716,7 +2734,8 @@ impl Cagents {
         {
             return Task::none();
         }
-        if runtime.goes_to_own_message() {
+        // One whose place isn't known waits for what goes on below.
+        if runtime.goes_to_own_message() && !runtime.awaits_own_place() {
             return self.go_on_to_own_message(target);
         }
         let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -2787,8 +2806,11 @@ impl Cagents {
             // as space to scroll into. A reader whose view is mostly the
             // space for earlier history, beside a window of a few short rows,
             // is going there instead.
+            // One on the way back to their place is at that end only until
+            // the rows below it are prepared.
             None if runtime.window_held
                 && runtime.sought.is_none()
+                && runtime.scroll_memory.bound_for().is_none()
                 && scroll.is_some_and(|scroll| {
                     scroll.at_bottom()
                         && matches!(
@@ -3534,7 +3556,9 @@ pub(super) const NOT_CONNECTED_NOT_SENT: &str =
 
 /// Keeps held follow-ups in the queue with a standing composer note explaining
 /// why they cannot be sent until taken back and changed.
-fn hold_followups_with_note(runtime: &mut Runtime, error: &str) {
+pub(super) fn hold_followups_with_note(runtime: &mut Runtime, error: &str) {
+    // A provider's own words may end without one.
+    let error = format!("{}.", error.trim_end_matches('.'));
     let ids: Vec<u64> = runtime.followups.iter().map(|f| f.id).collect();
     let note = if ids.len() == 1 {
         format!("Your waiting message can't be sent. {error} Take it back to change it.")

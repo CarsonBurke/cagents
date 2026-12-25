@@ -107,6 +107,83 @@ fn a_reply_timeout_reads_as_the_budget_it_was_given() {
     );
 }
 
+/// Only a request the daemon may have read can have been carried out.
+#[test]
+fn a_request_without_an_answer_may_have_been_carried_out() {
+    use std::io::ErrorKind;
+    let frame = |kind: ErrorKind| super::FrameError::Io(kind.into());
+    for lost in [
+        ControlError::ReplyTimeout {
+            timeout: std::time::Duration::from_secs(30),
+            error: frame(ErrorKind::TimedOut),
+        },
+        ControlError::ConnectionClosed,
+        ControlError::Frame(frame(ErrorKind::ConnectionReset)),
+    ] {
+        assert!(lost.may_have_been_carried_out(), "{lost:?}");
+    }
+    for settled in [
+        ControlError::Connect(ErrorKind::ConnectionRefused.into()),
+        ControlError::NotSent(Box::new(ControlError::ConnectionClosed)),
+        ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message: "no".into(),
+            retryable: false,
+        },
+    ] {
+        assert!(!settled.may_have_been_carried_out(), "{settled:?}");
+    }
+}
+
+/// A poll that gives up before the wait it is part of ends that wait early,
+/// as one that ran its whole time. A read of its own must still end.
+#[test]
+fn a_poll_for_messages_lasts_as_long_as_the_wait_it_is_part_of() {
+    use crate::agent_execution::{
+        Operation,
+        mailbox::{Inbox, Receipt},
+    };
+    let peek = Operation::PeekInbox(Inbox {
+        all: false,
+        replies_to: None,
+    });
+    assert_eq!(super::agent_client::operation_budget(&peek, true), None);
+    assert_eq!(
+        super::agent_client::operation_budget(&peek, false),
+        Some(super::AGENT_SUBMIT_TIMEOUT)
+    );
+    // The messages have arrived by then; a late receipt only repeats them.
+    let receipt = Operation::AcknowledgeInbox(Receipt { ids: Vec::new() });
+    assert_eq!(
+        super::agent_client::operation_budget(&receipt, true),
+        Some(super::AGENT_SUBMIT_TIMEOUT)
+    );
+}
+
+/// The daemon waits for the provider to confirm an interrupt or an answer, for
+/// longer than an ordinary reply may take.
+#[test]
+fn an_interrupt_or_answer_has_as_long_as_a_prompt() {
+    use crate::agent_execution::{Control, Operation};
+    let agent = crate::model::AgentId::new();
+    for command in [
+        Control::Interrupt {
+            including_subagents: true,
+        },
+        Control::Answer {
+            request_id: "request".into(),
+            action: "allow".into(),
+            answers: Vec::new(),
+        },
+    ] {
+        let operation = Operation::Control { agent, command };
+        assert_eq!(
+            super::agent_client::operation_budget(&operation, false),
+            Some(super::AGENT_SUBMIT_TIMEOUT)
+        );
+    }
+}
+
 #[test]
 fn require_empty_is_one_guarded_request_and_never_a_list_then_force() {
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
@@ -1318,6 +1395,74 @@ fn check_spawn_replies(close_after_reply: bool) {
     drop(client);
     server.join().unwrap();
 }
+
+#[test]
+fn a_shared_terminal_may_take_as_long_to_start_as_a_spawned_one() {
+    let _budget = ordinary_budget::quick();
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let pinned = proof("slow-shared-start", "boot", "incarnation");
+    let recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: "/".into(),
+        environment: BTreeMap::new(),
+        unset_environment: Default::default(),
+    };
+    let terminal = TerminalId::new();
+    let server = thread::spawn(move || {
+        let connect: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        write_frame(
+            &mut peer,
+            &connected_envelope(connect.request_id, pinned.clone(), pinned.clone()),
+        )
+        .unwrap();
+        let complete: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        // The terminal can take longer to start than an ordinary reply.
+        thread::sleep(ordinary_budget::QUICK + Duration::from_millis(100));
+        for (request_id, message) in [
+            (
+                Some(complete.request_id),
+                ServerMessage::Response {
+                    response: ServerResponse::Spawned {
+                        terminal: TerminalDescriptor::relaunchable(terminal, recipe, None),
+                    },
+                },
+            ),
+            (
+                None,
+                ServerMessage::Synchronized {
+                    terminal_id: terminal,
+                    generation: 0,
+                    event_sequence: 0,
+                },
+            ),
+        ] {
+            let sent = write_frame(
+                &mut peer,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id,
+                    proof: pinned.clone(),
+                    message,
+                },
+            );
+            // A client that gave up reads nothing more.
+            if sent.is_err() {
+                return;
+            }
+        }
+    });
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let started = client.complete_pending_terminal(
+        crate::model::CardId::new(),
+        terminal,
+        TerminalSpawnOptions::default(),
+    );
+    drop(client);
+    server.join().unwrap();
+    assert_eq!(started.unwrap().session.id, terminal);
+}
+
 #[test]
 fn pending_save_failure_keeps_its_stream_legal_during_recovery_reads() {
     for foreign in [false, true] {

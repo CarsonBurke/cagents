@@ -1451,7 +1451,28 @@ data class SavedConversations(
     val conversations: List<SavedConversation> = emptyList(),
     val more: Boolean = false,
     val reading: Boolean = false,
+    /** Why what was said wasn't all looked through; null when it was, or from a computer that doesn't say. */
+    val unsearched: Unsearched? = null,
 )
+
+/** Why a search may have missed what matches. Each passes, so asking again after a pause may find more. */
+@Serializable(with = Unsearched.Serializer::class)
+enum class Unsearched(override val wire: String) : WireEnum {
+    /** Much of what was said is still to be read for the first time, which can take many minutes. */
+    Reading("reading"),
+
+    /** Only the latest is still to be read, which takes a moment. */
+    Latest("latest"),
+
+    /** Some of it couldn't be read or searched. */
+    Partly("partly"),
+
+    /** None of it could be searched. */
+    Failed("failed"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<Unsearched>("Unsearched", entries, Unknown)
+}
 
 /** A conversation a provider keeps in its history on the computer. */
 @Serializable

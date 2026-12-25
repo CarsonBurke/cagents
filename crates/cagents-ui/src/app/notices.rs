@@ -149,6 +149,9 @@ pub(super) enum NoticeKey {
     /// Sending a pasted image or dropped files to a terminal's device: one
     /// key per transfer, so the first to finish withdraws only its own.
     TerminalTransfer(uuid::Uuid),
+    /// Creating a pull request: one key per submission, so the first to be
+    /// answered withdraws only its own.
+    PullRequestCreation(uuid::Uuid),
     /// An incoming shared change held behind this editor's unsaved work.
     SharedEditorChange(CardId),
     /// A locally closed worktree pane whose shared close can be retried.
@@ -213,9 +216,15 @@ pub(super) enum NoticeKey {
     GitStatus(ProjectId),
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
+    /// Finding the session that a link names by this ID or start of one.
+    /// Opening the link again replaces what became of it.
+    SessionLink(String),
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,
+    /// Closing this chat with something unsent, which was kept. The chat
+    /// taking that back withdraws it.
+    KeptDraft(CardId),
 }
 
 impl NoticeKey {
@@ -781,6 +790,18 @@ pub(super) fn damaged_window_notice(kept: &std::path::Path) -> TransientNotice {
     ))
 }
 
+/// This window opened without the panes it showed last, because it stopped
+/// each time it opened with them.
+pub(super) fn keeps_stopping_notice() -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Background,
+        "cagents kept stopping as it opened, so it didn't show your last panes this time.",
+    )
+    .with_details(
+        "Nothing is lost: open them again from the sidebar. If cagents stops again right after you open one, that pane may be the cause.",
+    )
+}
+
 /// The background service replaced its damaged registry, as `report` has it.
 pub(super) fn damaged_registry_notice(report: &crate::damaged_database::Report) -> TransientNotice {
     use crate::damaged_database::Loss;
@@ -886,7 +907,7 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved | NoticeKey::KeptDraft(_)) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }

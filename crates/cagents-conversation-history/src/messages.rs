@@ -321,6 +321,7 @@ fn look_over(
     let total = found.len();
     // A file system can have another number after a restart.
     let mut devices = HashMap::new();
+    let mut renumbered = Vec::new();
     let mut left = VecDeque::new();
     for candidate in found {
         let stamp = candidate.stamp();
@@ -330,6 +331,9 @@ fn look_over(
                 devices.insert(known.device, device);
             }
             if known.stamp.as_ref() == Some(&stamp) {
+                if known.device != device {
+                    renumbered.push((candidate.path, device));
+                }
                 continue;
             }
         }
@@ -346,6 +350,7 @@ fn look_over(
         .map(|(path, _)| path)
         .collect();
     store.forget(&deleted)?;
+    store.renumber(&renumbered)?;
     Ok((left, total))
 }
 

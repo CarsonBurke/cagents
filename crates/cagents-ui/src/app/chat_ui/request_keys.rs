@@ -19,7 +19,7 @@ use crate::interaction::AnswerKey;
 /// for the same one. As long as a card stands before its answers take a
 /// press, which is the same mistake the other way round.
 #[cfg(not(test))]
-pub(in crate::app) const SECOND_PRESS: Duration = Duration::from_millis(500);
+pub(in crate::app) const SECOND_PRESS: Duration = crate::interaction::SECOND_PRESS;
 #[cfg(test)]
 pub(in crate::app) const SECOND_PRESS: Duration = Duration::from_secs(60);
 
@@ -49,13 +49,22 @@ enum Reach {
     Chat,
 }
 
-/// What on a card's answers has the keyboard.
+/// What on a card has the keyboard. Text selected outside a diff is none of
+/// these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CardFocus {
     /// The answer with this ID.
     Answer(String),
-    /// A control that isn't an answer, such as the one that opens a note.
+    /// A link in what the card shows, such as one in a plan.
+    Link,
+    /// The box a refusal's note is written in.
+    Note,
+    /// Any other control, such as the one that opens a note.
     Control,
+    /// Something Enter does nothing on, such as a diff pressed to select in it.
+    Unpressable,
+    /// Such a diff with some of it selected, which Escape clears first.
+    Selection,
 }
 
 impl Runtime {
@@ -198,6 +207,7 @@ impl Runtime {
     /// since. The pointer is never that key.
     pub(super) fn pressed_again(&self) -> bool {
         crate::interaction::answer_key_spent()
+            || crate::interaction::answer_key_pressed_again()
             || self.resting().is_some_and(|rest| {
                 crate::interaction::answer_key_pressed_last()
                     .is_some_and(|key| rest.every == Some(Reach::Chat) || rest.key == Some(key))
@@ -628,6 +638,17 @@ mod tests {
         })
     }
 
+    /// A plan with two links in it.
+    fn linked_plan() -> chat::Request {
+        let mut plan = approval("plan");
+        plan.kind = chat::RequestKind::Plan;
+        plan.description =
+            "Follow [the notes](https://notes.example), then [the board](https://board.example)."
+                .into();
+        plan.fields.clear();
+        plan
+    }
+
     const WINDOW: iced::Size = iced::Size::new(720.0, 800.0);
 
     fn shift_tab() -> keyboard::Event {
@@ -1001,13 +1022,7 @@ mod tests {
     /// refuses from there as from the card's other controls.
     #[test]
     fn a_link_in_a_plan_opens_by_key_and_answers_nothing() {
-        let mut plan = approval("plan");
-        plan.kind = chat::RequestKind::Plan;
-        plan.description =
-            "Follow [the notes](https://notes.example), then [the board](https://board.example)."
-                .into();
-        plan.fields.clear();
-        let mut chat = Chat::asked(&[plan]);
+        let mut chat = Chat::asked(&[linked_plan()]);
         chat.runtime_mut().request_cards.read_to_end_for_test();
         chat.types("A draft");
         for (link, url) in ["https://notes.example", "https://board.example"]
@@ -1030,6 +1045,56 @@ mod tests {
         }
         assert_eq!(chat.written(), "A draft");
         assert!(chat.runtime().commands.is_idle());
+    }
+
+    /// A card names the keys for the control that has the keyboard, wherever on
+    /// it that is, and names none for the message box.
+    #[test]
+    fn a_card_knows_which_of_its_controls_has_the_keyboard() {
+        let mut chat = Chat::asked(&[linked_plan()]);
+        let (serial, deny) = (chat.serial("plan"), chat.answer("plan", chat::DENY));
+        for (moves, has) in [
+            (focus_plan_link(0), Some(CardFocus::Link)),
+            (focus(deny), Some(CardFocus::Answer(chat::DENY.into()))),
+            (focus_plan_link(1), Some(CardFocus::Link)),
+            (focus(chat.composer()), None),
+        ] {
+            chat.plays(moves, [drawn()]);
+            assert_eq!(chat.runtime().request_keyboard(serial), has.as_ref());
+        }
+
+        let mut chat = Chat::asked(&[approval("one")]);
+        chat.does(Action::DenialNote(chat.target, "one".into(), true));
+        let note = view::denial_note_id(chat.target, "one");
+        chat.plays(focus(note), [drawn()]);
+        assert_eq!(
+            chat.runtime().request_keyboard(chat.serial("one")),
+            Some(&CardFocus::Note)
+        );
+    }
+
+    /// The links come before the answers, and are not where the keyboard goes.
+    #[test]
+    fn shift_tab_passes_a_plans_links_on_its_way_to_the_answers() {
+        let mut chat = Chat::asked(&[linked_plan()]);
+        let first = focus(chat.composer());
+        let (asked, focused) = chat.plays(first, [keys([shift_tab()]), drawn()]);
+        assert_eq!(asked, ["FocusRequest"]);
+        assert_eq!(focused, Some(Some(chat.answer("plan", chat::DENY))));
+    }
+
+    /// As from its answers: an Enter meant for the link sends no draft.
+    #[test]
+    fn a_plan_that_leaves_with_the_keyboard_on_its_link_sends_no_draft() {
+        let mut chat = Chat::asked(&[linked_plan()]);
+        chat.types("My next message");
+        chat.plays(focus_plan_link(0), [drawn()]);
+        chat.asks(&[]);
+        assert!(chat.runtime().composer_keys_rest());
+        let first = focus(chat.composer());
+        let (asked, _) = chat.plays(first, [keys([enter(false)])]);
+        assert_eq!(asked, ["RequestKeyIgnored"]);
+        assert_eq!(chat.written(), "My next message");
     }
 
     /// A card that took another's place under its ID has answers of its own:
@@ -1882,6 +1947,89 @@ mod tests {
                 "click {click}"
             );
         }
+    }
+
+    /// Opens the status bar's menu in `window`, whose chat keeps the keyboard
+    /// on `control`.
+    fn open_status_bar_menu(window: &mut Keyboard<'_>, card: CardId, control: &widget::Id) {
+        window.right_click_in(&card_control_id(card, "chat-footer"));
+        window.focus(control);
+    }
+
+    /// A key that closed a right-click menu or chose in it, pressed twice,
+    /// answers nothing behind the menu. Another key does, and so does the same
+    /// one later.
+    #[test]
+    fn a_key_a_menu_took_answers_nothing_pressed_again() {
+        let space = || KeyPress::character(" ").typing_event();
+        let named = |key| KeyPress::named(key).event();
+        for (key, chooses) in [
+            (named(Named::Escape), false),
+            (named(Named::Enter), true),
+            (space(), true),
+        ] {
+            let mut chat = Chat::asked(&[approval("one")]);
+            crate::interaction::set_second_press_for_test(SECOND_PRESS);
+            chat.runtime_mut().request_cards.read_to_end_for_test();
+            drop(chat.app.workspace.resize_viewport(1600.0));
+            let (card, allow) = (chat.card, chat.answer("one", "allow"));
+            let shown = chat.app.settings.composer_status_bar;
+            let mut window = Keyboard::new(&mut chat.app);
+            open_status_bar_menu(&mut window, card, &allow);
+            if chooses {
+                window.press(Named::Home);
+            }
+            window.press_event(key.clone());
+            let toggled = window.app.settings.composer_status_bar != shown;
+            assert_eq!(toggled, chooses, "{key:?}: the menu took it");
+            assert_eq!(answer_sent(&window, card), None, "{key:?}");
+
+            // The card may have moved with the status bar, which rests it too.
+            rested(&mut window, card);
+            window.focus(&allow);
+            window.press_event(key.clone());
+            assert_eq!(answer_sent(&window, card), None, "{key:?}, again");
+
+            crate::interaction::forget_presses_for_test();
+            rested(&mut window, card);
+            window.press(Named::Enter);
+            let later = answer_sent(&window, card);
+            assert_eq!(later.as_deref(), Some("allow"), "{key:?}, later");
+        }
+    }
+
+    /// Escape closes the menu, and the Enter right behind it answers.
+    #[test]
+    fn an_answer_counts_right_after_another_key_closed_a_menu() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        crate::interaction::set_second_press_for_test(SECOND_PRESS);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        drop(chat.app.workspace.resize_viewport(1600.0));
+        let (card, allow) = (chat.card, chat.answer("one", "allow"));
+        let mut window = Keyboard::new(&mut chat.app);
+        open_status_bar_menu(&mut window, card, &allow);
+        window.press(Named::Escape);
+        window.press(Named::Enter);
+        assert_eq!(answer_sent(&window, card).as_deref(), Some("allow"));
+    }
+
+    /// An Escape that closed a menu with the keyboard in the message box,
+    /// pressed twice, doesn't stop the turn.
+    #[test]
+    fn an_escape_that_closed_a_menu_stops_nothing_pressed_again() {
+        let mut chat = Chat::asked(&[]);
+        crate::interaction::set_second_press_for_test(SECOND_PRESS);
+        drop(chat.app.workspace.resize_viewport(1600.0));
+        let (card, composer) = (chat.card, chat.composer());
+        let mut window = Keyboard::new(&mut chat.app);
+        open_status_bar_menu(&mut window, card, &composer);
+        window.press(Named::Escape);
+        let again = asks_for(&mut window, Named::Escape);
+        assert!(!again.contains(&"Interrupt"), "{again:?}");
+
+        crate::interaction::forget_presses_for_test();
+        let later = asks_for(&mut window, Named::Escape);
+        assert!(later.contains(&"Interrupt"), "{later:?}");
     }
 
     /// Pressed again, the key that closed the palette allows nothing, whatever

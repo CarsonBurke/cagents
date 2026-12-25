@@ -410,18 +410,24 @@ Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
 remembers the order and which sections are expanded.
 
+A pane opened beside one whose inspector already shows the same worktree starts
+with its own closed.
+
 Drag the inspector's edge to change its width, or double-click it for the default.
 Drag it well past its narrowest to close it. While the edge has focus, the
 left and right arrow keys move it. In a pane too narrow to show both, the inspector
 floats over the side. The sidebar's edge works the same way.
 
-- **Environment** always heads the inspector. Its header names the device the
-  pane works on, or shows only its icon in a narrow inspector, and ends with
-  the pane's controls: a new terminal in its folder, open in your editor, show
-  in the file manager, and the inspector toggle. Expand it for the project, its folder and the branch with its
-  upstream.
-- **Source control**, **Files** and **Search** share one section, titled for the view shown,
-  behind a switch in its header. In a chat it shows a worktree of the chat's work
+- The header names the pane's branch and ends with the **⋯** menu and the
+  inspector toggle. The menu opens a terminal in the pane's folder, opens the
+  folder in your editor or the file manager, copies the branch, and shows the
+  folder's details: the project, its path and the branch with its upstream. For
+  a pane on another device the header names that device instead. It names the
+  pane's folder when the section beneath shows a different worktree, or when you
+  moved another section above that one. Press either for the same details.
+- **Source control**, **Files** and **Search** share one section, behind a
+  switch in the inspector's header, or in the section's own when the header
+  names a device or a folder. In a chat it shows a worktree of the chat's work
   and names its branch, after the number of the pull request in **Work** it
   belongs to. Folding it folds it in every chat in the window. In a
   terminal or an editor, which follows no chat, it opens by default, and
@@ -466,6 +472,13 @@ is in the list, arrows to the files before and after it, and **Stage file**, or
 there, the button is **Save and stage**. New files come after the changed ones,
 and after the last file the diff stays open. For a file with conflicts the button
 is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
+
+A file in conflict shows who changed it on each side. **Keep this version** takes one
+side's whole file and marks it resolved; **Undo** in the panel brings the conflict
+back. **Resolve in the file** opens the text at its first conflict instead. Above it
+you keep one side's lines or both for the conflict the caret is in, and `Alt+J` and
+`Alt+K` go to the next and previous one. Each choice is an ordinary edit, so Undo
+takes it back. When no conflict is left, choose **Save** and then **Mark resolved**.
 
 `Alt+J` and `Alt+K` go to the next and previous change, and past a file's last or
 first change to the file after or before it. With no file open, `Alt+Down` opens
@@ -561,10 +574,12 @@ of the one that was open. One opened from [Candidates](#candidates) goes on to
 the next one listed there instead, whichever project it is in, and Candidates
 keeps its order meanwhile.
 
-A pull request opens on its description. Its start is shown whole, and so is a
-section of a few lines of text. A longer one is a single line, the heading and the first
-sentence, which opens in place when you press it. **Expand all sections**, above the description, opens
-them all, and descriptions you read later start the way you left it. Choosing a
+A pull request opens on its description. Its start is shown whole, and so are the
+section that says what changes, under a heading such as **What changes** or
+**Summary**, and any of a few lines of text. A longer one is a single line, the
+heading and the first sentence, which opens in place when you press it. **Expand
+all sections**, above the description or, with the files hidden, in the **…**
+menu, opens them all, and descriptions you read later start the way you left it. Choosing a
 file shows its diff instead; **Description**, above the files, leads back.
 Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
@@ -712,7 +727,7 @@ menu.
 
 ### Work on a pull request's code
 
-**Check out pull request** in the PR header opens the pull request's own branch in
+**Check out pull request** in the header's **…** menu opens the pull request's own branch in
 a worktree. Commits that you or an agent push from there go to that pull request.
 If you can't push to it, or its branch was deleted, you get a local `pr/N` branch
 instead, as you do if your own branch of that name has commits the pull request
@@ -1100,6 +1115,9 @@ cagents gh issue-status 12 15 18 -R OWNER/REPO         # one line each
 cagents gh issue-status 12 15 18 -R OWNER/REPO --json  # the same, for a script or an agent
 ```
 
+A link such as `https://github.com/OWNER/REPO/issues/12` can stand for a number,
+and names the repository, so `-R` can be left out. `cagents gh pr-status` takes one too.
+
 This reads up to 500 issues of one GitHub repository and says where each
 stands:
 
@@ -1167,34 +1185,36 @@ out first.
 
 ### Candidates
 
-The Work pane's fourth view is one list of the work there is to go through, in
-every open project. **Pull requests** has the open ones, drafts too, and
-**Branches** the branches with commits of their own or uncommitted changes that
-have no pull request yet. Your choice of the two is remembered. A project with
-branches and no pull request opens on its branches. The **Candidates** button at
-the top right of the tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the
-command palette's **Open candidates** open the pane on the list.
+The Work pane's fourth view is one list of the work there is to go through: your
+open pull requests, drafts too, and every branch with commits of its own or
+uncommitted changes, in every open project. It opens on the pull requests, or on
+the branches of a project that has no pull request. The two buttons at the right
+above the list, each with a count, show branches that have none yet or pull
+requests; press the one that is on for both. Your choice is remembered. The
+**Candidates** button at the top right of the tab bar, `Ctrl+Shift+K`
+(`Cmd+Shift+K` on macOS) and the command palette's **Open candidates** open the
+pane on it.
 
-Under each title is what you should know first: that an agent there waits for
-you, what keeps the work from landing, such as failing checks, a merge conflict
-or changes a reviewer asked for, commits in its worktree that aren't pushed, and
-feedback you wrote and didn't send. The first sentences of its description
-follow. At the end of the row are the files and lines it changes and when it
-last changed; in a narrow pane, only when. Hover that for the rest, such as how
-its checks went and what is not committed yet. Work
-nobody touched for as long as makes a card **Stale** waits behind one line at
-the end of the list.
+Each row names the work as its card on the board does and says when it last
+changed. Beneath are the first sentence of its description, the lines it adds
+and removes, how many files it changes and how its checks went. When an agent
+there waits for you, or something keeps the work from landing, such as a failing
+check, a merge conflict or changes a reviewer asked for, that takes the
+description's place, as do commits in its worktree that its pull request lacks
+and feedback you wrote and didn't send. A branch counts its commits since it
+left the default branch; hover its marks to see how much is not committed yet,
+or that GitHub is still checking for merge conflicts. Work nobody touched for as
+long as makes a card **Stale** waits behind one line at the end of the list.
 
-A row also says when the agent was cut off, or is out of usage, and until when if
-the provider says. Usage shows only for chats this window has loaded. Press
-**Open chat**, or `C` on the row, to carry on there, or to answer an agent that
-waits for you. If there is nothing left to do, select the row and press **Mark as
-done**.
+The same place says when the agent was cut off, or is out of usage, and until
+when if the provider says. Usage shows only for chats this window has loaded.
+Press the mark at the row's agent, or `C` on the row, to open its chat and carry
+on; `C` also opens the chat of an agent that waits for you. If there is nothing
+left to do, select the row and press **Mark as done**.
 
-To have an automation look after work, press **Steward** on its row, or `S`; do
-it again to take it back while it still waits. The row then says what becomes of
-it, such as "Will be stewarded" or "Merged". Right-click the row to have it
-merged as well.
+To have an automation look after work, press `S` on its row, or right-click it;
+`S` again takes it back while it still waits. The row then says where it is in
+the [steward queue](#automations-that-work-through-the-steward-queue).
 
 A **bold title** is work you haven't opened since it last changed. To make it
 regular without opening it, select it and press **Mark as read**.
@@ -1214,12 +1234,12 @@ to the view.
 
 The filter finds rows that have every word you type in their title, description,
 project, branch, pull request number, Linear ticket or the agents working
-there. Where nothing matches, a button shows what does under the other tab or in
-your other projects.
+there. **Working** keeps only what an agent is on. Where nothing is listed, a
+button shows the work your choices leave out, or what your other projects have.
 
 An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on.
-Until it has a pull request, it is under **Branches**. A worktree
+Until it has a pull request, press the branches button to list it. A worktree
 or chat whose work was filed links to that page. A selection of filed
 work can be dismissed together.
 
@@ -1445,6 +1465,10 @@ A new window starts as a copy of the one it came from, then keeps its own
 selection, pane widths, inspector and scroll positions. Every window shows the same
 chats and terminals, so typing in one, or ending it, shows in all of them. Closing
 a window leaves them running.
+
+Web pages show in one window at a time, the first to open one. A browser tab in
+another window says so, keeps its page, and offers to open it in your system
+browser; once the first window is closed, **Retry** shows it.
 
 ## Scheduled automations
 
@@ -1773,12 +1797,11 @@ One item is taken at a time unless you raise **At once**, to at most 8. An
 item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
 One marked **Steward and merge** whose run finished without merging its pull
-request says **Stewarded, but not merged** in Candidates, or **Stewarded, but no
-pull request was found**; elsewhere, **Finished · not merged** and **Finished · no
-pull request found**. A pull request opened by another account can take half an
-hour to show. Once it merges, its work leaves the list. A run's chat closes when
-the run ends, which stops what its agent had left running. The agent may have been
-waiting for that, so the row says **Stewarded, but its background work was
+request says **Finished · not merged**, or **Finished · no pull request found** where
+GitHub was read since and none was found from its branch. One opened by another
+account can take half an hour to show. Once it merges, its work leaves the list. A
+run's chat closes when the run ends, which stops what its agent had left running. The
+agent may have been waiting for that, so the row says **Finished · background work
 stopped**. Hovering over a row whose run ended shows what was stopped and the last
 thing its agent said, or why the run failed.
 
@@ -1786,8 +1809,8 @@ Answer a run's question in its chat, or with `cagents agent requests` and `cagen
 agent answer`; other items go on meanwhile, with at most 8 runs open. An item waits
 while another agent is working in its worktree or needs you there, while one a usage
 limit stopped there is to go on by itself, and while subagents of the run before it
-are still at work. A row that waits for more than its turn says that it is held up, or
-that it waits for an automation to be on, and hovering over it says why. While an item
+are still at work. A row that waits for more than its turn says **held up**, or
+**no automation on**, and hovering over it says why. While an item
 waits you can move it or take it off the queue; while an agent works on it, choose
 **Stop its run** first. The queue is kept when cagents restarts. An item whose pull
 request merged or closed before its turn is marked finished without a run. Finished
@@ -2132,6 +2155,16 @@ unsaved changes, waits while you answer under its toolbar: **Enter** accepts and
 **Escape** refuses. When a page keeps asking, **Block more dialogs** refuses the
 rest until it loads again. Closing the pane doesn't ask.
 
+A development server on this computer with a certificate of its own opens after
+you choose **Open anyway**, once for each server until you close the window. Its
+page is marked **Not verified**. When you open another such server under the same
+name with a different certificate, the first page says that it can't load more
+and offers **Reload**. Other sites whose certificate can't be verified don't
+open.
+
+A site that asks for a user name and password before it shows anything asks under
+the toolbar too, and forgets them when you leave it.
+
 A page out of view for a while is unloaded to save memory, and loads again,
 scrolled where you left it, when you come back. One you have typed or pasted
 into stays loaded until it goes to another page or reloads, so a half-written
@@ -2169,6 +2202,15 @@ chat whose
 agent has ended in a terminal pane continues in chat in that pane's place, as
 **Switch to chat** on the pane does. Claude's own
 resume list in a terminal leaves out chats you had here, so use this one for them.
+
+A closed chat with a message you didn't send says **Unsent message**, or **May
+not have been sent** when the agent might already have it. One you never sent
+anything in is listed by how its message begins. Search finds the words you
+wrote. Opening the chat puts the text and files back in the message box and
+sends nothing. If the chat is open in another window, choosing it copies the
+text, so you can paste it there. Unsent messages are kept for 30 days in the
+window you wrote them in, and in the last week the preview says until when. If
+the chat's folder is gone, the message opens in a new chat in the open project.
 
 If the folder a Claude chat ran in is gone, the chat opens to
 read and names the folder. Put the folder back, then press **Resume
@@ -2401,6 +2443,11 @@ Subagents have tabs with their own transcript and status. When a Codex subagent
 asks for permission, the request says that it is a subagent's. OMP's subagents can
 only be watched: you can't write to one, stop it or start it again from the chat.
 
+Each running step and thought shows how long it has taken. Before the agent's first
+step, and while it only writes, the line at the end of the chat, such as
+**Responding**, counts from your message. It shows no time where the agent began by
+itself, is being stopped, or was already at work when you opened the chat.
+
 ### When a chat has finished
 
 Once the agent and anything it delegated are done, the chat ends with a line such
@@ -2415,8 +2462,9 @@ chats can do.
 
 Speak messages directly into a native chat composer without sending audio off
 your machine. Speech recognition runs locally in the companion `cagents-dictate`
-helper, which starts when you dictate. The microphone stops when you do. The
-helper stays ready for two minutes, using about 900 MB of memory, and then exits.
+helper, which starts when you dictate. The microphone closes a quarter of a second
+after you stop, so that your last word isn't cut off; **Discard** closes it at once.
+The helper stays ready for two minutes, using about 900 MB of memory, and then exits.
 
 - **Start and stop:** click the microphone button beside the chat composer,
   press `Ctrl+Shift+Space` (`Cmd+Shift+Space` on macOS), or run **Dictate** from
@@ -2613,7 +2661,8 @@ A chat offers what its agent supports:
 - **Antigravity**: its models, thinking levels and modes, approvals, stop, and
   images where it accepts them. Choosing **Always proceed**, or leaving it for a
   mode that asks, restarts Antigravity on the same chat once any running turn
-  ends, and the chat keeps that choice when it is reopened.
+  ends, and the chat keeps that choice when it is reopened. If your organization
+  requires approval for something, Antigravity still asks for it.
 
 Usage and cost are what the agent reports.
 
@@ -2621,6 +2670,7 @@ In a Codex chat, `/goal` followed by what to finish gives Codex a goal, which it
 keeps working on turn after turn until it is done. `/goal` alone shows the goal,
 and `/goal pause`, `/goal resume` and `/goal clear` pause it, carry on and drop
 it; each also works while Codex is busy. A new goal replaces the old one.
+A model you pick while Codex works on a goal counts from the goal's next turn.
 Stopping Codex pauses its goal too, as does an update that interrupts it or a
 message that does, until you send `/goal resume`. Closing the chat doesn't.
 A goal belongs to the account it was set on: after moving the chat to another
@@ -2645,30 +2695,45 @@ path.
   copy the selected text. Double-click selects a word; triple-click selects
   a paragraph. Shift-click extends the selection, and dragging beyond the
   transcript scrolls it. `Ctrl+A` selects the transcript when its text has
-  focus. Each code block also has its own **Copy** button.
+  focus. Each code block also has its own **Copy** button. On Linux, a middle
+  click pastes the text you last selected with the pointer, whatever you last
+  copied.
 - With chat focused, `Ctrl+F` searches the whole chat: messages,
   commands and tool input and output, changes, reasoning and agents' reports.
   The count is of messages and steps that contain the text. The title a pull
   request or issue link shows, and formatted text inside steps that start or
-  message agents, count once that part is loaded. Matches run from the newest:
-  Enter goes to the next older one, Shift+Enter to the next newer one, and
-  Escape closes find. The match you are at opens if it is folded, and folds
+  message agents, count once that part is loaded. Enter goes down through the
+  matches in a message, then to the next older message that has one;
+  Shift+Enter goes back the same way, and Escape closes find. The count says
+  where you are, such as `2 of 5 in message 1 of 24`, or `2/5 · 1/24` in a
+  narrow chat; `5+` means the message may hold more, as while it is still being
+  written. The match you are at opens if it is folded, and folds
   again when you move on. A line below the text says when part of the chat isn't
   searched.
 - Right-click the text of a chat to **Copy** it or to **Quote in your message**,
   which puts it there as a quotation to write under. The menu is for what is
-  selected, or for the paragraph you clicked where nothing is.
+  selected, or for the paragraph you clicked where nothing is. On a link it has
+  **Open link** and **Copy link** instead, or for a file **Open file** and
+  **Copy path**, which copies the full path without the line. What you had
+  selected stays selected, and a link inside it has all four. The **Menu** key
+  and `Shift+F10` open the same menu for the link that has the keyboard, with
+  **Copy** and **Quote in your message** too while any of the chat's text is
+  selected, or else for the text you selected, even once you have scrolled away
+  from it. Right-click the
+  message field to **Cut**, **Copy**, **Paste** or **Select all**; images in
+  the text you cut or copy go with it into another message.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
 - **Ctrl+Shift+PageUp** and **Ctrl+Shift+PageDown** go to the previous and the
   next message you sent, wherever you are in the chat and with a draft in the
-  message field. Messages sent one right after another count as one. Before
-  your first message they go to the chat's start, and after your newest to its
-  end. In a subagent's transcript, which holds one request, they go to its start
-  and end. A message from before what is loaded is looked for first; the message
-  field says so when that takes a while, and dismissing the note, or scrolling,
-  leaves you where you are.
+  message field. Each press goes one message on, however quickly you press, and
+  one the other way takes the last back. Messages sent one right after another
+  count as one. Before your first message they go to the chat's start, and
+  after your newest to its end. In a subagent's transcript, which holds one
+  request, they go to its start and end. A message from before what is loaded
+  is looked for first; the message field says so when that takes a while, and
+  dismissing the note, or scrolling, leaves you where you are.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
   newest one back to edit, and `Ctrl+Up` (`Cmd+Up` on macOS) takes them all. Escape in the composer interrupts active
@@ -2681,9 +2746,12 @@ path.
   `src/main.rs:42-50` or `src/main.rs#L42-L50` at the first line of the range.
 - **Tab** and **Shift+Tab** also move through links in messages, and in plans,
   side answers, comments and previewed files. **Enter** opens the focused link.
-  On a pull request in a message, **Space** or the **Menu** key shows its card
-  and moves to the card's buttons; **Escape** closes it and returns to the link.
-  **Space** opens any other link.
+  On a pull request in a message, **Space** shows its card and moves to the
+  card's buttons; **Escape** closes it and returns to the link.
+  **Space** opens any other link. In a previewed file and in a pull request's
+  description, the arrow keys, **Page Up**, **Page Down**, **Home** and **End**
+  still scroll while a link has the keyboard. Tab stops on a description itself
+  when it is longer than its pane and has nothing else to stop on.
 - Drop files anywhere on a chat, or choose them from the composer's **+** menu,
   to attach them. In a device window, files from this computer are sent to the
   device first. A folder can't be sent there, so the composer names it as left out.
@@ -2708,8 +2776,9 @@ path.
   message box. The keyboard moves to the first request that waits: onto the
   highlighted answer, or onto the one that refuses while none is highlighted.
   **Tab** and **Shift+Tab** move between the answers, **Enter** chooses the
-  focused one, and **Escape** refuses without stopping the agent. The card names
-  the answer each key gives. If the focused answer is scrolled out of view,
+  focused one, and **Escape** refuses without stopping the agent. While text is
+  selected in the card's diff, **Escape** first clears the selection. The card
+  names the answer each key gives. If the focused answer is scrolled out of view,
   **Enter** only brings it into view. The keyboard then returns to the message
   box, which ignores **Enter** and **Escape** for half a second, so a key pressed
   twice doesn't send your draft or stop the agent. No key answers a request while
@@ -2738,7 +2807,13 @@ bring the tab back; when you closed several tabs of one channel, each click
 brings back one, first a chat that waits for you. From wherever you are,
 **Ctrl+Shift+Z** brings the tab back, as does going to the chat from a
 notification or search. A chat that is done and that you have seen closes with
-its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
+its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again. If it had a message
+you didn't send, a notice says the message is kept, and **Reopen** on it brings
+the chat back. Later, find it in **Resume chat**. Opened from a project, it
+offers **Unsent** while this window keeps such messages, and lists their chats
+from every project. **Delete**, or the bin on the chosen row, throws a message
+away; **Undo** beneath the list brings it back until you close it or open a
+chat. Queued messages can't be thrown away there.
 
 **End chat**, in a tab's menu and the command palette, stops a chat that is
 still working. It asks first. If the background service doesn't answer, cagents

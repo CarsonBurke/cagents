@@ -45,9 +45,7 @@ impl StartupTrouble {
     ];
 
     fn of(error: &(dyn std::error::Error + 'static)) -> Self {
-        if cagents::terminal_ipc::says_disk_is_full(&error.to_string())
-            || cagents::instance::daemon_had_no_disk_space(error)
-        {
+        if cagents::terminal_ipc::says_disk_is_full(&error.to_string()) {
             Self::DiskFull
         } else if cagents::instance::state_claim::state_in_use(error)
             .is_some_and(cagents::instance::state_claim::StateInUse::served_elsewhere)
@@ -868,12 +866,42 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         // update is undone, its files stay as they are.
         let repair = !first_frame_probe
             && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly;
-        let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe, repair)?;
+        let opening = (!first_frame_probe && !fixture)
+            .then(cagents_ui::session::SessionRuntime::default_database_path)
+            .and_then(Result::ok)
+            .and_then(|database| {
+                cagents_ui::app::Opening::of(&database)
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "could not mark this window as opening");
+                    })
+                    .ok()
+            });
+        let restored = cagents_ui::app::Cagents::load_startup(
+            first_frame_probe,
+            repair,
+            repair
+                && opening
+                    .as_ref()
+                    .is_some_and(cagents_ui::app::Opening::keeps_stopping),
+        );
+        if restored.is_err()
+            && let Some(opening) = &opening
+        {
+            opening.over();
+        }
+        let restored = restored?;
         cagents_ui_kit::ui_trace::startup("workspace read");
-        Ok((lease, (listener, activation_rx), restored, termination))
+        Ok((
+            lease,
+            (listener, activation_rx),
+            restored,
+            termination,
+            opening,
+        ))
     })();
-    let (_application_lease, activation, restored, termination) = startup?;
+    let (_application_lease, activation, restored, termination, opening) = startup?;
     let restored = std::cell::RefCell::new(Some(restored));
+    let shown = std::cell::RefCell::new(opening.clone());
     let activation = Some(activation);
 
     // The pinned COSMIC run helper does not wire its scale_factor callback
@@ -898,7 +926,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     };
     let activation_rx = activation.as_ref().map(|(_, rx)| rx.clone());
     let _activation = activation;
-    iced::daemon(
+    let ended = iced::daemon(
         move || {
             let window_settings = iced::window::Settings {
                 size: iced::Size::new(1440.0, 900.0),
@@ -939,7 +967,11 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
             } else {
                 #[cfg(target_os = "linux")]
                 let mut pending_gpu_wake = gpu_wake.take();
+                let mut shown = shown.take();
                 open.map(move |window| {
+                    if let Some(opening) = shown.take() {
+                        opening.shown();
+                    }
                     // Iced acknowledges the open after the compositor is ready.
                     #[cfg(target_os = "linux")]
                     drop(pending_gpu_wake.take());
@@ -973,8 +1005,12 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     .theme(Shell::theme)
     .scale_factor(Shell::scale_factor)
     .settings(settings)
-    .run()?;
-    Ok(())
+    .run();
+    // A crash never gets here.
+    if let Some(opening) = opening {
+        opening.over();
+    }
+    Ok(ended?)
 }
 
 /// Minimal standalone shell that tells the user why nothing opened. It runs in
@@ -1438,6 +1474,8 @@ mod startup_trouble_tests {
             assert_eq!(trouble, StartupTrouble::DiskFull);
             assert_eq!(trouble.words(reported).1, cagents::terminal_ipc::DISK_FULL);
         }
+        let daemon = cagents::terminal::HostedTerminalStartError::DiskFull;
+        assert_eq!(StartupTrouble::of(&daemon), StartupTrouble::DiskFull);
         let error: Box<dyn std::error::Error> = "no such file".into();
         assert_eq!(StartupTrouble::of(error.as_ref()), StartupTrouble::Failed);
     }

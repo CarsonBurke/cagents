@@ -2606,9 +2606,10 @@ fn dispatch(
         .idempotency_key
         .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
     {
-        mailbox::deliver_run(host, session.id, run, &handle, request.prompt)
+        let late = mailbox::given_late(&registry, &request, now());
+        mailbox::deliver_run(host, session.id, run, &handle, request.prompt, &late)
     } else if let Some(prompt) = owner_run_prompt(host, accepted, &request, &handle) {
-        mailbox::deliver_run(host, session.id, run, &handle, prompt)
+        mailbox::deliver_run(host, session.id, run, &handle, prompt, "")
     } else {
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
@@ -3980,7 +3981,6 @@ fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSessi
     }
     // A closed agent's conversation takes its schedule and lines with it.
     if let Some(HostedSession::Chat(session)) = session {
-        super::schedules::closed(host, session.id);
         continuation::closed_for_good(host, session.id);
     }
 }

@@ -158,33 +158,11 @@ fn parse_definition<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Spells the provider and surface of `agent` as definitions are saved.
-fn saved_names(agent: &mut Value) {
-    use cagents::{agent::Provider, agent_execution::Surface};
-    let provider = agent["provider"].as_str().and_then(|name| match name {
-        "antigravity" => Some(Provider::Antigravity),
-        _ => Provider::ALL
-            .into_iter()
-            .find(|provider| provider.executable() == name),
-    });
-    let surface = agent["surface"].as_str().and_then(|name| match name {
-        "chat" => Some(Surface::Chat),
-        "terminal" => Some(Surface::Terminal),
-        _ => None,
-    });
-    if let Some(provider) = provider {
-        agent["provider"] = json!(provider);
-    }
-    if let Some(surface) = surface {
-        agent["surface"] = json!(surface);
-    }
-}
-
-/// Refuses a field of the definition `given` that `known`, the same definition
-/// as it was understood, lacks. Dropped, a misspelled one would leave a setting
-/// at its default without a word.
-fn refuse_unknown_field(kind: &'static str, given: &Value, known: &Value) -> Result<(), AppError> {
-    let Some((unknown, fields)) = unknown_field(given, known) else {
+/// Refuses a definition, whose JSON is `bytes`, with a field that `known`, the
+/// same definition as it was understood, lacks.
+fn refuse_unknown_fields(bytes: &[u8], known: &Value, kind: &'static str) -> Result<(), AppError> {
+    let given: Value = serde_json::from_slice(bytes).map_err(|error| AppError::new(kind, error))?;
+    let Some((unknown, fields)) = unknown_field(&given, known) else {
         return Ok(());
     };
     let place = match &unknown[..] {
@@ -208,8 +186,8 @@ fn refuse_unknown_field(kind: &'static str, given: &Value, known: &Value) -> Res
 }
 
 /// The path of the first field of `given` that `known`, the same value as it
-/// was understood, lacks, and the fields allowed there. Every field a
-/// definition may have must be in `known`, whether or not it was given.
+/// was understood, lacks, and the fields allowed there. `known` has every field
+/// that may be given, whether or not it was.
 fn unknown_field(given: &Value, known: &Value) -> Option<(Vec<String>, Vec<String>)> {
     let within = |name: String, given: &Value, known: &Value| {
         unknown_field(given, known).map(|(mut path, fields)| {
@@ -232,6 +210,28 @@ fn unknown_field(given: &Value, known: &Value) -> Option<(Vec<String>, Vec<Strin
             .enumerate()
             .find_map(|(index, (given, known))| within(index.to_string(), given, known)),
         _ => None,
+    }
+}
+
+/// Spells the provider and surface of `agent` as definitions are saved.
+fn saved_names(agent: &mut Value) {
+    use cagents::{agent::Provider, agent_execution::Surface};
+    let provider = agent["provider"].as_str().and_then(|name| match name {
+        "antigravity" => Some(Provider::Antigravity),
+        _ => Provider::ALL
+            .into_iter()
+            .find(|provider| provider.executable() == name),
+    });
+    let surface = agent["surface"].as_str().and_then(|name| match name {
+        "chat" => Some(Surface::Chat),
+        "terminal" => Some(Surface::Terminal),
+        _ => None,
+    });
+    if let Some(provider) = provider {
+        agent["provider"] = json!(provider);
+    }
+    if let Some(surface) = surface {
+        agent["surface"] = json!(surface);
     }
 }
 
@@ -696,6 +696,7 @@ where
             TopCommand::Daemon {
                 command: DaemonCommand::Bridge { .. }
                     | DaemonCommand::Upgrade { .. }
+                    | DaemonCommand::LatestUpdate
                     | DaemonCommand::RecoverUpdate { .. }
                     | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
@@ -1257,6 +1258,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
             | TopCommand::Daemon {
                 command: DaemonCommand::ProtocolVersion
                     | DaemonCommand::VerifyUpdateLease
+                    | DaemonCommand::LatestUpdate
                     | DaemonCommand::CaptureUpdateCensus { .. }
                     | DaemonCommand::VerifyUpdateCensus { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
@@ -2208,6 +2210,18 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 human: printed,
             })
         }
+        DaemonCommand::LatestUpdate => {
+            let update = cagents::update::status()
+                .map_err(|error| AppError::new("update", error))?
+                .map(cagents::device::provision::LatestUpdate::from);
+            Ok(CommandOutput {
+                command: "daemon.latest_update",
+                human: update
+                    .as_ref()
+                    .map_or_else(|| "Nothing was updated.".into(), ToString::to_string),
+                data: json!({ "update": update }),
+            })
+        }
         DaemonCommand::ProtocolVersion => Ok(CommandOutput {
             command: "daemon.protocol_version",
             data: json!({ "protocol_version": PROTOCOL_VERSION, "shutdown_version": SHUTDOWN_VERSION }),
@@ -2740,9 +2754,14 @@ fn terminal_output(
                 human,
             })
         }
-        TerminalCommand::Write { terminal_id, text } => {
+        TerminalCommand::Write {
+            terminal_id,
+            text,
+            file,
+            enter,
+        } => {
+            let bytes = terminal_input(text, file, enter)?;
             let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
-            let bytes = text.into_bytes();
             client
                 .write_awaiting_approval(terminal_id, bytes)
                 .map_err(protocol_error)?;
@@ -3047,6 +3066,36 @@ fn terminal_command_mutates(command: &TerminalCommand) -> bool {
         | TerminalCommand::Snapshot { .. }
         | TerminalCommand::Wait { .. } => false,
     }
+}
+
+/// What `terminal write` types: its text, then Enter where asked for, which a
+/// line break ending text read from a file does not come before.
+fn terminal_input(
+    text: Option<String>,
+    file: Option<PathBuf>,
+    enter: bool,
+) -> Result<Vec<u8>, AppError> {
+    let mut text = if text.is_none() && file.is_none() {
+        String::new()
+    } else {
+        agents::read_text(
+            text,
+            file,
+            "text",
+            "Give the text, --file FILE, or - to read standard input",
+            cagents::terminal::ipc::MAX_INPUT_BYTES - 1,
+        )?
+    };
+    if enter {
+        if text.ends_with('\n') {
+            text.pop();
+            if text.ends_with('\r') {
+                text.pop();
+            }
+        }
+        text.push('\r');
+    }
+    Ok(text.into_bytes())
 }
 
 fn project_command_mutates(command: &ProjectCommand) -> bool {

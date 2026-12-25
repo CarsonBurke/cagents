@@ -224,8 +224,16 @@ impl RepositoryRuntime {
             }
             RepositoryAction::StageSelected { .. }
             | RepositoryAction::StageHunk { .. }
+            | RepositoryAction::ResolveConflict { .. }
             | RepositoryAction::StageLines { .. }
             | RepositoryAction::LinesRefused { .. } => Task::none(),
+            RepositoryAction::KeepLines {
+                card,
+                revision,
+                conflict,
+                keep,
+            } => self.keep_lines(card, revision, conflict, keep),
+            RepositoryAction::EditConflicts { card } => self.edit_conflicts(card),
             RepositoryAction::RevertLines { card, lines } => self.revert_lines(card, &lines),
             RepositoryAction::RevertHunk { card, hunk } => self.revert_hunk(card, &hunk),
             RepositoryAction::FileListUnchanged { identity } => {
@@ -2382,7 +2390,10 @@ impl RepositoryRuntime {
                 }
                 Task::none()
             }
-            RepositoryAction::PreviousChange { .. } => {
+            RepositoryAction::PreviousChange { card } => {
+                if let Some(stepped) = self.step_conflict(card, false) {
+                    return stepped;
+                }
                 self.pending_diff_source = None;
                 if !self.can_navigate_diff() {
                     return Task::none();
@@ -2393,7 +2404,10 @@ impl RepositoryRuntime {
                 self.realize_current_change();
                 self.scroll_to_change()
             }
-            RepositoryAction::NextChange { .. } => {
+            RepositoryAction::NextChange { card } => {
+                if let Some(stepped) = self.step_conflict(card, true) {
+                    return stepped;
+                }
                 self.pending_diff_source = None;
                 if !self.can_navigate_diff() {
                     return Task::none();

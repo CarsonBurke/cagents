@@ -47,7 +47,9 @@ impl Transport for Connection<'_> {
             let mut lost = false;
             let answer = super::patience::repeating(client, |client| {
                 let sent = client.command_before(authority.clone(), request.clone(), None);
-                lost |= sent.as_ref().is_err_and(super::messages::answer_lost);
+                lost |= sent
+                    .as_ref()
+                    .is_err_and(ControlError::may_have_been_carried_out);
                 sent
             });
             return keyed_answer(answer, lost);
@@ -334,11 +336,8 @@ fn definition_from(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
         |error: serde_json::Error| invalid_definition("command_definition", "command", error);
     let bytes = definition_bytes(path, "command_definition", "command")?;
     let definition: Definition = parse_definition(&bytes, complete).map_err(invalid)?;
-    refuse_unknown_field(
-        "command_definition",
-        &serde_json::from_slice(&bytes).map_err(invalid)?,
-        &serde_json::to_value(&definition).map_err(invalid)?,
-    )?;
+    let known = serde_json::to_value(&definition).map_err(invalid)?;
+    refuse_unknown_fields(&bytes, &known, "command_definition")?;
     Ok(definition)
 }
 

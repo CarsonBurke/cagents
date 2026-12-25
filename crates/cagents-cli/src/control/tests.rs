@@ -264,6 +264,8 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
     assert!(routed(&["cagents", "daemon", "start"]));
     // The installer asks the replacement it names, never a staged owner.
     assert!(!routed(&["cagents", "daemon", "store-schema"]));
+    // A device's staged build is asked before it is the selected one.
+    assert!(!routed(&["cagents", "daemon", "latest-update"]));
     assert!(!routed(&["cagents", "daemon", "downgrade-store", "22"]));
 }
 
@@ -2864,4 +2866,39 @@ fn a_channel_verb_resolves_every_channel_it_names() {
             to: cagents::workspace_model::PaneDestination::Channel(channel),
         } if channel == two
     ));
+}
+
+#[test]
+fn terminal_write_types_its_text_and_presses_enter_where_asked() {
+    use clap::Parser as _;
+    let typed = |argv: &[&str]| {
+        let id = cagents::model::TerminalId::new().to_string();
+        let argv = ["cagents", "terminal", "write", &id]
+            .into_iter()
+            .chain(argv.iter().copied());
+        let super::TopCommand::Terminal {
+            command:
+                super::TerminalCommand::Write {
+                    text, file, enter, ..
+                },
+        } = super::Cli::try_parse_from(argv).unwrap().command
+        else {
+            panic!("terminal write");
+        };
+        String::from_utf8(super::terminal_input(text, file, enter).unwrap()).unwrap()
+    };
+    assert_eq!(typed(&["npm test"]), "npm test");
+    assert_eq!(typed(&["npm test", "--enter"]), "npm test\r");
+    assert_eq!(typed(&["--enter", "-y"]), "-y\r");
+    assert_eq!(typed(&["--enter"]), "\r");
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "one\ntwo\n").unwrap();
+    let path = file.path().to_str().unwrap();
+    assert_eq!(typed(&["--file", path]), "one\ntwo\n");
+    assert_eq!(typed(&["--file", path, "--enter"]), "one\ntwo\r");
+    std::fs::write(file.path(), "one\r\n").unwrap();
+    assert_eq!(typed(&["--file", path, "--enter"]), "one\r");
+
+    let id = cagents::model::TerminalId::new().to_string();
+    assert!(super::Cli::try_parse_from(["cagents", "terminal", "write", &id]).is_err());
 }

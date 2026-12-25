@@ -214,6 +214,158 @@ fn a_composer_menu_row_pressed_with_enter_returns_the_keyboard_to_the_draft() {
     );
 }
 
+/// Down in the menu's search marks the next row that can be pressed, which
+/// Enter then takes and a screen reader is told of. The keyboard stays in the
+/// search, and what is typed there starts from the first match again.
+#[test]
+fn the_arrows_in_the_composer_menu_choose_what_enter_takes() {
+    let (mut app, card) = draft(Provider::Claude);
+    let actions = card_control_id(card, "chat-actions");
+    let search = card_control_id(card, COMPOSER_SEARCH);
+    let mut keyboard = Keyboard::new(&mut app);
+    let marked = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        let entries = runtime.composer_menu(false, false);
+        let controls = runtime.composer_menu_controls(&entries);
+        controls[runtime.composer_menu_choice(&entries, &controls).unwrap()].clone()
+    };
+    let [first, second, last] = {
+        let runtime = chat_runtime(keyboard.app, card);
+        let entries = runtime.composer_menu(false, false);
+        let mut rows = runtime
+            .composer_menu_controls(&entries)
+            .into_iter()
+            .zip(&entries)
+            .filter_map(|(control, (_, enabled))| enabled.then_some(control));
+        [
+            rows.next().unwrap(),
+            rows.next().unwrap(),
+            rows.next_back().unwrap(),
+        ]
+    };
+    assert_eq!(first, card_control_id(card, ComposerRow::Attach.id()));
+    assert_eq!(second, card_control_id(card, ComposerRow::Plan.id()));
+
+    keyboard.click(&actions);
+    assert_eq!(keyboard.focused(), Some(search.clone()));
+    assert_eq!(marked(keyboard.app), first);
+    keyboard.press(Named::ArrowUp);
+    assert_eq!(marked(keyboard.app), last, "around the end");
+    keyboard.press(Named::ArrowDown);
+    keyboard.press(Named::ArrowDown);
+    assert_eq!(marked(keyboard.app), second);
+    let target = chat_runtime(keyboard.app, card).target;
+    keyboard.update(Message::ChatUi(Action::ComposerActionsQuery(
+        target,
+        String::new(),
+    )));
+    assert_eq!(marked(keyboard.app), first);
+    keyboard.press(Named::ArrowDown);
+    assert_eq!(keyboard.focused(), Some(search));
+
+    keyboard.press(Named::Enter);
+    let runtime = chat_runtime(keyboard.app, card);
+    assert!(!runtime.composer_actions);
+    assert_eq!(runtime.chosen_permission_mode(), Some(PLAN_MODE));
+    assert_eq!(
+        keyboard.focused(),
+        Some(card_control_id(card, "chat-composer"))
+    );
+}
+
+/// How far the `+` menu's list is scrolled in the window.
+fn composer_rows_scrolled(keyboard: &mut Keyboard<'_>, card: CardId) -> f32 {
+    use cosmic::iced::advanced::widget::{Operation, operation};
+    struct Scrolled {
+        id: widget::Id,
+        to: Arc<std::sync::Mutex<Option<f32>>>,
+    }
+    impl<T: Send + 'static> Operation<T> for Scrolled {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            _content_bounds: iced::Rectangle,
+            translation: iced::Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&self.id) {
+                *self.to.lock().expect("one thread reads it") = Some(translation.y);
+            }
+        }
+    }
+    let to = Arc::default();
+    keyboard.run(cosmic::iced::advanced::widget::operate(Scrolled {
+        id: card_control_id(card, COMPOSER_ROWS),
+        to: Arc::clone(&to),
+    }));
+    let scrolled = *to.lock().expect("one thread reads it");
+    scrolled.expect("the menu's list is in the window")
+}
+
+/// What is typed in the menu's search marks its first match, and Enter takes
+/// it. The list goes back up to it from the row the arrows had left it at.
+#[test]
+fn a_search_in_the_composer_menu_shows_the_row_enter_takes() {
+    let mut app = context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("session"));
+    drop(app.workspace.resize_viewport(1600.0));
+    let target = chat_runtime(&app, card).target;
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.ready = true;
+    // More than the list has room for, before the search and after it.
+    snapshot.commands = (0..80)
+        .map(|index| chat::SlashCommand {
+            name: format!("/walk-{index:02}"),
+            description: String::new(),
+        })
+        .collect();
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.click(&card_control_id(card, "chat-actions"));
+    assert_eq!(composer_rows_scrolled(&mut keyboard, card), 0.0);
+    keyboard.press(Named::ArrowUp);
+    assert!(composer_rows_scrolled(&mut keyboard, card) > 0.0);
+
+    let query = Action::ComposerActionsQuery(target, "walk".into());
+    keyboard.update(Message::ChatUi(query));
+    let marked = chat_runtime(keyboard.app, card).composer_menu_marked(false, false);
+    assert_eq!(marked, Some(0));
+    assert_eq!(composer_rows_scrolled(&mut keyboard, card), 0.0);
+}
+
+/// While the projects load, Fork is drawn as one that can't be pressed, and
+/// the arrows pass it by.
+#[test]
+fn the_arrows_in_the_composer_menu_pass_fork_by_while_projects_load() {
+    let mut app = context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("session"));
+    drop(app.workspace.resize_viewport(1600.0));
+    let target = chat_runtime(&app, card).target;
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.branch = true;
+    let fork = card_control_id(card, ComposerRow::Fork.id());
+    // Whether the arrows come to Fork on their way around the menu.
+    let reached = |app: &mut Cagents| {
+        drop(app.handle_chat_ui(Action::ComposerActions(target, true)));
+        let rows = chat_runtime(app, card).composer_menu(false, false).len();
+        (0..rows).any(|_| {
+            drop(app.handle_chat_ui(Action::ComposerActionsStep(target, false)));
+            chat_runtime(app, card).composer_marked.as_ref() == Some(&fork)
+        })
+    };
+    assert!(reached(&mut app));
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    assert!(!reached(&mut app));
+    let marked = &chat_runtime(&app, card).composer_marked;
+    assert!(marked.is_some(), "the other rows are still walked");
+}
+
 /// Fork's chooser takes the place of the row that opened it, and Back puts
 /// the row in the chooser's place: each time the keyboard goes along.
 #[test]

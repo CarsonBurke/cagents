@@ -267,6 +267,13 @@ fn accepted_wait_recovery_keeps_device_routing_and_original_error_details() {
             );
             assert_eq!(error.kind, "protocol");
             assert!(error.message.starts_with("original observation failure;"));
+            // A chat showing the command reads back that the work went ahead.
+            let read = read_run(&format!("cagents: {}", error.message)).unwrap();
+            assert_eq!(
+                read.agent,
+                cagents::agent_execution::mailbox::short(accepted.agent.id)
+            );
+            assert_eq!(read.state, None);
             let details = error.details.unwrap();
             assert_eq!(details["acceptance"]["device"], device);
             assert_eq!(details["acceptance"]["run"], json!(accepted.run));
@@ -866,6 +873,60 @@ fn slow_durable_submission(console: bool) {
     server.join().unwrap();
     assert_eq!(reply.unwrap(), Reply::Accepted(accepted));
     assert_eq!(timeout, Some(ordinary_budget::QUICK));
+}
+
+/// `agent send` lists the sessions, then sends its prompt whatever became of
+/// the list. On the connection a late list still comes to, the prompt's
+/// acceptance would read as a failure of a run that goes on.
+#[test]
+fn a_session_leaves_a_connection_an_answer_may_still_come_to() {
+    let _budget = ordinary_budget::quick();
+    let after = |response: Option<ServerMessage>| {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            answer(&mut server_stream, |_| true, connected());
+            let request: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+            assert!(matches!(
+                request.request,
+                ClientRequest::Agent {
+                    operation: Operation::Sessions(_),
+                    ..
+                }
+            ));
+            if let Some(message) = response {
+                write_frame(
+                    &mut server_stream,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request.request_id),
+                        proof: proof(),
+                        message,
+                    },
+                )
+                .unwrap();
+            }
+            // Open until the caller has given up on the answer.
+            let _ = released.recv();
+        });
+        let mut session = Session::new(&ServiceRequestContext {
+            authority: Authority::default(),
+            person_in_shell: Some(false),
+        });
+        session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+        assert!(session.members(&[AgentId::new()]).is_empty());
+        let kept = session.connection.is_some();
+        drop(release);
+        server.join().unwrap();
+        kept
+    };
+    assert!(!after(None), "a late list would answer the prompt");
+    let refused = ServerMessage::Error(cagents::terminal::ipc::ProtocolError::new(
+        ProtocolErrorCode::InvalidRequest,
+        "not now",
+        false,
+    ));
+    assert!(after(Some(refused)), "a refusal is the answer");
 }
 
 #[test]
@@ -1970,6 +2031,26 @@ fn a_settings_change_says_what_the_agent_uses_and_when() {
         settings_line("reviewer", &applied),
         "Agent reviewer now uses model opus, effort high, fast mode off"
     );
+    // A chat showing the command still reads the run it was sent as.
+    for human in [
+        "Accepted agent 1a2b3c4d run 5e6f7a8b",
+        "agent 1a2b3c4d (claude) run 5e6f7a8b Succeeded\n\nDone",
+    ] {
+        let mut output = CommandOutput {
+            command: "agent.send",
+            data: json!({}),
+            human: human.into(),
+        };
+        add_settings(&mut output, "1a2b3c4d", &applied);
+        assert!(
+            output
+                .human
+                .contains("\nAgent 1a2b3c4d now uses model opus")
+        );
+        assert_eq!(output.data["settings"]["model"], "opus");
+        assert_eq!(read_run(&output.human), read_run(human));
+        assert_eq!(read_run(human).unwrap().agent, "1a2b3c4d");
+    }
     assert_eq!(
         settings_line(
             "reviewer",
