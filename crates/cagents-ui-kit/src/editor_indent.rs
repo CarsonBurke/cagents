@@ -265,6 +265,9 @@ pub struct Syntax {
     /// Whether the language gives a leading tab a meaning spaces don't have,
     /// as Make does to the lines of a recipe.
     pub needs_tabs: bool,
+    /// Whether `<script>` and `<style>` elements hold code in languages of
+    /// their own, which [`EmbeddedCode`] finds.
+    pub embeds_code: bool,
 }
 
 impl Syntax {
@@ -316,7 +319,11 @@ impl Syntax {
                 single_quoted_strings: true,
                 ..Self::default()
             },
-            "html" | "htm" | "xml" | "svg" | "vue" | "svelte" | "plist" => markup,
+            "html" | "htm" | "vue" | "svelte" => Self {
+                embeds_code: true,
+                ..markup
+            },
+            "xml" | "svg" | "plist" => markup,
             "md" | "markdown" => Self {
                 prose: true,
                 ..markup
@@ -422,6 +429,175 @@ impl Syntax {
         self.code_indices(&probe)
             .any(|(index, _)| index == before.len())
     }
+}
+
+/// Follows a document that [embeds code](Syntax::embeds_code), a line at a
+/// time from its first, through its `<script>` and `<style>` elements.
+#[derive(Debug, Default)]
+pub struct EmbeddedCode {
+    place: Place,
+}
+
+/// Where in the markup the text read so far ends.
+#[derive(Debug, Default)]
+enum Place {
+    #[default]
+    Markup,
+    Comment,
+    /// In the start tag of `element`, after `attributes`.
+    Tag {
+        element: &'static str,
+        attributes: String,
+        quote: Option<char>,
+    },
+    Code {
+        element: &'static str,
+        syntax: Syntax,
+    },
+}
+
+impl EmbeddedCode {
+    /// Whether the text read so far ends in no element with code, nor in a
+    /// comment or a tag.
+    pub fn in_markup(&self) -> bool {
+        matches!(self.place, Place::Markup)
+    }
+
+    /// Reads the next line, answering the syntax of the code it is a line of.
+    /// `None` is markup, which a line that a tag of the element is on is too.
+    pub fn line(&mut self, line: &str) -> Option<Syntax> {
+        let mut rest = line;
+        let mut only_code = matches!(self.place, Place::Code { .. });
+        loop {
+            match &mut self.place {
+                Place::Markup => {
+                    let (end, place) = markup_opening(rest)?;
+                    rest = &rest[end..];
+                    self.place = place;
+                }
+                Place::Comment => {
+                    let end = rest.find("-->")?;
+                    rest = &rest[end + 3..];
+                    self.place = Place::Markup;
+                }
+                Place::Tag {
+                    element,
+                    attributes,
+                    quote,
+                } => {
+                    let end = rest.find(|character: char| {
+                        match *quote {
+                            Some(open) if character == open => *quote = None,
+                            Some(_) => {}
+                            None if matches!(character, '"' | '\'') => *quote = Some(character),
+                            None => return character == '>',
+                        }
+                        false
+                    });
+                    let Some(end) = end else {
+                        attributes.push_str(rest);
+                        attributes.push('\n');
+                        return None;
+                    };
+                    attributes.push_str(&rest[..end]);
+                    rest = &rest[end + 1..];
+                    let place = if attributes.ends_with('/') {
+                        Place::Markup
+                    } else {
+                        Place::Code {
+                            element: *element,
+                            syntax: embedded_syntax(element, attributes),
+                        }
+                    };
+                    self.place = place;
+                }
+                Place::Code { element, syntax } => {
+                    let closing = rest
+                        .match_indices("</")
+                        .map(|(at, _)| at + 2)
+                        .find(|at| names_element(&rest[*at..], element));
+                    let Some(at) = closing else {
+                        return only_code.then_some(*syntax);
+                    };
+                    rest = &rest[at + element.len()..];
+                    only_code = false;
+                    self.place = Place::Markup;
+                }
+            }
+        }
+    }
+}
+
+/// The first comment or element with code that `markup` opens, and where the
+/// text inside it starts.
+fn markup_opening(markup: &str) -> Option<(usize, Place)> {
+    markup.match_indices('<').find_map(|(at, _)| {
+        let tag = &markup[at + 1..];
+        if tag.starts_with("!--") {
+            // The dashes are left to be read: `<!-->` is a whole comment.
+            return Some((at + 2, Place::Comment));
+        }
+        let element = ["script", "style"]
+            .into_iter()
+            .find(|element| names_element(tag, element))?;
+        let place = Place::Tag {
+            element,
+            attributes: String::new(),
+            quote: None,
+        };
+        Some((at + 1 + element.len(), place))
+    })
+}
+
+/// Whether `tag`, the text after a `<` or `</`, is a tag of `element`.
+fn names_element(tag: &str, element: &str) -> bool {
+    tag.get(..element.len())
+        .is_some_and(|name| name.eq_ignore_ascii_case(element))
+        && !tag[element.len()..].starts_with(|next: char| {
+            next.is_alphanumeric() || matches!(next, '-' | '_' | ':' | '.')
+        })
+}
+
+/// The syntax of the code in a `<script>` or `<style>` with `attributes`.
+fn embedded_syntax(element: &str, attributes: &str) -> Syntax {
+    let language = attribute(attributes, "lang")
+        .or_else(|| attribute(attributes, "type"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // `text/x-template; charset=utf-8` is a `template`.
+    let name = language.split(';').next().unwrap_or_default().trim();
+    let name = name.rsplit('/').next().unwrap_or_default();
+    Syntax::for_token(match name.strip_prefix("x-").unwrap_or(name) {
+        "" if element == "style" => "css",
+        "" | "module" | "babel" | "ecmascript" => "js",
+        "postcss" | "pcss" => "css",
+        "sass" | "stylus" | "styl" => "scss",
+        name if ["template", "handlebars", "mustache"]
+            .iter()
+            .any(|kind| name.ends_with(kind)) =>
+        {
+            "html"
+        }
+        name => name,
+    })
+}
+
+/// The value a start tag's `attributes` give `name`.
+fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = attributes;
+    while let Some((before, value)) = rest.split_once('=') {
+        let value = value.trim_start();
+        let (value, after) = match value.chars().next() {
+            Some(quote @ ('"' | '\'')) => value[1..].split_once(quote)?,
+            _ => value.split_once(char::is_whitespace).unwrap_or((value, "")),
+        };
+        let found = before.split_whitespace().next_back();
+        if found.is_some_and(|found| found.eq_ignore_ascii_case(name)) {
+            return Some(value);
+        }
+        rest = after;
+    }
+    None
 }
 
 /// What Enter does at a caret, or over a selection: the line it breaks keeps
