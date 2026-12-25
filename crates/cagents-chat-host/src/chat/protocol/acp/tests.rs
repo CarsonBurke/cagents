@@ -9895,6 +9895,88 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
     assert_eq!(resume(&saved, &records, false), (true, None));
 }
 
+/// A helper takes over what was decided here. Were it to decide again, an
+/// account that approves everything by then would lift this conversation's
+/// rules.
+#[test]
+fn an_adapter_made_from_what_was_prepared_decides_nothing_again() {
+    use crate::chat::protocol::{self, create_for_start, create_prepared};
+
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &[]);
+    let account = |permission: &str| {
+        save_antigravity_settings(
+            home.path(),
+            &json!({"toolPermission": permission, "permissions": {"deny": ["command(example)"]}})
+                .to_string(),
+        );
+    };
+    let hand_over = |launch: &Launch, adapter: &dyn Adapter| {
+        let mut prepared = protocol::Prepared::of(launch, adapter).unwrap();
+        let sent = serde_json::to_vec(&prepared.acp).unwrap();
+        prepared.acp = serde_json::from_slice(&sent).unwrap();
+        prepared
+    };
+
+    account("strict");
+    let (spec, adapter) = create_for_start(&launch).unwrap();
+    let prepared = hand_over(&launch, adapter.as_ref());
+    account("always-proceed");
+    let (mut made, mut helper) = create_prepared(prepared.clone()).unwrap();
+    assert_eq!(made.arguments, spec.arguments);
+    assert!(!adapter.delegation_restrictions().is_empty());
+    assert_eq!(
+        helper.delegation_restrictions(),
+        adapter.delegation_restrictions()
+    );
+    helper.place_private_files(&mut made.arguments).unwrap();
+    let settings = crate::agent::antigravity::settings_path(None, home.path());
+    let placed = settings
+        .parent()
+        .unwrap()
+        .join(made.arguments.last().unwrap());
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(placed.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(written["toolPermission"], "strict");
+    assert_eq!(written["permissions"]["deny"], json!(["command(example)"]));
+    drop(helper);
+    assert!(!placed.exists());
+
+    // Without the rules it was to start with, it isn't started at all.
+    let mut unruled = prepared.clone();
+    let policy = &mut unruled.acp.as_mut().unwrap().policy;
+    policy.as_mut().unwrap().pinned = None;
+    assert!(create_prepared(unruled).is_err());
+    let mut unruled = prepared;
+    unruled.acp.as_mut().unwrap().policy = None;
+    assert!(create_prepared(unruled).is_err());
+
+    // One that approves everything goes on doing so.
+    let (spec, adapter) = create_for_start(&launch).unwrap();
+    let prepared = hand_over(&launch, adapter.as_ref());
+    account("strict");
+    let (mut made, mut helper) = create_prepared(prepared).unwrap();
+    helper.place_private_files(&mut made.arguments).unwrap();
+    assert_eq!(made.arguments, spec.arguments);
+    assert_eq!(
+        made.arguments.last().map(String::as_str),
+        Some(crate::agent::antigravity::BYPASS_SWITCH)
+    );
+    let policy = helper.provider_metadata().antigravity_startup_policy();
+    assert_eq!(policy.unwrap().mode(), BYPASS);
+
+    // A Muse chat still puts the model of the terminal it came from first.
+    let mut launch = launch;
+    launch.provider = crate::agent::Provider::Muse;
+    launch.recipe.program = "/opt/fixture/muse-upstream".into();
+    let (_, adapter) = protocol::create_for_terminal_handoff(&launch).unwrap();
+    let prepared = hand_over(&launch, adapter.as_ref());
+    assert!(!prepared.acp.as_ref().unwrap().prefer_loaded_model);
+    let (_, helper) = create_prepared(prepared).unwrap();
+    let again = hand_over(&launch, helper.as_ref());
+    assert!(!again.acp.unwrap().prefer_loaded_model);
+}
+
 /// On an organisation's account the switch leaves edits asking, so such a
 /// conversation also takes Antigravity's own mode that accepts them. Failing
 /// to is said, but neither ends the conversation nor changes its shown or
