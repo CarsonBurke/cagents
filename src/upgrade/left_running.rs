@@ -6,6 +6,8 @@
 //! chat again would put two programs on one conversation.
 
 use super::{belongs_to_owner, provider_running, settle};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::agent::Provider;
 use crate::{
     close_proof::named_process,
     daemon::holder_registry::{self, Kind},
@@ -200,6 +202,24 @@ fn is_chat<'a>(environment: impl Iterator<Item = &'a [u8]>) -> bool {
     hosted && instance == crate::instance::development_instance().map(str::as_bytes)
 }
 
+/// The name of an agent that an interpreter runs and that wrote it over its
+/// arguments, script and all, as Claude Code from npm did up to 2.1.112. Any
+/// program can call itself that, so this is a reason to ask about a process
+/// but no proof of what it runs, which [`provider_running`] is.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn titled_agent<'a>(executable: &Path, title: Option<&'a [u8]>) -> Option<&'a str> {
+    let interpreter = executable.file_name()?.to_str()?;
+    let interpreter = interpreter
+        .strip_suffix(" (deleted)")
+        .unwrap_or(interpreter);
+    let title = std::str::from_utf8(title?).ok()?;
+    (Provider::is_interpreter(interpreter)
+        && Provider::from_program(title)?
+            .programs()
+            .any(|program| program == title))
+    .then_some(title)
+}
+
 #[cfg(target_os = "linux")]
 fn running(proc_root: &Path) -> Result<Running, String> {
     let parents = settle(|| super::ProcessTable::read(proc_root))?.parents;
@@ -246,7 +266,10 @@ fn read_agent(proc_root: &Path, pid: u32, settled: bool) -> io::Result<Option<Ag
     if command.is_empty() && !settled {
         return starting();
     }
-    if provider_running(&executable, &mut arguments).is_none() {
+    let title = arguments.clone().next();
+    if provider_running(&executable, &mut arguments).is_none()
+        && titled_agent(&executable, title).is_none()
+    {
         return Ok(None);
     }
     let chat = match fs::read(process.join("environ")) {
@@ -285,10 +308,10 @@ pub(super) fn live_record(
 #[cfg(target_os = "macos")]
 fn running(_proc_root: &Path) -> Result<Running, String> {
     use crate::{
-        agent::Provider,
+        pinned_process::PinnedProcess,
         process::{inspect, table},
     };
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
 
     let uid = crate::daemon::current_uid();
     let mut parents = HashMap::new();
@@ -301,7 +324,7 @@ fn running(_proc_root: &Path) -> Result<Running, String> {
             continue;
         };
         parents.insert(pid, record.bsd.pbsi_ppid);
-        let name = record.name();
+        let mut name = record.name();
         let bytes = settle(|| inspect::argument_record(pid)).ok();
         let invocation = bytes.as_deref().and_then(|bytes| {
             let executable = bytes.get(4..)?.split(|byte| *byte == 0).next()?;
@@ -309,22 +332,33 @@ fn running(_proc_root: &Path) -> Result<Running, String> {
         });
         let chat = match invocation {
             Some((executable, invocation)) => {
+                let executable = Path::new(OsStr::from_bytes(executable));
                 let mut arguments = invocation.arguments.iter().map(Vec::as_slice);
-                if provider_running(Path::new(OsStr::from_bytes(executable)), &mut arguments)
-                    .is_none()
-                {
+                let title = titled_agent(executable, arguments.clone().next());
+                if provider_running(executable, &mut arguments).is_none() && title.is_none() {
                     continue;
                 }
+                // The kernel's own name for it is the interpreter's.
+                name = title.map(str::to_owned).or(name);
                 // The kernel shows an environment it hides as an empty one.
                 (!invocation.environment.is_empty())
                     .then(|| is_chat(invocation.environment.iter().map(Vec::as_slice)))
             }
-            None if live_record(pid, uid)?.is_none()
-                || name.as_deref().and_then(Provider::from_program).is_none() =>
-            {
-                continue;
+            None => {
+                // Some agents are known only by where their program is.
+                let executable = PinnedProcess::open(pid)
+                    .and_then(|process| process.executable())
+                    .ok()
+                    .or_else(|| name.as_deref().map(PathBuf::from));
+                if live_record(pid, uid)?.is_none()
+                    || executable
+                        .and_then(|path| provider_running(&path, &mut std::iter::empty()))
+                        .is_none()
+                {
+                    continue;
+                }
+                None
             }
-            None => None,
         };
         agents.push(Agent { pid, name, chat });
     }
@@ -522,5 +556,67 @@ pub(super) mod tests {
             chat: Some(true),
         };
         assert_eq!(left, [agent(first, "muse"), agent(first + 3, "claude")]);
+    }
+
+    /// Claude Code from npm up to 2.1.112 ran under Node and wrote `claude`
+    /// over its arguments, script and all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_agent_that_wrote_over_its_script_is_found() {
+        let root = tempfile::tempdir().unwrap();
+        let chat = chat_environment();
+        let first = u32::MAX - 6;
+        for (offset, executable, command, environment) in [
+            (0, "/usr/bin/node", "claude\0\0\0\0\0", chat.as_str()),
+            // Its interpreter was updated since.
+            (1, "/usr/bin/node (deleted)", "claude\0\0\0", &chat),
+            // A person's own, in no chat of the service's.
+            (2, "/usr/bin/node", "claude\0\0\0", "PATH=/bin\0"),
+            // What an agent started in its chat is no agent.
+            (3, "/usr/bin/node", "node\0server.js\0", &chat),
+            (4, "/usr/bin/node", "npm run dev\0\0\0", &chat),
+            (5, "/usr/bin/tail", "claude\0-f\0log\0", &chat),
+        ] {
+            start(
+                root.path(),
+                first + offset,
+                executable,
+                command,
+                environment,
+            );
+        }
+        let left = left_running(running(root.path()).unwrap(), &[]);
+        let agent = |pid| Agent {
+            pid,
+            name: Some("claude".into()),
+            chat: Some(true),
+        };
+        assert_eq!(left, [agent(first), agent(first + 1)]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn only_a_providers_exact_name_is_an_agents_title() {
+        let title = |executable: &str, title: &'static str| {
+            titled_agent(Path::new(executable), Some(title.as_bytes()))
+        };
+        assert_eq!(title("/usr/bin/node", "claude"), Some("claude"));
+        assert_eq!(title("/usr/bin/node", "/opt/claude"), None);
+        assert_eq!(title("/usr/bin/node", "claude helper"), None);
+        assert_eq!(title("/usr/bin/node", ""), None);
+        assert_eq!(title("/opt/claude", "claude"), None);
+        assert_eq!(titled_agent(Path::new("/usr/bin/node"), None), None);
+    }
+
+    /// Darwin shows no environment for a process that wrote over its arguments.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_rewritten_agent_may_run_a_chat() {
+        let mut record = 2_i32.to_ne_bytes().to_vec();
+        record.extend_from_slice(b"/bin/node\0\0claude\0\0\0\0\0HOME=/h\0PATH=/bin\0");
+        let read = crate::process::inspect::parse_arguments(&record).unwrap();
+        let title = read.arguments.first().map(Vec::as_slice);
+        assert_eq!(titled_agent(Path::new("/bin/node"), title), Some("claude"));
+        assert!(read.environment.is_empty());
     }
 }
