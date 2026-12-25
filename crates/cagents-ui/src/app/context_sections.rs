@@ -3335,6 +3335,7 @@ pub(super) mod tests {
             subject: None,
             progress: None,
             message: Some("Merge branch 'main'".into()),
+            extra_changed_files: 0,
         });
         app.sidebar_model.projects[0].worktrees[0].apply_status(&merge_conflicts.status);
         app.sidebar_model.source_control = Some(SourceControlModel::ready(
@@ -3389,6 +3390,7 @@ pub(super) mod tests {
             subject: None,
             progress: None,
             message: Some("Merge branch 'main'".into()),
+            extra_changed_files: 0,
         });
         app.sidebar_model.projects[0].worktrees[0].apply_status(&single_conflict.status);
         app.sidebar_model.source_control = Some(SourceControlModel::ready(
@@ -3416,6 +3418,7 @@ pub(super) mod tests {
             subject: Some("main".into()),
             progress: Some((1, 2)),
             message: None,
+            extra_changed_files: 0,
         });
         app.sidebar_model.projects[0].worktrees[0].apply_status(&rebase_ready.status);
         app.sidebar_model.source_control = Some(SourceControlModel::ready(
@@ -3472,6 +3475,7 @@ pub(super) mod tests {
             subject: Some("main".into()),
             progress: Some((1, 2)),
             message: None,
+            extra_changed_files: 0,
         });
         app.sidebar_model.projects[0].worktrees[0].apply_status(&rebase_dirty.status);
         app.sidebar_model.source_control = Some(SourceControlModel::ready(

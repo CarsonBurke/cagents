@@ -597,6 +597,8 @@ pub struct Cagents {
     source_control_mutations: HashMap<PathBuf, SourceControlMutation>,
     /// Discards whose answers were lost, until the worktree can be read again.
     lost_discards: HashMap<ActiveWorktreeKey, Vec<source_control_binding::LostDiscard>>,
+    /// Pre-abort snapshots offered for restoration from their post-abort notice.
+    abort_restores: HashMap<uuid::Uuid, source_control_binding::AbortRestoreOffer>,
     inspector_sources: source_control_ui::InspectorSources,
     inspector_action_card: Option<CardId>,
     operation_recovery: crate::operation_recovery::Shared,
@@ -1838,6 +1840,7 @@ impl Application for Cagents {
             refresh_ui: refresh_ui::State::default(),
             source_control_mutations: HashMap::new(),
             lost_discards: HashMap::new(),
+            abort_restores: HashMap::new(),
             inspector_sources: source_control_ui::InspectorSources::default(),
             inspector_action_card: None,
             operation_recovery: Default::default(),

@@ -1411,6 +1411,294 @@ impl Cagents {
         })
     }
 
+    /// Runs a confirmed abort, saving a `refs/cagents/snapshots/` snapshot
+    /// first so unrelated uncommitted edits can be restored from the notice
+    /// afterwards.
+    pub(super) fn abort_operation_task(
+        &self,
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        kind: crate::repository::OperationKind,
+    ) -> Task<Message> {
+        let cancellation = self.mutation_cancellation(&key, operation);
+        let worktree = key.canonical_path.clone();
+        cosmic::task::future(async move {
+            let request = RepositoryRequest::AbortWithSnapshot { worktree, kind };
+            let reply = ask_repository(request, cancellation)
+                .await
+                .and_then(RepositoryReply::into_aborted);
+            let (outcome, snapshot, restorable_files) = match reply {
+                Ok(aborted) => (
+                    Ok(aborted.outcome),
+                    aborted.snapshot,
+                    aborted.restorable_files,
+                ),
+                Err(error) if crate::repository::predates_request(&error) => {
+                    (Err(UPDATE_TO_ABORT.to_owned()), None, 0)
+                }
+                Err(error) => (Err(error), None, 0),
+            };
+            Message::SourceControlAborted {
+                key,
+                operation,
+                kind,
+                report: mutation_report(MutationOperation::Abort(Some(kind)), outcome),
+                snapshot,
+                restorable_files,
+            }
+        })
+    }
+
+    /// Offers to restore the edits saved before aborting `kind`, replacing the
+    /// plain abort confirmation notice when restorable changes were saved.
+    pub(super) fn offer_abort_restore(
+        &mut self,
+        key: ActiveWorktreeKey,
+        kind: crate::repository::OperationKind,
+        snapshot: crate::worktree_content::Snapshot,
+        restorable_files: u32,
+    ) {
+        if restorable_files == 0 {
+            return;
+        }
+        let offer = uuid::Uuid::new_v4();
+        let files = if restorable_files == 1 {
+            "1 file".to_owned()
+        } else {
+            format!("{restorable_files} files")
+        };
+        let notice = TransientNotice::success(
+            Raised::Asked,
+            format!(
+                "Aborted the {}. Changes in {files} are saved in a Git snapshot.",
+                kind.noun()
+            ),
+        )
+        .with_details(format!("Saved in {}.", snapshot.refname))
+        .until_dismissed()
+        .with_key(NoticeKey::AbortRestore(offer));
+        self.abort_restores.insert(
+            offer,
+            AbortRestoreOffer {
+                key,
+                kind,
+                snapshot,
+            },
+        );
+        self.status = Some(notice);
+    }
+
+    pub(super) fn abort_restore_action(
+        &self,
+        offer: uuid::Uuid,
+        id: String,
+    ) -> Option<notice_row::NoticeAction> {
+        let data = self.abort_restores.get(&offer)?;
+        Some(notice_row::NoticeAction::new(
+            "Restore",
+            format!(
+                "Restore changes saved before aborting the {}",
+                data.kind.noun()
+            ),
+            id,
+            Message::RestoreAbortSnapshot(offer),
+        ))
+    }
+
+    /// Starts restoring the uncommitted changes saved in `offer`'s pre-abort
+    /// snapshot, holding the worktree's mutation slot until restore finishes
+    /// so concurrent Git commands cannot race on the index or working files.
+    pub(super) fn restore_abort_snapshot(&mut self, offer: uuid::Uuid) -> Task<Message> {
+        let Some(data) = self.abort_restores.get(&offer) else {
+            return Task::none();
+        };
+        if self
+            .source_control_mutations
+            .contains_key(&data.key.canonical_path)
+            || self
+                .source_control_model(&data.key)
+                .is_some_and(SourceControlModel::busy)
+        {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "A Git command is already running in this worktree. Try again once it finishes.",
+            ));
+            return Task::none();
+        }
+        let Some(data) = self.abort_restores.remove(&offer) else {
+            return Task::none();
+        };
+        let operation = uuid::Uuid::new_v4();
+        let cancellation = CancellationToken::default();
+        self.source_control_mutations.insert(
+            data.key.canonical_path.clone(),
+            SourceControlMutation {
+                id: operation,
+                kind: MutationKind::RestoreDiscarded,
+                during: None,
+                commit_revision: None,
+                cancellation: cancellation.clone(),
+                wait: sidebar::MutationWait::Brief,
+                queue: IndexQueue::default(),
+            },
+        );
+        self.show_mutation(&data.key.canonical_path);
+        for runtime in self.cards.values_mut() {
+            if let CardRuntime::Repository(runtime) = runtime
+                && runtime.descriptor.worktree == data.key.canonical_path
+            {
+                runtime.index_mutation_started();
+            }
+        }
+        self.status = Some(TransientNotice::progress(
+            Raised::Asked,
+            NoticeKey::AbortRestore(offer),
+            "Restoring saved changes…",
+        ));
+        let keyboard = if crate::interaction::pointer_pressed_last()
+            || self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices)
+        {
+            Task::none()
+        } else {
+            self.keyboard_after_answer()
+        };
+        let worktree = data.key.canonical_path.clone();
+        let snapshot = data.snapshot.refname.clone();
+        let restore = cosmic::task::future(async move {
+            let result = ask_repository(
+                RepositoryRequest::RestoreAbortSnapshot { worktree, snapshot },
+                cancellation,
+            )
+            .await
+            .and_then(RepositoryReply::into_mutation);
+            Message::AbortSnapshotRestored {
+                offer,
+                operation,
+                data: Box::new(data),
+                result,
+            }
+        });
+        Task::batch([keyboard, restore])
+    }
+
+    /// Settles a pre-abort snapshot restore, releasing the worktree's mutation
+    /// slot, refreshing the worktree, and keeping the offer available if
+    /// anything could not be restored.
+    pub(super) fn abort_snapshot_restored(
+        &mut self,
+        offer: uuid::Uuid,
+        operation: uuid::Uuid,
+        data: AbortRestoreOffer,
+        result: Result<crate::repository::MutationOutcome, String>,
+    ) -> Task<Message> {
+        if self
+            .source_control_mutations
+            .get(&data.key.canonical_path)
+            .is_some_and(|mutation| mutation.id == operation)
+        {
+            self.source_control_mutations
+                .remove(&data.key.canonical_path);
+            self.show_mutation(&data.key.canonical_path);
+            for runtime in self.cards.values_mut() {
+                if let CardRuntime::Repository(runtime) = runtime
+                    && runtime.descriptor.worktree == data.key.canonical_path
+                {
+                    runtime.index_mutation_finished();
+                }
+            }
+        }
+        match result {
+            Ok(crate::repository::MutationOutcome::Applied { .. }) => {
+                self.status = Some(
+                    TransientNotice::success(Raised::Asked, "Restored the saved changes.")
+                        .with_key(NoticeKey::AbortRestore(offer)),
+                );
+            }
+            Ok(crate::repository::MutationOutcome::PartiallyApplied { failures, .. }) => {
+                let detail = failures
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let details = if detail.contains(&data.snapshot.refname) {
+                    detail
+                } else {
+                    format!("{detail}\nSaved in {}.", data.snapshot.refname)
+                };
+                let notice =
+                    TransientNotice::warning(Raised::Asked, "Restored some of the saved changes.")
+                        .with_details(details)
+                        .with_key(NoticeKey::AbortRestore(offer));
+                self.abort_restores.insert(offer, data.clone());
+                self.status = Some(notice);
+            }
+            Ok(
+                crate::repository::MutationOutcome::NotApplied { failure }
+                | crate::repository::MutationOutcome::OutcomeUnknown { failure },
+            ) => {
+                let detail = failure.to_string();
+                let details = if detail.contains(&data.snapshot.refname) {
+                    detail
+                } else {
+                    format!("{detail}\nSaved in {}.", data.snapshot.refname)
+                };
+                let notice = TransientNotice::failure(
+                    Raised::Asked,
+                    "Couldn't restore the saved changes.",
+                    details,
+                )
+                .with_key(NoticeKey::AbortRestore(offer));
+                self.abort_restores.insert(offer, data.clone());
+                self.status = Some(notice);
+            }
+            Err(error) => {
+                let notice = TransientNotice::failure(
+                    Raised::Asked,
+                    "Couldn't restore the saved changes.",
+                    format!("{error}\nSaved in {}.", data.snapshot.refname),
+                )
+                .with_key(NoticeKey::AbortRestore(offer));
+                self.abort_restores.insert(offer, data);
+                self.status = Some(notice);
+                return Task::none();
+            }
+        }
+        let mut refreshes = Vec::new();
+        for (&card, runtime) in &mut self.cards {
+            if let CardRuntime::Repository(runtime) = runtime
+                && runtime.descriptor.worktree == data.key.canonical_path
+            {
+                refreshes.push(repository_task(runtime.refresh_after_mutation(card)));
+            }
+        }
+        let bound = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| source.key.canonical_path == data.key.canonical_path)
+            .map(|source| source.key.clone());
+        let secondary: Vec<ActiveWorktreeKey> = self
+            .inspector_sources
+            .entries
+            .values()
+            .filter(|entry| entry.model.key.canonical_path == data.key.canonical_path)
+            .map(|entry| entry.model.key.clone())
+            .collect();
+        let reloaded_in_panel = bound.is_some() || !secondary.is_empty();
+        if let Some(bound) = bound {
+            refreshes.push(self.reload_source_control(&bound));
+        }
+        for secondary_key in secondary {
+            refreshes.push(self.reload_secondary_source_control(&secondary_key));
+        }
+        refreshes.push(self.refresh_git_after_mutation(
+            &data.key,
+            MutationKind::RestoreDiscarded,
+            reloaded_in_panel,
+        ));
+        Task::batch(refreshes)
+    }
+
     /// What stops the mutation `operation` runs, as [`Self::cancel_mutation`]
     /// and a closing window do.
     fn mutation_cancellation(
@@ -1634,6 +1922,17 @@ pub(super) fn stage_refused(stage: bool) -> &'static str {
 const UPDATE_TO_DISCARD: &str =
     "Update cagents on the device to discard changes from here. Nothing was changed.";
 
+const UPDATE_TO_ABORT: &str =
+    "Update cagents on the device to abort from here. Nothing was changed.";
+
+/// A pre-abort snapshot offered for restoration from its post-abort notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbortRestoreOffer {
+    pub(super) key: ActiveWorktreeKey,
+    pub(super) kind: crate::repository::OperationKind,
+    pub(super) snapshot: crate::worktree_content::Snapshot,
+}
+
 /// Puts the whole message of the commit at `oid` on the clipboard, unless
 /// something else is copied while Git reads it.
 pub(super) fn copy_commit_message(
@@ -1653,7 +1952,6 @@ pub(super) fn copy_commit_message(
         Err(error) => cosmic::task::message(Message::CommitMessageNotCopied(error)),
     })
 }
-
 /// The message of the commit at `oid`, as far as a device that predates being
 /// asked for it can tell: its history joins the lines of a wrapped subject.
 fn read_commit_message(worktree: PathBuf, oid: crate::repository::Oid) -> Result<String, String> {
