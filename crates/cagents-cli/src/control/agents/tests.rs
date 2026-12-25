@@ -4346,6 +4346,52 @@ fn requests_lines_includes_choice_descriptions_and_separates_field_label_and_des
                 choices_only: true,
             },
             Field {
+                id: "targets".into(),
+                label: String::new(),
+                description: String::new(),
+                choices: vec![
+                    choice("ci", "CI checks", ""),
+                    choice("docs", "Docs", "Build reference."),
+                ],
+                multiple: true,
+                secret: false,
+                initial: String::new(),
+                choices_only: true,
+            },
+            Field {
+                id: "tags".into(),
+                label: String::new(),
+                description: String::new(),
+                choices: vec![
+                    choice("smoke", "Smoke", "Fast subset."),
+                    choice("full", "Full", "Complete suite."),
+                ],
+                multiple: true,
+                secret: false,
+                initial: String::new(),
+                choices_only: false,
+            },
+            Field {
+                id: "plain_multi".into(),
+                label: String::new(),
+                description: String::new(),
+                choices: vec![choice("a", "", ""), choice("b", "", "")],
+                multiple: true,
+                secret: false,
+                initial: String::new(),
+                choices_only: true,
+            },
+            Field {
+                id: "plain_custom_multi".into(),
+                label: String::new(),
+                description: String::new(),
+                choices: vec![choice("a", "a", ""), choice("b", "B", "")],
+                multiple: true,
+                secret: false,
+                initial: String::new(),
+                choices_only: false,
+            },
+            Field {
                 id: cagents::chat::DENIAL_NOTE.into(),
                 label: "Note to Claude".into(),
                 description: "Sent only if you deny: why, or what to do instead.".into(),
@@ -4382,12 +4428,20 @@ fn requests_lines_includes_choice_descriptions_and_separates_field_label_and_des
     let text = requests_lines(AgentId::new(), &[request], Handles::default());
     assert!(
         text.contains(
-            "\n  --field Timeout=…  Use timeout=60 or timeout=300? (one of 60s, 300s, or an answer of your own)\
+            "\n  --field Timeout=…  Use timeout=60 or timeout=300? (or an answer of your own)\
              \n    60s  Fail fast on CI.\
              \n    300s  Allow cold caches.\
-             \n  --field store=… (one of pg, sqlite)\
+             \n  --field store=…\
              \n    pg  PostgreSQL: Production default.\
              \n    sqlite\
+             \n  --field targets=… (repeatable)\
+             \n    ci  CI checks\
+             \n    docs  Build reference.\
+             \n  --field tags=… (or an answer of your own; repeatable)\
+             \n    smoke  Fast subset.\
+             \n    full  Complete suite.\
+             \n  --field plain_multi=… (one of a, b; repeatable)\
+             \n  --field plain_custom_multi=… (one of a, b, or an answer of your own; repeatable)\
              \n  --field denial_note=…  Note to Claude: Sent only if you deny: why, or what to do instead.\
              \n  --field 'Use mode=fast?=…'  Mode\
              \n  --field 'Use mode=safe?=…'  Mode\n"
