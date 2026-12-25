@@ -678,6 +678,16 @@ class PublisherSignatures(unittest.TestCase):
         carried = draft / "assets/release-metadata-2.json"
         self.assertEqual(carried.read_bytes(), (candidate / "release-metadata.json").read_bytes())
 
+    def test_from_0_2_20_on_a_release_without_the_macos_build_is_not_published(self):
+        self.publish_draft_predecessors()
+        self.release("0.2.20", ["old", "new"])
+        for options in ([], ["--draft"], ["--push-tag"]):
+            self.assertRefused(self.publish("0.2.20", self.bundle("0.2.20", ["old"]), *options),
+                               "has no Apple Silicon build, and without one v0.2.20 could never be offered to everybody")
+        self.assertFalse((self.directory / "github/releases/v0.2.20").exists())
+        log = self.directory / "github/requests.log"
+        self.assertNotIn("--method", log.read_text() if log.exists() else "")
+
     def test_a_macos_release_published_during_bridge_validation_keeps_the_draft(self):
         self.drafted()
         self.release("0.2.6", ["new", "next"], generation=3)

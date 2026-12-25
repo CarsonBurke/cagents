@@ -662,7 +662,9 @@ pushing a tag any other way skips these checks.
    Only then does it push the tag, so a refused bundle leaves nothing on origin. It uploads to a draft
    it owns, downloads and compares the served bytes, then publishes. It never
    moves tags or overwrites a published release. Authentication stays in the
-   local `gh` configuration, outside the build environment.
+   local `gh` configuration, outside the build environment. From 0.2.20 it
+   refuses a bundle without the Apple Silicon build, which could never be
+   offered to everybody; `cut --macos-host MAC` adds it.
 
    The release is a prerelease then, and `latest` stays where it was: only
    those who name its version get it. Its number is used up. The command prints

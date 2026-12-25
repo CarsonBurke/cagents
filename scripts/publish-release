@@ -315,9 +315,10 @@ if [[ $ON_GITHUB == offer ]]; then
 fi
 
 # Require both desktop sets from 0.2.5, including drafts created with older
-# tooling. Historical drafts and the local release path keep their contracts.
+# tooling, and from 0.2.20 of every release: one published without them could
+# never be offered to everybody. Older ones keep their contracts.
 METADATA_CHECK_OPTIONS=()
-if { "$DRAFT" || [[ -n $ON_GITHUB ]]; } && ! version_after 0.2.5 "$VERSION"; then
+if "$FILE_LISTS" || { { "$DRAFT" || [[ -n $ON_GITHUB ]]; } && ! version_after 0.2.5 "$VERSION"; }; then
     METADATA_CHECK_OPTIONS=(--require-assets desktop)
 fi
 
@@ -684,6 +685,9 @@ check_file_lists() {
 if [[ -z $ON_GITHUB ]]; then
     select_platform_assets "$DIST_DIR" ''
     check_asset_set "$DIST_DIR"
+    if "$FILE_LISTS" && ! "$MACOS"; then
+        fail "$DIST_DIR has no Apple Silicon build, and without one $TAG could never be offered to everybody; cut it again with --macos-host MAC"
+    fi
 fi
 WORK_DIR=$(mktemp -d "${TMPDIR:-/var/tmp}/cagents-publish.XXXXXX")
 cleanup() { rm -rf -- "$WORK_DIR"; }
