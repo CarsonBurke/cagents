@@ -363,6 +363,13 @@ fn a_restore_that_was_cut_short_can_be_done_again_from_the_same_snapshot() {
         BetweenFiles,
         AfterFiles,
     }
+    // Another test's Git would briefly inherit the lock of a restore cut short.
+    let Some(_git) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_restore_that_was_cut_short_can_be_done_again_from_the_same_snapshot"
+    )) else {
+        return;
+    };
     let fixture = Fixture::new();
     let path = &fixture.worktree;
     let before = fixture.status();
