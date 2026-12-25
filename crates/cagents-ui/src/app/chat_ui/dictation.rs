@@ -226,6 +226,7 @@ impl Runtime {
                 composer_note::Standing::SendAgain,
                 attachment_inserts::SEND_AGAIN,
             );
+            let _ = self.present();
         }
     }
 }
@@ -1978,9 +1979,9 @@ impl Cagents {
     /// Ends session `id` where it is, in `target`, saying `problem` and that
     /// what waited for its last words didn't go.
     fn dictation_failed(&mut self, target: DictationTarget, id: SessionId, problem: &str) {
-        let Some(note) = self
+        let Some((note, sends)) = self
             .dictation_session(id)
-            .map(|session| session.failed(problem))
+            .map(|session| (session.failed(problem), session.send.is_some()))
         else {
             return;
         };
@@ -1988,6 +1989,12 @@ impl Cagents {
             *pane = None;
         }
         self.dictation_note(target, Some(note));
+        if let DictationTarget::Chat(chat) = target
+            && let Some(runtime) = self.chat_runtime_mut(chat)
+        {
+            runtime.composer_notes.declined = sends;
+            let _ = runtime.present();
+        }
     }
 
     /// The last words are in, so the pull request that waited for them is
@@ -2740,25 +2747,6 @@ pub(super) mod tests {
             runtime.composer_note(),
             Some("The microphone was disconnected, so dictation stopped.")
         );
-
-        // With a Send waiting for the last words, it says that didn't go.
-        let (mut app, card, target) = dictating("Hello", 5);
-        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-        hear(
-            &mut app,
-            Event::Error {
-                session: Some(SESSION),
-                kind: ErrorKind::InputLost,
-                message: "gone".to_owned(),
-            },
-        );
-        assert_eq!(draft(&app, card), "Hello");
-        assert_eq!(
-            super::super::tests::chat_runtime(&app, card).composer_note(),
-            Some(
-                "The microphone was disconnected, so dictation stopped. Your message wasn't sent."
-            )
-        );
     }
 
     #[test]
@@ -2771,6 +2759,33 @@ pub(super) mod tests {
         hear(&mut app, final_text("world"));
         hear(&mut app, stopped(SESSION));
         assert_eq!(draft(&app, card), "");
+    }
+
+    /// A microphone lost while a send waits for the last words says that the
+    /// message didn't go, in the chat and wherever the window speaks for one
+    /// that isn't shown.
+    #[test]
+    fn a_send_that_dictation_failed_says_that_it_did_not_go() {
+        let (mut app, card, target) = dictating("Hello", 5);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(super::super::tests::chat_runtime(&app, card).send_under_way());
+        assert_eq!(app.refused_send_reason(card), None);
+        hear(
+            &mut app,
+            Event::Error {
+                session: Some(SESSION),
+                kind: ErrorKind::InputLost,
+                message: "gone".to_owned(),
+            },
+        );
+        assert_eq!(draft(&app, card), "Hello");
+        assert!(!super::super::tests::chat_runtime(&app, card).send_under_way());
+        let said =
+            "The microphone was disconnected, so dictation stopped. Your message wasn't sent.";
+        assert_eq!(
+            app.refused_send_reason(card),
+            Some((false, said.to_owned()))
+        );
     }
 
     /// Enter while dictating into a draft that can't go now says why at

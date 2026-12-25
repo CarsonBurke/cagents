@@ -1518,7 +1518,7 @@ impl Cagents {
                         Some(path) => Gallery::figure(transcript, path, origin, handle),
                         None => Gallery::committed(transcript, &url, origin, handle),
                     };
-                    runtime.show_image(gallery);
+                    runtime.show_image(gallery, crate::interaction::key_pressed_control());
                     self.focus_image_viewer(target)
                 }
                 None => self.figure_command(target, id, Command::OpenSource),

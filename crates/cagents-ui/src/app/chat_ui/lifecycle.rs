@@ -1398,10 +1398,14 @@ impl Cagents {
         if session.is_unstarted() {
             return self.open_chat_draft(card, session);
         }
-        // A conversation whose close was refused still runs: the pane goes
-        // back to it rather than start another beside it.
+        // A conversation whose close was refused still runs, as does one whose
+        // agent outlived its pane: the pane goes back to it rather than start
+        // another beside it.
         let intent = if session.native_continuity.retains_provider()
             || self.reopens_refused_close(&session)
+            || self
+                .agent_left_without_pane(&session)
+                .is_some_and(|running| running.id == session.id)
         {
             chat::Intent::Restore
         } else {
@@ -1893,7 +1897,6 @@ impl Cagents {
     /// conversation's first message, once.
     pub(in crate::app) fn restore_saved_draft(&mut self, card: CardId, runtime: &mut Runtime) {
         runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
-        self.restore_unsent_answers(runtime);
         if let Some(messages) = self.chat_ui.unconfirmed.remove(&card) {
             runtime.commands.restore_unconfirmed(messages);
         }
@@ -1963,6 +1966,8 @@ impl Cagents {
         {
             runtime.note_attempt(note.text.clone());
         }
+        // Last, as they may join the draft.
+        self.restore_unsent_answers(runtime);
     }
 
     pub(in crate::app) fn shared_chat_has_local_work(&self, card: CardId) -> bool {
@@ -2308,6 +2313,11 @@ impl Cagents {
                 }
             }
 
+            let chat = runtime.session.id;
+            self.chat_ui
+                .unsent_answers
+                .retain(|answer| answer.chat != chat);
+            self.chat_ui.unsent_answers.extend(runtime.unsent_answers());
             if attachments.is_empty() {
                 self.chat_ui.draft_attachments.remove(&card);
             } else {
@@ -2371,6 +2381,16 @@ impl Cagents {
     /// stashing its unsent text would pin the string for the lifetime of the
     /// process with nothing able to read it back.
     pub(in crate::app) fn chat_discard(&mut self, card: CardId) {
+        self.chat_abandon_start(card);
+        self.forget_saved_chat_draft(card);
+        self.chat_ui.discard_card_entries(card);
+    }
+
+    /// Gives up `card`'s start under way and leaves the card what the reader
+    /// has not sent, for its close to keep, or for them if it stays after
+    /// all. A message sent before the start no longer goes by itself, but one
+    /// that waits for its channel still goes if the channel stays.
+    pub(in crate::app) fn chat_abandon_start(&mut self, card: CardId) {
         // What it leaves running is given up on its device after it has
         // left its channel.
         self.remember_closing_card_device(card);
@@ -2396,8 +2416,7 @@ impl Cagents {
             _ => {}
         }
         self.chat_forget(card);
-        self.forget_saved_chat_draft(card);
-        self.chat_ui.discard_card_entries(card);
+        self.chat_ui.resuming_on_attach.remove(&card);
     }
     pub(in crate::app) fn chat_capacity_guidance(&self, card: CardId) -> Option<&'static str> {
         (self.chat_ui.capacity_offers.contains(&card)
@@ -3088,7 +3107,7 @@ impl Cagents {
                     if named {
                         runtime.handoff_blocker().map(Cow::Borrowed)
                     } else {
-                        runtime.transition_blocker().map(Cow::Borrowed)
+                        runtime.local_return_blocker().map(Cow::Borrowed)
                     }
                 }
                 _ => None,
@@ -3173,11 +3192,13 @@ impl Cagents {
     pub(in crate::app) fn chat_has_parked_runtime(&self, card: CardId) -> bool {
         self.chat_ui.parked.contains_key(&card)
     }
+    /// Why the window can't go for a chat whose pane isn't live to say so.
     pub(in crate::app) fn parked_chat_restart_blocker(&self) -> Option<&'static str> {
         self.chat_ui
             .parked
             .values()
             .find_map(|runtime| runtime.restart_blocker())
+            .or_else(|| self.stashed_attachments_blocker())
     }
     /// The conversation a close of `card` would stop while it is working, or
     /// while something it left running goes on, and whether that is known.
@@ -3549,9 +3570,12 @@ impl Cagents {
             return Task::none();
         };
         let snapshot = match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime)) if session.launch.provider == Provider::Muse => {
+            Some(CardRuntime::Chat(runtime))
+                if matches!(session.launch.provider, Provider::Muse | Provider::Codex) =>
+            {
                 // The displayed mode can still be the draft preview. The
-                // recorded recipe carries explicit choices until Muse reports.
+                // recorded recipe carries explicit choices until the provider
+                // reports.
                 runtime.handle().map(|handle| handle.snapshot())
             }
             Some(CardRuntime::Chat(runtime)) => Some(runtime.snapshot.clone()),

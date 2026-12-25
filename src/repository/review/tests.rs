@@ -90,6 +90,11 @@ fn key(number: u64) -> PullRequestKey {
     }
 }
 
+/// A picture as a window sends it, which may be one no address names.
+fn picture(commit: &str, path: &str) -> CommittedPicture {
+    serde_json::from_value(serde_json::json!({ "commit": commit, "path": path })).unwrap()
+}
+
 fn oid(seed: char) -> Oid {
     Oid::parse(seed.to_string().repeat(40)).unwrap()
 }
@@ -259,6 +264,7 @@ fn each_operation_runs_the_services_own_commands() {
             key: key(7),
             before: Some(HOSTILE.into()),
         },
+        ReviewOperation::Picture(picture(&"a".repeat(40), "shots/--output=a.png")),
     ];
     for operation in operations {
         let github = operation.repository().is_some();
@@ -370,7 +376,21 @@ fn values_a_review_never_sends_are_refused() {
             number: 7,
         }),
     ];
-    for operation in unchecked {
+    let commit = "a".repeat(40);
+    let commit = commit.as_str();
+    let pictures = [
+        ("HEAD", "a.png"),
+        ("--batch-all-objects", "a.png"),
+        (&commit[..12], "a.png"),
+        (commit, "../a.png"),
+        (commit, "/etc/a.png"),
+        (commit, "shots/../../a.png"),
+        (commit, "a.png\0"),
+        (commit, ".env"),
+        (commit, ""),
+    ]
+    .map(|(commit, path)| ReviewOperation::Picture(picture(commit, path)));
+    for operation in unchecked.into_iter().chain(pictures) {
         let (result, commands) = answer(operation.clone());
         assert!(
             matches!(&result, Err(ReviewFailure::Refused(_))),

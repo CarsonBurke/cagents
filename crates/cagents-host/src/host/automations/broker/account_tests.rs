@@ -6,9 +6,9 @@ use crate::{
     agent::Provider,
     agent_execution::{Destination, HostedSession, Run, State},
     automations::{
-        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_RETRY, AWAITING_SIGN_IN, AWAITING_USAGE,
-        AccountReason, Automation, Definition, LeftAccount, LeftBecause, RunAccount, Schedule,
-        SchedulePattern, When,
+        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CONNECTION, AWAITING_RETRY,
+        AWAITING_SIGN_IN, AWAITING_USAGE, AccountReason, Automation, Definition, LeftAccount,
+        LeftBecause, RunAccount, Schedule, SchedulePattern, When,
     },
     chat,
     host::{
@@ -164,6 +164,18 @@ impl Fixture {
         settled(&self.host, run)
     }
 
+    /// Waits until `automation` is free for another run. Its last one lets go
+    /// of it once its agent is known to have stopped, which is after the run's
+    /// result is kept; one started before then is skipped.
+    fn let_go(&self, automation: &Automation) {
+        eventually("the automation being free for another run", || {
+            self.handle.tick(&self.host).unwrap();
+            let registry = self.handle.0.registry.lock().unwrap();
+            let automation = registry.automation(automation.id).unwrap();
+            automation.active_firing.is_none()
+        });
+    }
+
     fn account(&self, firing: &Firing) -> Option<crate::account::AccountId> {
         let agent = self.saved(firing).agent.unwrap();
         let registry = self.handle.0.registry.lock().unwrap();
@@ -205,12 +217,9 @@ impl Fixture {
 
     /// At most `slots` agents run at once.
     fn allow(&self, slots: usize) {
-        use crate::agent_execution::concurrency::{Limits, Setting};
+        use crate::agent_execution::concurrency::Setting;
         let mut registry = self.handle.0.registry.lock().unwrap();
-        registry.use_concurrency(Setting::fixed(Limits {
-            per_caller: slots,
-            total: slots,
-        }));
+        registry.use_concurrency(Setting::fixed(slots));
     }
 
     /// Brings the next look at the held run forward.
@@ -410,7 +419,7 @@ fn a_new_run_starts_on_an_account_with_room() {
     );
 
     // Its next run starts on the default again.
-    fixture.handle.tick(&fixture.host).unwrap();
+    fixture.let_go(&fixture.automation);
     fixture.has_room(default);
     let firing = fixture.fire();
     assert_eq!(fixture.account(&firing), Some(default.id()));
@@ -561,7 +570,7 @@ fn an_older_automation_on_the_default_goes_on_leaving_it() {
     );
 
     fixture.accounts.keep(default, UsageStatus::Limited, 1.0);
-    fixture.handle.tick(&fixture.host).unwrap();
+    fixture.let_go(&automation);
     let automation = {
         let registry = fixture.handle.0.registry.lock().unwrap();
         registry.automation(automation.id).unwrap()
@@ -827,13 +836,7 @@ fn a_signed_out_account_makes_one_notice() {
     assert_eq!(fixture.ended(&first).state, State::Succeeded);
     assert_eq!(fixture.ended(&second).state, State::Succeeded);
     assert!(fixture.is_over(&told));
-    // Its last run lets go of it once its agent is known to have stopped.
-    eventually("the automation being free for another run", || {
-        fixture.handle.tick(&fixture.host).unwrap();
-        let registry = fixture.handle.0.registry.lock().unwrap();
-        let automation = registry.automation(fixture.automation.id).unwrap();
-        automation.active_firing.is_none()
-    });
+    fixture.let_go(&fixture.automation);
     fixture.accounts.reported(
         default,
         UsageStatus::NeedsLogin,
@@ -883,6 +886,27 @@ fn a_run_the_models_capacity_stopped_goes_on_later() {
     fixture.due();
     let on = fixture.assert_went_on(&firing);
     assert!(on.contains("had no capacity"), "{on}");
+}
+
+/// Its other account has room, but would reach the provider no better.
+#[test]
+fn a_run_that_lost_its_connection_goes_on_later_where_it_was() {
+    if isolated("host::automations::broker::account_tests::a_run_that_lost_its_connection_goes_on_later_where_it_was").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("NO_NETWORK");
+    let firing = fixture.fire();
+    let said = fixture.waits(&firing, AWAITING_CONNECTION);
+    assert!(said.contains("lost its connection"), "{said}");
+    let on = fixture.account(&firing);
+    assert_eq!(fixture.prompts().len(), 1);
+    fixture.due();
+    let asked = fixture.assert_went_on(&firing);
+    assert!(
+        asked.contains("connection to your model was lost"),
+        "{asked}"
+    );
+    assert_eq!(fixture.account(&firing), on);
 }
 
 /// It may wait for days, so it holds neither an agent slot nor an update.
