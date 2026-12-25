@@ -267,7 +267,7 @@ fn a_command_left_running_is_listed_until_its_provider_drops_it() {
         )
     );
     let tally = agent_execution::tally(&chat.host);
-    assert_eq!((tally.working, tally.waiting), (0, 0));
+    assert_eq!(tally, crate::tray::AgentTally::default());
     chat.reports(|script| script.background = None);
     assert_eq!(listed(), (ActivityState::Idle, None, false));
     assert_eq!(chat.left(), []);
@@ -321,6 +321,41 @@ fn an_agent_is_idle_only_once_its_provider_is_up_and_says_so() {
     assert_eq!(chat.standing(), Standing::Working);
     chat.handle.fixture_lose_helper();
     assert_eq!(chat.standing(), Standing::Failed(Failure::Crashed));
+}
+
+/// The tray counts an agent as its row does: one a usage limit stopped is out
+/// of usage, though a subagent of its works on.
+#[test]
+fn the_tray_does_not_count_an_agent_out_of_usage_as_working() {
+    use crate::tray::AgentTally;
+    let chat = Helped::new();
+    let tally = || crate::host::agent_execution::tally(&chat.host);
+    chat.works();
+    let working = AgentTally {
+        working: 1,
+        ..AgentTally::default()
+    };
+    assert_eq!(tally(), working);
+    chat.reports(|script| {
+        script.failure = Some("You've hit your weekly limit · resets Nov 8, 8am".into());
+    });
+    assert_eq!(chat.standing(), Standing::Limited);
+    let limited = AgentTally {
+        limited: 1,
+        ..AgentTally::default()
+    };
+    assert_eq!(tally(), limited);
+    chat.reports(|script| script.activity = Some(ActivityState::Question));
+    let waiting = AgentTally {
+        waiting: 1,
+        ..AgentTally::default()
+    };
+    assert_eq!(tally(), waiting, "the user can still answer");
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.failure = None;
+    });
+    assert_eq!(tally(), working);
 }
 
 /// What its provider said of a failure stays after the person settled it.

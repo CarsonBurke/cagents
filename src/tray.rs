@@ -8,25 +8,33 @@
 pub struct AgentTally {
     pub working: usize,
     pub waiting: usize,
+    /// Those a usage limit stops.
+    pub limited: usize,
 }
 
 impl AgentTally {
-    /// "2 agents working · 1 waiting for you", or `None` when idle.
+    /// "2 agents working · 1 waiting for you · 1 out of usage", or `None`
+    /// when there is nothing to tell.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn summary(self) -> Option<String> {
-        let agents = |count: usize| match count {
-            1 => "1 agent".to_owned(),
-            count => format!("{count} agents"),
-        };
-        match (self.working, self.waiting) {
-            (0, 0) => None,
-            (working, 0) => Some(format!("{} working", agents(working))),
-            (0, waiting) => Some(format!("{} waiting for you", agents(waiting))),
-            (working, waiting) => Some(format!(
-                "{} working · {waiting} waiting for you",
-                agents(working)
-            )),
+        let mut summary = String::new();
+        for (count, what) in [
+            (self.working, "working"),
+            (self.waiting, "waiting for you"),
+            (self.limited, "out of usage"),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            // The first count says of what they all are.
+            let (separator, noun) = match (summary.is_empty(), count) {
+                (false, _) => (" · ", ""),
+                (true, 1) => ("", " agent"),
+                (true, _) => ("", " agents"),
+            };
+            summary.push_str(&format!("{separator}{count}{noun} {what}"));
         }
+        (!summary.is_empty()).then_some(summary)
     }
 }
 
@@ -56,6 +64,10 @@ mod service {
     const RESULT_TTL: Duration = Duration::from_secs(6);
     /// A failure stays long enough to be found on a later look at the menu.
     const FAILURE_TTL: Duration = Duration::from_secs(60);
+
+    /// How often to count again while an agent is out of usage: its limit ends
+    /// with time, which nothing announces.
+    const LIMIT_RECHECK: Duration = Duration::from_secs(60);
 
     /// What a finished tray action reports.
     type ActionResult = Result<String, String>;
@@ -489,7 +501,12 @@ mod service {
                     let counter = tokio::spawn(async move {
                         let mut last = initial_tally;
                         loop {
-                            tally_updates.notified().await;
+                            let update = tally_updates.notified();
+                            if last.limited == 0 {
+                                update.await;
+                            } else {
+                                let _ = tokio::time::timeout(LIMIT_RECHECK, update).await;
+                            }
                             // Off the tray's own thread: the daemon's lock can
                             // be held across slow work.
                             let read = Arc::clone(&tally);
@@ -654,7 +671,7 @@ mod service {
             assert_eq!(tray.tool_tip_description(), "Background service running");
             tray.tally = AgentTally {
                 working: 2,
-                waiting: 0,
+                ..AgentTally::default()
             };
             tray.finish(Err("Could not open".into()), Instant::now());
             assert_eq!(
@@ -665,13 +682,25 @@ mod service {
 
         #[test]
         fn agent_counts_read_as_one_line() {
-            let tally = |working, waiting| AgentTally { working, waiting }.summary();
-            assert_eq!(tally(0, 0), None);
-            assert_eq!(tally(1, 0).as_deref(), Some("1 agent working"));
-            assert_eq!(tally(0, 2).as_deref(), Some("2 agents waiting for you"));
+            let tally = |working, waiting, limited| {
+                AgentTally {
+                    working,
+                    waiting,
+                    limited,
+                }
+                .summary()
+            };
+            assert_eq!(tally(0, 0, 0), None);
+            assert_eq!(tally(1, 0, 0).as_deref(), Some("1 agent working"));
+            assert_eq!(tally(0, 2, 0).as_deref(), Some("2 agents waiting for you"));
+            assert_eq!(tally(0, 0, 1).as_deref(), Some("1 agent out of usage"));
             assert_eq!(
-                tally(3, 1).as_deref(),
+                tally(3, 1, 0).as_deref(),
                 Some("3 agents working · 1 waiting for you")
+            );
+            assert_eq!(
+                tally(0, 1, 2).as_deref(),
+                Some("1 agent waiting for you · 2 out of usage")
             );
         }
     }
