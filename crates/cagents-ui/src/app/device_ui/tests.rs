@@ -4136,6 +4136,68 @@ fn a_commit_that_finished_before_its_cancel_says_so() {
 }
 
 #[test]
+fn a_cancel_that_only_stopped_what_ran_after_the_commit_says_that() {
+    use crate::process::ProcessFailureKind::{Cancelled, Exit};
+    for (kind, expected) in [
+        (
+            Cancelled,
+            "The commit was made before it could be cancelled, \
+             but a hook that runs after it was stopped.\nno mail server",
+        ),
+        (
+            Exit,
+            "The commit finished before it could be cancelled, with a warning.\nno mail server",
+        ),
+    ] {
+        let mut app = committing();
+        drop(app.device_commit_slow(app.device_ui.generation, true));
+        drop(app.update_device(Action::CancelCommit));
+        let CommitOutcome::Created { oid, .. } = committed() else {
+            unreachable!();
+        };
+        commit_ends(
+            &mut app,
+            Ok(CommitOutcome::Created {
+                oid,
+                warnings: vec![git_ended(kind, "no mail server\n")],
+            }),
+        );
+        assert_eq!(app.device_ui.notice.as_deref(), Some(expected));
+        assert!(app.device_ui.output.starts_with("Committed aaaaaaaa."));
+        assert!(app.device_ui.commit_message.is_empty());
+    }
+}
+
+/// After a crash, a message that was committed must not come back as unsent.
+#[test]
+fn how_a_commit_ended_is_saved_with_the_window() {
+    let unsent = |app: &Cagents| app.unsent_text().device_commits.len();
+    let mut app = committing();
+    app.persist();
+    app.navigation_save = None;
+    assert_eq!(unsent(&app), 1);
+
+    drop(app.update(Message::Device(Action::Committed {
+        generation: app.device_ui.generation,
+        result: Err("Commit rejected".into()),
+    })));
+    assert_eq!(unsent(&app), 1);
+
+    drop(
+        app.update(Message::Device(Action::Git(GitOperation::Commit {
+            message: "Fix startup".into(),
+        }))),
+    );
+    app.navigation_save = None;
+    drop(app.update(Message::Device(Action::Committed {
+        generation: app.device_ui.generation,
+        result: Ok(committed()),
+    })));
+    assert!(app.navigation_save.is_some());
+    assert_eq!(unsent(&app), 0);
+}
+
+#[test]
 fn a_commit_that_a_hook_stops_shows_all_that_the_hook_printed() {
     let printed: Vec<_> = (1..=30).map(|line| format!("check {line}")).collect();
     let mut app = committing();

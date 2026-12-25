@@ -2,8 +2,9 @@
 //! cancel it, and hooks may take minutes.
 
 use super::*;
-use crate::repository::CommitOutcome;
-use crate::sidebar::{MutationReportOutcome, commit_report};
+use crate::process::ProcessFailureKind;
+use crate::repository::{CommitOutcome, MutationFailure};
+use crate::sidebar::{MutationReport, MutationReportOutcome, commit_report};
 
 /// How long a commit runs before its Cancel is offered, and between looks at
 /// whether the device can stop it. Most commits finish sooner.
@@ -82,7 +83,7 @@ impl Cagents {
             // It may have ended after Git had made the commit.
             .unwrap_or_else(|error| {
                 Ok(CommitOutcome::OutcomeUnknown {
-                    failure: crate::repository::MutationFailure::Rejected {
+                    failure: MutationFailure::Rejected {
                         reason: format!("Git worker failed: {error}"),
                     },
                 })
@@ -142,6 +143,15 @@ impl Cagents {
             Ok(CommitOutcome::Created { oid, .. }) => Some(format!("Committed {}.", oid.short())),
             _ => None,
         };
+        let hook_stopped = matches!(
+            &result,
+            Ok(CommitOutcome::Created { warnings, .. })
+                if warnings.iter().any(|warning| matches!(
+                    warning,
+                    MutationFailure::Process(process)
+                        if process.kind == ProcessFailureKind::Cancelled
+                ))
+        );
         let (report, _) = commit_report(result);
         let report = report.map(|report| {
             if cancelled {
@@ -162,33 +172,49 @@ impl Cagents {
                 .collect::<Vec<_>>()
                 .join("\n\n");
         }
-        let said = report.map(|report| {
-            // This dialog reads the status only when it is asked to.
-            let uncertain = match report.outcome {
-                MutationReportOutcome::Uncertain => "The commit may or may not have been created.",
-                MutationReportOutcome::CancelledUncertain => {
-                    "The commit was cancelled, but it may have been created first."
-                }
-                _ => return report.into_single_text(None),
-            };
-            [uncertain, CHECK_STATUS, report.cause.trim()]
-                .join(" ")
+        self.device_ui.notice = if cancelled && made.is_some() {
+            Some(match report {
+                None => "The commit finished before it could be cancelled.".to_owned(),
+                Some(report) if hook_stopped => format!(
+                    "The commit was made before it could be cancelled, but a hook that runs \
+                     after it was stopped.\n{}",
+                    // The rest is what the hook printed.
+                    report.cause.trim_start_matches("It was cancelled.").trim()
+                )
                 .trim_end()
-                .to_owned()
-        });
-        let late = (cancelled && made.is_some())
-            .then(|| "The commit finished before it could be cancelled.".to_owned());
-        self.device_ui.notice = match (late, said) {
-            (Some(late), Some(said)) => Some(format!("{late}\n{said}")),
-            (late, said) => late.or(said),
+                .to_owned(),
+                Some(report) => format!(
+                    "The commit finished before it could be cancelled, with a warning.\n{}",
+                    report.cause.trim()
+                ),
+            })
+        } else {
+            report.map(commit_notice)
         };
-        // The Cancel that had the keyboard is gone.
+        // The Cancel that had the keyboard is gone. The person may have gone on
+        // to another field while the commit was stopping.
         if cancelled && self.device_ui.open {
-            iced::widget::operation::focus(widget::Id::new(MESSAGE_ID))
+            crate::interaction::focus_if_free(widget::Id::new(MESSAGE_ID))
         } else {
             Task::none()
         }
     }
+}
+
+/// What the dialog says of a commit that did not end well.
+fn commit_notice(report: MutationReport) -> String {
+    // This dialog reads the status only when it is asked to.
+    let uncertain = match report.outcome {
+        MutationReportOutcome::Uncertain => "The commit may or may not have been created.",
+        MutationReportOutcome::CancelledUncertain => {
+            "The commit was cancelled, but it may have been created first."
+        }
+        _ => return report.into_single_text(None),
+    };
+    [uncertain, CHECK_STATUS, report.cause.trim()]
+        .join(" ")
+        .trim_end()
+        .to_owned()
 }
 
 fn slow_after_a_moment(generation: u64) -> Task<Message> {
