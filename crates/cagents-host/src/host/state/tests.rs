@@ -3403,6 +3403,8 @@ fn a_stop_refused_for_native_work_names_confirmation_unless_emptiness_was_demand
 /// the daemon would still cut it off.
 #[test]
 fn an_opening_reader_holds_back_a_stop_and_an_update() {
+    use crate::update::impact::Policy;
+
     let mut state = test_host();
     let reader = crate::chat::fresh_session(
         crate::agent::Provider::Claude,
@@ -3440,7 +3442,7 @@ fn an_opening_reader_holds_back_a_stop_and_an_update() {
     };
     let impact = state.upgrade_impact(Policy::WhenIdle).unwrap();
     assert!(waits(&impact), "{impact:?}");
-    // A page opened after the review is caught again when the update commits.
+    // Still open when the update commits, the page holds that back too.
     let refused = state
         .validate_upgrade_capability(&impact.capability, Instant::now())
         .unwrap_err();
