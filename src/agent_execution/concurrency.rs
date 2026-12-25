@@ -477,11 +477,6 @@ pub fn save_to(directory: &Path, limits: Limits) -> io::Result<()> {
         })
 }
 
-/// Replaces this installation's configured limits.
-pub fn save(limits: Limits) -> std::io::Result<()> {
-    save_to(&directory()?, limits)
-}
-
 /// The limits a daemon applies, read again from their file whenever it
 /// changes, so a new setting takes effect without a restart.
 #[cfg(feature = "host")]
