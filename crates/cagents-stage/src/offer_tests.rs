@@ -126,6 +126,59 @@ fn a_version_that_cannot_use_the_copies_is_not_offered() {
 }
 
 #[test]
+fn a_successful_try_out_clears_an_expired_failure_for_that_tree() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    let flag = world.install.prefix().join("allow-try-out");
+    let gated = format!(
+        "[ -f '{}' ] && {OK} || echo '{{\"ok\":false,\"reason\":\"temporarily busy\"}}'",
+        flag.display()
+    );
+    world.publish("0.2.21", &version("0.2.21", &gated), &[]);
+    assert_eq!(offer(&world).unwrap_err().to_string(), "temporarily busy");
+    assert_eq!(world.install.state().failed.len(), 1);
+
+    // Expire the temporary pause and allow the next try-out to succeed.
+    let lock = world.install.lock().unwrap();
+    world
+        .install
+        .update_state(&lock, |state| {
+            state.failed[0].retry = Some(state.failed[0].at);
+        })
+        .unwrap();
+    drop(lock);
+    fs::write(&flag, "").unwrap();
+
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.21");
+    assert!(world.install.state().failed.is_empty());
+}
+
+#[test]
+fn a_concurrent_permanent_refusal_during_try_out_is_preserved() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let outcome = world.stager(false).offer(&mut |event| {
+        if matches!(event, Event::Trying { .. }) {
+            let name = world.install.state().staged.unwrap().tree;
+            let tree = world.install.tree(&name).unwrap();
+            let lock = world.install.lock().unwrap();
+            world
+                .install
+                .refuse(&lock, &tree, "somebody went back", None)
+                .unwrap();
+        }
+    });
+    assert!(matches!(outcome, Err(Error::Busy)), "{outcome:?}");
+    assert!(next(&world).is_none());
+    let failed = world.install.state().failed;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].version, "0.2.21");
+    assert_eq!(failed[0].reason, "somebody went back");
+    assert_eq!(failed[0].retry, None);
+}
+
+#[test]
 fn a_version_without_a_way_back_is_not_offered() {
     let _alone = alone();
     let world = World::new("0.2.20", &version("0.2.20", "exit 1"));
