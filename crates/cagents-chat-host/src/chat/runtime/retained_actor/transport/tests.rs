@@ -187,6 +187,8 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
                 marker.to_string_lossy().into_owned(),
             ],
             prepared_identity: Some(prepared),
+            launch: None,
+            acp: None,
             environment: source.launch.recipe.environment.clone(),
             working_directory: cwd.clone(),
             directory_fd: None,
@@ -195,7 +197,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
             mailbox_batches: 0,
             provider_directory_observed: false,
             recovery_environment: BTreeMap::new(),
-            opening: None,
+            opening: Vec::new(),
         }
     };
     let reject = || {
@@ -422,6 +424,8 @@ while IFS= read -r frame; do :; done
             orphaned.to_string_lossy().into_owned(),
         ],
         prepared_identity: adapter.provider_metadata().prepared_claude_identity(),
+        launch: None,
+        acp: None,
         environment: source.launch.recipe.environment.clone(),
         working_directory: cwd.clone(),
         directory_fd: None,
@@ -430,7 +434,7 @@ while IFS= read -r frame; do :; done
         mailbox_batches: 0,
         provider_directory_observed: false,
         recovery_environment: BTreeMap::new(),
-        opening: None,
+        opening: Vec::new(),
     };
     let server = Server::start(startup, &control, || Ok(()), || {}).unwrap();
     let provider = server.identity.record.root.clone();
@@ -927,21 +931,17 @@ fn removed_or_replaced_home_can_only_adopt_the_exact_helper_for_close() {
         // obtaining its typed adapter identity from real preparation.
         // Fake provider argv is intentionally independent of Claude flags;
         // the adapter selection still comes from the real constructor.
-        let prepared = chat::protocol::create(&source.launch)
-            .unwrap()
-            .1
-            .provider_metadata()
-            .prepared_claude_identity()
-            .unwrap();
+        let (_, adapter) = chat::protocol::create(&source.launch).unwrap();
+        let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
         let mut spec = ProcessSpec::from(&source.launch.recipe);
         spec.execution = Some(Arc::new(ExecutionContext::capture(&cwd).unwrap()));
         let original = Owner(
             RemoteActor::spawn(
                 spec,
                 source.clone(),
-                Some(prepared),
+                prepared,
                 BTreeMap::new(),
-                None,
+                Vec::new(),
                 |_| {},
             )
             .unwrap(),
@@ -1163,10 +1163,7 @@ exec /bin/sleep 60
     uuid::Uuid::parse_str(&issued_session).unwrap();
     let public_arguments = spec.arguments.clone();
     assert!(spec.execution.is_none()); // ordinary, no inherited startup directory FD
-    let prepared = adapter
-        .provider_metadata()
-        .prepared_claude_identity()
-        .unwrap();
+    let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
     struct Owner(RemoteActor);
     impl Drop for Owner {
         fn drop(&mut self) {
@@ -1178,9 +1175,9 @@ exec /bin/sleep 60
         RemoteActor::spawn(
             spec,
             source.clone(),
-            Some(prepared),
+            prepared,
             BTreeMap::new(),
-            None,
+            Vec::new(),
             |_| {},
         )
         .unwrap(),
@@ -1342,19 +1339,15 @@ fn helper_restores_descriptor_seal_before_any_provider_exec() {
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let _lease = crate::daemon::HostLease::acquire(&paths, source.proof.as_ref().unwrap()).unwrap();
     let context = Arc::new(ExecutionContext::capture(root.path()).unwrap());
-    let prepared = chat::protocol::create(&source.launch)
-        .unwrap()
-        .1
-        .provider_metadata()
-        .prepared_claude_identity()
-        .unwrap();
+    let (_, adapter) = chat::protocol::create(&source.launch).unwrap();
+    let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
     let mut spec = ProcessSpec::from(&source.launch.recipe);
     spec.execution = Some(context.clone());
     let limit = crate::descriptor_limit::test_support::raise_with_fixture_limit();
     // This execs the real retained-helper entry and its real provider
     // spawning path. Omitting the entry seal leaks both inherited FDs.
     let actor =
-        RemoteActor::spawn(spec, source, Some(prepared), BTreeMap::new(), None, |_| {}).unwrap();
+        RemoteActor::spawn(spec, source, prepared, BTreeMap::new(), Vec::new(), |_| {}).unwrap();
     struct Owner(RemoteActor);
     impl Drop for Owner {
         fn drop(&mut self) {
@@ -4768,20 +4761,16 @@ fn adopted_real_helper_reclaims_prior_acknowledgements_before_more_than_capacity
     *'"type":"user"'*) printf 'unexpected prompt\n' >> prompts ;;
   esac
 done"#;
-    let prepared = chat::protocol::create(&source.launch)
-        .unwrap()
-        .1
-        .provider_metadata()
-        .prepared_claude_identity()
-        .unwrap();
+    let (_, adapter) = chat::protocol::create(&source.launch).unwrap();
+    let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
     let mut spec = ProcessSpec::from(&source.launch.recipe);
     spec.arguments = vec!["-c".into(), script.into()];
     let actor = RemoteActor::spawn(
         spec,
         source.clone(),
-        Some(prepared),
+        prepared,
         BTreeMap::new(),
-        None,
+        Vec::new(),
         |_| {},
     )
     .unwrap();
@@ -5159,20 +5148,15 @@ fn a_helper_from_before_courier_steers_reads_every_courier_input_it_is_sent() {
         InputPayload::IdlePrompt { steer: true, .. }
     ));
 
-    // And a helper that predates the field is never asked to steer.
+    // And a helper that predates either field is never asked to steer, nor
+    // taken for one whose turns take messages.
     let mut resident = serde_json::to_value(RemoteActor::fixture().state().as_ref()).unwrap();
-    assert!(
-        resident
-            .as_object_mut()
-            .unwrap()
-            .remove("steers_courier")
-            .is_some()
-    );
-    assert!(
-        !serde_json::from_value::<Resident>(resident)
-            .unwrap()
-            .steers_courier
-    );
+    for field in ["steers_courier", "takes_courier_steers"] {
+        let known = resident.as_object_mut().unwrap().remove(field);
+        assert!(known.is_some(), "{field}");
+    }
+    let older = serde_json::from_value::<Resident>(resident).unwrap();
+    assert!(!older.steers_courier && !older.takes_courier_steers);
 }
 
 /// The helper sends how its provider reads each pending request, so a
@@ -5509,54 +5493,69 @@ fn an_exited_conversation_shows_the_schedule_the_daemon_keeps() {
 }
 
 #[test]
-fn retained_actor_adapter_factory_supports_all_json_lines_providers_and_rejects_codex() {
+fn a_helper_makes_the_adapter_prepared_for_every_json_lines_provider_and_none_for_codex() {
     use crate::agent::Provider;
+    use chat::protocol::{Prepared, create_prepared};
 
+    let home = tempfile::tempdir().unwrap();
     let make_launch = |provider: Provider, program: &str| chat::Launch {
         provider,
         recipe: crate::model::LaunchRecipe {
             program: program.into(),
             arguments: Vec::new(),
             working_directory: "/var/tmp".into(),
-            environment: BTreeMap::new(),
+            environment: BTreeMap::from([(
+                "HOME".into(),
+                home.path().to_string_lossy().into_owned(),
+            )]),
             unset_environment: Default::default(),
         },
         session_id: None,
         draft_model: None,
     };
-
-    // Claude requires PreparedIdentity; omitting it fails cleanly.
-    let claude = make_launch(Provider::Claude, "claude");
-    assert!(server::create_retained_adapter(&claude, None).is_err());
-    let prepared = chat::protocol::create(&claude)
-        .unwrap()
-        .1
-        .provider_metadata()
-        .prepared_claude_identity()
-        .unwrap();
-    let (claude_spec, _) =
-        server::create_retained_adapter(&claude, Some(prepared.clone())).unwrap();
-    assert!(matches!(claude_spec.transport, TransportSpec::JsonLines));
-
-    // OMP, Antigravity, and Muse all construct JsonLines adapters without Claude PreparedIdentity.
+    let mut claude_identity = None;
     for (provider, program) in [
+        (Provider::Claude, "claude"),
         (Provider::Omp, "omp"),
         (Provider::Antigravity, "agy"),
         (Provider::Muse, "muse"),
     ] {
         assert!(supports_retained_json_lines(provider));
         let launch = make_launch(provider, program);
-        let (spec, _) = server::create_retained_adapter(&launch, None).unwrap();
+        let (spec, adapter) = chat::protocol::create_for_start(&launch).unwrap();
+        let prepared = Prepared::of(&launch, adapter.as_ref()).unwrap();
+        let (made, _) = create_prepared(prepared.clone()).unwrap();
         assert!(
-            matches!(spec.transport, TransportSpec::JsonLines),
+            matches!(made.transport, TransportSpec::JsonLines),
             "expected JsonLines transport for {provider:?}"
         );
+        assert_eq!(made.arguments, spec.arguments, "{provider:?}");
+        // Only Oh My Pi's command line says all that was decided for it.
+        let undecided = Prepared {
+            claude: None,
+            acp: None,
+            ..prepared.clone()
+        };
+        assert_eq!(
+            create_prepared(undecided).is_ok(),
+            provider == Provider::Omp,
+            "{provider:?}"
+        );
+        if provider == Provider::Claude {
+            claude_identity = prepared.claude;
+        }
     }
 
     // Codex uses the Unix WebSocket native holder and is rejected here.
     assert!(!supports_retained_json_lines(Provider::Codex));
-    let codex = make_launch(Provider::Codex, "codex");
-    assert!(server::create_retained_adapter(&codex, None).is_err());
+    assert!(
+        create_prepared(Prepared {
+            launch: make_launch(Provider::Codex, "codex"),
+            claude: None,
+            acp: None,
+        })
+        .is_err()
+    );
 
     // Startup::prepared_identity preserves legacy non-Option JSON shape for Some(..)
     // and round-trips None cleanly for non-Claude JsonLines providers.
@@ -5565,7 +5564,9 @@ fn retained_actor_adapter_factory_supports_all_json_lines_providers_and_rejects_
         source: fixture_source(),
         program: "/bin/cat".into(),
         arguments: Vec::new(),
-        prepared_identity: Some(prepared),
+        prepared_identity: claude_identity,
+        launch: None,
+        acp: None,
         environment: BTreeMap::new(),
         working_directory: "/var/tmp".into(),
         directory_fd: None,
@@ -5574,7 +5575,7 @@ fn retained_actor_adapter_factory_supports_all_json_lines_providers_and_rejects_
         mailbox_batches: 0,
         provider_directory_observed: false,
         recovery_environment: BTreeMap::new(),
-        opening: None,
+        opening: Vec::new(),
     };
     let encoded_some = serde_json::to_value(&claude_startup).unwrap();
     assert!(encoded_some["prepared_identity"].is_object());
@@ -5583,7 +5584,7 @@ fn retained_actor_adapter_factory_supports_all_json_lines_providers_and_rejects_
     assert!(decoded_some.prepared_identity.is_some());
 
     // An older daemon names no row to open with, and a named one arrives whole.
-    assert!(decoded_some.opening.is_none());
+    assert!(decoded_some.opening.is_empty());
     let opening = chat::Item {
         id: "opening".into(),
         role: chat::Role::System,
@@ -5597,10 +5598,10 @@ fn retained_actor_adapter_factory_supports_all_json_lines_providers_and_rejects_
         started_at: None,
         at: None,
     };
-    claude_startup.opening = Some(opening.clone());
+    claude_startup.opening = vec![opening.clone()];
     let encoded = serde_json::to_vec(&claude_startup).unwrap();
     let decoded: Startup = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(decoded.opening, Some(opening));
+    assert_eq!(decoded.opening, [opening]);
 
     claude_startup.source.launch.provider = Provider::Omp;
     claude_startup.prepared_identity = None;

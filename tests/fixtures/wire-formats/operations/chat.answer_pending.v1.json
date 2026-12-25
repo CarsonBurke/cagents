@@ -1,0 +1,59 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatAnswerPending"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatAnswerPendingReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::ChatAnswerPending": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "chat_id",
+          "Bytes"
+        ],
+        [
+          "token",
+          "Str"
+        ],
+        [
+          "action",
+          "Str"
+        ],
+        [
+          "answers",
+          {
+            "Seq": {
+              "Container": "cagents::terminal::ipc::named::PendingFieldAnswer"
+            }
+          }
+        ],
+        [
+          "expires_at_ms",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatAnswerPendingReply": "UnitStruct",
+    "cagents::terminal::ipc::named::PendingFieldAnswer": {
+      "Struct": [
+        [
+          "field",
+          "Str"
+        ],
+        [
+          "values",
+          {
+            "Seq": "Str"
+          }
+        ]
+      ]
+    }
+  }
+}

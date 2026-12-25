@@ -1302,17 +1302,13 @@ exec /bin/cat >/dev/null
     assert_ne!(first_path, second_path);
     first.close().await;
     assert!(first_path.starts_with(fixture.path().canonicalize().unwrap()));
-    // Reclamation needs a complete census. The focused codex_temp tests
-    // cover that proof and retention under churn independently.
-    #[cfg(target_os = "macos")]
     assert!(
         first_path.is_dir(),
-        "Darwin retains potentially occupied directories"
+        "the daemon's sweep finds out who uses it"
     );
     assert!(second_path.is_dir());
     second.close().await;
-    #[cfg(target_os = "macos")]
-    assert!(second_path.is_dir());
+    assert!(!second_path.exists());
 }
 
 #[tokio::test]
@@ -1348,6 +1344,185 @@ async fn logout_selects_the_managed_home_and_refuses_the_system_account() {
         Some(Some(home.as_os_str()))
     );
     assert!(logout(Account::system(Provider::Codex)).await.is_err());
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn explicit_signed_out_checks_reject_empty_or_malformed_answers() {
+    assert!(claude_confirms_signed_out(&json!({"loggedIn": false})));
+    for value in [
+        json!({}),
+        json!(null),
+        json!({"loggedIn": true}),
+        json!({"loggedIn": null}),
+        json!({"loggedIn": "false"}),
+    ] {
+        assert!(!claude_confirms_signed_out(&value), "{value}");
+    }
+
+    for value in [
+        json!({"account": null, "requiresOpenaiAuth": true}),
+        json!({"account": null, "requiresOpenaiAuth": false}),
+    ] {
+        assert!(codex_confirms_signed_out(&value), "{value}");
+    }
+    for value in [
+        json!({}),
+        json!(null),
+        json!({"account": {"type": "chatgpt", "email": "user@example.com"}}),
+        json!({"account": {"type": "apiKey"}}),
+        json!({"account": false}),
+    ] {
+        assert!(!codex_confirms_signed_out(&value), "{value}");
+    }
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn logout_confirms_signed_out_on_nonzero_exit() {
+    use super::super::{
+        home::Homes,
+        registry::{Registered, Store},
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD: &str = "CAGENTS_LOGOUT_RECOVERY_FIXTURE";
+    let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let tmp = root.join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let claude = bin.join("claude");
+        std::fs::write(
+            &claude,
+            r#"#!/bin/sh
+if [ "$1 $2" = "auth logout" ]; then
+    exit 1
+fi
+if [ "$1 $2 $3" = "auth status --json" ]; then
+    IFS= read -r status < "$CLAUDE_CONFIG_DIR/status" || true
+    printf '%s' "$status"
+    exit 1
+fi
+exit 2
+"#,
+        )
+        .unwrap();
+        make_executable(&claude);
+        let codex = bin.join("codex");
+        std::fs::write(
+            &codex,
+            r#"#!/bin/sh
+if [ "$1" = logout ]; then
+    exit 1
+fi
+if [ "$1" = app-server ]; then
+    IFS= read -r mode < "$CODEX_HOME/mode" || true
+    while IFS= read -r line; do
+        case "$line" in
+            *'"method":"initialize"'*)
+                printf '%s\n' '{"id":1,"result":{"userAgent":"fixture"}}'
+                ;;
+            *'"method":"account/read"'*)
+                case "$mode" in
+                    signed-out) printf '%s\n' '{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}' ;;
+                    empty) printf '%s\n' '{"id":2,"result":{}}' ;;
+                    error) printf '%s\n' '{"id":2,"error":{"code":-32000,"message":"not logged in"}}' ;;
+                    signed-in) printf '%s\n' '{"id":2,"result":{"account":{"type":"chatgpt","email":"user@example.com"}}}' ;;
+                    crash) exit 2 ;;
+                esac
+                ;;
+        esac
+    done
+    exit 0
+fi
+exit 2
+"#,
+        )
+        .unwrap();
+        make_executable(&codex);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "account::probe::tests::logout_confirms_signed_out_on_nonzero_exit",
+            ])
+            .env_clear()
+            .env(CHILD, &root)
+            .env("HOME", &root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", &tmp)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let search = std::env::join_paths([
+        root.join("bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .unwrap();
+    SHELL_PATH.set(Some(search)).unwrap();
+    let homes = Homes::installation().unwrap();
+    let store = Store::installation().unwrap();
+    let register_pending_sign_out = |provider| {
+        let (key, home) = homes.create(provider, None).unwrap();
+        store
+            .update(|registry| {
+                registry
+                    .register(
+                        Registered {
+                            key,
+                            provider,
+                            linked_home: None,
+                            label: None,
+                            email: None,
+                            organization: None,
+                            added_at: 1,
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                registry.record_sign_out_pending(key);
+            })
+            .unwrap();
+        (Account::managed(provider, key, home.clone()), home)
+    };
+    let (claude_account, claude_home) = register_pending_sign_out(Provider::Claude);
+    let (codex_account, codex_home) = register_pending_sign_out(Provider::Codex);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    std::fs::write(claude_home.join("status"), r#"{"loggedIn":false}"#).unwrap();
+    assert!(runtime.block_on(logout(claude_account.clone())).is_ok());
+    for rejected in [
+        "{}",
+        r#"{"loggedIn":true,"email":"user@example.com"}"#,
+        r#"{"loggedIn":null}"#,
+        "not json",
+        "",
+    ] {
+        std::fs::write(claude_home.join("status"), rejected).unwrap();
+        let result = runtime.block_on(logout(claude_account.clone()));
+        assert!(result.is_err(), "claude must refuse {rejected:?}");
+    }
+
+    std::fs::write(codex_home.join("mode"), "signed-out").unwrap();
+    assert!(runtime.block_on(logout(codex_account.clone())).is_ok());
+    for rejected in ["empty", "error", "signed-in", "crash"] {
+        std::fs::write(codex_home.join("mode"), rejected).unwrap();
+        let result = runtime.block_on(logout(codex_account.clone()));
+        assert!(result.is_err(), "codex must refuse {rejected}");
+    }
 }
 
 /// A shell's startup files decide where a terminal finds the CLI, and

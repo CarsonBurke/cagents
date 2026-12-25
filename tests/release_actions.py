@@ -46,7 +46,19 @@ def checksum_file(directory, name, members):
 GH = r"""#!/bin/bash
 echo "$*" >> "$FIXTURE/gh.log"
 case "$1 $2" in
-    "release list") cat "$FIXTURE/published" 2>/dev/null ;;
+    "release list")
+        # A release in "held" is a prerelease.
+        if [[ " $* " == *" --exclude-pre-releases "* && -e $FIXTURE/held ]]; then
+            grep -vxFf "$FIXTURE/held" "$FIXTURE/published" || :
+        else
+            cat "$FIXTURE/published" 2>/dev/null
+        fi ;;
+    "release download")
+        # "leads" says which release each one names, as TAG NAME VERSION, and otherwise it is v0.2.4.
+        tag=$3
+        while [[ $1 != --dir ]]; do shift; done
+        version=$(sed -n "s/^$tag $4 //p" "$FIXTURE/leads" 2>/dev/null)
+        printf '{"version":"%s"}\n' "${version:-0.2.4}" > "$2/$4" ;;
     "api --hostname")
         case $4 in
             repos/*/git/ref/tags/*)
@@ -66,6 +78,8 @@ case "$1 $2" in
         case $4 in
             repos/*/*)
                 case $4 in
+                    repos/*/environments/update-status) cat "$FIXTURE/environment" ;;
+                    repos/*/environments/update-status/deployment-branch-policies) cat "$FIXTURE/policies" ;;
                     repos/*/actions/workflows/release.yml/runs) cat "$FIXTURE/prepared-runs" ;;
                     repos/*/actions/runs/*/attempts/*/jobs)
                         attempt=${4%/jobs}
@@ -130,11 +144,11 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs.admit.result == 'success'", build)
         self.assertIn("needs: [admit, build, build-macos, build-macos-fallback, files]", sign)
         self.assertIn("needs.files.result == 'success'", sign)
-        self.assertIn("needs: [admit, build, build-macos, build-macos-fallback]", files)
+        self.assertIn("needs: [admit, qualify, build, build-macos, build-macos-fallback]", files)
         self.assertNotIn("RELEASE_SIGNING_KEY", files)
+        self.assertIn("github.event_name == 'push'", sign.split("    steps:", 1)[0])
         for job in (files, sign):
-            self.assertIn("github.event_name == 'push'", job)
-            self.assertIn("needs.admit.result == 'success'", job)
+            self.assertIn("needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'", job)
             self.assertIn("needs.build.result == 'success'", job)
             self.assertIn("(needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')", job)
         self.assertIn("COMMIT: ${{ needs.admit.outputs.commit }}", sign)
@@ -151,10 +165,8 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'", macos)
         self.assertIn("needs.qualify.result == 'success' && inputs.verify_macos", macos)
         self.assertIn("needs: [admit, qualify, build-macos-shard, build-macos]", macos_fallback)
-        self.assertIn("runs-on: macos-14", macos_fallback)
+        self.assertIn("runs-on: macos-26", macos_fallback)
         self.assertIn("!cancelled()", macos_fallback)
-        self.assertIn("(needs.build-macos-shard.result == 'cancelled' || needs.build-macos.result == 'cancelled')",
-                      macos_fallback)
         self.assertIn("ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}", macos_fallback)
         self.assertNotIn("RELEASE_SIGNING_KEY", macos_fallback)
         self.assertRegex(workflow(), r"(?m)^      verify_macos:\n        description: .+\n"
@@ -162,6 +174,42 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("github.event_name == 'push'", sign)
         self.assertIn("needs: [admit, sign]", release_jobs["publish"])
         self.assertIn("  cancel-in-progress: false\n", workflow())
+
+    def test_the_mac_fallback_runs_for_want_of_a_runner_and_not_after_a_failed_step(self):
+        release_jobs = jobs()
+        condition = " ".join(release_jobs["build-macos-fallback"].split("    if: >-\n", 1)[1]
+                             .split("    runs-on:", 1)[0].split())
+        for name, value in ((r"&&", " and "), (r"\|\|", " or "), (r"!(?!=)", " not "), (r"\binputs\.verify_macos\b", "True"),
+                            (r"needs\.([\w-]+)\.result", r"result['\1']"),
+                            (r"needs\.([\w-]+)\.outputs\.(\w+)", r"outputs.get('\1.\2', '')")):
+            condition = re.sub(name, value, condition)
+
+        def runs(shard, bundle, *failed, cancelled=False):
+            return eval(condition, {"cancelled": lambda: cancelled, "outputs": dict.fromkeys(failed, "true"), "result": {
+                "admit": "skipped", "qualify": "success", "build-macos-shard": shard, "build-macos": bundle}})
+
+        # Nobody has seen which result GitHub gives a job without a runner, so any will do.
+        for lost in ("failure", "cancelled", "skipped", ""):
+            self.assertTrue(runs(lost, "skipped"))
+            self.assertTrue(runs("success", lost))
+            self.assertTrue(runs("skipped", lost))
+            self.assertFalse(runs(lost, "skipped", cancelled=True))
+        self.assertFalse(runs("success", "success"))
+        for shard in ("ui", "core"):
+            self.assertFalse(runs("failure", "skipped", f"build-macos-shard.failed_{shard}"))
+        self.assertFalse(runs("success", "failure", "build-macos.failed"))
+
+        # The outputs come from a last step that runs only after a failed one, each shard's under its own name:
+        # shards that set one name would overwrite each other.
+        shard, bundle = release_jobs["build-macos-shard"], release_jobs["build-macos"]
+        for name in ("ui", "core"):
+            self.assertIn(f"      failed_{name}: ${{{{ steps.failed.outputs.{name} }}}}\n", shard)
+        self.assertIn("      failed: ${{ steps.failed.outputs.failed }}\n", bundle)
+        for job, setting in ((shard, 'echo "$SHARD=true" >> "$GITHUB_OUTPUT"'),
+                             (bundle, "echo 'failed=true' >> \"$GITHUB_OUTPUT\"")):
+            last = job.rsplit("      - name: ", 1)[1]
+            self.assertIn("        id: failed\n        if: failure()\n", last)
+            self.assertIn(f"        run: {setting}\n", last)
 
     def test_a_dispatched_run_builds_the_commit_it_names_and_only_once_it_is_admitted(self):
         self.assertIn("\nrun-name: ${{ inputs.commit && format('Qualify {0}', inputs.commit) || '' }}\n", workflow())
@@ -193,7 +241,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertNotIn("GITHUB_SHA", workflow())
         chosen = "${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}"
         for name, job in release_jobs.items():
-            if name in ("build-linux-shard", "build", "build-macos-shard", "build-macos", "build-macos-fallback"):
+            if name in ("build-linux-shard", "build", "build-macos-shard", "build-macos", "build-macos-fallback", "files"):
                 with self.subTest(job=name):
                     self.assertRegex(job, r"(?m)^    needs: \[admit, qualify\b")
                     self.assertIn("needs.qualify.result == 'success'", job)
@@ -204,7 +252,7 @@ class ReleaseWorkflow(unittest.TestCase):
                         self.assertTrue(key.endswith("-" + chosen), key)
         self.assertIn(f"REF: {chosen}", release_jobs["build-linux-shard"])
         self.assertIn(f"REF: {chosen}", release_jobs["build"])
-        for name in ("build-macos-shard", "build-macos", "build-macos-fallback"):
+        for name in ("build-macos-shard", "build-macos", "build-macos-fallback", "files"):
             self.assertIn(f"COMMIT: {chosen}", release_jobs[name])
 
     def test_prepared_bundles_keep_signing_on_the_existing_tagged_run_path(self):
@@ -456,6 +504,10 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertLess(files.index("scripts/release-files make"), files.index("scripts/release-files check"))
         self.assertNotIn("secrets.", files)
         self.assertNotIn("environment:", files)
+        # Without an ID the download takes every artifact of the run.
+        self.assertIn("        if: needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success'\n",
+                      files.split("- name: Take the verified Apple Silicon assets\n", 1)[1].split("      - name:", 1)[0])
+        self.assertIn("        if: github.event_name == 'push'\n", files.split("- name: Keep the file lists", 1)[1])
         self.assertIn("artifact-ids: ${{ needs.files.outputs.artifact_id }}", sign)
         self.assertIn('--files "$RUNNER_TEMP/files"', sign)
         self.assertLess(sign.index("scripts/release-metadata assemble"), sign.index("RELEASE_SIGNING_KEY:"))
@@ -539,7 +591,7 @@ class ReleaseActions(unittest.TestCase):
             "RELEASE_SIGNING_PUBLIC_KEY": self.keys[actions] if actions else "",
             "RELEASE_TRUSTED_KEYS": "\n".join(self.keys[name] for name in trusted),
         }
-        for name in ("GITHUB_SHA", "GITHUB_STEP_SUMMARY", "GIT_DIR", "GIT_WORK_TREE"):
+        for name in ("GITHUB_SHA", "GITHUB_REPOSITORY_ID", "GITHUB_STEP_SUMMARY", "GIT_DIR", "GIT_WORK_TREE"):
             environment.pop(name, None)
         environment.update(env or {})
         (self.root / "output").unlink(missing_ok=True)
@@ -624,6 +676,7 @@ class ReleaseActions(unittest.TestCase):
         self.tag("0.2.4", "security")
         self.tag("0.2.5", "security", "actions")
         self.published("v0.2.3", "v0.2.5")
+        (self.root / "leads").write_text("v0.2.5 release-metadata.json 0.2.5\n")
         self.install_release_workflow()
         self.tag("0.2.6", "security", "actions")
         result = self.run_actions("admit", "v0.2.6")
@@ -698,6 +751,45 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs()["sign"], "false")
         self.assertIn("v0.2.5 begins trust generation 3", result.stdout)
+
+    def test_a_release_that_leads_older_builds_on_in_place_of_a_failed_one_is_signed_locally(self):
+        self.install_release_workflow()
+        self.tag("0.2.4", "security", "actions")
+        # 0.2.5 begins generation 3 and fails its canaries: a prerelease that nobody else was offered.
+        self.tag("0.2.5", "security", "actions", generation=3)
+        self.published("v0.2.3", "v0.2.4", "v0.2.5")
+        (self.root / "held").write_text("v0.2.5\n")
+        self.tag("0.2.6", "security", "actions", generation=3)
+        result = self.run_actions("admit", "v0.2.6")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs()["sign"], "false")
+        self.assertIn("No release that everybody was offered leads builds of trust generation 2 on, so v0.2.6 does",
+                      result.stdout)
+        # Once 0.2.6 is offered, Actions can sign again.
+        self.published("v0.2.6", "v0.2.5", "v0.2.4", "v0.2.3")
+        (self.root / "leads").write_text("v0.2.6 release-metadata-2.json 0.2.6\n")
+        self.tag("0.2.7", "security", "actions", generation=3)
+        result = self.run_actions("admit", "v0.2.7")
+        self.assertEqual(self.outputs()["sign"], "true", result.stdout + result.stderr)
+        # Nor does it sign after 0.2.6 is taken back, though 0.2.7, which names it, is still offered.
+        self.published("v0.2.7", "v0.2.6", "v0.2.5", "v0.2.4", "v0.2.3")
+        (self.root / "held").write_text("v0.2.5\nv0.2.6\n")
+        (self.root / "leads").write_text("v0.2.7 release-metadata-2.json 0.2.6\n")
+        self.tag("0.2.8", "security", "actions", generation=3)
+        result = self.run_actions("admit", "v0.2.8")
+        self.assertEqual(self.outputs()["sign"], "false", result.stdout + result.stderr)
+        self.assertIn("leads builds of trust generation 2 on, so v0.2.8 does", result.stdout)
+
+    def test_a_release_two_generations_after_the_last_offered_one_is_signed_locally(self):
+        self.install_release_workflow()
+        self.tag("0.2.4", "security", "actions")
+        self.tag("0.2.5", "security", "actions", generation=3)
+        self.published("v0.2.3", "v0.2.4", "v0.2.5")
+        (self.root / "held").write_text("v0.2.5\n")
+        self.tag("0.2.6", "security", "actions", generation=4)
+        result = self.run_actions("admit", "v0.2.6")
+        self.assertEqual(self.outputs()["sign"], "false", result.stdout + result.stderr)
+        self.assertIn("v0.2.6 begins trust generation 4", result.stdout)
 
     def test_a_version_is_signed_once_and_only_after_every_published_one(self):
         self.tag("0.2.4", "security", "actions")
@@ -774,7 +866,7 @@ class ReleaseActions(unittest.TestCase):
         self.git("push", "-q", "origin", "v0.2.4", cwd=clone)
         maintenance = self.git("rev-parse", "v0.2.4^{commit}", cwd=clone)
         # A later release does not read this one.
-        (self.root / "published").write_text("v0.2.3\nv0.2.4\nv0.3.0\n")
+        (self.root / "published").write_text("update-status\nv0.2.3\nv0.2.4\nv0.3.0\n")
         sha = self.release_commit("0.2.5", "security", protocol=11, released=(9,), retired=(10,))
         result = self.run_actions("require-update-sources", sha, "0.2.5")
         self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -800,7 +892,7 @@ class ReleaseActions(unittest.TestCase):
         self.git("tag", "-a", "v0.2.4", "-m", "v0.2.4", cwd=clone)
         self.git("push", "-q", "origin", "v0.2.4", cwd=clone)
         maintenance = self.git("rev-parse", "v0.2.4^{commit}", cwd=clone)
-        (self.root / "published").write_text("v0.2.3\nv0.2.4\n")
+        (self.root / "published").write_text("update-status\nv0.2.3\nv0.2.4\n")
         # Main still declaring a published version, as between a publication
         # and its bump, is no exemption.
         sha = self.release_commit("0.2.4", "security", protocol=11, released=(9,), retired=(10,))
@@ -871,7 +963,8 @@ class ReleaseActions(unittest.TestCase):
     def prepared_job(self, sha, run_id, attempt=1, platform="linux", conclusion="success", ran_in=None):
         """A job as attempt `attempt` lists it. GitHub lists a job carried over from an earlier attempt
         under the later one's number, with a new ID but the times of attempt `ran_in`, which ran it."""
-        name = {"linux": "Qualify the Linux bundle", "macos": "Qualify the Apple Silicon bundle"}[platform]
+        name = {"linux": "Qualify the Linux bundle", "macos": "Qualify the Apple Silicon bundle",
+                "files": "Compress the files updates fetch"}[platform]
         ran_in = ran_in or attempt
         return {
             "id": run_id * 100 + attempt * 10 + len(platform), "run_id": run_id, "run_attempt": attempt,
@@ -1280,6 +1373,72 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [f"{partial_linux_ok}\tfalse", f"{good}\ttrue"])
 
+    def declare(self, version):
+        (self.repo / "Cargo.toml").write_text(f'[package]\nname = "cagents"\nversion = "{version}"\n')
+        self.git("commit", "-qam", f"chore(release): start {version}")
+        return self.git("rev-parse", "HEAD")
+
+    def test_from_0_2_20_on_a_commit_is_qualified_only_with_its_files_checked(self):
+        page = "https://github.com/CarsonBurke/cagents/actions/runs/27"
+        started = ("gh workflow run release.yml -R CarsonBurke/cagents --ref main -f commit={0} -f verify_macos=true. "
+                   "It refuses a commit whose release.yml is not main's any more; cut a newer one then")
+        ready = ("linux", "macos")
+
+        def qualified(sha, *files, status="completed", conclusion="success"):
+            self.write_prepared_runs(self.prepared_run(sha, 27, conclusion=conclusion) | {"status": status})
+            self.write_prepared_artifacts(27, *(self.prepared_artifact(sha, 27, 101 + n, platform=platform)
+                                                for n, platform in enumerate(ready)))
+            self.write_prepared_jobs(27, 1, *(self.prepared_job(sha, 27, platform=platform) for platform in ready), *files)
+            listed = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": "94"})
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            return listed.stdout.splitlines(), self.run_actions("require-checked-files", sha)
+
+        for version in ("0.2.19", "0.2.20", "0.10.0"):
+            sha = self.declare(version)
+            job = self.prepared_job(sha, 27, platform="files")
+            lines, required = qualified(sha, job)
+            self.assertEqual((lines, required.returncode), ([f"{sha}\ttrue"], 0), required.stderr)
+            for files, status, reason in (
+                ([], "completed", f'its qualification run has no job "Compress the files updates fetch" ({page})'),
+                ([], "in_progress", f'the job "Compress the files updates fetch" of its qualification run has not finished ({page})'),
+                ([job | {"status": "queued", "conclusion": None}], "in_progress",
+                 f'the job "Compress the files updates fetch" of its qualification run has not finished ({page})'),
+                ([job | {"conclusion": "failure"}], "completed",
+                 f'the job "Compress the files updates fetch" of its qualification run ended failure ({page})'),
+            ):
+                with self.subTest(version=version, reason=reason, status=status):
+                    lines, required = qualified(sha, *files, status=status,
+                                                conclusion=None if status == "in_progress" else "success")
+                    if version == "0.2.19":
+                        self.assertEqual((lines, required.returncode), ([f"{sha}\ttrue"], 0), required.stderr)
+                    else:
+                        self.assertEqual(lines, [f"{sha}\tunchecked\t{reason}"])
+                        self.assertEqual(required.returncode, 1)
+                        self.assertIn(f"{sha} is not qualified: {reason}; ", required.stderr)
+                        self.assertIn(started.format(sha), required.stderr)
+
+        # An older run that passed counts whatever became of a newer one, and no other commit's does.
+        self.write_prepared_artifacts(28, self.prepared_artifact(sha, 28, 111))
+        self.write_prepared_jobs(28, 1, self.prepared_job(sha, 28), self.prepared_job(sha, 28, platform="files",
+                                                                                    conclusion="failure"))
+        self.write_prepared_jobs(27, 1, *(self.prepared_job(sha, 27, platform=name) for name in (*ready, "files")))
+        self.write_prepared_runs(self.prepared_run(sha, 27), self.prepared_run(sha, 28, conclusion="failure"))
+        listed = self.run_actions("qualified-commits", sha, env={"GITHUB_REPOSITORY_ID": "94"})
+        self.assertEqual(listed.stdout.splitlines(), [f"{sha}\ttrue"], listed.stderr)
+        other = self.declare("0.10.1")
+        self.assertEqual(self.run_actions("qualified-commits", other).stdout, "")
+        required = self.run_actions("require-checked-files", other)
+        self.assertEqual(required.returncode, 1)
+        self.assertIn(f"{other} is not qualified: no recent qualification run on GitHub has finished its Linux bundle; ",
+                      required.stderr)
+
+        # Jobs that cannot be read are no answer.
+        self.write_prepared_runs(self.prepared_run(other, 29))
+        self.write_prepared_artifacts(29, self.prepared_artifact(other, 29, 121))
+        required = self.run_actions("require-checked-files", other)
+        self.assertEqual(required.returncode, 1)
+        self.assertIn("cannot list the jobs of prepared release run 29 attempt 1", required.stderr)
+
     def test_prepared_bundle_and_qualified_commits_accept_macos_fallback_job(self):
         sha = self.git("rev-parse", "HEAD")
         fallback_job = self.prepared_job(sha, 41, platform="macos") | {
@@ -1397,6 +1556,25 @@ class ReleaseActions(unittest.TestCase):
         self.write_linux_fixture(complete, sha)
         result = self.run_step(step, sha, REF=sha, DIST=str(self.root / "complete"), BUNDLE=str(complete))
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_file_lists_are_made_and_checked_of_the_archives_the_run_has(self):
+        sha = self.git("rev-parse", "HEAD")
+        self.write_linux_fixture(self.root / "linux-dist", sha)
+        self.tool(self.repo / "scripts/release-files", '#!/bin/bash\nprintf "%s\\n" "$*" >> "$RUNNER_TEMP/files.log"\n')
+        archives = [str(self.root / f"linux-dist/cagents-{VERSION}-{TARGET}.tar.gz"),
+                    str(self.root / f"macos-dist/cagents-{VERSION}-aarch64-apple-darwin.tar.gz")]
+        # A tag's run is told its version; one that qualifies a commit reads it from the bundle.
+        for admitted, macos, count in ((VERSION, "success", 2), ("", "success", 2), ("", "skipped", 1)):
+            with self.subTest(admitted=admitted, macos=macos):
+                result = self.run_step("Make and check the file lists and pieces", sha, ADMITTED_VERSION=admitted, MACOS=macos)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                source = f"--source-commit {sha} --protocol 218"
+                files, taken = self.root / "files", " ".join(archives[:count])
+                self.assertEqual((self.root / "files.log").read_text().splitlines(),
+                                 [f"make {source} --output {files} {taken}", f"check {source} --files {files} {taken}"])
+                self.assertEqual("::notice::This run has no Apple Silicon archive" in result.stdout, count == 1)
+                files.rmdir()
+                (self.root / "files.log").unlink()
 
     def test_macos_packages_the_exact_source_and_version_for_tags_and_dispatch(self):
         packager = self.repo / "scripts/package-macos"
@@ -1726,6 +1904,55 @@ class ReleaseActions(unittest.TestCase):
         self.assertFalse((self.root / "secrets/RELEASE_SIGNING_KEY").exists())
         self.assertFalse((self.root / "secrets/RELEASE_KEYGEN_TOKEN").exists())
         self.assertIn("secret delete RELEASE_KEYGEN_TOKEN --env release-keygen", (self.root / "gh.log").read_text())
+
+    def test_status_keygen_stores_a_key_for_statuses_beside_that_of_releases(self):
+        (self.root / "environment").write_text('{"deployment_branch_policy": {"custom_branch_policies": true}}')
+        (self.root / "policies").write_text('{"branch_policies": [{"name": "main", "type": "branch"}]}')
+        secrets = self.root / "secrets"
+        secrets.mkdir()
+        (secrets / "RELEASE_SIGNING_KEY").write_text("the release key")
+
+        def run():
+            (secrets / "RELEASE_KEYGEN_TOKEN").write_text("token")
+            result = self.run_actions("status-keygen", actions=None, env={"GH_TOKEN": "token"})
+            self.assertFalse((secrets / "RELEASE_KEYGEN_TOKEN").exists())
+            self.assertEqual(list((self.root / "scratch").iterdir()), [])
+            return result
+
+        # Never into an environment that any branch can use, or that is not there.
+        (self.root / "policies").rename(self.root / "kept")
+        self.assertIn('cannot read which branches may use', run().stderr)
+        (self.root / "policies").write_text('{"branch_policies": []}')
+        self.assertIn("must be for the branch main alone", run().stderr)
+        (self.root / "kept").rename(self.root / "policies")
+        (self.root / "list-fails").touch()
+        self.assertIn("cannot list the update-status environment secrets", run().stderr)
+        (self.root / "list-fails").unlink()
+        self.assertFalse((secrets / "UPDATE_STATUS_SIGNING_KEY").exists())
+
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        private = (secrets / "UPDATE_STATUS_SIGNING_KEY").read_text()
+        self.assertIn("OPENSSH PRIVATE KEY", private)
+        self.assertNotIn(private.splitlines()[1], result.stdout + result.stderr)
+        self.assertIn("secret set UPDATE_STATUS_SIGNING_KEY --env update-status", (self.root / "gh.log").read_text())
+        key = self.root / "stored"
+        key.write_text(private)
+        key.chmod(0o600)
+        public = subprocess.run(["ssh-keygen", "-y", "-f", str(key)], check=True, text=True,
+                                capture_output=True).stdout.split()[:2]
+        self.assertIn(f"scripts/release-status delegate '{' '.join(public)}' --key KEY", result.stdout)
+        # What releases may trust stays as it is.
+        self.assertFalse((self.root / "variables").exists())
+        self.assertEqual((secrets / "RELEASE_SIGNING_KEY").read_text(), "the release key")
+        self.assertIn("the update-status environment has a signing key already", run().stderr)
+        self.assertEqual((secrets / "UPDATE_STATUS_SIGNING_KEY").read_text(), private)
+
+    def test_the_key_workflow_makes_either_key_and_only_from_main(self):
+        workflow = (ROOT / ".github/workflows/release-signing-key.yml").read_text()
+        self.assertIn("        options:\n          - keygen\n          - status-keygen\n        default: keygen\n", workflow)
+        self.assertIn("    if: github.ref == 'refs/heads/main'\n", workflow)
+        self.assertIn("          COMMAND: ${{ inputs.command }}\n        run: scripts/release-actions \"$COMMAND\"", workflow)
 
     def test_release_actions_avoids_bash4_features_for_macos_bash32(self):
         # macOS runners invoke scripts/release-actions with system Bash 3.2,

@@ -158,6 +158,31 @@ fn a_match_the_reader_moved_away_from_keeps_its_place() {
 }
 
 #[test]
+fn a_match_that_goes_moves_no_reader_who_has_left_it() {
+    let mut whole = typed(&[85, 97]);
+    whole.go();
+    reply(&mut whole, answer(100, 0, &[85, 3], true));
+    whole.stay_put();
+    show(&mut whole, 80..100, 100, &[85]);
+    whole.stay_put();
+    assert_eq!((whole.rank(), whole.len()), (Some(1), 2));
+    assert_eq!(whole.current().unwrap().item, name(85));
+    assert_eq!((whole.go(), whole.arriving()), (None, None));
+    assert!(whole.needs_origin(), "they are not there");
+}
+
+#[test]
+fn a_search_that_starts_over_goes_on_to_the_match_it_was_going_to() {
+    let mut whole = typed(&[85, 97]);
+    whole.go();
+    whole.return_to_match();
+    whole.restart();
+    assert_eq!(whole.arriving(), Some(97));
+    show(&mut whole, 80..100, 100, &[85, 97]);
+    assert_eq!((whole.go(), whole.arriving()), (None, Some(97)));
+}
+
+#[test]
 fn what_an_agent_adds_is_counted_and_what_it_rewrites_is_not() {
     let mut whole = typed(&[85, 97]);
     whole.go();
@@ -792,4 +817,86 @@ fn the_list_keeps_its_height_until_a_longer_text_has_an_answer() {
     assert_eq!((whole.rows(), whole.shown().len()), (5, 1));
     reply(&mut whole, answer(100, 0, &[97], true));
     assert_eq!(whole.rows(), 1);
+}
+
+#[test]
+fn listed_authors_tracks_only_authors_in_the_current_listing() {
+    let by = |at: u64, author| Match {
+        author,
+        ..found(at)
+    };
+    let authors = |whole: &Whole| whole.listed_authors().iter().collect::<Vec<_>>();
+
+    let mut whole = Whole::default();
+    assert!(authors(&whole).is_empty());
+
+    whole.begin();
+    whole.list_steps(false);
+    whole.set_origin(Some((95, 99)));
+    show(&mut whole, 80..100, 100, &[]);
+
+    // Older-daemon matches without an author leave the set empty.
+    let mut part = answer(100, 60, &[], false);
+    part.matches = vec![by(90, None)];
+    reply(&mut whole, part);
+    assert!(authors(&whole).is_empty());
+
+    // Incremental older answer (`list_from`) adds listed authors while skipping
+    // unlisted steps and output while `said_only` is active.
+    let mut part = answer(60, 30, &[], false);
+    part.matches = vec![
+        by(55, Some(Author::Output)),
+        by(50, Some(Author::Person)),
+        by(40, Some(Author::Step)),
+    ];
+    reply(&mut whole, part);
+    assert_eq!(authors(&whole), [Author::Person]);
+
+    // Revealing steps adds Step and Output; hiding them drops both again.
+    whole.list_steps(true);
+    assert_eq!(
+        authors(&whole),
+        [Author::Person, Author::Step, Author::Output]
+    );
+    whole.list_steps(false);
+    assert_eq!(authors(&whole), [Author::Person]);
+
+    // A later older batch adds Agent.
+    let mut rest = answer(30, 0, &[], true);
+    rest.matches = vec![by(10, Some(Author::Agent))];
+    reply(&mut whole, rest);
+    assert_eq!(authors(&whole), [Author::Person, Author::Agent]);
+
+    // Shifting preserves listed authors.
+    whole.shift(5);
+    assert_eq!(authors(&whole), [Author::Person, Author::Agent]);
+
+    // Restarting keeps only the current match's author.
+    assert_eq!(whole.go(), Some(95));
+    whole.step(false);
+    assert_eq!(whole.go(), Some(55));
+    whole.restart();
+    assert_eq!(authors(&whole), [Author::Person]);
+
+    // Clearing and beginning a new search empty the set.
+    whole.begin();
+    assert!(authors(&whole).is_empty());
+    let agent_row = Arc::new(Row {
+        author: Some(Author::Agent),
+        ..Row::default()
+    });
+    whole.window(
+        Window {
+            items: 80..100,
+            newest: true,
+            oldest: false,
+        },
+        (80..100).map(|at| (name(at), at)).collect(),
+        vec![(97, name(97), agent_row)],
+    );
+    assert_eq!(authors(&whole), [Author::Agent]);
+    show(&mut whole, 80..100, 100, &[]);
+    assert!(authors(&whole).is_empty());
+    whole.clear();
+    assert!(authors(&whole).is_empty());
 }

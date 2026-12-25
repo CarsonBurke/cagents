@@ -3102,7 +3102,7 @@ fn queue_started(adapter: &mut Codex, queue: &[&Value]) -> Option<String> {
     while let Some(id) = adapter
         .pending
         .iter()
-        .find(|(_, pending)| matches!(pending, Pending::QueueList))
+        .find(|(_, pending)| matches!(pending, Pending::QueueList(_)))
         .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
     {
         let listed = adapter
@@ -3403,7 +3403,7 @@ fn queue_start_taken(adapter: &mut Codex, queue: &[&Value]) {
     let start = adapter
         .pending
         .iter()
-        .find(|(_, pending)| matches!(pending, Pending::QueueStart))
+        .find(|(_, pending)| matches!(pending, Pending::QueueStart(_)))
         .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
         .unwrap();
     adapter.receive(json!({"id":start,"result":{}})).unwrap();
@@ -11928,6 +11928,88 @@ fn a_goal_or_a_queue_may_begin_by_itself() {
     }
 }
 
+/// Readiness waits for an in-flight queue request, clears once it answers
+/// (even when a non-`-32601` error leaves `queue_stale` set), and stops
+/// waiting if the server never answers while keeping reopening conservative.
+#[test]
+fn queue_pending_tracks_in_flight_queue_requests_with_bounded_wait() {
+    let mut codex = adapter();
+    codex.goals.fresh();
+    assert!(!codex.queue_pending());
+
+    let step = codex
+        .receive(json!({
+            "method": "thread/queue/changed",
+            "params": {"threadId": "thread-exact"},
+        }))
+        .unwrap();
+    assert_eq!(step.writes[0]["method"], "thread/queue/list");
+    assert!(codex.queue_pending());
+    assert!(codex.may_begin_by_itself());
+
+    // A second notification while listing marks the listing stale without
+    // sending another request. If the first fails with a non-`-32601` error,
+    // `queue_stale` remains set, yet no request is in flight anymore.
+    let queued = codex
+        .receive(json!({
+            "method": "thread/queue/changed",
+            "params": {"threadId": "thread-exact"},
+        }))
+        .unwrap();
+    assert!(queued.writes.is_empty());
+    assert!(codex.queue_stale);
+    codex
+        .receive(json!({
+            "id": step.writes[0]["id"],
+            "error": {"code": -32603, "message": "temporary queue read failure"},
+        }))
+        .unwrap();
+    assert!(codex.queue_stale);
+    assert!(!codex.queue_pending());
+    assert!(codex.may_begin_by_itself());
+
+    // A server that never answers `thread/queue/list` must not hold readiness
+    // forever, yet reopening stays conservative and a late reply still lands.
+    let step = codex
+        .receive(json!({
+            "method": "thread/queue/changed",
+            "params": {"threadId": "thread-exact"},
+        }))
+        .unwrap();
+    let id = step.writes[0]["id"].clone();
+    let sent = codex
+        .pending
+        .values()
+        .find_map(Pending::queue_since)
+        .unwrap();
+    let almost = sent + QUEUE_PENDING_WAIT - std::time::Duration::from_millis(1);
+    assert!(codex.queue_pending_at(almost));
+    assert!(!codex.queue_pending_at(sent + QUEUE_PENDING_WAIT));
+    assert!(codex.may_begin_by_itself());
+
+    codex
+        .receive(json!({"id": id, "result": {"data": [], "nextCursor": null}}))
+        .unwrap();
+    assert!(!codex.queue_pending());
+    assert!(!codex.may_begin_by_itself());
+
+    // Queue mutations (`QueueAdd`) also hold readiness within
+    // `QUEUE_PENDING_WAIT` and keep reopening conservative if silent.
+    queue_turn(&mut codex, "turn-1", "inProgress");
+    let (add_id, _) = queue_message(&mut codex, "queued-item");
+    let added_at = codex
+        .pending
+        .values()
+        .find_map(Pending::queue_since)
+        .unwrap();
+    let almost = added_at + QUEUE_PENDING_WAIT - std::time::Duration::from_millis(1);
+    assert!(codex.queue_pending_at(almost));
+    assert!(!codex.queue_pending_at(added_at + QUEUE_PENDING_WAIT));
+    assert!(codex.may_begin_by_itself());
+    codex.receive(json!({"id": add_id, "result": {}})).unwrap();
+    assert!(codex.queue_pending(), "QueueAdd triggers QueueList");
+}
+
 #[test]
 fn a_message_for_a_turn_codex_is_not_running_still_goes() {
     let steer = || Command::Prompt {
@@ -11978,6 +12060,78 @@ fn a_steer_that_starts_a_turn_is_answered_by_that_start() {
                 if request == id && result.is_err() == refused
         ));
     }
+}
+
+/// Another session's message goes into the turn that answers a run by that
+/// turn's name, and the run ends with it as it would have.
+#[test]
+fn a_courier_message_joins_a_runs_turn_and_leaves_the_run_to_it() {
+    use crate::agent_execution::ProviderEvent;
+    let mut adapter = adapter();
+    let run = crate::model::RunId::new();
+    let submitted = adapter
+        .command_for_run(
+            run,
+            Command::Prompt {
+                text: "the run's".into(),
+                attachments: vec![],
+                mode: PromptMode::Send,
+            },
+        )
+        .unwrap();
+    let request = submitted
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "turn/start")
+        .unwrap()["id"]
+        .clone();
+    assert!(!adapter.courier_steers(), "Codex has yet to name the turn");
+    assert!(adapter.takes_courier_steers());
+    adapter
+        .receive(json!({"id":request,"result":{"turn":{"id":"run-turn"}}}))
+        .unwrap();
+    adapter
+        .receive(
+            json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":"run-turn","status":"inProgress","items":[]}}}),
+        )
+        .unwrap();
+    assert!(adapter.courier_steers());
+    let sent = adapter
+        .courier_steer(Command::Prompt {
+            text: "from a peer".into(),
+            attachments: vec![],
+            mode: PromptMode::Steer,
+        })
+        .unwrap();
+    assert_eq!(sent.writes[0]["method"], "turn/steer");
+    assert_eq!(sent.writes[0]["params"]["expectedTurnId"], "run-turn");
+    adapter
+        .receive(json!({"id":sent.writes[0]["id"],"result":{"turnId":"run-turn"}}))
+        .unwrap();
+    adapter
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":"run-turn",
+            "item":{"type":"userMessage","id":"u","clientId":sent.writes[0]["params"]["clientUserMessageId"],
+                "content":[{"type":"text","text":"from a peer"}]}}}),
+        )
+        .unwrap();
+    assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+    let ended = adapter
+        .receive(
+            json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+            "turn":{"id":"run-turn","status":"completed","items":[]}}}),
+        )
+        .unwrap();
+    let finished = ended
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(event, Event::Execution { run: ended, event: ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded } }
+                if *ended == run)
+        })
+        .count();
+    assert_eq!(finished, 1);
 }
 
 #[test]

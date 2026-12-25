@@ -26,7 +26,10 @@ struct Lead {
 
 impl Lead {
     fn start() -> Self {
-        let (host, request, path) = fixture();
+        Self::start_in(fixture())
+    }
+
+    fn start_in((host, request, path): (SharedHost, Submit, std::path::PathBuf)) -> Self {
         let root = path.parent().unwrap().to_owned();
         install_fixture_scripts(&root);
         let state = install_fixture_provider(&root, "agy", "agy");
@@ -427,6 +430,28 @@ fn an_agent_of_an_earlier_version_without_a_recorded_lead_says_why_it_is_sandbox
     let lead = Lead::start();
     let parent = Lineage(TerminalId::new());
     let child = lead.earlier_agent(&Origin::Child { parent }, Some("auto"), "child");
+    assert_eq!(lead.launches(), (2, 1));
+    assert_eq!(lead.notices(child), 1);
+    lead.end();
+}
+
+/// A helper keeps the chat, so it has to be given the notice.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn an_agent_with_a_helper_says_why_it_is_sandboxed() {
+    if isolated_retained() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let _lease = lost_helper::leased(&host);
+    let _notifications = lost_helper::notified(&host);
+    let lead = Lead::start_in((host, request, path));
+    let parent = Lineage(TerminalId::new());
+    let child = lead.earlier_agent(&Origin::Child { parent }, Some("auto"), "child");
+    assert!(lead.chat(child).is_remote());
     assert_eq!(lead.launches(), (2, 1));
     assert_eq!(lead.notices(child), 1);
     lead.end();

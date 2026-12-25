@@ -1,9 +1,20 @@
 use super::*;
 
-fn transfer_row(children: Vec<Element<'_, Message>>) -> Element<'_, Message> {
-    widget::row::with_children(children)
+/// Minimum width reserved for an attachment transfer caption beside its
+/// controls before the controls move beneath it.
+const TRANSFER_MIN_LABEL_WIDTH: f32 = 160.0;
+
+fn transfer_row<'a>(
+    label: impl Into<Element<'a, Message>>,
+    controls: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    crate::ui_controls::labeled_controls(label, controls)
+        .min_label(TRANSFER_MIN_LABEL_WIDTH)
         .spacing(step::GAP_S)
-        .align_y(Alignment::Center)
+        .label_gap(step::GAP_S)
+        .stacked_gap(space::XS)
+        .stacked_align(iced::alignment::Horizontal::Left)
+        .stack_if_shorter()
         .into()
 }
 
@@ -501,13 +512,13 @@ impl Runtime {
         if self.attachment_inserts.transfers.percent().is_none() {
             return Some(caption.into());
         }
-        Some(transfer_row(vec![
-            caption.width(Length::Fill).into(),
-            crate::ui_controls::button::quiet("Cancel")
+        Some(transfer_row(
+            caption.width(Length::Fill),
+            [crate::ui_controls::button::quiet("Cancel")
                 .compact()
                 .on_press(action(Action::CancelAttachmentTransfers(target)))
-                .into(),
-        ]))
+                .into()],
+        ))
     }
 
     fn unsent_attachments_row(&self, target: Target) -> Option<Element<'_, Message>> {
@@ -518,7 +529,7 @@ impl Runtime {
         } else {
             "Retry"
         };
-        Some(transfer_row(vec![
+        let label = widget::row::with_children(vec![
             crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
             design::caption(unsent.caption())
                 .live(Live::Polite)
@@ -526,15 +537,22 @@ impl Runtime {
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
                 .into(),
-            crate::ui_controls::button::secondary(again)
-                .compact()
-                .on_press(action(Action::RetryUnsentAttachments(target)))
-                .into(),
-            crate::ui_controls::button::quiet("Discard")
-                .compact()
-                .on_press(action(Action::DiscardUnsentAttachments(target)))
-                .into(),
-        ]))
+        ])
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center);
+        Some(transfer_row(
+            label,
+            [
+                crate::ui_controls::button::secondary(again)
+                    .compact()
+                    .on_press(action(Action::RetryUnsentAttachments(target)))
+                    .into(),
+                crate::ui_controls::button::quiet("Discard")
+                    .compact()
+                    .on_press(action(Action::DiscardUnsentAttachments(target)))
+                    .into(),
+            ],
+        ))
     }
 
     /// The draft's images side by side, large enough to be recognized before
@@ -1772,4 +1790,112 @@ pub(super) fn send_changes_control<'a>(
             .on_press(action(submit)),
         crate::interaction::RichTip::new("Ask for changes to the plan").shortcut(chord),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::chat_ui::test_support::{laid_out, mounted_chat};
+
+    /// On a narrow composer, unsent-attachment recovery buttons stack beneath
+    /// the warning instead of crushing the caption; on a wide composer, they
+    /// stay inline on one row.
+    #[test]
+    fn narrow_unsent_attachments_row_stacks_controls_instead_of_crushing_caption() {
+        let (mut app, target, _handle) = mounted_chat(&[]);
+        app.leave_attachment_unsent(target.card);
+        {
+            let runtime = app.chat_runtime_mut(target).expect("chat runtime");
+            let unsent = runtime
+                .attachment_inserts
+                .unsent
+                .as_mut()
+                .expect("unsent attachment");
+            unsent.reason = "The connection dropped.".into();
+            unsent.send = Some(PromptMode::Send);
+        }
+        let runtime = app.chat_runtime(target).expect("chat runtime");
+        let renderer = crate::app::tests::headless_renderer();
+        let lay_out = |width: f32| {
+            let mut element = runtime
+                .unsent_attachments_row(target)
+                .expect("unsent attachments row");
+            laid_out(&mut element, &renderer, iced::Size::new(width, 2000.0)).1
+        };
+
+        // Narrow 236px composer content width (260px pane minus padding).
+        let narrow = lay_out(236.0);
+        let [narrow_label, narrow_again, narrow_discard] = narrow.children() else {
+            panic!("expected label, Send again, Discard: {narrow:?}");
+        };
+        let [_, narrow_caption] = narrow_label.children() else {
+            panic!("expected icon and caption: {narrow_label:?}");
+        };
+        let narrow_label = narrow_label.bounds();
+        let narrow_caption = narrow_caption.bounds();
+        let narrow_again = narrow_again.bounds();
+        let narrow_discard = narrow_discard.bounds();
+        assert!(
+            narrow_caption.width >= 180.0 && narrow_caption.height > 0.0,
+            "warning caption must stay legible at 236px: {narrow_caption:?}"
+        );
+        assert!(
+            narrow_again.y >= narrow_label.y + narrow_label.height,
+            "Send again stacks beneath warning: label={narrow_label:?}, again={narrow_again:?}"
+        );
+        assert!(
+            narrow_discard.y >= narrow_label.y + narrow_label.height,
+            "Discard stacks beneath warning: label={narrow_label:?}, discard={narrow_discard:?}"
+        );
+        assert_eq!(narrow_again.x, 0.0);
+        assert!(
+            narrow_again.x + narrow_again.width <= 236.0 + 0.5,
+            "Send again stays within width: {narrow_again:?}"
+        );
+        assert!(
+            narrow_discard.x >= 0.0 && narrow_discard.x + narrow_discard.width <= 236.0 + 0.5,
+            "Discard stays within width: {narrow_discard:?}"
+        );
+        assert!(
+            narrow_discard.y >= narrow_again.y + narrow_again.height
+                || narrow_discard.x >= narrow_again.x + narrow_again.width,
+            "stacked buttons must not overlap: again={narrow_again:?}, discard={narrow_discard:?}"
+        );
+
+        // Wide 600px composer: warning and buttons stay inline on one row.
+        let wide = lay_out(600.0);
+        let [wide_label, wide_again, wide_discard] = wide.children() else {
+            panic!("expected label, Send again, Discard: {wide:?}");
+        };
+        let wide_label = wide_label.bounds();
+        let wide_again = wide_again.bounds();
+        let wide_discard = wide_discard.bounds();
+        assert!(
+            wide_label.width >= TRANSFER_MIN_LABEL_WIDTH && wide_label.height > 0.0,
+            "{wide_label:?}"
+        );
+        assert!(
+            wide_again.x >= wide_label.x + wide_label.width,
+            "Send again sits beside warning: label={wide_label:?}, again={wide_again:?}"
+        );
+        assert!(
+            wide_discard.x >= wide_again.x + wide_again.width,
+            "Discard sits beside Send again: again={wide_again:?}, discard={wide_discard:?}"
+        );
+        assert!(
+            wide_discard.x + wide_discard.width <= 600.0 + 0.5,
+            "{wide_discard:?}"
+        );
+        assert!(
+            (wide_label.center_y() - wide_again.center_y()).abs() < 0.5
+                && (wide_again.center_y() - wide_discard.center_y()).abs() < 0.5,
+            "wide row stays vertically centered: label={wide_label:?}, again={wide_again:?}, discard={wide_discard:?}"
+        );
+        assert!(
+            wide.size().height < narrow.size().height,
+            "wide single-row ({}) is shorter than narrow stacked ({})",
+            wide.size().height,
+            narrow.size().height
+        );
+    }
 }

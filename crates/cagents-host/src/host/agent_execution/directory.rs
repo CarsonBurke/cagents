@@ -5,7 +5,9 @@ mod hosted;
 mod relayed;
 
 use hosted::hosted_sessions;
-pub(in crate::host) use hosted::{Live, live_session, live_sessions, tally};
+#[cfg(test)]
+pub(in crate::host) use hosted::tests::add_chat as fixture_chat;
+pub(in crate::host) use hosted::{Live, everything_live, live_session, live_sessions, tally};
 pub(super) use relayed::relayed;
 
 use super::{SharedHost, caller, registry};
@@ -1202,6 +1204,29 @@ fn lineage_channel(
             id: channel.id,
             repository: channel.repository.clone(),
         })
+    })
+}
+
+/// The channel `lineage` last belonged to, which `agent spawn` starts agents
+/// in where the caller's own view is missing or ambiguous.
+pub(in crate::host) fn lineage_home(
+    host: &SharedHost,
+    lineage: Lineage,
+) -> Result<Option<crate::agent_execution::directory::ChannelHome>, String> {
+    let registry = registry(host)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    registry.with_session_directory(|model| {
+        let succession = registry.lineage_succession(lineage)?;
+        let history = registry.session_channels(&succession)?;
+        let agents = registry.agents_hosting(succession.iter().copied())?;
+        let scopes = session_scopes(&model);
+        Ok(lineage_channel(
+            &model,
+            &agents,
+            &scopes,
+            &succession,
+            &history,
+        ))
     })
 }
 

@@ -535,8 +535,9 @@ impl Dialog {
         self.opened.elapsed() < super::branch_ui::DOUBLE_PRESS
     }
 
-    /// `project` knows the pull requests that would lose the branch they merge
-    /// into here, so such a branch goes only when the person says so.
+    /// `project` knows which branches pull requests merge into. Such a branch,
+    /// or any while no list of them has been read, goes only when the person
+    /// says so.
     fn deletes_branch(
         &self,
         review: &crate::worktree_deletion::Review,
@@ -550,9 +551,10 @@ impl Dialog {
             }
             _ => {
                 worktree_deletion::deletes_branch_by_default(review)
-                    && !worktree_deletion::landed_branch(review)
+                    && worktree_deletion::landed_branch(review)
                         .zip(project)
-                        .is_some_and(|(branch, project)| project.pull_requests_target(branch))
+                        .and_then(|(branch, project)| project.pull_requests_target(branch))
+                        == Some(false)
             }
         }
     }
@@ -670,11 +672,18 @@ impl Cagents {
         }
         let channels = self.removal_card_channels();
         capture.cards.iter().filter(|owner| {
+            let document_matches = match (self.lsp_document(owner.state.id), owner.document) {
+                (current, captured) if current == captured => true,
+                // `run_worktree_deletion` closes the worktree's language servers
+                // before Git removes the directory so they don't hold it open.
+                (None, Some(captured)) => self.lsp_ui.manager.status(captured) == LspStatus::Disabled,
+                _ => false,
+            };
             self.card_state(owner.state.id).is_some_and(|current| {
                 current.existence.is_open() && current.generation == owner.state.generation
                     && same_removal_source(&owner.state.kind, &current.kind)
             })
-                && self.lsp_document(owner.state.id) == owner.document
+                && document_matches
                 && self.durable.card_scopes.get(&owner.state.id) == owner.scope.as_ref()
                 && channels.get(&owner.state.id).map(Vec::as_slice).unwrap_or_default() == owner.channels.as_slice()
                 // A path-only empty repository descriptor is not a physical owner.
@@ -2369,11 +2378,12 @@ impl Cagents {
                             .collect::<HashSet<_>>();
                         let ids = capture.cards.iter().filter(|owner| {
                         current.contains(&owner.state.id) && card_belongs_to(&owner.state, &target.path)
-                            // Loaded and dirty buffers remain available for recovery.
+                            // Editors with unsaved work or unresolved saves remain open for recovery.
                             && !matches!(self.cards.get(&owner.state.id), Some(CardRuntime::Repository(runtime))
-                                if runtime.selected_path().is_some() || runtime.blocks_navigation())
+                                if runtime.blocks_navigation())
                     }).map(|owner| owner.state.id).collect::<Vec<_>>();
-                        if capture.device == removal_device_key() {
+                        let same_device = capture.device == removal_device_key();
+                        if same_device {
                             let closed = self.lsp_ui.manager.remove_captured_worktree(capture.lsp);
                             self.clear_removed_lsp_documents(&closed);
                             // What it was to commit went with it.
@@ -2398,9 +2408,10 @@ impl Cagents {
                         // A card filed under the worktree without running in it -
                         // an adopted terminal or a provider sign-in, whose
                         // directories no worktree owns - outlives the deletion,
-                        // so it moves to the repository rather than stay filed
+                        // so it moves to the main checkout rather than stay filed
                         // under a row that no longer exists, where no strip would
                         // show it again.
+                        let fallback = self.worktree_fallback_checkout(&target);
                         let durable = Arc::make_mut(&mut self.durable);
                         for id in &ids {
                             durable.card_scopes.remove(id);
@@ -2411,10 +2422,15 @@ impl Cagents {
                                 && Some(&*scope) == owner.scope.as_ref()
                                 && scope.starts_with(&target.path)
                             {
-                                *scope = target.repository.clone();
+                                *scope = fallback.clone();
                             }
                         }
-                        let emptied = self.close_emptied_channels(&ids);
+                        let (emptied_channels, emptied) = self.close_worktree_emptied_channels(
+                            target.project,
+                            &target.path,
+                            &ids,
+                            same_device,
+                        );
                         self.worktree_offsets.remove(&target.path);
                         self.worktree_focus.remove(&target.path);
                         let removed =
@@ -2453,17 +2469,33 @@ impl Cagents {
                         // window into the project.
                         let select =
                             match (self.durable.active_channel, self.active_workspace.clone()) {
+                                (Some(channel), _)
+                                    if emptied_channels.contains(&channel)
+                                        && self.channel_matches_worktree(
+                                            channel,
+                                            target.project,
+                                            &target.path,
+                                        ) =>
+                                {
+                                    self.unasked(|app| {
+                                        app.leave_deleted_worktree(&target, DurableChange::Content)
+                                    })
+                                }
                                 (Some(channel), _) => {
                                     self.unasked(|app| app.select_channel(channel))
                                 }
                                 (None, None) => Task::none(),
                                 (None, Some(active)) => {
-                                    let scope = if active.starts_with(&target.path) {
-                                        target.repository.clone()
+                                    if active.starts_with(&target.path) {
+                                        self.unasked(|app| {
+                                            app.leave_deleted_worktree(
+                                                &target,
+                                                DurableChange::Content,
+                                            )
+                                        })
                                     } else {
-                                        active
-                                    };
-                                    self.unasked(|app| app.select_worktree(scope, false))
+                                        self.unasked(|app| app.select_worktree(active, false))
+                                    }
                                 }
                             };
                         self.persist();
@@ -2658,16 +2690,70 @@ impl Cagents {
             },
         );
         self.sync_worktree_operation_rows();
-        let leave = if self
+        let on_target_workspace = self
             .active_workspace
             .as_deref()
-            .is_some_and(|active| active.starts_with(&target.path))
-        {
-            self.select_worktree(target.repository.clone(), false)
+            .is_some_and(|active| active.starts_with(&target.path));
+        let on_target_channel = self.durable.active_channel.is_some_and(|channel| {
+            self.channel_matches_worktree(channel, target.project, &target.path)
+        });
+        let leave = if on_target_workspace || on_target_channel {
+            self.leave_deleted_worktree(&target, DurableChange::Navigation)
         } else {
             Task::none()
         };
         Task::batch([leave, self.run_worktree_deletion(target, capture)])
+    }
+
+    fn worktree_fallback_checkout(&self, target: &Target) -> PathBuf {
+        self.sidebar_model
+            .project(target.project)
+            .map(super::worktree_ui::project_main_checkout)
+            .unwrap_or_else(|| {
+                crate::workspace_model::primary_checkout(&target.repository).to_path_buf()
+            })
+    }
+
+    /// Leaves a worktree that is being deleted or has been deleted, landing in
+    /// the project's main checkout channel whenever channels are available for
+    /// it and falling back to the main checkout strip otherwise.
+    fn leave_deleted_worktree(&mut self, target: &Target, change: DurableChange) -> Task<Message> {
+        let fallback = self.worktree_fallback_checkout(target);
+        if self.sidebar_model.project(target.project).is_some()
+            && !self.awaiting_device_checkouts(target.project)
+        {
+            let root = self
+                .refresh_worktree_owners(Some(&fallback))
+                .expect("a fallback checkout resolves to a root");
+            if !self.legacy_strip_holds_panes(&root) {
+                let target_channel = match self.channel_for_checkout(target.project, None) {
+                    Some(channel) => self
+                        .worktree_protections
+                        .protect_next(&root)
+                        .is_ok()
+                        .then_some((channel, false)),
+                    None if !self.workspace_write_held() => self
+                        .create_channel(
+                            target.project,
+                            String::new(),
+                            crate::model::ChannelTitleSource::Manual,
+                            None,
+                        )
+                        .map(|channel| (channel, true)),
+                    None => None,
+                };
+                if let Some((channel, created)) = target_channel {
+                    let task = self.show_channel(channel, change);
+                    if created {
+                        self.persist();
+                    }
+                    if self.durable.active_channel == Some(channel) {
+                        return task;
+                    }
+                }
+            }
+        }
+        self.show_worktree(fallback, false, change).1
     }
 
     /// Runs the deletion once no session in the worktree is still starting:

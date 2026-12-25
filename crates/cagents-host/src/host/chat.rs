@@ -17,6 +17,7 @@ mod commands;
 mod publish;
 pub(super) mod trust;
 use publish::*;
+pub(super) use publish::{LaunchFence, StartExecutionError};
 pub(in crate::host) use trust::mode_within_limits;
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
@@ -24,7 +25,7 @@ pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
 use account_recovery::*;
 pub(in crate::host) use account_recovery::{
     AutomaticSwitch, DirectResume, can_resume_parked_direct, can_resume_stopped_login,
-    recover_account, reopened_unnamed_login, resume_direct,
+    may_be_named, recover_account, reopened_unnamed_login, resume_direct,
 };
 #[cfg(test)]
 pub(in crate::host) use account_recovery::{REACHED, Reached};
@@ -133,7 +134,7 @@ pub(super) use native_cleanup::{NativeClose, close_retained as close_retained_na
 pub(in crate::host) use native_recovery::reconcile_reopened_authority;
 pub(super) use native_recovery::restore_orphaned_native;
 pub(super) use native_recovery::restore_orphaned_native_preserving;
-pub(super) use native_recovery::{AdoptionFailures, reconnect_held_agent};
+pub(super) use native_recovery::{AdoptionFailures, reattach_left, reconnect_held_agent};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
@@ -1592,6 +1593,58 @@ pub(super) fn start_for_paired_resume(
     start(host, client, session, None, false, None, Default::default())
 }
 
+/// Start a provider replacing a completed local chat record that still owns
+/// its exit failure under `session.id`, preserving subscribers and leaving the
+/// failed record intact if restart fails.
+pub(super) fn start_replacing_completed(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+) -> Result<ServerResponse, ProtocolError> {
+    let session = normalize_start_session(host, session)?;
+    let id = session.id;
+    let replacing = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&id)
+            .filter(|record| {
+                record.handle().is_completed()
+                    && record.handle().actor_identity().is_none()
+                    && !record.handle().is_read_only_history()
+                    && !record.returning_terminal()
+                    && session.proof.as_ref() == Some(state.proof())
+                    && record.session().launch.provider == session.launch.provider
+                    && record.session().launch.recipe == session.launch.recipe
+                    && record.handle().session_id() == session.launch.session_id
+            })
+            .map(CloseTarget::from_record)
+    };
+    let start = start_publishing(
+        host,
+        client,
+        session,
+        None,
+        false,
+        None,
+        Default::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        replacing.as_ref(),
+    )?;
+    let (response, published) = start.into_response(host)?;
+    finish_start(host, id, &response);
+    // An agent follows only a start that no longer holds its reservation.
+    drop(published);
+    if let Some(started) = host.chat_presentation().session(id) {
+        super::agent_execution::follow_restart(host, &started);
+    }
+    Ok(response)
+}
+
 /// The exact worker the boot pass launched. A named retained resume still
 /// has to authenticate its conversation before the saved pane can follow it.
 pub(super) enum BootProvider {
@@ -1620,6 +1673,7 @@ pub(super) fn start_for_boot_resume(
         false,
         None,
         Default::default(),
+        None,
         None,
         None,
         None,
@@ -1717,6 +1771,7 @@ fn start(
     )
 }
 
+#[cfg(test)]
 pub(super) fn start_execution(
     host: &SharedHost,
     client: ClientId,
@@ -1737,13 +1792,32 @@ pub(super) fn start_execution(
     )
 }
 
+pub(super) fn start_execution_fenced(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+    context: Arc<chat::protocol::ExecutionContext>,
+    launch_fence: Option<LaunchFence<'_>>,
+) -> Result<ServerResponse, StartExecutionError> {
+    start_with_execution_fenced(
+        host,
+        client,
+        session,
+        None,
+        false,
+        None,
+        Default::default(),
+        Some(context),
+        None,
+        None,
+        launch_fence,
+    )
+}
+
 /// Discovery can route an old presentation descriptor to recovery, but grants
 /// no launch authority. Recovery authenticates the complete issued descriptor
 /// with the holder before attaching, and never falls back to recipe execution.
 pub(super) fn has_native_owner(session: &Session) -> Result<bool, ProtocolError> {
-    if !matches!(session.launch.provider, Provider::Codex | Provider::Claude) {
-        return Ok(false);
-    }
     use crate::daemon::holder_registry::{self as registry, Kind};
     let directory = registry::directory(Kind::Native).map_err(retryable_unavailable)?;
     let socket = registry::socket(&directory, session.id);
@@ -1892,7 +1966,7 @@ fn reserve_unhosted_allocation(
 }
 
 /// What a pane's Close asks of a conversation with no resident actor. An agent
-/// lost with an earlier boot ends as an agent. A plain retained Claude
+/// lost with an earlier boot ends as an agent. A plain retained
 /// conversation an earlier boot left, with no owner, agent or launch, has
 /// nothing to close. Everything else needs its exact close receipt.
 pub(super) fn close_retained_from_pane(host: &SharedHost, session: &Session) -> Result<(), String> {
@@ -1903,7 +1977,6 @@ pub(super) fn close_retained_from_pane(host: &SharedHost, session: &Session) -> 
         return Ok(());
     }
     let plain = session.native_continuity.is_retained_actor()
-        && session.launch.provider == Provider::Claude
         && from_earlier_boot(host, session)
         // An owner or resident has something to close, through its receipt.
         && !has_native_owner(session).map_err(|error| error.message)?
@@ -2381,7 +2454,7 @@ fn publication_refusal(
     proof: &HostSessionProof,
     reservation_id: TerminalId,
     reservation: &Session,
-    replacing_login: Option<&CloseTarget>,
+    replacing_completed: Option<&CloseTarget>,
 ) -> Option<ProtocolError> {
     const MESSAGE: &str = "Native startup ownership changed before attachment publication";
     let transient = state.shutting_down()
@@ -2389,7 +2462,7 @@ fn publication_refusal(
         || state.proof() != proof
         || state.chats.get(&session.id).is_some_and(|current| {
             current.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(current))
+                && !replacing_completed.is_some_and(|owner| owner.replaces_completed(current))
         });
     if transient {
         Some(retryable_unavailable(MESSAGE))
@@ -2677,12 +2750,7 @@ fn codex_terminal_view(
                     .shutdown()
                     .map_err(|error| unavailable(error.to_string()))?;
             }
-            let mut unpaired = session.clone();
-            unpaired.launch.session_id = handle
-                .confirmed_session_id()
-                .or_else(|| session.launch.session_id.clone());
-            chat::protocol::align_resume_identity(&mut unpaired.launch).map_err(unavailable)?;
-            unpaired.native_continuity = handle.native_continuity();
+            let mut unpaired = handle.confirmed_source(&session).map_err(unavailable)?;
             unpaired.terminal = None;
             handle
                 .update_native_source(unpaired.clone(), None, None)

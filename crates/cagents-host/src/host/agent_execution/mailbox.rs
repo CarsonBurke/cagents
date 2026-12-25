@@ -8,13 +8,18 @@
 //! one whose agent takes a steered message into its turn as it is sent, as
 //! Antigravity's does, has it steered into the running turn, as the person's
 //! own steered message would be, so an agent that works one turn for hours
-//! still hears from other sessions while it works. A busy one whose agent
-//! takes no such steer, or whose turn answers a correlated run, receives it
-//! after its turn. Either way the courier never
-//! answers a question meant for the user, and it acts as an execution
-//! client, not as a person, so delivering never takes over a delegated
-//! agent. Sending hands the message over at once where it can, so the
-//! sender learns how it arrived.
+//! still hears from other sessions while it works. That holds for a turn that
+//! answers a run too: the run stays the turn's, and its reply is still what
+//! the agent says in it. A busy one whose agent takes no such steer receives
+//! it after its turn, which for an agent cagents hosts is as its next run.
+//! Either way the courier never answers a question meant for the user, and it
+//! acts as an execution client, not as a person, so delivering never takes
+//! over a delegated agent. Sending hands the message over at once where it
+//! can, so the sender learns how it arrived.
+//!
+//! An agent that waits on its inbox, as `cagents agent wait` does, reads a
+//! message there: its provider would hold a steered one until that wait
+//! ended.
 //!
 //! What the person wrote during a turn goes before any message: the courier
 //! neither starts nor steers a turn while the provider holds a message they
@@ -54,9 +59,10 @@ use crate::{
     host::{
         chat::Availability,
         model::{ClaimOutcome, ConversationClaim, DeliveredFrames, MessageHandoff},
-        torture_fault,
+        parting, torture_fault,
         unfinished::Who,
     },
+    instance::UpdateFenceRelease,
     model::{MIN_ID_PREFIX, MessageId, RunId, TerminalId, id_prefix},
 };
 use std::{
@@ -126,6 +132,10 @@ impl Waits {
 /// any message from another session. A window sends them the moment it sees
 /// the turn end; this bounds the wait on one that crashed or cannot.
 const PERSON_FIRST: Duration = Duration::from_secs(20);
+/// How long after a session looked in its inbox its running turn is given no
+/// message, so that one that waits there finds it. `cagents agent wait` and
+/// `cagents inbox --wait` look several times a second.
+const READS_ITS_INBOX: Duration = Duration::from_secs(2);
 /// How often the courier forgets messages past their retention.
 const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
 
@@ -313,7 +323,13 @@ pub(in crate::host) fn defers_for_update(host: &SharedHost) -> bool {
     // A daemon can serve requests after recovery without a background courier.
     // Synchronous admission still has to honor the launch fence and drain.
     courier.as_ref().map_or_else(
-        crate::instance::update_holds_new_work,
+        || {
+            if parting::holds_launch_fence() {
+                crate::instance::update_drains()
+            } else {
+                crate::instance::update_holds_new_work()
+            }
+        },
         Handle::defers_for_update,
     )
 }
@@ -322,6 +338,9 @@ pub(in crate::host) fn defers_for_update(host: &SharedHost) -> bool {
 /// installing, when the daemon accepts no new work at all. Until then, work
 /// it holds is accepted and waits for the update.
 pub(in crate::host) fn refuses_for_update(host: &SharedHost) -> bool {
+    if parting::holds_launch_fence() {
+        return false;
+    }
     let courier = host.services().mailbox();
     match courier
         .as_ref()
@@ -431,8 +450,12 @@ fn hand_left(
     })();
     let plain = matches!(
         &handoff,
-        Ok(AgentDelivery::Conversation(_) | AgentDelivery::Returned(_))
+        Ok(AgentDelivery::Conversation(_) | AgentDelivery::Turn | AgentDelivery::Returned(_))
     );
+    let only = match &handoff {
+        Ok(AgentDelivery::Turn) => Some(chat::runtime::CourierEntry::Steer),
+        _ => None,
+    };
     let handoff = handoff.map(AgentDelivery::into_receipt);
     if matches!(handoff, Ok(Some(Handoff::Unknown { .. })))
         && let Ok(registry) = registry(host)
@@ -442,16 +465,16 @@ fn hand_left(
             &registry.lock().unwrap_or_else(|p| p.into_inner()),
         );
     }
-    // A message no agent's run takes reaches a live conversation now when
-    // one takes it, so the sender is told it arrived rather than that it
-    // waits.
+    // A message for the turn its agent works on, or one no agent's run takes,
+    // reaches a live conversation now when one takes it, so the sender is
+    // told it arrived rather than that it waits.
     if delivery.sent.reach == Reach::Conversation
         && pending
         && !limited
         && plain
         && let Some(courier) = courier_handle(host)
     {
-        match courier.hand_now(host, &delivery.sent.message) {
+        match courier.hand_now(host, &delivery.sent.message, only) {
             Ok(Some((session, taken))) => handed_now(&mut delivery, &members, session, taken),
             Ok(None) => {}
             Err(error) => {
@@ -533,6 +556,10 @@ fn message_run(
 enum AgentDelivery {
     /// A live conversation can take the message directly.
     Conversation(Option<Handoff>),
+    /// The agent is at work on a turn that takes messages, now or as soon as
+    /// it has taken an earlier one or has the person's answer. If the turn
+    /// ends first, the message becomes the agent's next run.
+    Turn,
     /// A run proved unsent and gave back its message. Plain delivery may
     /// need another attempt if the conversation does not take it now.
     Returned(Handoff),
@@ -545,6 +572,7 @@ enum AgentDelivery {
 impl AgentDelivery {
     fn into_receipt(self) -> Option<Handoff> {
         match self {
+            Self::Turn => None,
             Self::Conversation(receipt) | Self::Managed(receipt) => receipt,
             Self::Returned(receipt) | Self::Retry(receipt) => Some(receipt),
         }
@@ -771,7 +799,90 @@ fn stays_closed(
             .any(|message| message.from.is_user()))
 }
 
-/// Has an agent cagents hosts take this message as its next run. Only an
+/// Whether `message` stays in `recipient`'s inbox while a run of that agent
+/// goes on: a question its sender waits on, or what a child of its own says.
+/// It ends the agent's `cagents agent wait` there, and is answered in that
+/// turn.
+fn waits_for_inbox(
+    store: &crate::host::model::Registry,
+    recipient: Lineage,
+    message: &Message,
+) -> Result<bool, String> {
+    if message.wait_until_ms.is_some() {
+        return Ok(true);
+    }
+    let Some(sender) = message.from.lineage else {
+        return Ok(false);
+    };
+    Ok(store
+        .agent_of_lineage(sender)?
+        .is_some_and(|child| child.origin == Origin::Child { parent: recipient }))
+}
+
+/// Whether the agent whose conversation is `session` is at work on a turn its
+/// provider takes messages into, even if it takes none at this moment.
+/// `running` is whether a run of it goes on, whose turn may be about to start.
+fn takes_into_turn(host: &SharedHost, session: &chat::Session, running: bool) -> bool {
+    use crate::agent_execution::State;
+    host.chat_presentation()
+        .non_completed_handle_for_process(session)
+        .is_some_and(|handle| {
+            handle.takes_courier_steers()
+                && (running
+                    || matches!(
+                        handle.parent_activity(),
+                        Some(State::Running | State::Waiting)
+                    ))
+        })
+}
+
+/// Whether an earlier daemon gave `message` to a turn of `session` and ended
+/// before it noted so, which is noted now. The turn may be over, and the
+/// agent isn't told the same again as a run.
+fn given_before(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    session: &chat::Session,
+    message: &Message,
+) -> Result<bool, String> {
+    if !courier_handle(host).is_some_and(|courier| message.created_ms <= courier.0.started_ms) {
+        return Ok(false);
+    }
+    let Some(handle) = host
+        .chat_presentation()
+        .non_completed_handle_for_process(session)
+        // What a helper that is gone was given ended with its turn.
+        .filter(|handle| handle.takes_courier_steers() && !handle.lost_helper())
+    else {
+        return Ok(false);
+    };
+    let name = name(&message.id);
+    if !handle
+        .already_taken(std::slice::from_ref(&name))?
+        .contains(&name)
+    {
+        return Ok(false);
+    }
+    tracing::info!(message = %message.id, session = %session.id, "an agent already had a message");
+    let noted = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .deliver_message(message.id, session.id, super::now())?;
+    if noted {
+        // Something may have waited behind it.
+        wake(host);
+    }
+    Ok(true)
+}
+
+/// Whether `run` was given to its agent and has yet to end.
+fn goes_on(run: &crate::agent_execution::Run) -> bool {
+    use crate::agent_execution::State;
+    matches!(run.state, State::Running | State::Waiting)
+}
+
+/// Has an agent cagents hosts take this message: in the turn it is at work on
+/// where its provider takes one there, or else as its next run. Only an
 /// agent a session or the user's CLI owns qualifies, and only until a
 /// person takes it over. `ahead_of_prompt` is whether the agent's owner prompts
 /// it behind this message: it then becomes a run even while every agent slot is
@@ -800,7 +911,7 @@ fn to_agent(
     {
         return Ok(AgentDelivery::Managed(None));
     }
-    let (request, ahead) = {
+    let (request, ahead, running, waits_for_inbox) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         // The same judgement that orders a follow-up behind this message.
         if !store.takes_messages_as_runs(&agent)? {
@@ -820,11 +931,16 @@ fn to_agent(
             // A pending message with an earlier run here was returned unsent.
             return Ok(AgentDelivery::Conversation(None));
         }
-        let ahead = store
-            .unfinished_agent_runs(agent.id)?
-            .first()
-            .map(|run| run.id);
-        (request, ahead)
+        let unfinished = store.unfinished_agent_runs(agent.id)?;
+        let ahead = unfinished.first().map(|run| run.id);
+        let waits_for_inbox =
+            !ahead_of_prompt && ahead.is_some() && waits_for_inbox(&store, lineage, message)?;
+        (
+            request,
+            ahead,
+            unfinished.iter().any(goes_on),
+            waits_for_inbox,
+        )
     };
     let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session else {
         return Ok(AgentDelivery::Conversation(None));
@@ -853,8 +969,35 @@ fn to_agent(
             reason: "A usage limit stops its conversation; it receives the message once the limit resets".into(),
         })));
     }
-    // A busy agent takes it too, as a run that waits behind its current work:
-    // the order of its runs is then the order they were accepted in.
+    // Leave an awaited question, or any message from a child, pending while
+    // the recipient has an active run so it can wake `cagents agent wait` or
+    // `cagents inbox` and answer in-turn. If the turn finishes without
+    // reading it, the courier hands it over as the agent's next run once its
+    // current work ends.
+    if waits_for_inbox {
+        return Ok(AgentDelivery::Managed(Some(Handoff::Waiting {
+            agent: agent.id,
+            behind: ahead,
+        })));
+    }
+    // An agent at work hears any other message in its turn, as a person's
+    // conversation does. What cagents itself says waits for the turn to end.
+    if !ahead_of_prompt && !message.from.is_cagents() && takes_into_turn(host, session, running) {
+        return Ok(AgentDelivery::Turn);
+    }
+    match given_before(host, registry, session, message) {
+        Ok(false) => {}
+        Ok(true) => return Ok(AgentDelivery::Managed(None)),
+        Err(reason) => {
+            return Ok(AgentDelivery::Retry(Handoff::Held {
+                agent: agent.id,
+                reason,
+            }));
+        }
+    }
+    // A busy agent whose provider takes none there gets it too, as a run that
+    // waits behind its current work: the order of its runs is then the order
+    // they were accepted in.
     let handoff = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1493,6 +1636,7 @@ pub(in crate::host) fn inbox(
         .or(linked(&origin, session));
     let result = registry.read_messages(lineage, session, &query, super::now());
     drop(registry);
+    note_reader(host, lineage, &query);
     if result.is_ok() {
         wake(host);
     }
@@ -1516,6 +1660,8 @@ pub(in crate::host) fn peek(
         .transpose()?
         .or(linked(&origin, session));
     let mut messages = registry.peek_session_messages(lineage, session, &query)?;
+    drop(registry);
+    note_reader(host, lineage, &query);
     for message in &mut messages {
         if message.state == State::Pending {
             // This returned copy is addressed to the authenticated reader.
@@ -1524,6 +1670,17 @@ pub(in crate::host) fn peek(
         }
     }
     Ok(messages)
+}
+
+/// Notes that `reader` looked for messages that wait for it, whoever sent
+/// them: it may be waiting for one.
+fn note_reader(host: &SharedHost, reader: Option<Lineage>, query: &Inbox) {
+    if query.all || query.replies_to.is_some() {
+        return;
+    }
+    if let (Some(reader), Some(courier)) = (reader, courier_handle(host)) {
+        courier.note_reader(reader, super::now());
+    }
 }
 
 pub(in crate::host) fn acknowledge(
@@ -1824,6 +1981,9 @@ enum UpdateWait {
 
 struct Inner {
     claim_epoch: uuid::Uuid,
+    /// When this courier started, in milliseconds since the epoch. An earlier
+    /// daemon's may have handed over what was sent before.
+    started_ms: u64,
     update_runtime: Option<PathBuf>,
     host: Weak<crate::host::state::HostLock>,
     registry: SharedRegistry,
@@ -1842,6 +2002,9 @@ struct Inner {
     /// When the courier first found each conversation idle while a window
     /// held the person's follow-ups for it, in milliseconds since the epoch.
     yielding: Mutex<BTreeMap<TerminalId, u64>>,
+    /// When each session last looked in its inbox, in milliseconds since the
+    /// epoch, for as long as [`READS_ITS_INBOX`] says.
+    readers: Mutex<BTreeMap<Lineage, u64>>,
     /// The limited conversations that go on under another account.
     continuations: super::continuation::Continuations,
     #[cfg(test)]
@@ -1899,7 +2062,12 @@ impl Handle {
         if state.update == UpdateWait::Held {
             return true;
         }
-        let release = match crate::instance::UpdateFenceRelease::observe(runtime) {
+        let observed = if parting::holds_launch_fence() {
+            UpdateFenceRelease::observe_drain(runtime)
+        } else {
+            UpdateFenceRelease::observe(runtime)
+        };
+        let release = match observed {
             // Only the courier consumes Retry. It may already have skipped
             // a delivery in this pass, even though this request can proceed.
             Ok(None) => return false,
@@ -2006,6 +2174,7 @@ impl Courier {
         let frames = host.services().delivered_frames();
         let handle = Handle(Arc::new(Inner {
             claim_epoch: uuid::Uuid::new_v4(),
+            started_ms: super::now(),
             update_runtime,
             host: Arc::downgrade(host),
             registry,
@@ -2017,6 +2186,7 @@ impl Courier {
             limits: Mutex::new(BTreeMap::new()),
             replanned: Mutex::new(BTreeSet::new()),
             yielding: Mutex::new(BTreeMap::new()),
+            readers: Mutex::new(BTreeMap::new()),
             continuations: Default::default(),
             #[cfg(test)]
             scanned_generation: Mutex::new(None),
@@ -2787,10 +2957,12 @@ impl Handle {
     /// holds control admission, and has judged the recipient's usage limit
     /// and any agent that takes it as a run, so the wait is short: past it,
     /// the message was handed over, and its answer is taken when it comes.
+    /// `only` is as [`Self::to_conversation`] takes it.
     fn hand_now(
         &self,
         host: &SharedHost,
         message: &Message,
+        only: Option<chat::runtime::CourierEntry>,
     ) -> Result<Option<(TerminalId, Taken)>, String> {
         let Some(recipient) = message.to.lineage else {
             return Ok(None);
@@ -2812,6 +2984,7 @@ impl Handle {
                 message,
                 recipient,
                 None,
+                only,
                 &chats,
                 &lineages,
                 &limits,
@@ -2875,7 +3048,20 @@ impl Handle {
                 false,
             ) {
                 Ok(AgentDelivery::Conversation(_)) => false,
+                Ok(AgentDelivery::Turn) => {
+                    return self.to_turn(message, recipient, chats, lineages, limits, waits);
+                }
                 Ok(AgentDelivery::Returned(_)) => true,
+                Ok(AgentDelivery::Managed(Some(Handoff::Waiting { .. }))) => {
+                    // What waits in the agent's inbox holds back no message
+                    // sent after it that the turn takes.
+                    return match self.next_into_turn(host, recipient)? {
+                        Some(next) => {
+                            self.to_turn(&next, recipient, chats, lineages, limits, waits)
+                        }
+                        None => Ok(Delivered::Elsewhere),
+                    };
+                }
                 Ok(AgentDelivery::Managed(receipt)) => {
                     match receipt {
                         Some(Handoff::Ended { reason, run, .. }) => {
@@ -2897,8 +3083,9 @@ impl Handle {
         } else {
             false
         };
-        let delivered =
-            self.to_conversation(message, recipient, exact, chats, lineages, limits, waits)?;
+        let delivered = self.to_conversation(
+            message, recipient, exact, None, chats, lineages, limits, waits,
+        )?;
         if !matches!(delivered, Delivered::Elsewhere) {
             return Ok(delivered);
         }
@@ -2935,12 +3122,66 @@ impl Handle {
         })
     }
 
+    /// Gives `message` to the turn its agent is at work on, if that takes it
+    /// now. It waits otherwise: the turn taking messages again, or ending, is
+    /// an edge.
+    fn to_turn(
+        &self,
+        message: &Message,
+        recipient: Lineage,
+        chats: &[Conversation],
+        lineages: &BTreeMap<TerminalId, Lineage>,
+        limits: &BTreeMap<TerminalId, UsageLimit>,
+        waits: Waits,
+    ) -> Result<Delivered, String> {
+        self.to_conversation(
+            message,
+            recipient,
+            None,
+            Some(chat::runtime::CourierEntry::Steer),
+            chats,
+            lineages,
+            limits,
+            waits,
+        )
+    }
+
+    /// The oldest message for `recipient`, an agent cagents hosts whose inbox
+    /// keeps an older one, that goes into the turn it is at work on.
+    fn next_into_turn(
+        &self,
+        host: &SharedHost,
+        recipient: Lineage,
+    ) -> Result<Option<Message>, String> {
+        let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(agent) = registry.lineage_agent(recipient)? else {
+            return Ok(None);
+        };
+        let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session else {
+            return Ok(None);
+        };
+        let running = registry
+            .unfinished_agent_runs(agent.id)?
+            .iter()
+            .any(goes_on);
+        let mut next = None;
+        for waiting in registry.deliverable_to(recipient, super::now())? {
+            if !waiting.from.is_cagents() && !waits_for_inbox(&registry, recipient, &waiting)? {
+                next = Some(waiting);
+                break;
+            }
+        }
+        drop(registry);
+        Ok(next.filter(|_| takes_into_turn(host, session, running)))
+    }
+
     /// Gives `message`, with every other message waiting for its recipient,
     /// to a conversation of that recipient: as a prompt to one that is idle
     /// and holds nothing the person queued, which goes first, or steered into
     /// the running turn of one whose agent takes messages mid-turn. An idle
     /// conversation is preferred, so a lineage with both starts no steer.
-    /// The conversation's answer is waited for as `waits` says, and taken
+    /// `only` names the one way that will do, as for a message that becomes a
+    /// run unless the turn takes it. The conversation's answer is waited for as `waits` says, and taken
     /// later after that; see [`Self::hand_over`].
     #[allow(clippy::too_many_arguments)]
     fn to_conversation(
@@ -2948,11 +3189,15 @@ impl Handle {
         message: &Message,
         recipient: crate::agent_execution::Lineage,
         exact: Option<TerminalId>,
+        only: Option<chat::runtime::CourierEntry>,
         chats: &[Conversation],
         lineages: &BTreeMap<TerminalId, crate::agent_execution::Lineage>,
         limits: &BTreeMap<TerminalId, UsageLimit>,
         waits: Waits,
     ) -> Result<Delivered, String> {
+        // Feedback for one session is given in the person's own words, with
+        // no frame that says so, and a run answers its own prompt alone.
+        let after_run = exact.is_some() && self.has_run(recipient)?;
         let Some((chat, entry)) = chats
             .iter()
             .filter(|chat| {
@@ -2962,6 +3207,8 @@ impl Handle {
                     && !limits.contains_key(&chat.id)
             })
             .filter_map(|chat| Some((chat, chat.handle.courier_entry()?)))
+            .filter(|(_, entry)| only.is_none_or(|only| only == *entry))
+            .filter(|(_, entry)| !after_run || *entry != chat::runtime::CourierEntry::Steer)
             // A window holds what the person wrote for the next turn of a
             // held one; that turn is theirs to start, after which the
             // messages go.
@@ -2986,7 +3233,12 @@ impl Handle {
             .then(|| self.yields(chat.id, now))
             .flatten()
             .or_else(|| self.continuations().giving_way(recipient, now))
-            .or_else(|| self.waits_for_usage(recipient, now));
+            .or_else(|| self.waits_for_usage(recipient, now))
+            .or_else(|| {
+                (entry == chat::runtime::CourierEntry::Steer)
+                    .then(|| self.reads_inbox_until(recipient, now))
+                    .flatten()
+            });
         if let Some(until) = yields {
             tracing::debug!(message = %message.id, session = %chat.id, "messages wait for what goes before them");
             return Ok(Delivered::Yields(until));
@@ -3003,6 +3255,7 @@ impl Handle {
             together = self.together(
                 message,
                 recipient,
+                entry,
                 now,
                 chat.handle.accepts_mailbox_evidence(),
             )?;
@@ -3060,30 +3313,72 @@ impl Handle {
         (now < until).then_some(until)
     }
 
+    /// Notes that `reader` looked in its inbox at `now`.
+    fn note_reader(&self, reader: Lineage, now: u64) {
+        let mut readers = self.0.readers.lock().unwrap_or_else(|p| p.into_inner());
+        readers.retain(|_, looked| now < looked.saturating_add(READS_ITS_INBOX.as_millis() as u64));
+        readers.insert(reader, now);
+    }
+
+    /// Until when `recipient`, which looked in its inbox just before `now`,
+    /// may look again and find a message there.
+    fn reads_inbox_until(&self, recipient: Lineage, now: u64) -> Option<u64> {
+        let readers = self.0.readers.lock().unwrap_or_else(|p| p.into_inner());
+        let until = readers
+            .get(&recipient)?
+            .saturating_add(READS_ITS_INBOX.as_millis() as u64);
+        (now < until).then_some(until)
+    }
+
+    /// Whether a run of `recipient`'s agent goes on.
+    fn has_run(&self, recipient: Lineage) -> Result<bool, String> {
+        let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(agent) = registry.agent_of_lineage(recipient)? else {
+            return Ok(false);
+        };
+        Ok(registry
+            .unfinished_agent_runs(agent.id)?
+            .iter()
+            .any(goes_on))
+    }
+
     /// The messages the prompt that gives `message` to its conversation
     /// carries: every one deliverable to its recipient, oldest first, up to
     /// the size of one prompt. An agent cagents hosts takes messages as runs,
-    /// one each, so one that takes this one as a message takes it alone.
-    /// Those cagents itself sent go in a prompt of their own, which shows as
-    /// cagents' and not as anyone else's.
+    /// one each, so one that is given this one to start a turn with takes it
+    /// alone; a turn it is at work on takes all but those that wait in its
+    /// inbox. Those cagents itself sent go in a prompt of their own, which
+    /// shows as cagents' and not as anyone else's.
     fn together(
         &self,
         message: &Message,
         recipient: crate::agent_execution::Lineage,
+        entry: chat::runtime::CourierEntry,
         now: u64,
         accepts_evidence: bool,
     ) -> Result<Vec<Message>, String> {
         let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-        let takes_runs = match registry.lineage_agent(recipient)? {
-            Some(agent) => registry.takes_messages_as_runs(&agent)?,
-            None => false,
+        let managed = match registry.lineage_agent(recipient)? {
+            Some(agent) => registry.takes_messages_as_runs(&agent)?.then_some(agent),
+            None => None,
         };
-        if takes_runs {
+        if managed.is_some() && entry == chat::runtime::CourierEntry::Prompt {
             return Ok(vec![message.clone()]);
         }
         let mut waiting = registry.deliverable_to(recipient, now)?;
-        drop(registry);
         waiting.retain(|waiting| waiting.from.is_cagents() == message.from.is_cagents());
+        if let Some(agent) = managed
+            && !registry.unfinished_agent_runs(agent.id)?.is_empty()
+        {
+            let mut joins = Vec::with_capacity(waiting.len());
+            for waiting in waiting {
+                if waiting.id == message.id || !waits_for_inbox(&registry, recipient, &waiting)? {
+                    joins.push(waiting);
+                }
+            }
+            waiting = joins;
+        }
+        drop(registry);
         if !waiting.iter().any(|waiting| waiting.id == message.id) {
             waiting.insert(0, message.clone());
         }

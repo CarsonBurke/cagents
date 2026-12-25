@@ -57,8 +57,12 @@ pub(super) fn notice(snapshot: &Snapshot) -> Option<String> {
     }
 }
 
-fn page_control_id(card: CardId, page: Page) -> widget::Id {
+pub(super) fn page_control_id(card: CardId, page: Page) -> widget::Id {
     card_control_id(card, &format!("chat-permission-page-{page:?}"))
+}
+
+pub(super) fn mode_control_id(card: CardId, mode: &str) -> widget::Id {
+    card_control_id(card, &format!("chat-permission-mode-{mode}"))
 }
 
 fn denial_control_id(card: CardId, tool: &str, retry: bool) -> widget::Id {
@@ -115,11 +119,54 @@ impl Runtime {
                         .capabilities
                         .permission_modes
                         .iter()
-                        .map(|mode| card_control_id(card, &format!("chat-permission-mode-{mode}"))),
+                        .map(|mode| mode_control_id(card, mode)),
                 );
             }
         }
         controls
+    }
+
+    /// Where the keyboard lands in `ring` when no permission mode in `ring`
+    /// is currently active: the first actionable control in the order the
+    /// popover shows them, so a pending approval, then a blocked-tool action,
+    /// then the first enabled permission mode.
+    /// Returns `None` when only popover chrome (such as Close or Make default)
+    /// is enabled, leaving the caller to fall back to the start of `ring`.
+    pub(super) fn first_permission_choice(&self, ring: &[widget::Id]) -> Option<usize> {
+        let card = self.target.card;
+        for request in self
+            .snapshot
+            .requests
+            .iter()
+            .filter(|request| request.kind == chat::RequestKind::Approval)
+        {
+            let request_card = self.request_cards.get(&request.id);
+            for choice in view::ordered_answers(request) {
+                let id = view::answer_control_id(self.target, request_card, choice);
+                if let Some(index) = ring.iter().position(|control| *control == id) {
+                    return Some(index);
+                }
+            }
+        }
+        for denial in self.snapshot.permission_denials.iter().rev() {
+            for retry in [true, false] {
+                if retry && denial.tool_input.is_none() {
+                    continue;
+                }
+                let id = denial_control_id(card, &denial.tool_use_id, retry);
+                if let Some(index) = ring.iter().position(|control| *control == id) {
+                    return Some(index);
+                }
+            }
+        }
+        self.snapshot
+            .capabilities
+            .permission_modes
+            .iter()
+            .find_map(|mode| {
+                let id = mode_control_id(card, mode);
+                ring.iter().position(|control| *control == id)
+            })
     }
     /// The conversation's permissions popover. `prompt_answering` says
     /// which automation answers its approvals, as the transcript's prompts
@@ -378,10 +425,7 @@ impl Runtime {
                     self.session.launch.provider,
                     mode,
                 ))
-                .id(card_control_id(
-                    target.card,
-                    &format!("chat-permission-mode-{mode}"),
-                ))
+                .id(mode_control_id(target.card, mode))
                 .selected(current)
                 .on_press_maybe(
                     (enabled && !waits_for_turn)
@@ -668,6 +712,11 @@ impl Cagents {
     }
 }
 
+/// Tall enough for all six Claude Code permission modes, page tabs, and the
+/// stacked default footer to sit visible without slicing the footer button,
+/// while still bounding long rule or denial lists cleanly.
+const PERMISSIONS_POPOVER_MAX_HEIGHT: f32 = 500.0;
+
 fn permissions_surface(
     content: Vec<Element<'_, Message>>,
     width: f32,
@@ -676,7 +725,7 @@ fn permissions_surface(
     widget::container(crate::ui_controls::popover_scroll(
         widget::column::with_children(content).spacing(design::POPOVER_SECTION_GAP),
         card_control_id(card, "chat-permissions-scroll"),
-        440.0,
+        PERMISSIONS_POPOVER_MAX_HEIGHT,
         space::XXS,
     ))
     .width(crate::ui_controls::scrolling_width(
@@ -802,6 +851,45 @@ mod tests {
         assert_eq!(
             notice(&snapshot).as_deref(),
             Some("Linear: get issue blocked")
+        );
+    }
+
+    /// All six Claude Code permission modes, the mode/rules/auto-context tabs,
+    /// and the stacked default footer fit inside [`PERMISSIONS_POPOVER_MAX_HEIGHT`]
+    /// without slicing the Make default button at the bottom of the popover.
+    #[test]
+    fn claude_permission_modes_and_default_footer_fit_without_clipping() {
+        use super::super::make_default::{DefaultFooter, DefaultPart, Press};
+        use super::super::test_support::laid_out;
+
+        let (mut runtime, _handle) = view::tests::furnished_runtime();
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.capabilities.permission_modes = vec![
+            "default".into(),
+            "acceptEdits".into(),
+            "auto".into(),
+            "plan".into(),
+            "dontAsk".into(),
+            "bypassPermissions".into(),
+        ];
+        snapshot.permissions = Some(chat::PermissionSettings {
+            rules: Vec::new(),
+            environment: Vec::new(),
+        });
+        let footer = DefaultFooter {
+            part: DefaultPart::PermissionMode,
+            text: "New Claude Code chats start with what you used last.".into(),
+            warns: false,
+            press: Some(Press::Make),
+        };
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = runtime.permissions_view(true, 520.0, None, Some(footer));
+        let (_tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 900.0));
+        // Outer container -> max_height container -> overflow_fade_y -> scrollable -> inner content.
+        let viewport_height = node.bounds().height;
+        assert!(
+            viewport_height < PERMISSIONS_POPOVER_MAX_HEIGHT,
+            "all six Claude modes and stacked default footer should fit without scrolling: height={viewport_height}"
         );
     }
 }

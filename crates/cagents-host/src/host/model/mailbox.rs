@@ -8,7 +8,7 @@ use super::Registry;
 use crate::{
     agent_execution::{
         AcceptanceError, Lineage,
-        mailbox::{Inbox, MAX_PENDING, Message, Party, Receipt, State},
+        mailbox::{FrameEvidence, Inbox, MAX_PENDING, Message, Party, Receipt, State},
     },
     model::{MIN_ID_PREFIX, MessageId, TerminalId, id_prefix},
 };
@@ -570,12 +570,46 @@ fn has_user_message(db: &Connection, message: &Message) -> Result<bool, Acceptan
     }
 }
 
+/// The database of delivered messages that belongs to the one at `registry`.
+pub(in crate::host) fn delivered_frames_beside(registry: &std::path::Path) -> std::path::PathBuf {
+    registry.with_extension("mailbox-frames.sqlite3")
+}
+
+fn open_delivered_frames(path: &std::path::Path) -> Result<DeliveredFrames, String> {
+    super::schema::prepare_file(path)?;
+    DeliveredFrames::open(path, super::BUSY_TIMEOUT).map_err(|error| error.to_string())
+}
+
+/// Opens the copy at `path` as a start does.
+pub(in crate::host) fn try_delivered_frames(path: &std::path::Path) -> Result<(), String> {
+    open_delivered_frames(path).map(drop)
+}
+
+/// Writes to the copy at `path` as deliveries do, which never change a row.
+pub(in crate::host) fn try_writing_delivered_frames(path: &std::path::Path) -> Result<(), String> {
+    let frames = open_delivered_frames(path)?;
+    let (first, second) = (TerminalId::new(), TerminalId::new());
+    let rows = [(first, [1; 32]), (first, [2; 32]), (second, [1; 32])];
+    for (recipient, digest) in rows {
+        let evidence = FrameEvidence {
+            digest,
+            lengths: vec![1],
+        };
+        if !frames.record(recipient, &evidence)? {
+            return Err("a delivery isn't recorded".into());
+        }
+    }
+    for (recipient, digest) in rows {
+        frames.forget(recipient, digest)?;
+    }
+    Ok(())
+}
+
 impl Registry {
     pub(crate) fn open_delivered_frames(&self) -> Result<DeliveredFrames, String> {
-        let path = std::path::absolute(self.path.with_extension("mailbox-frames.sqlite3"))
+        let path = std::path::absolute(delivered_frames_beside(&self.path))
             .map_err(|error| error.to_string())?;
-        super::schema::prepare_file(&path)?;
-        DeliveredFrames::open(&path, super::BUSY_TIMEOUT).map_err(|e| e.to_string())
+        open_delivered_frames(&path)
     }
 
     /// The key that seals delivered messages, made when the store was.
@@ -1039,7 +1073,6 @@ impl Registry {
 
     /// Settles a message as given to `session`. False when it was already
     /// settled, by another delivery or by its recipient reading it.
-    #[cfg(test)]
     pub(crate) fn deliver_message(
         &mut self,
         id: MessageId,

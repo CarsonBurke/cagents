@@ -1,4 +1,5 @@
 mod interruption;
+mod wait_wakeup;
 
 use super::*;
 use crate::control::transcript_output::{Arrival, arrival_phrase};
@@ -290,6 +291,8 @@ fn courier_requeues_a_claim_if_a_request_arrives_after_its_idle_scan() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -459,6 +462,8 @@ fn courier_keeps_delivery_after_actor_step_fails_with_queued_input() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -553,6 +558,8 @@ fn retained_idle_uncertainty_keeps_the_courier_claim_and_explicit_refusal_requeu
             limits: Mutex::default(),
             replanned: Mutex::default(),
             yielding: Mutex::default(),
+            readers: Mutex::default(),
+            started_ms: 0,
             continuations: Default::default(),
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
@@ -752,6 +759,8 @@ fn courier_survives_prune_and_delivery_panics_and_stops() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -862,6 +871,8 @@ fn atomic_account_cache_replacement_wakes_the_courier() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         update_runtime: None,
         scanned_generation: Mutex::new(None),
@@ -946,6 +957,8 @@ fn empty_courier_waits_for_an_event_instead_of_the_fallback_tick() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -1242,6 +1255,8 @@ impl Delivering {
             limits: Mutex::default(),
             replanned: Mutex::default(),
             yielding: Mutex::default(),
+            readers: Mutex::default(),
+            started_ms: 0,
             continuations: Default::default(),
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
@@ -2591,13 +2606,19 @@ fn a_sender_learns_how_its_message_reached_the_conversation() {
     fixture.actor.set_state("busy");
     let message = &fixture.messages[0];
     assert_eq!(
-        fixture.courier.hand_now(&fixture.host, message).unwrap(),
+        fixture
+            .courier
+            .hand_now(&fixture.host, message, None)
+            .unwrap(),
         None,
         "a turn that cannot be steered keeps it waiting"
     );
     fixture.actor.set_state("steerable");
     assert_eq!(
-        fixture.courier.hand_now(&fixture.host, message).unwrap(),
+        fixture
+            .courier
+            .hand_now(&fixture.host, message, None)
+            .unwrap(),
         Some((fixture.session, Taken::Steered))
     );
     assert_eq!(fixture.states(), fixture.all(State::Delivered));
@@ -2719,7 +2740,10 @@ fn a_sender_waits_briefly_for_a_steer_its_provider_takes_at_the_turns_next_step(
     fixture.actor.set_state("steer-late");
     let message = fixture.messages[0].clone();
     let started = Instant::now();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert!(
         started.elapsed() < SENDING_WAIT + Duration::from_secs(1),
         "{:?}",
@@ -2749,7 +2773,10 @@ fn a_sender_whose_message_a_courier_pass_took_first_is_told_it_was_handed_over()
         .unwrap()
         .deliver_message(message.id, fixture.session, super::super::now())
         .unwrap();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 0);
@@ -2765,7 +2792,10 @@ fn a_sender_whose_message_a_courier_pass_took_first_is_told_it_was_handed_over()
         .unwrap()
         .deliver_message(message.id, fixture.session, super::super::now())
         .unwrap();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 1);
@@ -2789,7 +2819,10 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
             clients: BTreeSet::new(),
         },
     );
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, None);
     assert_eq!(
         told(&message, handed),
@@ -2803,7 +2836,10 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
     fixture.actor.set_state("steerable");
     fixture.hold_followups(true);
     assert_eq!(
-        fixture.courier.hand_now(&fixture.host, &message).unwrap(),
+        fixture
+            .courier
+            .hand_now(&fixture.host, &message, None)
+            .unwrap(),
         None
     );
     assert!(fixture.actor.steered_texts().is_empty());
@@ -2818,7 +2854,10 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
         crate::chat::runtime::courier_tests::RequestRaceFixture::with_input_failure(true),
     );
     let message = fixture.messages[0].clone();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 1);
@@ -3172,4 +3211,110 @@ fn changes_to_the_sessions_are_counted_apart_from_mail() {
     posted.wait_past_either(sessions, far);
     posted.wait_past(before.mail, far);
     assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+/// A relayed reply whose peer has no readable label in `device-trust.json`
+/// (blank, whitespace-only, or concurrently forgotten) names `"another computer"`,
+/// never the peer's internal UUID.
+#[test]
+fn a_relayed_reply_without_a_peer_label_names_another_computer() {
+    use crate::{
+        device_trust::{LinkKey, Relay, RelayReply, Request, peer_lineage, relay_proof},
+        host::device_trust,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let host = crate::host::service::test_host();
+    assert!(host.lock().unwrap().install_model(
+        crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap()
+    ));
+    let store = registry(&host).unwrap();
+    let trust = directory.path().join("device-trust.json");
+    let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+    let (laptop, here) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+    let linked = peer_lineage(peer, laptop);
+    let party = |lineage| Party {
+        lineage: Some(lineage),
+        session: None,
+        title: None,
+        device: None,
+    };
+    let original = Message {
+        id: MessageId::new(),
+        from: party(here),
+        to: party(linked),
+        reply_to: None,
+        body: "Found it in parse()".into(),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms: super::super::now(),
+    };
+    {
+        let mut store = store.lock().unwrap();
+        store.note_peer_lineage(peer, laptop, linked, 1).unwrap();
+        store.post_message(&original).unwrap();
+    }
+
+    let peer_uuid = peer.to_string();
+    let mut client: crate::host::state::ClientId = 80;
+    let mut authenticate_and_reply = |label: &str, forget_after_auth: bool| {
+        client += 1;
+        let _delivery = host.lock().unwrap().register_client(client);
+        device_trust::process_at(
+            &trust,
+            Request::RegisterPeer {
+                peer,
+                label: label.into(),
+                key: key.clone(),
+            },
+        )
+        .unwrap();
+        let nonce = device_trust::challenge(&host, client).unwrap();
+        assert_eq!(
+            relay::serve_at(
+                &trust,
+                &host,
+                client,
+                Relay::Authenticate {
+                    peer,
+                    proof: relay_proof(&key, &nonce, peer),
+                },
+            )
+            .unwrap(),
+            RelayReply::Authenticated
+        );
+        if forget_after_auth {
+            device_trust::process_at(&trust, Request::ForgetPeer { peer }).unwrap();
+        }
+        let id = MessageId::new();
+        let replied = relay::serve_at(
+            &trust,
+            &host,
+            client,
+            Relay::Reply {
+                id,
+                lineage: laptop,
+                title: Some("Lead".into()),
+                reply_to: original.id,
+                body: "Thanks, fixing it".into(),
+                wait_ms: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(replied, RelayReply::Replied { .. }), "{replied:?}");
+        let reply = store.lock().unwrap().message(id).unwrap().unwrap();
+        assert_eq!(
+            reply.from.device.as_deref(),
+            Some("another computer"),
+            "label={label:?}, forget_after_auth={forget_after_auth}"
+        );
+        let framed = crate::agent_execution::mailbox::frame(&reply, super::super::now());
+        assert!(framed.contains("; sent from another computer"), "{framed}");
+        assert!(!framed.contains(&peer_uuid), "{framed}");
+    };
+
+    authenticate_and_reply("", false);
+    authenticate_and_reply("   ", false);
+    authenticate_and_reply("; []", false);
+    authenticate_and_reply("laptop", true);
 }
