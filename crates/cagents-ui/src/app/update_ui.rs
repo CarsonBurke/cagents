@@ -1371,14 +1371,14 @@ impl Cagents {
         if let Some(reason) = self.draft_blocker() {
             return Some(reason.into());
         }
-        if let Some(reason) = self.parked_chat_restart_blocker() {
+        if let Some(reason) = self.parked_chat_update_blocker() {
             return Some(reason.into());
         }
         for runtime in self.cards.values() {
             if runtime.blocks_navigation() {
                 return Some("Save or discard open editor changes before updating.".into());
             }
-            if let Some(reason) = runtime.restart_blocker() {
+            if let Some(reason) = self.pane_update_blocker(runtime) {
                 return Some(reason.into());
             }
         }

@@ -878,6 +878,17 @@ impl Runtime {
                 .then_some(UNSENT_ATTACHMENT_BLOCKER)
         })
     }
+    /// As [`Self::restart_blocker`], for an update after which the window has
+    /// what it `carries` of the attachments.
+    pub(in crate::app) fn update_blocker(
+        &self,
+        carries: impl Fn(&attachment_inserts::Owed<'_>) -> bool,
+    ) -> Option<&'static str> {
+        self.unfinished_blocker().or_else(|| {
+            let owed = self.owed_to_device()?;
+            (!carries(&owed)).then_some(UNSENT_ATTACHMENT_BLOCKER)
+        })
+    }
     /// What is under way here that a restart would cut off.
     ///
     /// Composer text, attached files, managed image receipts, the messages

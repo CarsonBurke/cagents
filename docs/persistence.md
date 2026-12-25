@@ -45,6 +45,11 @@ the store has wins. Text that was never saved and gives way to other text
 this way stays in the file for 30 days. The rules for adding a facet are at the
 top of `crates/cagents-window-store/src/persistence/carried.rs`.
 
+What is too large for a value is a file in `carried/` beside it, named after its
+SHA-256, that the value names. That is where a picture pasted for a chat on
+another computer is until that computer has it. A file goes once no value names
+it.
+
 The window's `cards` table carries the same descriptor the daemon's pane
 carries (`shared_kind` strips only browser scroll and the repository project),
 plus local presentation. Each window reconciles its copy against the daemon

@@ -24,7 +24,8 @@ cagents follows the XDG base-directory convention. Production paths are:
 - Session database: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/sessions.sqlite3`
 - Named-window databases: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/windows/<name>/sessions.sqlite3`
 - What a window typed or changed in the last moments, which it shows again after
-  an update or a crash: `carried.sqlite3` beside its database
+  an update or a crash: `carried.sqlite3` beside its database, and `carried/`
+  for pictures that haven't reached the computer their chat is on
 - Full-upgrade checkpoint: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/daemon-upgrade/`
 - Agent attention journal: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/agent-attention.sqlite3`
 - Speech models for local dictation (shared across production and development instances; override with `CAGENTS_DICTATION_MODELS`): `${XDG_DATA_HOME:-$HOME/.local/share}/cagents-speech-models/`

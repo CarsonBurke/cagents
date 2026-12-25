@@ -15,12 +15,14 @@ use cagents_window_store::{Carried, CarriedBarrier, CarriedKey, CarriedState, St
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{rc::Rc, sync::Weak};
 
+mod attachments;
 mod chats;
 mod typed;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
 /// marked as missed when this version opens the window.
 const FACETS: &[&str] = &[
+    attachments::ATTACHMENTS,
     chats::DRAFT,
     chats::DRAFT_ASIDE,
     chats::PANE,
@@ -63,6 +65,7 @@ pub(super) struct State {
     aside: u64,
     /// The last snapshot of the window that says which changes it has.
     marked: Weak<WorkspaceState>,
+    attachments: attachments::Attachments,
     chats: chats::Chats,
     typed: typed::Typed,
 }
@@ -78,6 +81,7 @@ impl State {
             later: found.later().filter(|_| opened.is_err()),
             store: opened.ok().map(Rc::new),
             found,
+            attachments: attachments::Attachments::beside(store),
             ..Self::default()
         }
     }
@@ -165,6 +169,7 @@ impl Cagents {
         };
         store.hold();
         self.carry_chats();
+        self.carry_attachments();
         self.carry_typed();
         store.release();
     }
