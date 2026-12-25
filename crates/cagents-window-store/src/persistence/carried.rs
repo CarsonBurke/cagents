@@ -626,7 +626,9 @@ impl CarriedBarrier {
         let (lock, changed) = &*self.0;
         if let Ok(mut waiting) = lock.lock() {
             waiting.all_again();
+            waiting.written = 0;
             waiting.since.get_or_insert_with(Instant::now);
+            waiting.flushing = true;
             changed.notify_all();
         }
     }

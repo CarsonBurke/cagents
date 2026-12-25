@@ -1414,6 +1414,7 @@ impl Cagents {
                         );
                         return Task::none();
                     }
+                    self.succession.closes();
                     iced::exit()
                 }
             },

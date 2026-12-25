@@ -11,7 +11,7 @@
 //! which makes no difference here but at the very end.
 
 use std::sync::{
-    LazyLock,
+    LazyLock, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -37,6 +37,8 @@ const LOOK: Duration = Duration::from_secs(1);
 const LOOK_LATER: Duration = Duration::from_secs(15);
 /// Longer than a host lets a program prepare, for one that says nothing.
 const LATE: Duration = Duration::from_secs(30);
+/// After a key, for the next one.
+const TYPES: Duration = Duration::from_secs(1);
 /// For the program before to end, whose browser this one can't share.
 const BEFORE_ENDS: Duration = Duration::from_secs(10);
 
@@ -47,6 +49,11 @@ const PROCESS: &str = "process";
 /// Whether the person presses, drags or composes something, in any window of
 /// this process.
 static HANDS: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
+/// When the person last typed something there.
+static TYPED: Mutex<Option<Instant>> = Mutex::new(None);
+/// Whether the window stands still for another program, and has to hear of
+/// everything the person does in it.
+static STANDS_STILL: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -60,6 +67,8 @@ pub enum Event {
     /// Nothing once that end is gone.
     Said(Speaks, Option<Word>),
     Left(Left),
+    /// The person did something in the window while it stands still.
+    Touched,
     /// The program before has ended.
     Alone,
 }
@@ -85,6 +94,8 @@ enum Stage {
         answer: mpsc::Sender<Answer>,
         /// What happened since, for this program if it stays.
         since: Vec<Message>,
+        /// Whether it stays because of something the person did since.
+        withdrawn: bool,
     },
 }
 
@@ -242,12 +253,14 @@ impl State {
     }
 
     fn enter(&mut self, stage: Stage) -> u64 {
+        STANDS_STILL.store(matches!(stage, Stage::Leaving { .. }), Ordering::Relaxed);
         self.stage = stage;
         self.step += 1;
         self.step
     }
 
     /// Whether the program before, and with it its browser, may still run.
+    #[cfg(target_os = "linux")]
     pub(super) fn one_lives_before(&self) -> bool {
         self.before.is_some()
     }
@@ -266,18 +279,34 @@ impl State {
         if closes {
             // This program sees to it, which may ask something first: only a
             // window that does go says that it closes.
-            self.tell_host(Word::Withdraw);
+            self.withdraws();
         }
         None
     }
 
-    /// The person closes this window: whoever would start a program for it
-    /// again has to know that nothing went wrong.
+    /// The person still does something in a window that stands still for its
+    /// next program, which would never hear of it.
+    fn withdraws(&mut self) {
+        if let Stage::Leaving { withdrawn, .. } = &mut self.stage
+            && !std::mem::replace(withdrawn, true)
+        {
+            self.tell_host(Word::Withdraw);
+        }
+    }
+
+    /// The window goes because it is meant to. Without this, whoever hears
+    /// that its program has ended takes it for one that failed, and starts
+    /// another one for the window.
     pub(super) fn closes(&mut self) {
         if std::mem::replace(&mut self.closes, true) {
             return;
         }
         self.tell_host(Word::Closing);
+        self.leaves_watcher();
+    }
+
+    /// This program ends, and needs nobody any more who sees to it.
+    fn leaves_watcher(&self) {
         if let Some(watcher) = &self.watcher {
             tell(watcher, Word::Closing);
         }
@@ -296,26 +325,19 @@ impl State {
         Subscription::batch([
             Subscription::run_with(Source(self.said.clone()), |source| source.0.clone())
                 .map(Message::Succession),
-            event::listen_with(|event, _, _| {
-                if let Some(holds) = hand(&event) {
-                    HANDS.store(holds, Ordering::Relaxed);
-                }
-                None
-            }),
+            event::listen_with(|event, _, _| notices(&event)),
         ])
     }
 }
 
 impl Drop for State {
+    /// Says nothing of the window, which may not close at all: an event loop
+    /// that fails drops this too.
     fn drop(&mut self) {
-        // The end of a program that panics is no wish of the person.
-        if !std::thread::panicking() {
-            self.closes();
-        }
         if let Some(Host { speaker, own }) = self.host.take() {
             speaker.hang_up();
-            // A program that prepares for this window would take it for one
-            // that crashed if nobody were left to end it.
+            // Whether a program that prepares for this window is ended or
+            // gets it, somebody has to be left to see to it.
             if let Some(own) = own {
                 own.wait();
             }
@@ -338,6 +360,41 @@ fn closes(message: &Message, main: Option<window::Id>) -> bool {
     match message {
         Message::TerminationRequested => true,
         Message::WindowCloseRequested(window) => main == Some(*window),
+        _ => false,
+    }
+}
+
+/// Keeps in mind what the person does, for when the window could go to its next
+/// program, and answers what the window has to hear of now.
+fn notices(event: &iced::Event) -> Option<Message> {
+    if let Some(holds) = hand(event) {
+        HANDS.store(holds, Ordering::Relaxed);
+    }
+    let types = types(event);
+    if types {
+        *TYPED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+    let presses = matches!(
+        event,
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_))
+            | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+    );
+    ((types || presses) && STANDS_STILL.load(Ordering::Relaxed))
+        .then_some(Message::Succession(Event::Touched))
+}
+
+/// Whether `event` is a key that does something by itself, or text from an
+/// input method.
+fn types(event: &iced::Event) -> bool {
+    use iced::{advanced::input_method, keyboard::key::Named};
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => !matches!(
+            key,
+            keyboard::Key::Named(
+                Named::Shift | Named::Control | Named::Alt | Named::AltGraph | Named::Super
+            )
+        ),
+        iced::Event::InputMethod(input_method::Event::Commit(_)) => true,
         _ => false,
     }
 }
@@ -424,6 +481,7 @@ impl Cagents {
             }
             Event::Said(Speaks::Watcher, Some(_)) => {}
             Event::Left(left) => return self.left(left),
+            Event::Touched => self.succession.withdraws(),
             Event::Alone => {
                 self.succession.before = None;
                 #[cfg(target_os = "linux")]
@@ -471,6 +529,15 @@ impl Cagents {
             || self.window_exit.exit.is_some()
             || self.update_ui.updating()
             || self.changes_under_way()
+            // Otherwise it would go in the middle of a word.
+            || TYPED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some_and(|typed| typed.elapsed() < TYPES)
+            || self.chat_ui.dictation.listening()
+            || self.cards.values().any(|runtime| {
+                matches!(runtime, CardRuntime::Terminal(terminal) if terminal.typing_waiting())
+            })
             || self
                 .window_update_blocker()
                 .inspect(|why| tracing::debug!(%why, "this window keeps its program for now"))
@@ -574,6 +641,7 @@ impl Cagents {
     /// The next program is ready. Whatever happens in the window from here on
     /// waits for it to be this program's again.
     fn let_go(&mut self) -> Task<Message> {
+        let until = Instant::now() + leave::SAVED;
         if self.keeps_program() {
             self.succession.tell_host(Word::Withdraw);
             self.succession.following.calls_off();
@@ -589,12 +657,13 @@ impl Cagents {
             ),
             (PROCESS.to_owned(), std::process::id().into()),
         ]);
-        let save = self.capture_workspace_save();
+        let save = self.capture_update_save();
         let settings_matter = self.unsaved_setting().is_some();
         let succession = &mut self.succession;
         let (answer, answers) = mpsc::channel();
         let leaving = match (save, &self.session, &succession.hold, &succession.host) {
             (Ok(save), Some(session), Some(hold), Some(host)) => Ok(Leaving {
+                until,
                 save,
                 settings_matter,
                 store: session.operation_store(),
@@ -630,14 +699,17 @@ impl Cagents {
             _turn: turn,
             answer,
             since: Vec::new(),
+            withdrawn: false,
         });
         Task::none()
     }
 
     fn left(&mut self, Left { settings, how }: Left) -> Task<Message> {
-        let since = match std::mem::take(&mut self.succession.stage) {
-            Stage::Leaving { since, .. } => since,
-            _ => Vec::new(),
+        let (since, withdrawn) = match std::mem::take(&mut self.succession.stage) {
+            Stage::Leaving {
+                since, withdrawn, ..
+            } => (since, withdrawn),
+            _ => (Vec::new(), false),
         };
         let main = self.core.main_window_id();
         let closes = since.iter().any(|message| closes(message, main));
@@ -647,7 +719,7 @@ impl Cagents {
                 // In the order it came, as if this program had been busy.
                 let since =
                     iced::Task::stream(iced::futures::stream::iter(since)).map(cosmic::Action::App);
-                since.chain(if closes {
+                since.chain(if withdrawn {
                     // It may yet stay open.
                     self.succession.following.calls_off();
                     self.follow_later()
@@ -656,7 +728,10 @@ impl Cagents {
                     self.follow()
                 })
             }
-            How::Replaced => self.end_at_once(),
+            How::Replaced => {
+                self.succession.leaves_watcher();
+                self.end_at_once()
+            }
             How::Taken => {
                 self.succession.closes();
                 self.end_at_once()
@@ -717,6 +792,7 @@ mod tests {
             _turn: Arc::default(),
             answer: mpsc::channel().0,
             since: Vec::new(),
+            withdrawn: false,
         });
         window_words::on(host).unwrap().1
     }
@@ -760,6 +836,61 @@ mod tests {
             app.succession.closes();
             assert_eq!(word(&mut host), Some(Word::Closing));
             assert_eq!(word(&mut host), None);
+        }
+    }
+
+    /// Its next program would never hear of it.
+    #[test]
+    fn what_the_person_does_in_a_window_that_stands_still_keeps_it() {
+        use keyboard::key::{Named, NativeCode, Physical};
+        let press = |key: keyboard::Key| {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: Physical::Unidentified(NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        assert!(types(&press(keyboard::Key::Character("a".into()))));
+        assert!(!types(&press(keyboard::Key::Named(Named::Shift))));
+
+        let (mut app, _) = alt_tab_test_app();
+        let mut host = leaves(&mut app);
+        for _ in 0..2 {
+            drop(app.update(Message::Succession(Event::Touched)));
+        }
+        assert_eq!(word(&mut host), Some(Word::Withdraw));
+        assert_eq!(word(&mut host), None);
+        drop(app.left(Left {
+            settings: Err("nothing to save".into()),
+            how: How::Kept,
+        }));
+        assert!(matches!(app.succession.stage, Stage::Settled));
+        assert_eq!(app.succession.looks, 1, "it goes to its program later");
+    }
+
+    /// An event loop that fails drops the application as well, and whoever
+    /// sees to the window then starts another program for it.
+    #[test]
+    fn a_window_says_that_it_closes_only_if_it_does() {
+        for closes in [false, true] {
+            let (mut app, _) = alt_tab_test_app();
+            let (mine, watcher) = window_words::pair().unwrap();
+            app.succession.watcher = Some(window_words::on(mine).unwrap().0);
+            let mut watcher = window_words::on(watcher).unwrap().1;
+            if closes {
+                drop(app.commit_application_exit(None));
+            }
+            drop(app);
+            let soon = Instant::now() + cagents::test_timing::EVENTUALLY;
+            match watcher.hear(Some(soon)) {
+                Heard::Word(Word::Closing, _) => assert!(closes),
+                Heard::End => assert!(!closes),
+                other => panic!("expected an end, not {other:?}"),
+            }
         }
     }
 

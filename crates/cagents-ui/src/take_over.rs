@@ -28,6 +28,9 @@ const LOOK: Duration = Duration::from_millis(50);
 const ANSWER: Duration = Duration::from_secs(2);
 /// For a program that was killed to be gone from what it held.
 const KILLED: Duration = Duration::from_secs(1);
+/// For one that failed by itself, which may still write what it owes and tell
+/// the person about it. Its window has no other program by then.
+pub const FAILED: Duration = Duration::from_secs(20);
 
 /// The folder of the version this program runs from, whose `bin` holds it, as
 /// the service names its own.
@@ -50,6 +53,12 @@ pub struct Words {
 #[derive(Debug, thiserror::Error)]
 #[error("this window is not handed over")]
 pub struct NotOurs;
+
+/// Why this program ends without its window having been on screen. Its host
+/// knows, and the window goes on elsewhere, so the person needn't.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Told(pub Box<dyn std::error::Error>);
 
 impl Words {
     /// Waits until this computer's service is the one of `own`, says that this
@@ -117,9 +126,10 @@ fn serves(service: &Hello, own: &Path) -> bool {
     service.serving && service.tree.as_deref() == Some(own)
 }
 
-/// Takes the lease of `slot`, which another program just let go.
-pub fn lease(slot: &str) -> std::io::Result<WindowLease> {
-    let until = Instant::now() + KILLED;
+/// Takes the lease of `slot`, which another program lets go `within` this
+/// time.
+pub fn lease(slot: &str, within: Duration) -> std::io::Result<WindowLease> {
+    let until = Instant::now() + within;
     loop {
         match WindowLease::acquire(false, Some(slot)) {
             Err(_) if Instant::now() < until => std::thread::sleep(LOOK),
@@ -151,7 +161,7 @@ impl Hold {
         Self {
             held: Mutex::new(Some(held(listener, lease))),
             take: Box::new(move || {
-                let lease = self::lease(instance::window_slot())?;
+                let lease = self::lease(instance::window_slot(), KILLED)?;
                 let listener = UiActivationListener::bind(activations.clone())?;
                 Ok(held(listener, lease))
             }),

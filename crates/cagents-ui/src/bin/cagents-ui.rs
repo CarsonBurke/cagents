@@ -335,13 +335,12 @@ pub(crate) fn main_with_before_start(
         std::thread::spawn(ask);
     }
     let caller_reports_startup_failure = options.caller_reports_startup_failure;
-    let takes_over = options.take_over;
     let result = run(options, inherited, false);
     drop(send_diagnostics);
-    if takes_over && let Err(error) = &result {
-        // The program before goes on with the window, so there is nothing to
-        // tell anybody.
-        tracing::warn!(%error, "this program doesn't take the window over");
+    if let Err(error) = &result
+        && error.is::<take_over::Told>()
+    {
+        tracing::warn!(%error, "this program can't have the window");
         return std::process::ExitCode::FAILURE;
     }
     // Whatever ended startup explains itself from here; the wait is over.
@@ -802,11 +801,15 @@ fn run(
         Some(words) => Some(cagents::window_words::on(words.try_clone()?)?.0),
         None => None,
     };
-    let result = open(options, inherited, first_frame_probe);
-    if let (Some(host), Err(error)) = (host, &result) {
-        let _ = host.say(Word::Cant(error.to_string()));
-    }
-    result
+    open(options, inherited, first_frame_probe).map_err(|error| {
+        let told = error.is::<take_over::NotOurs>()
+            || host.is_some_and(|host| host.say(Word::Cant(error.to_string())).is_ok());
+        if told && !cagents::instance::ui_window_opened() {
+            take_over::Told(error).into()
+        } else {
+            error
+        }
+    })
 }
 
 /// Opens the window, or takes it over from another program, and runs until it
@@ -860,11 +863,15 @@ fn open(
         // Preserve the original window arguments and any inherited pipe.
         let mut command = std::process::Command::new(executable);
         command.args(std::env::args_os().skip(1));
+        inherited.hand_on(&mut command);
         return Err(command.exec().into());
     }
     if let Some(how) = &inherited.crashed {
         tracing::warn!(%how, "this window's program is started again");
     }
+    // The program before it in this window ended without having been asked to,
+    // and may not be gone yet.
+    let follows_another = takes_over || inherited.crashed.is_some() || inherited.tried.is_some();
     // A keeper speaks with every program of its window, also with one that
     // takes nothing over.
     let keeper = inherited.wayland.is_some();
@@ -921,8 +928,8 @@ fn open(
         _ => Facts::new(),
     };
     let startup = (|| -> Result<_, Box<dyn std::error::Error>> {
-        let lease = if let (true, Some(slot)) = (takes_over, slot) {
-            take_over::lease(slot)?
+        let lease = if let (true, Some(slot)) = (follows_another, slot) {
+            take_over::lease(slot, take_over::FAILED)?
         } else {
             let mut notice_shown = false;
             cagents::instance::WindowLease::acquire_waiting(new_window, slot, &mut |waited| {

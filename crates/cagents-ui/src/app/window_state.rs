@@ -413,22 +413,24 @@ pub(super) struct WorkspaceSave {
 impl WorkspaceSave {
     /// Saves the settings and the workspace, and says of each on its own
     /// whether it was: a settings file that can't be written holds back
-    /// nothing else. The workspace has to be saved `within`.
+    /// nothing else. The workspace has to be saved `within`, counted from
+    /// here.
     pub(super) fn run(
         self,
         within: Duration,
     ) -> (Result<SettingsSaved, String>, Result<(), String>) {
+        let until = Instant::now() + within;
         let saved = self.settings.and_then(SettingsSave::run);
         let result = self
             .view
             .map_or(Ok(()), |view| view.write())
             .and_then(|()| {
                 self.flush
-                    .recv_timeout(within)
+                    .recv_timeout(until.saturating_duration_since(Instant::now()))
                     .map_err(|error| format!("this window did not finish saving: {error}"))?
             })
             .and_then(|()| {
-                let kept = save.edits.iter().all(|edits| edits.write());
+                let kept = self.edits.iter().all(|edits| edits.write());
                 kept.then_some(()).ok_or_else(|| {
                     "the unsaved text of an open file couldn't be kept, so save it first".into()
                 })

@@ -399,7 +399,12 @@ mod tests {
         if part == "fails" {
             std::process::exit(3);
         }
-        assert_eq!(facts, facts_of_the_old_one());
+        if part == "inherits" {
+            assert_eq!(facts, Facts::new());
+            std::fs::write(trace, "inherits").unwrap();
+        } else {
+            assert_eq!(facts, facts_of_the_old_one());
+        }
         speaker.say(Word::Show).unwrap();
         // What has the window has it until somebody closes it, and says so.
         let Heard::Word(Word::End, _) = listener.hear(Some(Instant::now() + SETTLE / 20)) else {
@@ -433,7 +438,9 @@ mod tests {
                 ..Named::default()
             };
             speaker.say(Word::Window(named)).unwrap();
-            speaker.say(Word::Replace(next(part), None)).unwrap();
+            speaker
+                .say(Word::Replace(program(part, &again), None))
+                .unwrap();
             Self {
                 speaker,
                 listener,
@@ -543,6 +550,13 @@ mod tests {
         let window = Window::asks_for("takes over");
         window.speaker.say(Word::Closing).unwrap();
         window.leaves();
+    }
+
+    /// It would have said so if the person had closed the window.
+    #[test]
+    fn a_window_whose_program_fails_meanwhile_goes_on_in_the_next_one() {
+        let window = Window::asks_for("inherits");
+        assert_eq!(window.leaves().as_deref(), Some("inherits"));
     }
 
     /// Whatever the person holds in the old window is waited for.

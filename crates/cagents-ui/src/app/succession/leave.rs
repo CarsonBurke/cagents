@@ -3,7 +3,7 @@
 
 use std::{
     sync::{Arc, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cagents::window_words::{Facts, Speaker, Word};
@@ -15,8 +15,9 @@ use super::super::{
 };
 use crate::take_over::Hold;
 
-/// For the saves, which the host gives a little longer.
-const SAVED: Duration = Duration::from_millis(1500);
+/// For all the saves, from `let_go` on. The host gives a little longer, and
+/// then ends a window that hasn't let go.
+pub(super) const SAVED: Duration = Duration::from_millis(1500);
 /// Longer than any host waits for the next program's first picture.
 const ANSWERED: Duration = Duration::from_secs(20);
 
@@ -29,6 +30,8 @@ pub(super) enum Answer {
 
 /// What is left to do for the program that leaves.
 pub(super) struct Leaving {
+    /// When everything has to be saved.
+    pub(super) until: Instant,
     pub(super) save: WorkspaceSave,
     /// Whether the person changed a setting that isn't on disk. Otherwise a
     /// settings file that can't be written is no reason to stay.
@@ -64,32 +67,34 @@ pub(super) enum How {
 
 impl Leaving {
     pub(super) fn run(self) -> Left {
-        let (settings, saved) = self.save.run(SAVED);
+        let left = || self.until.saturating_duration_since(Instant::now());
+        let (settings, saved) = self.save.run(left());
         let unsaved = match (&settings, saved) {
             (_, Err(error)) => Some(error),
             (Err(error), Ok(())) if self.settings_matter => Some(error.clone()),
             // Nothing is handed over any more by now.
-            _ if (self.carried.as_ref()).is_some_and(|carried| !carried.flush(SAVED)) => {
+            _ if (self.carried.as_ref()).is_some_and(|carried| !carried.flush(left())) => {
                 Some("its latest changes aren't on disk".into())
             }
+            _ if left().is_zero() => Some("its saves took too long".into()),
             _ => None,
         };
-        let left = |how| Left { settings, how };
+        let end = |how| Left { settings, how };
         if let Some(error) = unsaved {
             tracing::warn!(%error, "this window keeps its program, as it couldn't save");
             let _ = self.host.say(Word::Withdraw);
-            return left(How::Kept);
+            return end(How::Kept);
         }
         // The next program failed before anything was let go.
         if self.answer.try_recv().is_ok() {
-            return left(How::Kept);
+            return end(How::Kept);
         }
         let lent = match self.store.lend() {
             Ok(lent) => lent,
             Err(error) => {
                 tracing::warn!(%error, "this window keeps its program, as its data stays open");
                 let _ = self.host.say(Word::Withdraw);
-                return left(How::Kept);
+                return end(How::Kept);
             }
         };
         if let Some(opening) = self.opening {
@@ -102,12 +107,12 @@ impl Leaving {
             Err(_) => Answer::Stay,
         };
         if answer == Answer::End {
-            return left(How::Replaced);
+            return end(How::Replaced);
         }
         // The lease first: whoever has it may write to the database.
         if let Err(error) = self.hold.take_back() {
             tracing::error!(%error, "this window could not be taken back");
-            return left(if cagents::instance::is_already_running(&error) {
+            return end(if cagents::instance::is_already_running(&error) {
                 How::Taken
             } else {
                 How::Lost
@@ -118,16 +123,16 @@ impl Leaving {
                 if let Some(carried) = &self.carried {
                     carried.write_again();
                 }
-                left(How::Kept)
+                end(How::Kept)
             }
             Ok(false) => {
                 self.hold.let_go();
-                left(How::Lost)
+                end(How::Lost)
             }
             Err(error) => {
                 tracing::error!(%error, "this window's data could not be opened again");
                 self.hold.let_go();
-                left(How::Lost)
+                end(How::Lost)
             }
         }
     }
@@ -140,7 +145,6 @@ mod tests {
         path::Path,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         thread::JoinHandle,
-        time::Instant,
     };
 
     use cagents::{
@@ -180,6 +184,11 @@ mod tests {
 
     impl Window {
         fn leaves(settings_matter: bool) -> Self {
+            let soon = Instant::now() + cagents::test_timing::EVENTUALLY;
+            Self::leaves_until(soon, settings_matter)
+        }
+
+        fn leaves_until(until: Instant, settings_matter: bool) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let store = Arc::new(open(directory.path()));
             let (held, opened) = (Arc::<AtomicUsize>::default(), Arc::<AtomicBool>::default());
@@ -199,13 +208,16 @@ mod tests {
             let (saves, flush) = mpsc::channel();
             let (answers, answer) = mpsc::channel();
             let leaving = Leaving {
+                until,
                 save: WorkspaceSave {
+                    edits: Vec::new(),
                     settings: Err("settings.toml can't be written".into()),
                     view: None,
                     flush,
                 },
                 settings_matter,
                 store: Arc::clone(&store),
+                carried: None,
                 hold: Arc::new(hold),
                 opening: None,
                 host: speaker,
@@ -269,6 +281,15 @@ mod tests {
         // A setting the person changed is as good as what is in the workspace.
         let mut window = Window::leaves(true);
         window.saves.send(Ok(())).unwrap();
+        assert_eq!(window.word(), Word::Withdraw);
+        window.is_kept();
+    }
+
+    /// The host ends a window that takes longer.
+    #[test]
+    fn a_window_that_saves_for_too_long_stays() {
+        let mut window = Window::leaves_until(Instant::now(), false);
+        let _ = window.saves.send(Ok(()));
         assert_eq!(window.word(), Word::Withdraw);
         window.is_kept();
     }

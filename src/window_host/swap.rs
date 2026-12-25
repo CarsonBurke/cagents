@@ -119,8 +119,13 @@ impl Swap {
             // As above.
             (
                 Stage::Preparing | Stage::Held | Stage::LettingGo,
-                Event::Old(Word::Withdraw | Word::Closing) | Event::OldEnded,
+                Event::Old(Word::Withdraw | Word::Closing),
             ) => self.untouched("the window no longer wanted it"),
+            // It would have said that it closes, so it failed. The new one
+            // takes the window as soon as it can.
+            (Stage::Preparing | Stage::Held | Stage::LettingGo, Event::OldEnded) => {
+                self.give_up_old()
+            }
 
             // It heard `let_go` for a program it had given up by then.
             (Stage::Idle | Stage::Preparing | Stage::Held, Event::Old(Word::Gone(_))) => {
@@ -149,15 +154,17 @@ impl Swap {
             }
             // What it owed it has written as it went along.
             (Stage::LettingGo, Event::Time) if late => {
-                let mut acts = vec![
-                    Act::Watch,
-                    Act::TellNew(Word::Yours(Facts::new())),
-                    Act::Leave,
-                ];
-                acts.extend(self.over(Outcome::Replaced));
+                let mut acts = self.give_up_old();
+                acts.insert(2, Act::Leave);
                 acts
             }
 
+            // What it had is the new one's already.
+            (Stage::Taking, Event::OldEnded) => {
+                let mut acts = vec![Act::Watch];
+                acts.extend(self.over(Outcome::Replaced));
+                acts
+            }
             // The person did something in the old window that it has to see
             // to itself.
             (Stage::Taking, Event::Old(Word::Withdraw)) => {
@@ -224,10 +231,22 @@ impl Swap {
         acts
     }
 
+    /// The new program has the window with whatever the old one has written.
+    fn give_up_old(&mut self) -> Vec<Act> {
+        let mut acts = vec![Act::Watch, Act::TellNew(Word::Yours(Facts::new()))];
+        acts.extend(self.over(Outcome::Replaced));
+        acts
+    }
+
     /// The new program must have ended before the old one takes back what only
-    /// one of them can hold.
+    /// one of them can hold. A window that was closed meanwhile is closed.
     fn back(&mut self, why: &str, crashed: bool) -> Vec<Act> {
-        let mut acts = vec![Act::EndNew, self.stay(why, crashed)];
+        let old = if self.closed {
+            Act::TellOld(Word::End)
+        } else {
+            self.stay(why, crashed)
+        };
+        let mut acts = vec![Act::EndNew, old];
         acts.extend(self.over(Outcome::Back(why.to_owned())));
         acts
     }
@@ -380,11 +399,7 @@ mod tests {
 
     #[test]
     fn a_window_that_closes_takes_the_new_program_with_it() {
-        for event in [
-            Event::Old(Word::Withdraw),
-            Event::Old(Word::Closing),
-            Event::OldEnded,
-        ] {
+        for event in [Event::Old(Word::Withdraw), Event::Old(Word::Closing)] {
             // Also in place of letting go, as when a save fails.
             for mut host in [Host::preparing(), Host::letting_go()] {
                 assert_eq!(
@@ -394,6 +409,26 @@ mod tests {
                 assert_eq!(host.sees(Event::OldEnded), []);
             }
         }
+    }
+
+    /// One that ends without a word failed, and its window goes on.
+    #[test]
+    fn a_window_whose_program_crashes_goes_to_the_new_one() {
+        for mut host in [Host::preparing(), Host::letting_go()] {
+            assert_eq!(
+                host.sees(Event::OldEnded),
+                [
+                    Act::Watch,
+                    Act::TellNew(Word::Yours(Facts::new())),
+                    Act::Over(Outcome::Replaced)
+                ]
+            );
+            assert!(host.swap.idle());
+        }
+        assert_eq!(
+            Host::taking().sees(Event::OldEnded),
+            [Act::Watch, Act::Over(Outcome::Replaced)]
+        );
     }
 
     /// Also when it has let go already: it gets everything back.
@@ -428,6 +463,14 @@ mod tests {
                     Act::TellOld(Word::End),
                     Act::Over(Outcome::Replaced)
                 ]
+            );
+
+            let mut host = Host::taking();
+            host.sees(Event::New(Word::Closing));
+            let why = "its window ended before its first picture";
+            assert_eq!(
+                host.sees(Event::NewEnded),
+                [Act::EndNew, Act::TellOld(Word::End), back(why)]
             );
         }
     }
