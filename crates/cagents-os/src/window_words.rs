@@ -12,7 +12,7 @@ use std::{
     collections::VecDeque,
     fmt, io,
     os::{
-        fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
+        fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
     path::PathBuf,
