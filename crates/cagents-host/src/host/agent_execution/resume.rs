@@ -561,7 +561,7 @@ pub(super) fn resume(
                 }
             }
             if found.is_none() && why.starts_with(NO_CONVERSATION) {
-                let named = handle.trim().parse().ok();
+                let named = handle.trim().parse::<TerminalId>().ok();
                 for id in named.into_iter().chain(ids) {
                     if still_open(host, &registry, id)? {
                         return Err(format!(
