@@ -920,13 +920,13 @@ fn a_refused_updates_review_says_why_and_leaves_the_refusing_window_usable() {
     ));
     drop(app.update(polled()));
     assert!(!app.modal_is_open(), "the draft stays in reach");
-    assert!(app.notice_stands(NoticeKey::UpdateAwaitsWindow));
+    assert!(app.notice_stands(NoticeKey::UpdateWaiting));
     let waits_for = |app: &Cagents, reason: &str| {
         app.status
             .iter()
             .chain(app.notices.recent().map(|entry| &entry.notice))
             .any(|notice| {
-                notice.key == Some(NoticeKey::UpdateAwaitsWindow) && notice.message.contains(reason)
+                notice.key == Some(NoticeKey::UpdateWaiting) && notice.message.contains(reason)
             })
     };
 
@@ -948,7 +948,7 @@ fn a_refused_updates_review_says_why_and_leaves_the_refusing_window_usable() {
         window::Id::RESERVED,
         true,
     ))));
-    assert!(!app.notice_stands(NoticeKey::UpdateAwaitsWindow));
+    assert!(!app.notice_stands(NoticeKey::UpdateWaiting));
     drop(app.update(polled()));
     assert!(app.update_ui.confirmation.is_some());
 }
@@ -1320,6 +1320,23 @@ fn a_wait_for_background_tasks_says_nothing_is_interrupted_yet() {
     assert!(details.contains("Index — Waits for tasks"), "{details}");
     assert!(
         details.contains("Nothing is interrupted until the background tasks"),
+        "{details}"
+    );
+}
+
+/// The list and the copied details say a crashed chat already stopped, not
+/// that the update restarts it.
+#[test]
+fn a_chat_whose_provider_already_stopped_says_so_in_the_details() {
+    use crate::update::impact::{Disposition, SessionCause};
+
+    let mut chat = session("Code review", Disposition::Resumes);
+    chat.reason = SessionCause::ProviderEnded;
+    let details = preview_details(&daemon_preview(vec![chat]).preview);
+    assert!(
+        details.contains(
+            "Code review — Already stopped\nIts provider already stopped. The saved chat is kept.\n"
+        ),
         "{details}"
     );
 }

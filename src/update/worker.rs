@@ -427,7 +427,7 @@ pub(super) fn perform_update(
             confirmation::check_before_window_preparation(state, job, || {
                 confirmation::check_window_checkpoint(terminal, confirmed)
             })?;
-            let prepared_slots = guard.prepare_windows(Duration::from_secs(45))?;
+            let prepared_slots = prepare_windows(state, job, &mut guard)?;
             if native_startup_verified {
                 windows::remember_slots(
                     state,
@@ -859,13 +859,42 @@ pub(super) fn write_job_log(job: &UpdateJob, line: &str) {
     }
 }
 
+/// Has every window save itself and stand still. One that isn't ready, as
+/// while a dialog is open in it, has a moment to get there: the person has
+/// confirmed the update by now, and may not see that window.
+pub(super) fn prepare_windows(
+    state: &Path,
+    job: &mut UpdateJob,
+    guard: &mut crate::instance::UiUpdateGuard,
+) -> Result<Vec<String>, UpdateError> {
+    let mut said = String::new();
+    let slots = guard.prepare_windows_waiting(Duration::from_secs(45), |reason| {
+        confirmation::check_cancelled(state, job)?;
+        if said != reason {
+            said = reason.to_owned();
+            let message = format!("Waiting for a window. {reason}");
+            set_phase(state, job, UpdatePhase::ClosingWindows, &message)?;
+        }
+        Ok::<_, UpdateError>(())
+    })?;
+    if !said.is_empty() {
+        set_phase(
+            state,
+            job,
+            UpdatePhase::ClosingWindows,
+            "Saving and closing all application windows",
+        )?;
+    }
+    Ok(slots)
+}
+
 /// Confirm the update impact, prepare windows, and re-inspect source panes.
 /// Shrinking or settling churn proceeds without interruption; widening impact
 /// records the exact uncovered delta in the job log, releases prepared windows,
 /// and returns to `AwaitingConfirmation` with the delta shown instead of
-/// failing the job. So does a window that refuses to be prepared, with its
-/// reason, unless the update was started from a terminal. That review treats
-/// turns as the last answer chose to.
+/// failing the job. So does a window that never gets ready, with its reason,
+/// unless the update was started from a terminal. That review treats turns as
+/// the last answer chose to.
 pub(super) fn confirm_and_inspect_panes<O, I, T>(
     state: &Path,
     job: &mut UpdateJob,
@@ -901,7 +930,7 @@ pub(super) fn confirm_and_inspect_panes<O, I, T>(
                 Ok(prepared) => prepared,
                 // Nothing has closed yet, and the windows already prepared
                 // were let go with the guard. A terminal shows no window's
-                // review, so there the update ends and names the window.
+                // review, so there the update ends and says why.
                 Err(error) => {
                     let Some(reason) = error.window_refusal().filter(|_| !terminal) else {
                         return Err(error);

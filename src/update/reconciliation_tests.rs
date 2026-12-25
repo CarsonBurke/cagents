@@ -1061,7 +1061,7 @@ fn widening_session_during_pane_inspection_returns_to_review_naming_the_session(
 
 /// Something open in another window sends a confirmed update back to its
 /// review, saying what it is, rather than ending it. Started from a terminal,
-/// which has no window's review to return to, it ends and names the window.
+/// which has no window's review to return to, it ends and says so.
 #[test]
 fn a_window_that_refuses_an_update_returns_it_to_review_with_the_reason() {
     const REASON: &str = "Save or discard open editor changes before updating.";
@@ -1117,7 +1117,9 @@ fn a_window_that_refuses_an_update_returns_it_to_review_with_the_reason() {
                     attempts += 1;
                     if attempts == 1 {
                         crate::instance::tests::guard_in(&runtime_dir)
-                            .prepare_windows(Duration::from_secs(5))?;
+                            .prepare_windows_waiting(Duration::from_secs(1), |_| {
+                                Ok::<_, UpdateError>(())
+                            })?;
                     }
                     Ok((reviewed.clone(), (), ()))
                 },
@@ -1134,10 +1136,7 @@ fn a_window_that_refuses_an_update_returns_it_to_review_with_the_reason() {
         if terminal {
             let (result, _) = worker.join().unwrap();
             let error = result.unwrap_err().to_string();
-            assert!(
-                error.contains("window-2") && error.contains(REASON),
-                "{error}"
-            );
+            assert!(error.contains(REASON), "{error}");
         } else {
             let (renewed, second_nonce) = next_review(state.path(), Some(&first_nonce));
             assert!(renewed.message.contains(REASON), "{}", renewed.message);
@@ -1147,7 +1146,10 @@ fn a_window_that_refuses_an_update_returns_it_to_review_with_the_reason() {
             assert_eq!(attempts, 2);
         }
         for window in windows {
-            assert_eq!(window.join().unwrap(), ["update-prepare", "update-cancel"]);
+            // One that refuses is asked again for a while.
+            let mut asked = window.join().unwrap();
+            asked.dedup();
+            assert_eq!(asked, ["update-prepare", "update-cancel"]);
         }
     }
 }

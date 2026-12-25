@@ -577,6 +577,17 @@ async fn an_update_waits_for_a_changed_setting_that_could_not_be_saved() {
         "{answer}"
     );
     assert!(!app.window_exit.update_prepared);
+    // The update asks again for a while, then goes back to its review, which
+    // leaves the cause to this window.
+    assert!(app.notice_stands(NoticeKey::UpdateWaiting));
+    assert!(!app.notice_stands(NoticeKey::UpdatePreparation));
+    let (response, _answer) = std::sync::mpsc::sync_channel(1);
+    drop(app.update(Message::UiUpdate(instance::UiUpdateRequest {
+        action: instance::UiUpdateAction::Cancel,
+        response,
+    })));
+    assert!(!app.notice_stands(NoticeKey::UpdateWaiting));
+    assert!(app.notice_stands(NoticeKey::UpdatePreparation));
 
     std::fs::remove_dir(&path).unwrap();
     assert_eq!(prepare_update(&mut app).await, "ok");

@@ -2076,17 +2076,50 @@ impl Cagents {
         }
         self.update_ui.awaits_window.clone_from(&reason);
         match reason {
-            None => self.resolve_notice(NoticeKey::UpdateAwaitsWindow),
-            Some(reason) => {
-                self.status = Some(
-                    TransientNotice::warning(
-                        Raised::Background,
-                        format!("The update is waiting for this window. {reason}"),
-                    )
-                    .with_key(NoticeKey::UpdateAwaitsWindow),
-                );
-            }
+            None => self.resolve_notice(NoticeKey::UpdateWaiting),
+            Some(reason) => self.say_update_waits(&reason),
         }
+    }
+
+    /// Says once that an update waits for this window because of `reason`.
+    /// The update asks again for a while, and was confirmed in what may be
+    /// another window.
+    pub(super) fn say_update_waits(&mut self, reason: &str) {
+        let message = format!("An update is waiting for this window. {reason}");
+        if !self.notices.says(NoticeKey::UpdateWaiting, &message) {
+            self.report_notice(
+                TransientNotice::warning(Raised::Asked, message).with_key(NoticeKey::UpdateWaiting),
+            );
+        }
+    }
+
+    /// Withdraws that an update waits for this window, which it lets go. One
+    /// that couldn't be saved goes on saying why: the review leaves that to it.
+    pub(super) fn end_update_wait(&mut self) {
+        let unsaved = self
+            .notices
+            .recent()
+            .find(|entry| {
+                entry.notice.key == Some(NoticeKey::UpdateWaiting)
+                    && entry.notice.severity == NoticeSeverity::Error
+            })
+            .and_then(|entry| entry.notice.details.clone());
+        self.notices.resolve(NoticeKey::UpdateWaiting);
+        if let Some(error) = unsaved {
+            self.say_not_ready_for_update(&error);
+        }
+    }
+
+    /// Says that an update found this window unable to save itself.
+    pub(super) fn say_not_ready_for_update(&mut self, error: &str) {
+        self.status = Some(
+            TransientNotice::failure(
+                Raised::Background,
+                "This window wasn't ready for the update, so nothing was updated.",
+                error,
+            )
+            .with_key(NoticeKey::UpdatePreparation),
+        );
     }
 
     fn apply_update_action(&mut self, action: Action) -> Task<Message> {

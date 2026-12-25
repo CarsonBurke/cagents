@@ -1207,12 +1207,6 @@ impl Cagents {
                 let minimum = limits.minimum;
                 let width = width.clamp(minimum, maximum);
                 let fraction = self.workspace.preferred_width_for_resize(card, width) / viewport;
-                if self.workspace.focused() != Some(card)
-                    && let Err(error) = self.workspace.focus(card)
-                {
-                    self.report_strip_error(StripAttempt::Resize, Some(card), &error);
-                    return Task::none();
-                }
                 match self
                     .workspace
                     .set_card_width(card, CardWidth::Fraction(fraction))
@@ -1515,6 +1509,7 @@ impl Cagents {
                         return Task::none();
                     }
                     if let Some(reason) = self.window_update_blocker() {
+                        self.say_update_waits(&reason);
                         let _ = request.response.send(format!("error: {reason}"));
                         return Task::none();
                     }
@@ -1532,13 +1527,15 @@ impl Cagents {
                     self.persist();
                     let save = self.capture_workspace_save();
                     let generation = self.window_exit.begin_update_prepare();
-                    self.status = Some(
-                        TransientNotice::warning(
-                            Raised::Background,
-                            "Saving windows for update…",
-                        )
-                        .with_key(NoticeKey::UpdatePreparation),
-                    );
+                    if !self.notices.has(NoticeKey::UpdateWaiting) {
+                        self.status = Some(
+                            TransientNotice::warning(
+                                Raised::Background,
+                                "Saving windows for update…",
+                            )
+                            .with_key(NoticeKey::UpdatePreparation),
+                        );
+                    }
                     Task::batch([
                         drafts,
                         cosmic::task::future(async move {
@@ -1570,6 +1567,7 @@ impl Cagents {
                         self.resolve_notice(NoticeKey::UpdatePreparation);
                     }
                     self.window_exit.cancel_update_prepare();
+                    self.end_update_wait();
                     let _ = request.response.send("ok".into());
                     Task::none()
                 }
@@ -1633,9 +1631,10 @@ impl Cagents {
                 };
                 match result {
                     Ok(()) => {
+                        self.notices.resolve(NoticeKey::UpdateWaiting);
                         if response.try_send("ok".into()).is_err() {
                             self.window_exit.update_prepared = false;
-                            self.status = Some(
+                            self.report_notice(
                                 TransientNotice::warning(
                                     Raised::Background,
                                     "The update stopped waiting for this window, so nothing was updated. You can keep working.",
@@ -1651,14 +1650,17 @@ impl Cagents {
                     }
                     Err((reason, error)) => {
                         self.window_exit.update_prepared = false;
-                        self.status = Some(
-                            TransientNotice::failure(
-                                Raised::Background,
-                                "This window wasn't ready for the update, so nothing was updated.",
-                                &error,
-                            )
-                            .with_key(NoticeKey::UpdatePreparation),
-                        );
+                        // One that prepares asks again; one that commits ends.
+                        let waiting = "An update is waiting for this window to save its changes.";
+                        if committing {
+                            self.say_not_ready_for_update(&error);
+                        } else if !self.notices.says(NoticeKey::UpdateWaiting, waiting) {
+                            self.resolve_notice(NoticeKey::UpdatePreparation);
+                            self.status = Some(
+                                TransientNotice::failure(Raised::Background, waiting, &error)
+                                    .with_key(NoticeKey::UpdateWaiting),
+                            );
+                        }
                         let _ = response.try_send(format!("error: {reason}"));
                     }
                 }
@@ -1669,6 +1671,7 @@ impl Cagents {
                     if !instance::update_in_progress() {
                         self.window_exit.cancel_update_prepare();
                         self.resolve_notice(NoticeKey::UpdatePreparation);
+                        self.notices.resolve(NoticeKey::UpdateWaiting);
                     } else {
                         return cosmic::task::future(async move {
                             tokio::time::sleep(Duration::from_secs(1)).await;

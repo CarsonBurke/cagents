@@ -320,7 +320,7 @@ pub(super) fn execute(
     if input.is_empty() {
         stdin.take();
     }
-    let deadline = spec.timeout.map(|timeout| Instant::now() + timeout);
+    let mut deadline = spec.timeout.map(|timeout| Instant::now() + timeout);
     let mut terminal_kind = None;
     let mut term_deadline = None;
     let mut cleanup_deadline = None;
@@ -331,8 +331,9 @@ pub(super) fn execute(
     loop {
         let now = Instant::now();
         // What a hook left in the background can hold the output open for as
-        // long as it lives. The command itself is over.
+        // long as it lives. The command itself is over, so it can't be late.
         if spec.keeps_output_ends && status.is_some() && !termination_started {
+            deadline = None;
             cleanup_deadline.get_or_insert(now + LINGERING_OUTPUT);
         }
         if terminal_kind.is_none() {
@@ -998,6 +999,19 @@ mod tests {
         assert!(output.success);
         assert_eq!(output.stdout, b"done\n");
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_command_that_is_over_is_not_late_for_what_it_left_running() {
+        let command = CommandSpec::new("/bin/sh")
+            .args(["-c", "sleep 60 & echo done"])
+            .keep_output_ends()
+            .timeout(LINGERING_OUTPUT / 2);
+        let output = SystemProcessExecutor
+            .execute(&command, &CancellationToken::new())
+            .unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout, b"done\n");
     }
 
     #[test]
