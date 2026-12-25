@@ -127,19 +127,40 @@ pub fn focusable_bounds<Message>(
     controls.found
 }
 
+/// Collects every text it comes to.
+#[derive(Default)]
+struct Texts(Vec<String>);
+
+impl cosmic::iced::advanced::widget::Operation for Texts {
+    fn traverse(
+        &mut self,
+        visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        visit(self);
+    }
+
+    fn text(&mut self, _: Option<&cosmic::widget::Id>, _: Rectangle, text: &str) {
+        self.0.push(text.to_owned());
+    }
+}
+
+/// Every text `view` draws, with what it opens over itself, such as a menu.
+pub fn texts_with_overlays<Message: 'static>(view: Element<'_, Message>) -> Vec<String> {
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    let mut renderer = headless_renderer();
+    let mut ui = UserInterface::build(
+        view,
+        Size::new(1_200.0, 1_000.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut texts = Texts::default();
+    ui.operate(&renderer, &mut texts);
+    texts.0
+}
+
 /// Every text `element` draws, in order.
 pub fn texts<Message>(mut element: Element<'_, Message>) -> Vec<String> {
-    use cosmic::iced::advanced::widget::Operation;
-    #[derive(Default)]
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&cosmic::widget::Id>, _: Rectangle, text: &str) {
-            self.0.push(text.to_owned());
-        }
-    }
     let renderer = headless_renderer();
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(

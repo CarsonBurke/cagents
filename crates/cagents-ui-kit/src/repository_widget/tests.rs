@@ -16864,6 +16864,62 @@ fn the_toolbar_overflow_takes_the_keyboard_and_gives_it_back() {
     assert!(focuses(task, &more));
     // With nothing open, the same command from the toolbar moves nothing.
     assert!(!focuses(runtime.update(diff), &more));
+
+    // Each comparison in the menu closes it, one Git has to resolve too.
+    drop(runtime.update(RepositoryAction::ToggleToolbarOverflow { card }));
+    let task = runtime.update(RepositoryAction::SelectCommittedBasis {
+        card,
+        choice: CommittedChoice::LastCommit,
+    });
+    assert!(!runtime.toolbar_overflow_open);
+    assert!(focuses(task, &more));
+}
+
+/// The menu More opens says in words what each of its commands does, and
+/// lists every other editor rather than hiding all but one behind a right
+/// click.
+#[test]
+fn the_file_actions_menu_names_its_commands() {
+    use crate::ui_controls::accessibility_probe::texts_with_overlays;
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "text\n");
+    runtime.set_external_editors(
+        ["Zed", "Helix"]
+            .map(|name| crate::sidebar::SidebarEditor {
+                id: name.to_lowercase(),
+                name: name.to_owned(),
+                icon: name.to_lowercase(),
+            })
+            .into(),
+    );
+    let shown = |runtime: &RepositoryRuntime| {
+        texts_with_overlays(selected_file_toolbar(card, runtime).unwrap())
+    };
+    let git = [
+        "Stage file changes",
+        "Unstage file changes",
+        "Unstaged changes",
+        "Staged changes",
+        "Compare branch with base",
+        "Last commit changes",
+    ];
+    let always = ["Discard unsaved edits", "Open in Zed", "Open in Helix"];
+    let has = |texts: &[String], name: &str| texts.iter().any(|text| text == name);
+
+    let closed = shown(&runtime);
+    assert!(!always.iter().any(|name| has(&closed, name)), "{closed:?}");
+    drop(runtime.update(RepositoryAction::ToggleToolbarOverflow { card }));
+    let open = shown(&runtime);
+    for name in always.iter().chain(&git) {
+        assert!(has(&open, name), "{name}: {open:?}");
+    }
+
+    runtime.directory_only = true;
+    let plain = shown(&runtime);
+    for name in always {
+        assert!(has(&plain, name), "{name}: {plain:?}");
+    }
+    assert!(!git.iter().any(|name| has(&plain, name)), "{plain:?}");
 }
 
 /// #3430: the preview's fences are drawn in the editor's syntax theme, which
