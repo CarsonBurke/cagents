@@ -764,7 +764,9 @@ A new worktree can take the place of one whose folder is gone. Commits that only
 the old one still knew are saved in a snapshot first. If Git still keeps changes
 you staged there, an unfinished merge or rebase, or a checked-out commit on no
 branch, nothing is made: give the new worktree another name, or run
-`git worktree repair` in the old folder if you only moved it.
+`git worktree repair` in the old folder if you only moved it. Nor is anything
+made while the folder that held the old worktree is missing too, as its disk may
+not be connected.
 
 ### Names and locations for new worktrees
 

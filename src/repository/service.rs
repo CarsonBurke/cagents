@@ -3509,7 +3509,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         if replaces_missing {
             // Asked again right before Git runs; the form can say it now.
-            self.replaced_worktree(
+            self.replaceable_worktree(
                 &repository,
                 &common_dir,
                 &destination,
@@ -3726,11 +3726,29 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         })
     }
 
-    /// The missing worktree whose record a new one on `branch` at
-    /// `destination` replaces, if Git still lists it. Refuses while that
-    /// record holds what no snapshot keeps: `git worktree add --force` drops
-    /// it without a look.
+    /// The missing worktree whose record the creation of `journal` replaces, if
+    /// Git still lists it, once nothing in it would be lost.
     pub(super) fn replaced_worktree(
+        &self,
+        journal: &WorktreeJournal,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<MissingWorktree>, RepositoryError> {
+        let request = &journal.request;
+        self.replaceable_worktree(
+            &request.repository,
+            &journal.common_dir,
+            &request.destination,
+            &request.branch,
+            &self.list_worktrees(&request.repository, cancellation)?,
+            cancellation,
+        )
+    }
+
+    /// The missing worktree whose record a new one on `branch` at
+    /// `destination` replaces, if it is `listed`. Refuses while that record
+    /// holds what no snapshot keeps: `git worktree add --force` drops it
+    /// without a look.
+    fn replaceable_worktree(
         &self,
         repository: &Path,
         common_dir: &Path,

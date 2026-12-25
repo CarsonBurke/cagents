@@ -701,6 +701,18 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
             journal.pr_checkout = Some(consent.clone());
         }
+        // Admission lets go of the creation that made the missing worktree, so
+        // a refusal has to come before it. It is asked again right before Git.
+        if journal.request.replaces_missing
+            && let Err(error) = self.replaced_worktree(&journal, cancellation)
+        {
+            emit(WorktreeProgressStage::Finished);
+            let mut report = failure_report(WorktreeOperationState::NotCreated, error.to_string());
+            report.outcome = Some(WorktreeCreationOutcome::NotCreated {
+                failure: repository_warning(&self.git, error),
+            });
+            return report;
+        }
         let mut payload = match serde_json::to_value(&journal) {
             Ok(payload) => payload,
             Err(error) => {
@@ -966,11 +978,28 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
             self.ensure_creation_destination_ignored(&journal.request, cancellation)?;
             self.ignore_legacy_managed_worktrees(&journal.request.repository, cancellation)?;
-            fs::create_dir_all(&journal.request.managed_root)
-                .map_err(|e| ValidationError::Io(e.to_string()))?;
+            // A missing worktree's folder was in there. Making it anew could
+            // hide that its disk isn't mounted.
+            if !journal.request.replaces_missing {
+                fs::create_dir_all(&journal.request.managed_root)
+                    .map_err(|e| ValidationError::Io(e.to_string()))?;
+            }
             let plan = self.plan_worktree_creation(&journal.request)?;
             self.run_checked(&plan.validate_branch, cancellation)?;
             let branch = self.run(&plan.check_branch_absent, cancellation)?;
+            if journal.request.replaces_missing {
+                // Work may have come into the record since, and `--force` drops
+                // whatever is there now.
+                replaced = self
+                    .replaced_worktree(&journal, cancellation)?
+                    .map(|missing| missing.save().map_err(RepositoryError::ReplacesWork))
+                    .transpose()?;
+            }
+            // Only a record that was just checked is replaced.
+            let request = CreateWorktreeRequest {
+                replaces_missing: replaced.is_some(),
+                ..journal.request.clone()
+            };
             let mut command = if journal.existing_branch_oid.is_some() {
                 if !branch.success {
                     return Err(ValidationError::InvalidBranch(
@@ -990,12 +1019,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     .into_iter()
                     // Takes over only the missing folder's registration:
                     // resolution refused every other checkout of the branch.
-                    .chain(
-                        journal
-                            .request
-                            .replaces_missing
-                            .then(|| OsString::from("--force")),
-                    )
+                    .chain(request.replaces_missing.then(|| OsString::from("--force")))
                     .chain([
                         OsString::from("--"),
                         journal.request.destination.as_os_str().to_owned(),
@@ -1009,25 +1033,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     )
                     .into());
                 }
-                self.create_worktree_command(&journal.request, &oid)?
+                self.create_worktree_command(&request, &oid)?
             };
             command.inherited_lease = Some(inherited_worktree_lease(&lease)?);
             emit(WorktreeProgressStage::RunningGit);
-            if journal.request.replaces_missing {
-                // Work may have come into the record since the request was
-                // resolved, and `--force` drops whatever is there now.
-                replaced = self
-                    .replaced_worktree(
-                        &journal.request.repository,
-                        &journal.common_dir,
-                        &journal.request.destination,
-                        &journal.request.branch,
-                        &self.list_worktrees(&journal.request.repository, cancellation)?,
-                        cancellation,
-                    )?
-                    .map(|missing| missing.save().map_err(RepositoryError::ReplacesWork))
-                    .transpose()?;
-            }
             self.run_checked(&command, cancellation)?;
             if let Some(saved) = replaced
                 .as_ref()

@@ -104,6 +104,9 @@ impl MissingWorktree {
     ///
     /// The worktree's branch stays, as neither Git nor cagents deletes it for
     /// that. `common` is the Git directory of `repository`.
+    ///
+    /// Without the folder that held it, the worktree may be on a disk that
+    /// isn't mounted, and not be gone at all.
     pub fn check(
         service: &RepositoryService<impl ProcessExecutor>,
         repository: &Path,
@@ -113,6 +116,15 @@ impl MissingWorktree {
         cancellation: &CancellationToken,
     ) -> Result<Self, String> {
         let path = record.path.display();
+        if let Some(parent) = record.path.parent().filter(|parent| !parent.is_dir()) {
+            return Err(format!(
+                "The folder {parent}, which held the worktree at {path}, can't be found. If it is \
+                 on a disk that isn't connected, the worktree is still there: connect the disk \
+                 first. {elsewhere} If you deleted {parent}, make it again as an empty folder, \
+                 then try again.",
+                parent = parent.display()
+            ));
+        }
         let gone = format!("The folder of the worktree at {path} is gone");
         let unreadable = |reason: String| {
             format!("{gone}, and Git's record of it can't be read{reason}. {elsewhere}")

@@ -1396,6 +1396,41 @@ fn recreating_a_missing_worktree_keeps_its_staged_changes() {
     assert_eq!(recreate(), Ok(Reply::WorktreeCreated { path }));
 }
 
+/// It may be on a disk that isn't mounted, and Git's record is what finds it
+/// again.
+#[test]
+fn recreating_keeps_the_record_of_a_worktree_whose_parent_folder_is_missing() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::recreating_keeps_the_record_of_a_worktree_whose_parent_folder_is_missing"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = &directory.path().canonicalize().unwrap();
+    git_output(root, &["init", "-q", "-b", "main"]);
+    git_output(root, &["config", "user.name", "Test"]);
+    git_output(root, &["config", "user.email", "test@example.invalid"]);
+    git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+    git_output(root, &["worktree", "add", "-b", "feature", "disk/feature"]);
+    let disk = root.join("disk");
+    std::fs::rename(&disk, root.join("unmounted")).unwrap();
+    let error = execute(Operation::Git {
+        root: root.clone(),
+        operation: GitOperation::RecreateWorktree {
+            repository: root.join(".git"),
+            path: disk.join("feature"),
+            branch: Some("feature".into()),
+        },
+    })
+    .unwrap_err();
+    assert!(error.contains("a disk that isn't connected"), "{error}");
+    assert!(!disk.exists());
+
+    std::fs::rename(root.join("unmounted"), &disk).unwrap();
+    git_output(&disk.join("feature"), &["status"]);
+}
+
 #[test]
 fn final_device_worktree_removal_preserves_a_new_untracked_file() {
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};

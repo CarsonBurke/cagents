@@ -515,6 +515,7 @@ fn a_creation_replaces_no_missing_worktree_with_staged_changes() {
 fn work_that_came_into_a_missing_worktrees_record_since_stops_its_replacement() {
     let mut fixture = Fixture::new();
     let (destination, admin) = missing_worktree(&mut fixture, |_, _| {});
+    let original = fixture.request.operation_id;
     fixture.resolve(input_at(&fixture, "foo", &destination));
     assert!(fixture.request.replaces_missing);
     let git_dir = format!("--git-dir={}", admin.display());
@@ -528,6 +529,7 @@ fn work_that_came_into_a_missing_worktrees_record_since_stops_its_replacement() 
         );
         assert!(report.detail.contains("staged changes"), "{report:?}");
         assert!(admin.join("index").exists() && !destination.exists());
+        assert!(fixture.holds(original), "nothing was replaced");
         fixture.request.operation_id = OperationId::new();
     }
 
@@ -604,6 +606,48 @@ fn a_creation_replaces_no_missing_worktree_whose_commits_are_on_no_branch() {
     assert!(error.contains("1 commit on no branch or tag"), "{error}");
     assert!(error.contains("choose another destination"), "{error}");
     assert!(admin.exists());
+}
+
+/// A worktree on a disk that isn't mounted is not a deleted one.
+#[test]
+fn a_creation_replaces_no_worktree_whose_parent_folder_is_missing() {
+    let mut fixture = Fixture::new();
+    let (destination, admin) = missing_worktree(&mut fixture, |_, _| {});
+    let original = fixture.request.operation_id;
+    let disk = destination.parent().unwrap().to_path_buf();
+    let unmounted = disk.with_file_name("unmounted");
+    fs::rename(&disk, &unmounted).unwrap();
+    let error = fixture
+        .service
+        .resolve_worktree_request(
+            &input_at(&fixture, "foo", &destination),
+            &CancellationToken::new(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("a disk that isn't connected"), "{error}");
+
+    // One unmounted only after the request was resolved is not either.
+    fs::rename(&unmounted, &disk).unwrap();
+    fixture.resolve(input_at(&fixture, "foo", &destination));
+    fs::rename(&disk, &unmounted).unwrap();
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(
+        report.state,
+        WorktreeOperationState::NotCreated,
+        "{report:?}"
+    );
+    assert!(
+        report.detail.contains("a disk that isn't connected"),
+        "{report:?}"
+    );
+    assert!(admin.exists() && !disk.exists());
+    assert!(fixture.holds(original), "nothing was replaced");
+
+    fs::rename(&unmounted, &disk).unwrap();
+    fixture.request.operation_id = OperationId::new();
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
 }
 
 #[test]
