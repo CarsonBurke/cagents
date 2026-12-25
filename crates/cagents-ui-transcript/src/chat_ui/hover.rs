@@ -661,15 +661,24 @@ where
         max_width: f32,
     }
 
-    /// Whether the pointer, last over `base` at `from`, is at `at` on a straight
-    /// way to `top`.
+    /// How far above or below `top` a way to it may lead, as no hand goes
+    /// quite straight.
+    const ASTRAY: f32 = 8.0;
+
+    /// Whether the pointer, last over `base` at `from`, is at `at` on its way
+    /// to `top`.
     fn is_on_the_way(from: Point, at: Point, top: Rectangle) -> bool {
         // The part of the line on from `at`, in steps of what it has come,
         // that is within `top`'s sides, and then within its height as well.
         let mut on = 0.0..f32::INFINITY;
         for (step, at, start, end) in [
             (at.x - from.x, at.x, top.x, top.x + top.width),
-            (at.y - from.y, at.y, top.y, top.y + top.height),
+            (
+                at.y - from.y,
+                at.y,
+                top.y - ASTRAY,
+                top.y + top.height + ASTRAY,
+            ),
         ] {
             if step == 0.0 {
                 if at < start || at > end {
@@ -1820,6 +1829,7 @@ mod tests {
         };
         // They are from 250 to 350 across, and from 44 to 68 down.
         assert!(shown_after(&[(20.0, 20.0), (200.0, 45.0), (300.0, 56.0)]));
+        assert!(shown_after(&[(20.0, 39.0), (34.0, 41.0)]));
         // On to the message beneath, or along its first line away from them.
         assert!(!shown_after(&[(20.0, 20.0), (30.0, 50.0)]));
         assert!(!shown_after(&[(200.0, 20.0), (100.0, 50.0)]));
