@@ -362,6 +362,26 @@ fn an_agent_is_stopping_only_while_its_stopped_turn_runs() {
     assert_eq!(chat.standing(), Standing::Working);
 }
 
+/// Whoever wants an agent to stop doesn't wait for a disk that doesn't
+/// answer, which holds the registry.
+#[test]
+fn a_stop_goes_ahead_while_the_disk_hangs() {
+    let chat = Helped::new();
+    let registry = crate::host::model::Registry::at(&chat.directory.path().join("agents.sqlite3"));
+    let registry = std::sync::Arc::new(Mutex::new(registry.unwrap()));
+    let services = chat.host.services();
+    services.set_execution_registry(Some(registry.clone()));
+    let hangs = registry.lock().unwrap();
+    let mut asked = false;
+    crate::host::unfinished::stopping(&chat.host, Some(chat.source.id), &chat.handle, || {
+        asked = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(asked);
+    drop(hangs);
+}
+
 /// A phone reads the list again only when told to, and a subagent that works
 /// on keeps the activity as it was.
 #[test]

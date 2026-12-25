@@ -36,8 +36,9 @@ mod store;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     thread::JoinHandle,
+    time::Duration,
 };
 
 use crate::{
@@ -1255,11 +1256,24 @@ pub(super) fn is_halted(
 /// Someone asks `chat`, which `handle` drives, to stop what it is doing, by
 /// `interrupt`. The chat is
 /// told of it first, since its provider may end with its turn. A stop that was
-/// refused was none; one that went unanswered may still end the provider.
+/// refused was none; one that went unanswered may still end the provider. The
+/// caller doesn't hold the registry.
 pub(super) fn stopping(
-    host: &HostLock,
+    host: &SharedHost,
     chat: Option<TerminalId>,
     handle: &crate::chat::runtime::Handle,
+    interrupt: impl FnOnce() -> Result<(), Rejection>,
+) -> Result<(), Rejection> {
+    stopping_with(host, chat, handle, |_, _| {}, interrupt)
+}
+
+/// [`stopping`], which also has `save` write down what else the stop means
+/// for the chat.
+pub(super) fn stopping_with(
+    host: &SharedHost,
+    chat: Option<TerminalId>,
+    handle: &crate::chat::runtime::Handle,
+    save: fn(&SharedHost, TerminalId),
     interrupt: impl FnOnce() -> Result<(), Rejection>,
 ) -> Result<(), Rejection> {
     let unfinished = host.services().unfinished();
@@ -1269,20 +1283,71 @@ pub(super) fn stopping(
     if stopping.is_some() {
         host.watchers().mobile_sessions_changed();
     }
-    if let Some(chat) = chat {
-        ask_agent_to_stop(host, chat, true);
-    }
+    let saving = chat.map(|chat| SavingStop::begin(host, chat, save));
     let interrupted = interrupt();
     if matches!(interrupted, Err(Rejection::Refused(_))) {
         if let Some((chat, unfinished)) = stopping {
             unfinished.not_stopping(chat);
             host.watchers().mobile_sessions_changed();
         }
-        if let Some(chat) = chat {
-            ask_agent_to_stop(host, chat, false);
+        if let Some((saving, chat)) = saving.zip(chat) {
+            saving.refused(chat);
         }
     }
     interrupted
+}
+
+/// How long a stop waits for the disk before it goes ahead.
+const SAVING_STOP: Duration = Duration::from_millis(250);
+
+/// A stop that is written down beside it, so that a disk that doesn't answer
+/// holds up no one who wants an agent to stop.
+struct SavingStop {
+    /// Told if the stop was refused. Dropped, it stands.
+    refused: mpsc::Sender<()>,
+    /// Hears of each thing written down.
+    saved: mpsc::Receiver<()>,
+}
+
+impl SavingStop {
+    /// Begins to write down that `chat` was asked to stop, and waits for that
+    /// as long as a stop may.
+    fn begin(host: &SharedHost, chat: TerminalId, save: fn(&SharedHost, TerminalId)) -> Self {
+        let (refused, hears_refusal) = mpsc::channel();
+        let (tell, saved) = mpsc::channel();
+        let owner = host.clone();
+        let started = std::thread::Builder::new()
+            .name("saving-stop".into())
+            .spawn(move || {
+                save(&owner, chat);
+                ask_agent_to_stop(&owner, chat, true);
+                let _ = tell.send(());
+                if hears_refusal.recv().is_ok() {
+                    ask_agent_to_stop(&owner, chat, false);
+                    let _ = tell.send(());
+                }
+            });
+        if let Err(error) = started {
+            // Stopping matters more than what a restart makes of it.
+            tracing::warn!(%chat, %error, "cannot save that an agent was asked to stop");
+        }
+        let saving = Self { refused, saved };
+        saving.wait(chat);
+        saving
+    }
+
+    /// The stop was refused, so it was none.
+    fn refused(self, chat: TerminalId) {
+        if self.refused.send(()).is_ok() {
+            self.wait(chat);
+        }
+    }
+
+    fn wait(&self, chat: TerminalId) {
+        if let Err(mpsc::RecvTimeoutError::Timeout) = self.saved.recv_timeout(SAVING_STOP) {
+            tracing::warn!(%chat, "a stop goes ahead before the disk has it");
+        }
+    }
 }
 
 /// Saves whether the agent in `chat`, if one is, was asked to stop, so that a

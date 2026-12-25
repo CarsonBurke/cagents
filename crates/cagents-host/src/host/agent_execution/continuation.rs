@@ -2849,12 +2849,36 @@ pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
 
 /// [`interrupted`], by `who`.
 pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
+    halted(host, chat, who);
+    withdrawn(host, chat);
+}
+
+/// The person presses Stop in `chat`, which `handle` drives: [`interrupted`],
+/// and its turn ends by `interrupt`, whether or not the disk answers.
+pub(in crate::host) fn stop(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+    interrupt: impl FnOnce() -> Result<(), chat::runtime::Rejection>,
+) -> Result<(), chat::runtime::Rejection> {
+    halted(host, chat, Who::Person);
+    unfinished::stopping_with(host, Some(chat), handle, withdrawn, interrupt)
+}
+
+/// The part of an interrupt by `who` that takes no disk.
+fn halted(host: &SharedHost, chat: TerminalId, who: Who) {
     unfinished::interrupted(host, chat, who);
-    mailbox::interrupted(host, chat);
     if let Some(courier) = host.services().mailbox() {
         courier
             .continuations()
             .end(chat, Turn::of(host, chat), Ending::Interrupt);
+    }
+}
+
+/// The part of an interrupt that is written down at once.
+fn withdrawn(host: &SharedHost, chat: TerminalId) {
+    mailbox::interrupted(host, chat);
+    if let Some(courier) = host.services().mailbox() {
         waits::interrupted(&courier, host, chat);
     }
 }

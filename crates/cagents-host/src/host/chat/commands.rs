@@ -134,9 +134,6 @@ pub(super) fn begin_chat_command(
     let (handle, provider) =
         host.chat_presentation()
             .command_target(client, chat_id, reads_cache)?;
-    if matches!(command, chat::Command::Interrupt) {
-        super::super::agent_execution::continuation::interrupted(host, chat_id);
-    }
     if matches!(
         command,
         chat::Command::SetModel { .. } | chat::Command::SetPermissionMode { .. }
@@ -252,7 +249,7 @@ pub(super) fn begin_chat_command(
         .map_err(unavailable)?;
     let interrupts = matches!(command, chat::Command::Interrupt);
     let outcome = if interrupts {
-        super::super::unfinished::stopping(host, Some(chat_id), &handle, || {
+        super::super::agent_execution::continuation::stop(host, chat_id, &handle, || {
             handle.try_command(command)
         })
     } else if let Some(key) = delivery {
