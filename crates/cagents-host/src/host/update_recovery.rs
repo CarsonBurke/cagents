@@ -2189,7 +2189,7 @@ mod tests {
             assert!(host.lock().unwrap().chats.is_empty());
             assert!(host.lock().unwrap().terminals.is_empty());
             if by_hand {
-                crate::upgrade::abandon().unwrap();
+                crate::upgrade::abandon(crate::upgrade::RunningAgents::Ignore).unwrap();
                 assert_eq!(store.set_aside().abandoned, [old]);
             }
             let claim = claim_after_reboot(runtime.path(), None);
@@ -2676,7 +2676,7 @@ mod tests {
 
         let paths = crate::daemon::RuntimePaths::discover().unwrap();
         drop(crate::daemon::HostLease::acquire(&paths, &old).unwrap());
-        let abandoned = crate::upgrade::abandon().unwrap();
+        let abandoned = crate::upgrade::abandon(crate::upgrade::RunningAgents::Ignore).unwrap();
         assert_eq!(abandoned.checkpoint_only.unwrap().len(), 4);
         assert_eq!(store.set_aside().sources, [old.clone()]);
         assert_eq!(store.set_aside().abandoned, [old]);

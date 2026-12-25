@@ -1,6 +1,5 @@
 //! Shared exact-session recovery authority and durable daemon upgrade handoff.
 pub mod floor;
-#[cfg(any(feature = "host", feature = "ui"))]
 mod left_running;
 pub mod recovery;
 #[cfg(all(target_os = "macos", any(feature = "host", feature = "ui")))]
@@ -9,9 +8,8 @@ mod surviving_darwin;
 use crate::lineage_birth::LineageBirth;
 use crate::model::HostSessionProof;
 use crate::model::{BootId, LaunchRecipe, TerminalSession};
-#[cfg(any(feature = "host", feature = "ui", test))]
+#[cfg(any(feature = "host", feature = "ui", test, target_os = "linux"))]
 use std::fs;
-#[cfg(any(feature = "host", feature = "ui"))]
 use std::io;
 use std::{os::unix::fs::MetadataExt, path::Path};
 
@@ -504,7 +502,6 @@ impl SurvivorEvidence<'_> {
 
 /// The provider whose program a process runs, judged by the image the kernel
 /// names. Leaves `arguments` at those the program itself was given.
-#[cfg(any(feature = "host", feature = "ui"))]
 fn provider_running<'a>(
     executable: &Path,
     arguments: &mut impl Iterator<Item = &'a [u8]>,
@@ -548,7 +545,6 @@ fn provider_running<'a>(
 }
 
 /// The published npm package gives Bun this script via its `omp` bin entry.
-#[cfg(any(feature = "host", feature = "ui"))]
 fn is_omp_package_cli(script: &[u8]) -> bool {
     use std::os::unix::ffi::OsStrExt;
 
@@ -557,7 +553,6 @@ fn is_omp_package_cli(script: &[u8]) -> bool {
 }
 
 /// Nix's wrapProgram execs the hidden binary while preserving the wrapper's argv[0].
-#[cfg(any(feature = "host", feature = "ui"))]
 fn is_nix_wrapped_image(executable: &Path, package_prefix: &str) -> bool {
     let Some(bin) = executable.parent() else {
         return false;
@@ -662,7 +657,6 @@ fn codex_resume_matches<'a>(arguments: impl Iterator<Item = &'a [u8]>, id: uuid:
 /// people away. Only the read that failed is repeated: repeating the whole scan
 /// let several processes that keep re-execing each fail a different attempt.
 /// A process that stays unreadable still fails: unknown is not absent.
-#[cfg(any(feature = "host", feature = "ui"))]
 fn settle<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
     const ATTEMPTS: usize = 4;
     const WAIT: std::time::Duration = if cfg!(any(test, feature = "test-support")) {
@@ -680,7 +674,7 @@ fn settle<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
 }
 
 /// This user's processes, as one read of the process list saw them.
-#[cfg(any(feature = "host", feature = "ui"))]
+#[cfg(any(feature = "host", feature = "ui", target_os = "linux"))]
 #[derive(Default)]
 struct ProcessTable {
     parents: std::collections::HashMap<u32, u32>,
@@ -690,13 +684,13 @@ struct ProcessTable {
 
 /// The fields of `/proc/<pid>/stat` after the parenthesized name, which can
 /// itself contain spaces and parentheses.
-#[cfg(any(feature = "host", feature = "ui"))]
+#[cfg(any(feature = "host", feature = "ui", target_os = "linux"))]
 fn stat_fields(stat: &str) -> Option<Vec<&str>> {
     Some(stat.rsplit_once(')')?.1.split_whitespace().collect())
 }
 
 /// Indices into [`stat_fields`]: the stat field number less three.
-#[cfg(any(feature = "host", feature = "ui"))]
+#[cfg(any(feature = "host", feature = "ui", target_os = "linux"))]
 mod stat_field {
     pub(super) const STATE: usize = 0;
     pub(super) const PARENT: usize = 1;
@@ -704,7 +698,7 @@ mod stat_field {
     pub(super) const START: usize = 19;
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
+#[cfg(any(feature = "host", feature = "ui", target_os = "linux"))]
 impl ProcessTable {
     fn read(proc_root: &Path) -> Result<Self, String> {
         let mut table = Self::default();
@@ -1225,7 +1219,7 @@ impl<'a> Scan<'a> {
     }
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
+#[cfg(any(feature = "host", feature = "ui", target_os = "linux"))]
 fn process_name(process: &Path) -> Option<String> {
     fs::read_to_string(process.join("comm"))
         .ok()
@@ -1433,7 +1427,6 @@ impl UserManagerSession {
     }
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 pub(crate) fn belongs_to_owner(
     pid: u32,
     owner: u32,
@@ -1455,7 +1448,6 @@ pub(crate) fn belongs_to_owner(
     false
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 pub(crate) fn process_error(error: io::Error) -> String {
     format!("cannot rule out surviving terminal processes; automatic recovery is unsafe: {error}")
 }
@@ -3963,19 +3955,37 @@ pub mod handoff {
     }
 }
 
-/// Explicitly abandon automatic replay while retaining every source descriptor.
-/// Requires a stopped daemon and never replaces a previous abandoned archive.
-pub fn abandon() -> Result<Abandoned, String> {
-    abandon_after(|| Ok(()))
+/// The option of `cagents daemon abandon-upgrade` that answers for agents still
+/// running. A refusal names it.
+pub const IGNORE_RUNNING_AGENTS: &str = "--ignore-running-agents";
+
+/// What [`abandon`] does about agent programs the interrupted update left
+/// behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningAgents {
+    /// Name them and change nothing.
+    Refuse,
+    /// The person said to go on. An agent still at work in a chat then shares
+    /// it with the one that opens the chat next.
+    Ignore,
 }
 
-/// [`abandon`] for a person who asked only to open cagents. Nobody has looked
-/// for programs the interrupted update left behind, so one that could still
-/// work in a chat refuses this and keeps the checkpoint. Does nothing once the
-/// checkpoint is out of the way, as when another window did this first.
+/// Explicitly abandon automatic replay while retaining every source descriptor.
+/// Requires a stopped daemon and never replaces a previous abandoned archive.
+pub fn abandon(agents: RunningAgents) -> Result<Abandoned, String> {
+    abandon_after(|| match agents {
+        RunningAgents::Refuse => left_running::refuse(left_running::Asked::Command),
+        RunningAgents::Ignore => Ok(()),
+    })
+}
+
+/// [`abandon`] for a person who asked only to open cagents. An agent program
+/// that could still work in a chat refuses this and keeps the checkpoint. Does
+/// nothing once the checkpoint is out of the way, as when another window did
+/// this first.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn abandon_interrupted() -> Result<(), String> {
-    abandon_interrupted_unless(left_running::refuse)
+    abandon_interrupted_unless(|| left_running::refuse(left_running::Asked::Window))
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -4015,7 +4025,7 @@ impl RefusedUpdate {
     /// is gone, or once somebody else serves the data: the next start then says
     /// what it finds.
     pub fn abandon(&self) -> Result<(), String> {
-        self.abandon_unless(left_running::refuse)
+        self.abandon_unless(|| left_running::refuse(left_running::Asked::Window))
     }
 
     fn abandon_unless(&self, refuse: impl FnOnce() -> Result<(), String>) -> Result<(), String> {

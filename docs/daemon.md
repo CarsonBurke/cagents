@@ -208,7 +208,7 @@ cagents daemon stop --confirm
 | `daemon restart [--check \| --confirm DAEMON]` | Stop the background service and start it again, even when it doesn't answer (see below) |
 | `daemon preflight` | Print a short-lived shutdown capability for `daemon stop --confirm` |
 | `daemon prepare-upgrade --yes` | Save resumable chats and terminals and stop for a full upgrade |
-| `daemon abandon-upgrade --yes` | Archive an interrupted upgrade checkpoint without resuming it |
+| `daemon abandon-upgrade --yes` | Archive an interrupted upgrade checkpoint without resuming it; refuses while agents from before still run, unless given `--ignore-running-agents` |
 | `daemon protocol-version` | Print this executable's wire protocol version without contacting a daemon |
 | `daemon store-schema` | Print the shared workspace store's schema on disk, or nothing if there is none; refuses while a daemon runs |
 | `daemon downgrade-store SCHEMA` | Convert the shared workspace store back to an older schema for an older release; refuses while a daemon runs |
@@ -726,10 +726,13 @@ that an update was interrupted, and its **Open cagents** button starts without
 the checkpoint. The button first looks for agent programs the stopped daemon
 left running, and names any it finds instead of starting.
 
-After confirming that every previous provider writer has stopped,
-`cagents daemon abandon-upgrade --yes` archives the retained checkpoint without
-resuming any process. It requires a stopped daemon and leaves every earlier
-archive in place. A provider may have
+`cagents daemon abandon-upgrade --yes` does the same from a terminal: it
+archives the retained checkpoint without resuming any process. It requires a
+stopped daemon and leaves every earlier archive in place. Like the button, it
+first looks for agent programs still running, names any it finds and changes
+nothing; `--yes` doesn't answer for those. Stop them and run it again. Adding
+`--ignore-running-agents` goes on regardless, and opening the chat of an agent
+that is still at work then puts two agents in one chat. A provider may have
 named a conversation's thread only after its pane was saved, leaving the
 checkpoint as the only record of that ID; the command lists those
 conversations, and the next daemon start saves each ID to the agent and pane

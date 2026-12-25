@@ -2226,14 +2226,22 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 ),
             })
         }
-        DaemonCommand::AbandonUpgrade { yes } => {
+        DaemonCommand::AbandonUpgrade {
+            yes,
+            ignore_running_agents,
+        } => {
             if !yes {
                 return Err(AppError::new(
                     "confirmation_required",
                     "pass --yes to archive the interrupted checkpoint; its chats will require explicit manual recovery",
                 ));
             }
-            let abandoned = cagents::upgrade::abandon()
+            let agents = if ignore_running_agents {
+                cagents::upgrade::RunningAgents::Ignore
+            } else {
+                cagents::upgrade::RunningAgents::Refuse
+            };
+            let abandoned = cagents::upgrade::abandon(agents)
                 .map_err(|error| AppError::new("upgrade_recovery", error))?;
             let mut human = format!(
                 "Archived checkpoint at {}; no processes resumed. Recover exact chats manually after checking their existing writers",

@@ -1,9 +1,9 @@
 use super::{
     LineageBirth, ScanError, SurvivingProcess, SurvivorEvidence, SurvivorLink, TerminalSession,
-    UnreadableProcess, process_error, settle,
+    UnreadableProcess, left_running::live_record, process_error, settle,
 };
 use crate::process::{inspect, table};
-use std::{collections::BTreeMap, ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path};
+use std::{collections::BTreeMap, ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
 pub(super) fn scan(
     evidence: SurvivorEvidence<'_>,
@@ -208,17 +208,6 @@ fn observe(
     }
 }
 
-pub(super) fn live_record(pid: u32, uid: u32) -> Result<Option<table::Record>, String> {
-    match table::record(pid as libc::pid_t) {
-        Ok(record) if record.bsd.pbsi_uid == uid && record.bsd.pbsi_status != libc::SZOMB => {
-            Ok(Some(record))
-        }
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(process_error(error)),
-    }
-}
-
 fn same_lifetime(before: &table::Record, after: &table::Record) -> bool {
     before.start.is_some() && before.start == after.start
 }
@@ -267,7 +256,7 @@ fn owned_by_current_daemon<'a>(
 mod tests {
     use super::*;
     use crate::model::{BootId, LaunchRecipe, TerminalContinuity, TerminalId};
-    use std::process::Stdio;
+    use std::{io, process::Stdio};
 
     fn source() -> TerminalSession {
         let launch = LaunchRecipe::shell(std::env::current_dir().unwrap()).unwrap();

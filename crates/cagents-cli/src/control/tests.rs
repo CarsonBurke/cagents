@@ -267,6 +267,29 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
     assert!(!routed(&["cagents", "daemon", "downgrade-store", "22"]));
 }
 
+/// A script from before the check passes `--yes` alone.
+#[test]
+fn only_the_named_option_answers_for_agents_still_running() {
+    use clap::Parser;
+    let ignores = |options: &[&str]| {
+        let argv = ["cagents", "daemon", "abandon-upgrade"]
+            .into_iter()
+            .chain(options.iter().copied());
+        match super::Cli::try_parse_from(argv).unwrap().command {
+            super::TopCommand::Daemon {
+                command:
+                    super::DaemonCommand::AbandonUpgrade {
+                        yes: true,
+                        ignore_running_agents,
+                    },
+            } => ignore_running_agents,
+            _ => panic!("another command"),
+        }
+    };
+    assert!(!ignores(&["--yes"]));
+    assert!(ignores(&["--yes", cagents::upgrade::IGNORE_RUNNING_AGENTS]));
+}
+
 #[test]
 fn final_recovery_retirement_uses_the_explicit_verifier_and_never_validation_only() {
     use clap::Parser;

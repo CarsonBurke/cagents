@@ -101,7 +101,7 @@ pub enum HostedTerminalStartError {
     /// could start a second program on a conversation. Trying again meets the
     /// same refusal.
     #[error(
-        "An update was interrupted while it was reopening your chats, so the background service can't start. Your chats are kept. To start without reopening them, close Cagents and open it again. In a terminal, first check that no agent from before is still running, then run `cagents daemon abandon-upgrade --yes`."
+        "An update was interrupted while it was reopening your chats, so the background service can't start. Your chats are kept. To start without reopening them, close Cagents and open it again. Or run `cagents daemon abandon-upgrade --yes` in a terminal. Either one names any agent from before that is still running and changes nothing."
     )]
     UpdateInterrupted,
     /// The daemon refuses a checkpoint of another boot that another computer

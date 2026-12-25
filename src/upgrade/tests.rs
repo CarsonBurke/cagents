@@ -3016,7 +3016,7 @@ fn the_command_sets_an_update_aside_before_any_start_after_a_reboot() {
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     assert!(!paths.directory.exists());
     let (ended, evidence) = save_update(&store, &BootId::new("earlier"), Phase::Ready);
-    let abandoned = abandon().unwrap();
+    let abandoned = abandon_after(|| Ok(())).unwrap();
     assert_eq!(fs::read(abandoned.archive).unwrap(), evidence);
     assert!(!store.path.exists());
     assert_eq!(
@@ -3024,6 +3024,57 @@ fn the_command_sets_an_update_aside_before_any_start_after_a_reboot() {
         [ended],
         "each start tries again until what it recorded is saved"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_command_leaves_an_update_whose_agent_still_runs() {
+    use left_running::{
+        Asked, refuse_among,
+        tests::{chat_environment, start},
+    };
+    use std::os::unix::fs::PermissionsExt;
+    if !after_a_reboot("the_command_leaves_an_update_whose_agent_still_runs") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let here = crate::daemon::read_boot_id().unwrap();
+    let (_, evidence) = save_update(&store, &here, Phase::Prepared);
+    let processes = crate::test_fixture::tempdir().unwrap();
+    let pid = u32::MAX - 4;
+    let program = "/opt/claude";
+    start(
+        processes.path(),
+        pid,
+        program,
+        "claude\0",
+        &chat_environment(),
+    );
+    let look = || refuse_among(processes.path(), Asked::Command);
+
+    let refused = abandon_after(look).unwrap_err();
+    assert!(
+        refused.contains(&format!("claude (PID {pid})")) && refused.contains(IGNORE_RUNNING_AGENTS),
+        "{refused}"
+    );
+    assert_eq!(fs::read(&store.path).unwrap(), evidence);
+    assert_eq!(store.abandoned_checkpoints().unwrap().count(), 0);
+
+    // The person said to go on: the agent isn't looked for.
+    let abandoned = abandon(RunningAgents::Ignore).unwrap();
+    assert_eq!(fs::read(abandoned.archive).unwrap(), evidence);
+    assert!(!store.path.exists());
+
+    // Once it has ended, --yes is enough, also for a checkpoint nobody can read.
+    fs::remove_dir_all(processes.path().join(pid.to_string())).unwrap();
+    let (_, evidence) = save_update(&store, &here, Phase::Prepared);
+    let abandoned = abandon_after(look).unwrap();
+    assert_eq!(fs::read(abandoned.archive).unwrap(), evidence);
+    fs::write(&store.path, b"not a checkpoint").unwrap();
+    fs::set_permissions(&store.path, fs::Permissions::from_mode(0o600)).unwrap();
+    let abandoned = abandon_after(look).unwrap();
+    assert!(abandoned.checkpoint_only.is_none());
+    assert!(!store.path.exists());
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]

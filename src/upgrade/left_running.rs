@@ -27,24 +27,59 @@ struct Running {
     agents: Vec<Agent>,
 }
 
+/// Where the person asked to go on without the interrupted update, as a refusal
+/// says how to ask again.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Asked {
+    #[cfg_attr(not(any(feature = "host", feature = "ui")), allow(dead_code))]
+    Window,
+    Command,
+}
+
+impl Asked {
+    fn again(self) -> &'static str {
+        match self {
+            Self::Window => "press Open cagents again",
+            Self::Command => "run this command again",
+        }
+    }
+
+    /// A window offers no way past a refusal.
+    fn anyway(self) -> String {
+        match self {
+            Self::Window => String::new(),
+            Self::Command => format!(
+                " To go on anyway, add {}: an agent still at work in a chat then shares it with the one that opens the chat next.",
+                super::IGNORE_RUNNING_AGENTS
+            ),
+        }
+    }
+}
+
 /// Refuse while an agent program from before could still work in a chat. The
 /// caller holds the service's lease, so no service is running to own one.
-pub(super) fn refuse() -> Result<(), String> {
+pub(super) fn refuse(asked: Asked) -> Result<(), String> {
+    refuse_among(Path::new("/proc"), asked)
+}
+
+pub(super) fn refuse_among(proc_root: &Path, asked: Asked) -> Result<(), String> {
     let left = kept()
         .map_err(|error| error.to_string())
-        .and_then(|kept| Ok(left_running(running(Path::new("/proc"))?, &kept)))
+        .and_then(|kept| Ok(left_running(running(proc_root)?, &kept)))
         .map_err(|error| {
             format!(
-                "cagents couldn't check whether an agent from before is still running, so nothing was changed. Press Open cagents again, or restart this computer first. ({error})"
+                "cagents couldn't check whether an agent from before is still running, so nothing was changed. Restart this computer, or {}.{} ({error})",
+                asked.again(),
+                asked.anyway()
             )
         })?;
-    refusal(&left).map_or(Ok(()), Err)
+    refusal(&left, asked).map_or(Ok(()), Err)
 }
 
 /// How many programs a refusal names, so that a window's buttons stay in view.
 const NAMED: usize = 6;
 
-fn refusal(left: &[Agent]) -> Option<String> {
+fn refusal(left: &[Agent], asked: Asked) -> Option<String> {
     let mut names = left
         .iter()
         .take(NAMED)
@@ -60,7 +95,9 @@ fn refusal(left: &[Agent]) -> Option<String> {
         _ => ("Agents from before are", "them"),
     };
     Some(format!(
-        "{what} still running: {names}. Opening cagents now could put two agents in one chat, so nothing was changed. Stop {it} or restart this computer, then press Open cagents again."
+        "{what} still running: {names}. Opening cagents now could put two agents in one chat, so nothing was changed. Stop {it} or restart this computer, then {}.{}",
+        asked.again(),
+        asked.anyway()
     ))
 }
 
@@ -170,10 +207,25 @@ fn read_agent(proc_root: &Path, pid: u32) -> io::Result<Option<Agent>> {
     }))
 }
 
+/// Darwin lists processes and then reads each, so one can end in between.
+#[cfg(target_os = "macos")]
+pub(super) fn live_record(
+    pid: u32,
+    uid: u32,
+) -> Result<Option<crate::process::table::Record>, String> {
+    match crate::process::table::record(pid as libc::pid_t) {
+        Ok(record) if record.bsd.pbsi_uid == uid && record.bsd.pbsi_status != libc::SZOMB => {
+            Ok(Some(record))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(super::process_error(error)),
+    }
+}
+
 /// Darwin has no `/proc`; its process table is the kernel's own.
 #[cfg(target_os = "macos")]
 fn running(_proc_root: &Path) -> Result<Running, String> {
-    use super::surviving_darwin::live_record;
     use crate::{
         agent::Provider,
         process::{inspect, table},
@@ -222,10 +274,37 @@ fn running(_proc_root: &Path) -> Result<Running, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn chat_environment() -> String {
+    /// A process in the process list at `root`, as [`running`] reads it.
+    #[cfg(target_os = "linux")]
+    pub(in crate::upgrade) fn start(
+        root: &Path,
+        pid: u32,
+        executable: &str,
+        command: &str,
+        environment: &str,
+    ) {
+        use std::{fs, os::unix::fs::symlink};
+
+        let process = root.join(pid.to_string());
+        fs::create_dir(&process).unwrap();
+        let name = command.split('\0').next().unwrap();
+        let mut stat = vec!["0"; 50];
+        stat[..2].copy_from_slice(&["S", "1"]);
+        fs::write(
+            process.join("stat"),
+            format!("{pid} ({name}) {}", stat.join(" ")),
+        )
+        .unwrap();
+        fs::write(process.join("comm"), format!("{name}\n")).unwrap();
+        fs::write(process.join("cmdline"), command).unwrap();
+        fs::write(process.join("environ"), environment).unwrap();
+        symlink(executable, process.join("exe")).unwrap();
+    }
+
+    pub(in crate::upgrade) fn chat_environment() -> String {
         let instance = crate::instance::development_instance()
             .map(|name| format!("{}={name}\0", crate::instance::DEVELOPMENT_INSTANCE_ENV))
             .unwrap_or_default();
@@ -274,16 +353,27 @@ mod tests {
             &[20],
         );
         assert_eq!(left, [agent(30, Some(true)), agent(32, None)]);
-        let refusal = refusal(&left).unwrap();
+        let refusal = refusal(&left, Asked::Window).unwrap();
         assert!(
             refusal.contains("claude (PID 30), claude (PID 32)"),
             "{refusal}"
         );
-        assert_eq!(super::refusal(&[]), None);
+        assert!(
+            refusal.ends_with("then press Open cagents again."),
+            "{refusal}"
+        );
+        assert_eq!(super::refusal(&[], Asked::Window), None);
+        let refusal = super::refusal(&left, Asked::Command).unwrap();
+        assert!(
+            refusal.contains(
+                "then run this command again. To go on anyway, add --ignore-running-agents:"
+            ),
+            "{refusal}"
+        );
         let many = (1..=NAMED as u32 + 3)
             .map(|pid| agent(pid, Some(true)))
             .collect::<Vec<_>>();
-        let refusal = super::refusal(&many).unwrap();
+        let refusal = super::refusal(&many, Asked::Window).unwrap();
         assert!(refusal.contains("claude (PID 6) and 3 more."), "{refusal}");
     }
 
@@ -292,30 +382,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_chat_server_that_names_no_conversation_is_found() {
-        use std::{fs, os::unix::fs::symlink};
-
         let root = tempfile::tempdir().unwrap();
-        let start = |pid: u32, executable: &str, command: &str, environment: &str| {
-            let process = root.path().join(pid.to_string());
-            fs::create_dir(&process).unwrap();
-            let name = command.split('\0').next().unwrap();
-            let mut stat = vec!["0"; 50];
-            stat[..2].copy_from_slice(&["S", "1"]);
-            fs::write(
-                process.join("stat"),
-                format!("{pid} ({name}) {}", stat.join(" ")),
-            )
-            .unwrap();
-            fs::write(process.join("comm"), format!("{name}\n")).unwrap();
-            fs::write(process.join("cmdline"), command).unwrap();
-            fs::write(process.join("environ"), environment).unwrap();
-            symlink(executable, process.join("exe")).unwrap();
-        };
         let chat = chat_environment();
         let first = u32::MAX - 4;
-        start(first, "/opt/muse", "muse\0acp\0", &chat);
-        start(first + 1, "/opt/muse", "muse\0", "PATH=/bin\0");
-        start(first + 2, "/usr/bin/tail", "tail\0-f\0log\0", &chat);
+        start(root.path(), first, "/opt/muse", "muse\0acp\0", &chat);
+        start(root.path(), first + 1, "/opt/muse", "muse\0", "PATH=/bin\0");
+        start(
+            root.path(),
+            first + 2,
+            "/usr/bin/tail",
+            "tail\0-f\0log\0",
+            &chat,
+        );
         let left = left_running(running(root.path()).unwrap(), &[]);
         assert_eq!(
             left,
