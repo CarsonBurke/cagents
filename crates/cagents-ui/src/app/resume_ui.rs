@@ -3353,9 +3353,12 @@ impl Cagents {
             return task;
         }
         if !read_history && let Some(running) = self.agent_left_without_pane(&entry.session) {
-            return self
-                .place_resumed_conversation(entry, running, None, false)
-                .1;
+            let fallback = entry.clone();
+            let (card, task) = self.place_resumed_conversation(entry, running, None, false);
+            if let Some(card) = card {
+                self.arm_agent_attach_fallback(card, fallback);
+            }
+            return task;
         }
         let session = &entry.session;
         if read_history {
@@ -3409,6 +3412,110 @@ impl Cagents {
                 && same_conversation(running, session))
             .then(|| running.clone())
         })
+    }
+
+    /// Falls back to resuming `fallback` the ordinary way after an attach to
+    /// an open agent whose unconfirmed pane was closed finds that the same
+    /// background service no longer hosts that chat.
+    ///
+    /// Places the ordinary resume pane in `card`'s channel or worktree first
+    /// so its channel is never emptied, without navigating away or stealing
+    /// focus when the user has moved elsewhere. Returns unsent work to
+    /// `fallback.card` before any unsaved `Reopening` or read-only reader so
+    /// disk snapshots remain lossless, then retires the unattached `card`
+    /// without stopping any daemon session. Returns `None` if `card` cannot
+    /// be replaced cleanly, leaving ordinary refusal handling to report the
+    /// failure on `card`.
+    pub(super) fn fallback_missing_agent_attach(
+        &mut self,
+        card: CardId,
+        fallback: SavedConversation,
+    ) -> Option<Task<Message>> {
+        if matches!(self.cards.get(&card), Some(CardRuntime::Chat(_)))
+            || !self.card_state(card).is_some_and(|state| {
+                state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
+            })
+            || self.workspace.pending_close().is_some()
+            || self.pane_transfer_pending(card)
+            || self.shared_views.quarantined.contains(&card)
+        {
+            return None;
+        }
+        let read_history = self.reads_history_only(&fallback.session.launch);
+        if !read_history && self.directory_gone(&fallback.session.launch.recipe.working_directory) {
+            return None;
+        }
+        if !self.try_prepare_shared_removal_quietly(card) {
+            return None;
+        }
+        let on_strip = self.workspace.order().any(|id| id == card);
+        let user_title = self.chrome_ui.user_titles.get(&card).cloned();
+        let fallback_card = fallback.card;
+        let title = fallback.title.clone();
+        let prepare = !read_history
+            && (fallback.session.native_continuity.retains_provider()
+                || chat::is_unstarted_resume_successor(&fallback.session));
+        let direct_history = !read_history
+            && !prepare
+            && self.session.is_some()
+            && fallback.session.proof.is_some()
+            && fallback.session.terminal.is_none();
+        let (new_card, open_task) = if read_history {
+            self.return_unsent_to_origin(card, fallback_card);
+            let reader = history_reader(fallback.session);
+            self.insert_chat_card_replacing(card, reader, user_title, None, None, true)
+        } else if prepare || direct_history {
+            self.return_unsent_to_origin(card, fallback_card);
+            self.resume_ui.attempts = self.resume_ui.attempts.wrapping_add(1);
+            let attempt = self.resume_ui.attempts;
+            let session = fallback.session.clone();
+            let reopening = Reopening {
+                attempt,
+                entry: fallback,
+                stage: ReopenStage::Preparing,
+                pending_reader: None,
+                direct_history,
+            };
+            let (new_card, insert) = self.insert_chat_card_replacing(
+                card,
+                session,
+                user_title,
+                None,
+                Some(reopening),
+                false,
+            );
+            (
+                new_card,
+                Task::batch([insert, self.prepare_reopening(new_card)]),
+            )
+        } else {
+            let session = unprepared_resume(fallback.session);
+            let placed =
+                self.insert_chat_card_replacing(card, session, user_title, Some(card), None, false);
+            if self
+                .durable
+                .returned_chat_queues
+                .contains_key(&fallback_card)
+                && let Some(queues) = Arc::make_mut(&mut self.durable)
+                    .returned_chat_queues
+                    .get_mut(&fallback_card)
+            {
+                for recipient in queues.values_mut().filter(|target| **target == Some(card)) {
+                    *recipient = Some(placed.0);
+                }
+            }
+            placed
+        };
+        if self.apply_reported_title(new_card, title) {
+            self.persist();
+        }
+        self.resolve_notice(NoticeKey::ChatAttach(card));
+        let close_task = if on_strip {
+            self.remove_chat_card(card, None).unwrap_or_else(Task::none)
+        } else {
+            self.retire_offstrip_card(card)
+        };
+        Some(Task::batch([open_task, close_task]))
     }
 
     /// The pane `card` where this window closed it, as it remembers it. One

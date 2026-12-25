@@ -79,6 +79,8 @@ pub(super) struct State {
     /// The last snapshot of the window that says which changes it has.
     marked: Weak<WorkspaceState>,
     typed: typed::Typed,
+    /// Where the editors were when that was last handed over.
+    editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
     looks: looks::Looks,
     /// What [`Cagents::window_view_stamp`] was when the window's view was last
     /// handed over.
@@ -88,8 +90,6 @@ pub(super) struct State {
     places: crate::interaction::OwedPlaces,
     #[cfg(test)]
     last_view: Option<serde_json::Value>,
-    /// Where the editors were when that was last handed over.
-    editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
 }
 
 impl State {
@@ -204,10 +204,10 @@ impl Cagents {
         };
         store.hold();
         self.carry_typed();
+        self.carry_editor_places();
         self.carry_view();
         self.carry_looks();
         self.carry_open();
-        self.carry_editor_places();
         store.release();
     }
 }
