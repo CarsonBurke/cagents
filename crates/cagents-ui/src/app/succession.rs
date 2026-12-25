@@ -69,6 +69,8 @@ pub enum Event {
     Left(Left),
     /// The person did something in the window while it stands still.
     Touched,
+    /// This window presented its first frame and has been made visible.
+    Presented,
     /// The program before has ended, or the wait for it timed out.
     Alone {
         before_exited: bool,
@@ -132,9 +134,14 @@ pub(super) struct State {
     watcher: Option<Speaker>,
     /// The program before, while it lives.
     before: Option<u32>,
-    /// Whether the program before was in native macOS full screen, so this
-    /// window should enter full screen once it is visible and `before` exits.
+    /// Whether the program before was in focused native macOS full screen, so
+    /// this window should enter full screen once it has presented its first
+    /// frame (and is visible) and `before` has exited.
     enter_fullscreen_after_takeover: bool,
+    /// Whether this window has presented its first frame and been made visible.
+    window_presented: bool,
+    /// Whether the previous process has exited.
+    before_exited: bool,
     closes: bool,
     say: async_channel::Sender<Event>,
     said: async_channel::Receiver<Event>,
@@ -159,6 +166,8 @@ impl Default for State {
             watcher: None,
             before: None,
             enter_fullscreen_after_takeover: false,
+            window_presented: false,
+            before_exited: false,
             closes: false,
             say,
             said,
@@ -315,11 +324,32 @@ impl State {
         self.step
     }
 
-    /// Consumes any deferred macOS takeover full-screen request once the
-    /// previous process has exited.
-    fn take_pending_takeover_fullscreen(&mut self, before_exited: bool) -> bool {
-        let pending = std::mem::take(&mut self.enter_fullscreen_after_takeover);
-        pending && before_exited
+    /// Notes that this window presented its first frame and is visible.
+    /// Returns whether deferred macOS full-screen takeover should now run.
+    fn note_window_presented(&mut self) -> bool {
+        self.window_presented = true;
+        self.take_ready_takeover_fullscreen()
+    }
+
+    /// Notes that waiting for the previous process finished.
+    /// Returns whether deferred macOS full-screen takeover should now run.
+    fn note_before_ended(&mut self, before_exited: bool) -> bool {
+        if !before_exited {
+            self.enter_fullscreen_after_takeover = false;
+            self.before_exited = false;
+            return false;
+        }
+        self.before_exited = true;
+        self.take_ready_takeover_fullscreen()
+    }
+
+    fn take_ready_takeover_fullscreen(&mut self) -> bool {
+        if self.enter_fullscreen_after_takeover && self.window_presented && self.before_exited {
+            self.enter_fullscreen_after_takeover = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether the program before, and with it its browser, may still run.
@@ -504,15 +534,24 @@ pub fn window_of(facts: &Facts) -> Option<WindowNow> {
     serde_json::from_value(facts.get(WINDOW)?.clone()).ok()
 }
 
+/// Message sent once a takeover window has presented its first frame and been
+/// made visible.
+pub fn window_presented() -> Message {
+    Message::Succession(Event::Presented)
+}
+
 /// Whether a replacement window taking over with `facts` should defer entering
 /// native full screen until after the window is visible and the previous
-/// process has exited.
+/// process has exited. Background full-screen windows stay out of full screen
+/// so taking over does not yank Space focus away from the active app.
 fn should_enter_fullscreen_after_takeover(
     macos: bool,
     facts: &Facts,
     waits_for_before: bool,
 ) -> bool {
-    macos && waits_for_before && window_of(facts).is_some_and(|window| window.fullscreen)
+    macos
+        && waits_for_before
+        && window_of(facts).is_some_and(|window| window.fullscreen && window.focused)
 }
 
 impl Cagents {
@@ -588,9 +627,18 @@ impl Cagents {
             Event::Said(Speaks::Watcher, Some(_)) => {}
             Event::Left(left) => return self.left(left),
             Event::Touched => self.succession.withdraws(),
+            Event::Presented => {
+                if self.succession.note_window_presented() {
+                    return self.enter_takeover_fullscreen();
+                }
+            }
             Event::Alone { before_exited } => {
                 self.succession.before = None;
-                let fullscreen = self.take_takeover_fullscreen(before_exited);
+                let fullscreen = if self.succession.note_before_ended(before_exited) {
+                    self.enter_takeover_fullscreen()
+                } else {
+                    Task::none()
+                };
                 #[cfg(target_os = "linux")]
                 return Task::batch([fullscreen, self.browser_factory_task()]);
                 #[cfg(not(target_os = "linux"))]
@@ -600,12 +648,8 @@ impl Cagents {
         Task::none()
     }
 
-    fn take_takeover_fullscreen(&mut self, before_exited: bool) -> Task<Message> {
-        if !self
-            .succession
-            .take_pending_takeover_fullscreen(before_exited)
-            || self.window_exit.exit.is_some()
-        {
+    fn enter_takeover_fullscreen(&self) -> Task<Message> {
+        if self.window_exit.exit.is_some() {
             return Task::none();
         }
         #[cfg(target_os = "macos")]
@@ -1195,12 +1239,21 @@ mod tests {
     }
 
     #[test]
-    fn takeover_fullscreen_decision_only_defers_for_fullscreen_macos_takeover() {
-        let fullscreen_facts = Facts::from_iter([(
+    fn takeover_fullscreen_decision_only_defers_for_focused_fullscreen_macos_takeover() {
+        let fullscreen_focused = Facts::from_iter([(
             WINDOW.to_owned(),
             serde_json::to_value(WindowNow {
                 fullscreen: true,
                 focused: true,
+                ..WindowNow::default()
+            })
+            .unwrap(),
+        )]);
+        let fullscreen_background = Facts::from_iter([(
+            WINDOW.to_owned(),
+            serde_json::to_value(WindowNow {
+                fullscreen: true,
+                focused: false,
                 ..WindowNow::default()
             })
             .unwrap(),
@@ -1218,9 +1271,13 @@ mod tests {
 
         assert!(should_enter_fullscreen_after_takeover(
             true,
-            &fullscreen_facts,
+            &fullscreen_focused,
             true
         ));
+        assert!(
+            !should_enter_fullscreen_after_takeover(true, &fullscreen_background, true),
+            "background fullscreen takeover must not steal macOS Space focus"
+        );
         assert!(!should_enter_fullscreen_after_takeover(
             true,
             &windowed_facts,
@@ -1229,44 +1286,76 @@ mod tests {
         assert!(!should_enter_fullscreen_after_takeover(true, &empty, true));
         assert!(!should_enter_fullscreen_after_takeover(
             true,
-            &fullscreen_facts,
+            &fullscreen_focused,
             false
         ));
         assert!(!should_enter_fullscreen_after_takeover(
             false,
-            &fullscreen_facts,
+            &fullscreen_focused,
             true
         ));
     }
 
     #[test]
-    fn takeover_fullscreen_requires_previous_process_exit_and_triggers_once() {
-        let mut state = State {
+    fn takeover_fullscreen_waits_for_both_presentation_and_previous_process_exit() {
+        // Predecessor exits early before the replacement window presents its
+        // first frame: entering full screen waits until presentation arrives.
+        let mut early_exit = State {
             enter_fullscreen_after_takeover: true,
             ..State::default()
         };
-        assert!(!state.take_pending_takeover_fullscreen(false));
         assert!(
-            !state.enter_fullscreen_after_takeover,
-            "a timed-out predecessor clears the pending request"
+            !early_exit.note_before_ended(true),
+            "must not enter full screen while the window is still hidden"
         );
-
-        state.enter_fullscreen_after_takeover = true;
-        assert!(state.take_pending_takeover_fullscreen(true));
+        assert!(early_exit.enter_fullscreen_after_takeover);
         assert!(
-            !state.take_pending_takeover_fullscreen(true),
+            early_exit.note_window_presented(),
+            "enters full screen once the first frame presents"
+        );
+        assert!(
+            !early_exit.note_window_presented(),
             "entering full screen runs at most once"
         );
 
+        // Normal ordering: window presents first, then predecessor exits.
+        let mut presented_first = State {
+            enter_fullscreen_after_takeover: true,
+            ..State::default()
+        };
+        assert!(!presented_first.note_window_presented());
+        assert!(presented_first.note_before_ended(true));
+        assert!(!presented_first.note_before_ended(true));
+
+        // Timed-out predecessor clears the pending request even after presentation.
+        let mut timed_out = State {
+            enter_fullscreen_after_takeover: true,
+            ..State::default()
+        };
+        assert!(!timed_out.note_before_ended(false));
+        assert!(!timed_out.enter_fullscreen_after_takeover);
+        assert!(!timed_out.note_window_presented());
+
+        // End-to-end event ordering on Cagents: early Event::Alone waits for Event::Presented.
         let (mut app, _) = alt_tab_test_app();
         let main = window::Id::RESERVED;
         app.core.set_main_window_id(Some(main));
         app.succession.before = Some(42);
         app.succession.enter_fullscreen_after_takeover = true;
-        let task = app.update_succession(Event::Alone {
+        let early = app.update_succession(Event::Alone {
             before_exited: true,
         });
         assert_eq!(app.succession.before, None);
+        assert!(
+            app.succession.enter_fullscreen_after_takeover,
+            "deferred fullscreen stays pending until the window presents"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(early.units(), 0);
+        #[cfg(not(target_os = "macos"))]
+        drop(early);
+
+        let task = app.update_succession(Event::Presented);
         assert!(!app.succession.enter_fullscreen_after_takeover);
         #[cfg(target_os = "macos")]
         {

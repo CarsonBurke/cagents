@@ -36,7 +36,9 @@ fn wakes() -> impl cosmic::iced::futures::Stream<Item = Duration> {
 
 impl Cagents {
     pub(super) fn computer_wake_subscription(&self) -> Subscription<Message> {
-        self.computer_wake_subscription_for(crate::instance::NAME != "development")
+        self.computer_wake_subscription_for(
+            crate::instance::NAME != "development" && cfg!(not(test)),
+        )
     }
 
     pub(super) fn computer_wake_subscription_for(&self, installed: bool) -> Subscription<Message> {
