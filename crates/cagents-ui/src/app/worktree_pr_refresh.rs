@@ -350,7 +350,16 @@ pub(super) fn attached_worktree_pull_requests(
         .map(|head| worktree_pr_pushes(&head.head_repository, &head.branch))
         .collect::<Vec<_>>();
     let reading = crate::github::Reading::start();
-    let answers = github.resolve_branch_heads(key, &heads, cancellation);
+    let mut answers = github.resolve_branch_heads(key, &heads, cancellation);
+    github.list_failing_checks(
+        key,
+        answers.iter_mut().filter_map(|answer| match answer {
+            crate::github::BranchPullRequest::Found(pr) => Some(pr.as_mut()),
+            _ => None,
+        }),
+        crate::github::REFRESH_CHECKS_WAIT,
+        cancellation,
+    );
     let read = reading.finish();
     for ((index, answer), pushes) in ask.into_iter().zip(answers).zip(pushes) {
         let (branch, oid, path, head_repository, ids) = &missing[index];
