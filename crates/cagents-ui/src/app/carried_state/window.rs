@@ -151,22 +151,25 @@ impl Cagents {
     }
 
     fn shown_place(&self) -> Place {
-        let own_strip = !self.slots_ui.installed;
         Place {
             channel: self.durable.active_channel,
             worktree: self.active_workspace.clone(),
             focused: self.workspace.focused(),
-            returns_to: if own_strip {
-                self.remembered_focus()
-            } else {
-                match (self.durable.active_channel, &self.active_workspace) {
-                    (Some(id), _) => (self.durable.channels.iter())
-                        .find(|channel| channel.id == id)
-                        .and_then(|channel| channel.focused),
-                    (None, Some(path)) => self.worktree_focus.get(path).copied(),
-                    (None, None) => None,
-                }
-            },
+            returns_to: self.returns_to(),
+        }
+    }
+
+    /// The pane that the channel or worktree in view goes back to.
+    pub(in crate::app) fn returns_to(&self) -> Option<CardId> {
+        if !self.slots_ui.installed {
+            return self.remembered_focus();
+        }
+        match (self.durable.active_channel, &self.active_workspace) {
+            (Some(id), _) => (self.durable.channels.iter())
+                .find(|channel| channel.id == id)
+                .and_then(|channel| channel.focused),
+            (None, Some(path)) => self.worktree_focus.get(path).copied(),
+            (None, None) => None,
         }
     }
 }
@@ -289,5 +292,20 @@ pub(super) mod tests {
         assert_eq!(again["later"], serde_json::json!({"nested": [1, 2]}));
         assert_eq!(again["sidebar"]["later"], "kept");
         assert_eq!(again["settings_search"], "after");
+    }
+
+    /// What it knows under a name it had once is written under one name only:
+    /// a view with both couldn't be read.
+    #[test]
+    fn a_view_with_a_former_name_in_it_reads_again_once_saved() {
+        let (app, _) = alt_tab_test_app();
+        let mut saved = serde_json::to_value(Whole(&app.capture_window_view())).unwrap();
+        let sections = saved["context_sections"].as_object_mut().unwrap();
+        sections.remove("work").unwrap();
+        sections.insert("pull_requests".into(), false.into());
+        let view = WindowView::read(saved).unwrap();
+        let again = serde_json::to_value(Whole(&view)).unwrap();
+        assert_eq!(again["context_sections"]["work"], false);
+        assert!(WindowView::read(again).is_ok());
     }
 }
