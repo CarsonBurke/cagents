@@ -109,10 +109,9 @@ enum Outcome {
 }
 
 fn clear_on(computer: &Computer<'_>, checkout: &Path) -> Outcome {
-    let Some(directories) = project_location::git_directories(checkout) else {
+    let Some(common) = project_location::common_directory(checkout) else {
         return Outcome::Removed(Vec::new());
     };
-    let common = directories.common;
     let mut dead = candidates(&common)
         .into_iter()
         .filter(|path| {
