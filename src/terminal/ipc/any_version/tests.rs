@@ -132,6 +132,11 @@ fn a_question_that_cant_be_read_is_told_from_the_ordinary_protocol() {
     assert_eq!(first(br#"{"ask":"stop","anyway":null}"#), unreadable);
     let long = format!(r#"{{"ask":"{}"}}"#, "a".repeat(MAX_ASK_BYTES));
     assert_eq!(first(long.as_bytes()), unreadable);
+    // Nor does a later one end the connection without a word.
+    let mut frame = Vec::new();
+    write_payload(&mut frame, long.as_bytes()).unwrap();
+    let later = read_ask(&mut frame.as_slice()).unwrap().unwrap();
+    assert_eq!(later.map_err(|refused| refused.reason), unreadable);
 }
 
 #[test]

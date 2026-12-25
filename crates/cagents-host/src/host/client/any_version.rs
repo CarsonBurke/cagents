@@ -3,20 +3,25 @@
 
 use std::{
     cell::LazyCell,
+    collections::{BTreeMap, BTreeSet},
     os::unix::net::UnixStream,
     path::PathBuf,
     sync::OnceLock,
     time::{Duration, Instant},
 };
 
-use super::{CustodyReply, HandshakeReader, Peer, process_wire_request};
+use super::{
+    CustodyReply, HandshakeReader, Peer, control_gate, ensure_upgrade_cleanup_reconciled,
+    process_wire_request, request_abandoned,
+};
 use crate::{
     agent::ActivityState,
     agent_execution::{self, directory::Surface},
     host::{
-        agent_execution::{Live, live_sessions, registry},
+        agent_execution::{Live, everything_live, registry},
         state::{ClientId, SharedHost},
     },
+    model::TerminalId,
     terminal_ipc::{
         ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, SHUTDOWN_VERSION,
         ServerResponse, ShutdownOperation, ShutdownOutcome, ShutdownState, StartupState,
@@ -36,6 +41,10 @@ const ASKS: [&str; 4] = [HELLO, STATUS, WORK, STOP];
 /// More than any person has open, and what one answer surely holds.
 const MOST_SESSIONS: usize = 1000;
 const NAME_BYTES: usize = 300;
+
+/// How long a stop waits for the requests that are being answered, which may
+/// start something.
+const STOP_PATIENCE: Duration = Duration::from_millis(2500);
 
 /// As much of a word this service doesn't know as is worth saying back.
 const WORD_BYTES: usize = 60;
@@ -174,19 +183,42 @@ fn status(host: &SharedHost) -> Status {
         trouble,
         ..Status::default()
     };
-    for live in live_sessions(host) {
+    let live = everything_live(host);
+    for live in &live {
         match live.surface {
             Surface::Chat => status.chats += 1,
             Surface::Terminal => status.terminals += 1,
         }
-        match state(&live) {
-            Some(Session::WORKING) => status.working += 1,
-            Some(Session::WAITING) => status.waiting += 1,
-            Some(Session::LEFT_RUNNING) => status.left_running += 1,
+    }
+    for state in states(&live).into_values() {
+        match state {
+            Session::WORKING => status.working += 1,
+            Session::WAITING => status.waiting += 1,
+            Session::LEFT_RUNNING => status.left_running += 1,
             _ => {}
         }
     }
     status
+}
+
+/// What each agent does. A chat and the terminal that shows it have one.
+fn states(live: &[Live]) -> BTreeMap<TerminalId, &'static str> {
+    let mut states = BTreeMap::new();
+    for live in live {
+        if let Some(state) = state(live) {
+            let known = states.entry(live.id).or_insert(state);
+            *known = busier(*known, state);
+        }
+    }
+    states
+}
+
+/// Which of two things an agent is said to do counts.
+fn busier(one: &'static str, other: &'static str) -> &'static str {
+    [Session::WORKING, Session::WAITING, Session::LEFT_RUNNING]
+        .into_iter()
+        .find(|state| [one, other].contains(state))
+        .unwrap_or(Session::IDLE)
 }
 
 /// What an agent does, in the contract's words.
@@ -215,7 +247,11 @@ fn word(state: ActivityState, surface: Surface) -> &'static str {
 }
 
 fn work(host: &SharedHost) -> Work {
-    let mut live = live_sessions(host);
+    let mut live = everything_live(host);
+    let states = states(&live);
+    // A chat, which comes first, stands for the terminal that shows it.
+    let mut seen = BTreeSet::new();
+    live.retain(|live| seen.insert(live.id));
     // What goes on comes first, should there be more than fit.
     live.sort_by_key(|live| !live.holds_work());
     let more = live.len().saturating_sub(MOST_SESSIONS);
@@ -244,7 +280,7 @@ fn work(host: &SharedHost) -> Work {
                     agent_execution::truncate(&mut name, NAME_BYTES);
                     name
                 }),
-                state: state(&live).map(str::to_owned),
+                state: states.get(&live.id).map(|&state| state.to_owned()),
                 agent: live.provider.map(|provider| provider.label().to_owned()),
                 directory: in_json(live.directory),
             })
@@ -260,16 +296,15 @@ fn stop(
     stream: &UnixStream,
     anyway: bool,
 ) -> Result<(), Refused> {
-    if host.shutdown_state() == ShutdownState::Draining {
+    let ends = || host.shutdown_state() == ShutdownState::Draining;
+    if ends() {
         return ends_already(host, stream);
     }
     // The exit waits for this answer.
     let _reply = match CustodyReply::new(host, client) {
         Ok(reply) => reply,
-        // It began to end just now.
-        Err(_) if host.shutdown_state() == ShutdownState::Draining => {
-            return ends_already(host, stream);
-        }
+        // Another stop came first, here and below.
+        Err(_) if ends() => return ends_already(host, stream),
         Err(error) => return Err(error.into()),
     };
     let ask = |operation| {
@@ -296,37 +331,53 @@ fn stop(
         retry: true,
         reason: None,
     };
-    let operation = if matches!(host.shutdown_state(), ShutdownState::CleanupFailed { .. }) {
+    let outcome = if matches!(host.shutdown_state(), ShutdownState::CleanupFailed { .. }) {
         // It is to end, and this has it try again.
-        ShutdownOperation::Stop {
+        ask(ShutdownOperation::Stop {
             require_empty: false,
             expected_generation: None,
-        }
+        })
     } else {
-        let capability = match ask(ShutdownOperation::Preflight)? {
-            ServerResponse::ShutdownPreflight(preflight) => preflight.capability,
-            ServerResponse::ShutdownOutcome(ShutdownOutcome::AlreadyShuttingDown) => {
-                return ends_already(host, stream);
+        ask(ShutdownOperation::Preflight).and_then(|response| {
+            let capability = match response {
+                ServerResponse::ShutdownPreflight(preflight) => preflight.capability,
+                outcome => return Ok(outcome),
+            };
+            // From here on nobody's request can begin a turn or a session, so
+            // what is named below is all that ends.
+            let gate = control_gate(host);
+            let _exclusive = gate
+                .exclusive_until_while_connected(Instant::now() + STOP_PATIENCE, || {
+                    request_abandoned(stream, false)
+                })
+                .map_err(|_| again("The background service is busy"))?;
+            ensure_upgrade_cleanup_reconciled(host, &gate, &mut None, true, true)?;
+            if !anyway {
+                if host
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_starting_sessions()
+                {
+                    return Err(again("A chat or terminal is just starting"));
+                }
+                if let Some(why) = loss(&status(host)) {
+                    return Err(Refused::because(Refused::WORK, why));
+                }
             }
-            _ => return Err(again("The background service can't stop now")),
-        };
-        // Read after the preflight, whose confirmation fails if a session
-        // comes or goes from then on.
-        if !anyway {
-            if host
+            let outcome = host
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_starting_sessions()
-            {
-                return Err(again("A chat or terminal is just starting"));
-            }
-            if let Some(why) = loss(&status(host)) {
-                return Err(Refused::because(Refused::WORK, why));
-            }
-        }
-        ShutdownOperation::Confirm { capability }
+                .shutdown(ShutdownOperation::Confirm { capability }, Instant::now());
+            Ok(ServerResponse::ShutdownOutcome(outcome))
+        })
     };
-    match ask(operation)? {
+    let response = match outcome {
+        Err(refused) if refused.reason.is_none() && ends() => {
+            return ends_already(host, stream);
+        }
+        outcome => outcome?,
+    };
+    match response {
         ServerResponse::ShutdownOutcome(ShutdownOutcome::Accepted { .. }) => {
             reply(stream, &accepted());
             host.lock()

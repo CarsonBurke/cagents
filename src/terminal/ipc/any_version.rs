@@ -132,9 +132,10 @@ pub struct Status {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trouble: Option<String>,
     pub chats: u64,
+    /// Every terminal that runs, also one that shows a chat counted above.
     pub terminals: u64,
-    /// Of those, how many are at work, how many wait for the person, and how
-    /// many finished and left something running.
+    /// How many agents in those are at work, how many wait for the person, and
+    /// how many finished and left something running.
     pub working: u64,
     pub waiting: u64,
     pub left_running: u64,
@@ -149,7 +150,8 @@ pub struct Work {
     pub more: u64,
 }
 
-/// One chat or terminal that the service hosts.
+/// One chat or terminal that the service hosts. A terminal that shows a chat
+/// listed here has no entry of its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
@@ -236,9 +238,9 @@ pub enum AskError {
     /// from before this contract always does, and one that ends may.
     #[error("the background service gave no answer; it may be from an older cagents")]
     Closed,
-    /// It refused the connection itself, in its ordinary protocol, as a
-    /// service does that serves as many clients as it can.
-    #[error("the background service takes no more connections now")]
+    /// It said something in its ordinary protocol instead: that it serves as
+    /// many clients as it can, or that it is ending. Asking again tells.
+    #[error("the background service can't answer just now")]
     Busy,
     /// It answered that it won't say.
     #[error("the background service refused: {0}")]
@@ -340,10 +342,16 @@ pub fn read_first<T>(
     })
 }
 
-/// The next question on a connection that began with one of these.
+/// The next question on a connection that began with one of these. Nothing
+/// more can be read from it after one that is refused.
 #[cfg(feature = "host")]
 pub fn read_ask(reader: &mut impl Read) -> Result<Option<Asked>, FrameError> {
-    read_frame_decoding(reader, MAX_ASK_BYTES, |payload| Ok(decode_ask(payload)))
+    match read_frame_decoding(reader, MAX_ASK_BYTES, |payload| Ok(decode_ask(payload))) {
+        Err(FrameError::InvalidLength { actual, .. }) if actual > MAX_ASK_BYTES => {
+            Ok(Some(Err(too_long())))
+        }
+        read => read,
+    }
 }
 
 /// What can't be read is answered too: a connection that closes on a question
@@ -351,10 +359,7 @@ pub fn read_ask(reader: &mut impl Read) -> Result<Option<Asked>, FrameError> {
 #[cfg(feature = "host")]
 fn decode_ask(payload: &[u8]) -> Asked {
     if payload.len() > MAX_ASK_BYTES {
-        return Err(Refused::because(
-            Refused::UNREADABLE,
-            "The question is too long",
-        ));
+        return Err(too_long());
     }
     serde_json::from_slice(payload).map_err(|error| {
         Refused::because(
@@ -362,6 +367,11 @@ fn decode_ask(payload: &[u8]) -> Asked {
             format!("The question can't be read: {error}"),
         )
     })
+}
+
+#[cfg(feature = "host")]
+fn too_long() -> Refused {
+    Refused::because(Refused::UNREADABLE, "The question is too long")
 }
 
 /// Writes one question or answer.

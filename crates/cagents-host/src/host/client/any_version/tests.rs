@@ -2,7 +2,8 @@ use std::{os::unix::net::UnixStream, sync::Arc, thread};
 
 use super::{super::serve_fixture_user, *};
 use crate::{
-    host::service::test_host,
+    chat::runtime::Handle,
+    host::{agent_execution::fixture_chat, service::test_host},
     model::{LaunchRecipe, TerminalId},
     terminal::RenderStreamFixture,
     terminal_ipc::{
@@ -16,8 +17,11 @@ fn asked(stream: &mut UnixStream, ask: &Ask) -> Answer {
 }
 
 fn host_terminal(host: &SharedHost) -> RenderStreamFixture {
+    terminal_with(host, TerminalId::new())
+}
+
+fn terminal_with(host: &SharedHost, id: TerminalId) -> RenderStreamFixture {
     let terminal = RenderStreamFixture::new(|_| {});
-    let id = TerminalId::new();
     let recipe = LaunchRecipe::shell("/repo".into()).unwrap();
     let mut state = host.lock().unwrap();
     state.register_client(9);
@@ -97,6 +101,52 @@ fn a_stop_says_what_it_would_end_and_goes_on_only_when_told_to() {
     assert_eq!(accepted.stop, Some(Accepted { accepted: true }));
     service.join().unwrap();
     assert!(host.lock().unwrap().is_shutting_down());
+}
+
+#[test]
+fn a_terminal_that_shows_a_chat_is_named_before_it_ends() {
+    let host = test_host();
+    let stopped = |host: &SharedHost| {
+        let (mut stream, peer) = UnixStream::pair().unwrap();
+        let service = {
+            let host = Arc::clone(host);
+            thread::spawn(move || serve_fixture_user(peer, 1, host))
+        };
+        let refused = asked(&mut stream, &Ask::new(STOP)).refused.unwrap();
+        assert_eq!(refused.why, "Stopping would end 1 terminal");
+        let work = asked(&mut stream, &Ask::new(WORK)).work.unwrap();
+        drop(stream);
+        service.join().unwrap();
+        assert!(!host.lock().unwrap().is_shutting_down());
+        let [session] = work.sessions.as_slice() else {
+            panic!("{work:?}");
+        };
+        session.kind.clone()
+    };
+    let id = TerminalId::new();
+    let _terminal = terminal_with(&host, id);
+    let (at_rest, _) = Handle::fixture_remote_attachment_pair();
+    fixture_chat(&host, id, at_rest);
+    let shown = status(&host);
+    assert_eq!((shown.chats, shown.terminals), (1, 1));
+    assert_eq!(stopped(&host), "chat");
+
+    // The terminal lives on when the chat's own process has ended.
+    host.lock().unwrap().chats.remove(&id).unwrap();
+    fixture_chat(&host, id, Handle::fixture_ended_remote());
+    let shown = status(&host);
+    assert_eq!((shown.chats, shown.terminals), (0, 1));
+    assert_eq!(stopped(&host), "terminal");
+}
+
+#[test]
+fn a_chat_and_its_terminal_have_one_agent() {
+    assert_eq!(busier(Session::IDLE, Session::WORKING), Session::WORKING);
+    assert_eq!(
+        busier(Session::WAITING, Session::LEFT_RUNNING),
+        Session::WAITING
+    );
+    assert_eq!(busier(Session::IDLE, Session::IDLE), Session::IDLE);
 }
 
 #[test]
