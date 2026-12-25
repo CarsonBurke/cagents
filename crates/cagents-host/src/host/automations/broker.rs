@@ -37,6 +37,10 @@ struct WakeState {
     history_retry: Option<Instant>,
 }
 
+/// Why an automation that goes on in the same chat stops after its provider
+/// exited in the middle of two runs of it in a row, and what to do.
+const EXITED_AGAIN: &str = "Its provider ended in the middle of two runs in a row, so its chat may be what stops it. End the chat, then enable the automation again. Its next run starts a new chat.";
+
 #[derive(Default)]
 struct Wake {
     state: Mutex<WakeState>,
@@ -1694,6 +1698,11 @@ impl Handle {
                     "You took over this chat. End it, then enable the automation again.".into(),
                     now,
                 )?;
+                return Ok(false);
+            }
+            // The next run would go on in the same chat, perhaps to end alike.
+            Ok(agent_execution::Reconciliation::ExitedAgain) => {
+                registry.block_automation_release(firing.id, EXITED_AGAIN.into(), now)?;
                 return Ok(false);
             }
             Err(error) => Err(error),

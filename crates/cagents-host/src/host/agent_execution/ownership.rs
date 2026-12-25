@@ -20,6 +20,9 @@ pub(in crate::host) enum Reconciliation {
     /// The provider finished and its console still has time to print the result.
     AwaitingConsoleOutput,
     UserOwned,
+    /// The provider exited in the middle of this run and of the one before it,
+    /// in a chat that the next run would go on in. The chat is left as it is.
+    ExitedAgain,
 }
 
 #[cfg(test)]
@@ -430,6 +433,8 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
     let gate = agent_gate(host, expected.agent);
     let dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host)?;
+    // The next run opens the chat again, once its provider is proved gone.
+    let exited = release == AutomationRelease::Reuse && expected.provider_exit().is_some();
     let (agent, keep_pane, keep_history, stopped) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let agent = registry.agent(expected.agent)?;
@@ -459,13 +464,17 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         if registry.pending_agent_launch(agent.id)?.is_some() {
             return Err("Provider startup ownership remains unconfirmed".into());
         }
+        // Going on would perhaps end every later run the same way.
+        if exited && registry.provider_exited_before(expected)? {
+            return Ok(Reconciliation::ExitedAgain);
+        }
         let keep_pane =
             release == AutomationRelease::Fresh && registry.keeps_automation_pane(&agent)?;
         let keep_history = keep_pane
             || (release == AutomationRelease::Fresh
                 && agent.spec.surface == Surface::Chat
                 && matches!(&agent.session, Some(HostedSession::Chat(_))));
-        let stopped = keep_history && registry.agent_process_ended(agent.id)?;
+        let stopped = (keep_history || exited) && registry.agent_process_ended(agent.id)?;
         (agent, keep_pane, keep_history, stopped)
     };
     if let Some(source) = &agent.session {
@@ -480,6 +489,10 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             #[cfg(target_os = "linux")]
             if deferred_interactive_record(&state, source.id).is_some() {
                 return Ok(Reconciliation::Busy);
+            }
+            // Settled before, by an earlier try or as this daemon started.
+            if exited && stopped {
+                return Ok(Reconciliation::Idle);
             }
             // The next run opens a chat to go on in again, so one whose
             // provider ended by itself, or isn't in reach now, is kept as it
@@ -586,6 +599,18 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         let handle = handle.ok_or(
             "The saved agent is not attached. Open its latest run to restore or close the agent, then retry this action",
         )?;
+        // The console acknowledges the persisted outcome after printing
+        // it. Give an attached worker a bounded chance to flush its
+        // result, even while the app window is closed.
+        let console_prints = || {
+            const CONSOLE_OUTPUT_GRACE_MS: u64 = 3_000;
+            agent.console.is_some()
+                && expected.finished_ms.is_some_and(|finished| {
+                    now() < finished.saturating_add(CONSOLE_OUTPUT_GRACE_MS)
+                })
+                && host.execution().console_run_read(source.id)
+                    != Some((expected.id, expected.revision))
+        };
         let idle_generation = if !handle.is_completed() {
             let snapshot = handle
                 .snapshot(None)
@@ -650,23 +675,19 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 return Ok(Reconciliation::LeftAtWork);
             }
             Some(snapshot.generation)
+        } else if exited && !handle.lost_helper() {
+            if console_prints() {
+                return Ok(Reconciliation::AwaitingConsoleOutput);
+            }
+            super::super::chat::settle_exited_automation(host, source, &handle)?;
+            return Ok(Reconciliation::Idle);
         } else if release == AutomationRelease::Reuse {
             return Err("The provider ended and cannot accept another scheduled prompt".into());
         } else {
             None
         };
         if keep_history {
-            // The console acknowledges the persisted outcome after printing
-            // it. Give an attached worker a bounded chance to flush its
-            // result, even while the app window is closed.
-            const CONSOLE_OUTPUT_GRACE_MS: u64 = 3_000;
-            if agent.console.is_some()
-                && expected.finished_ms.is_some_and(|finished| {
-                    now() < finished.saturating_add(CONSOLE_OUTPUT_GRACE_MS)
-                })
-                && host.execution().console_run_read(source.id)
-                    != Some((expected.id, expected.revision))
-            {
+            if console_prints() {
                 return Ok(Reconciliation::AwaitingConsoleOutput);
             }
             let detached = super::detached_work_on_close(host, source.id);

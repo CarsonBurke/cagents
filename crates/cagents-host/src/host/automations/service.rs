@@ -509,7 +509,7 @@ fn retire_reuse_under_control(
         agent_execution::AutomationRelease::Close,
     )? {
         agent_execution::Reconciliation::Closed => Ok(()),
-        agent_execution::Reconciliation::Idle => Err("The provider did not confirm its close".into()),
+        agent_execution::Reconciliation::Idle | agent_execution::Reconciliation::ExitedAgain => Err("The provider did not confirm its close".into()),
         agent_execution::Reconciliation::Busy | agent_execution::Reconciliation::LeftAtWork | agent_execution::Reconciliation::AwaitingConsoleOutput => Err("The provider is still busy; wait until it is idle before changing or removing the automation.".into()),
         agent_execution::Reconciliation::UserOwned => Err("Interactive work owns this provider. Close it before changing or removing the automation.".into()),
     }
@@ -595,8 +595,9 @@ pub(in crate::host) fn retire_expired_reuse(
             Ok(Reconciliation::Busy | Reconciliation::AwaitingConsoleOutput) => {
                 done.settling = true;
             }
-            // The person took it over: it is theirs now, not reused.
-            Ok(Reconciliation::UserOwned) => {}
+            // The person took it over: it is theirs now, not reused. Only a
+            // release that keeps the chat for a next run looks at two exits.
+            Ok(Reconciliation::UserOwned | Reconciliation::ExitedAgain) => {}
             Err(error) => done.failed.push((run.agent, error)),
         }
     }

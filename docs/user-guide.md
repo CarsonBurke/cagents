@@ -1594,6 +1594,12 @@ automation on. If the chat's agent stops by itself after a run, the next run
 opens the same chat again. If it can't after five tries, that run fails without
 sending anything, and the one after it starts a new chat.
 
+If the chat's agent crashes in the middle of a run, that run fails, its prompt
+isn't sent again, and the automation stays on. The next run opens the same chat
+again in the same way. After two such runs in a row the automation pauses, since
+the chat itself may be what makes its agent crash. End that chat, then enable the
+automation again: its next run starts a new chat.
+
 Subagents that a run with a chat of its own leaves at work when it ends may go on for
 up to six hours. Until they are done, the run says that its subagents are still at
 work, and its notification waits. The chat closes about a minute later, so the agent

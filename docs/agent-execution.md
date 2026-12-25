@@ -1047,6 +1047,10 @@ this shape (the repository must already be open):
 With `"session_mode": "reuse"`, `"reuse_minutes": 30` starts a new
 chat once the last run finished 30 minutes ago, from 1 minute to 30
 days; leave it out to keep the chat for as long as it stays open.
+If the provider exits with a failure in the middle of a run, the run is `failed`
+and the next one opens the same chat again. After two such runs in a row the
+automation is paused, and `blocked` says why; close the agent and enable it again
+to go on in a new chat.
 
 To answer permission prompts instead of running on a schedule, replace `schedule` with
 `"permission_prompt": { "scope": "everywhere" }`, or `"project"` for the

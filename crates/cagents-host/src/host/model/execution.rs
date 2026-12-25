@@ -2939,6 +2939,25 @@ impl Registry {
         decode(&record)
     }
 
+    /// Whether the provider also exited in the middle of the run its agent was
+    /// sent before `run`.
+    pub(crate) fn provider_exited_before(&self, run: &Run) -> Result<bool, String> {
+        let before: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM agent_runs
+                 WHERE agent = ?1 AND rowid < (SELECT rowid FROM agent_runs WHERE id = ?2)
+                   AND json_extract(record, '$.started_ms') IS NOT NULL
+                 ORDER BY rowid DESC LIMIT 1",
+                [run.agent.to_string(), run.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let before = before.map(|record| decode::<Run>(&record)).transpose()?;
+        Ok(before.is_some_and(|run| run.provider_exit().is_some()))
+    }
+
     /// The ID and state of the agent's latest run, without its record, or
     /// `None` for an agent that has no run.
     pub(crate) fn latest_agent_run_state(

@@ -1295,9 +1295,9 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
     }
 }
 
-/// A provider that dies under a run pauses an automation until a person has
-/// looked, but one answering prompts only reads, and pausing it would leave
-/// every later prompt waiting. Its agent is closed and it stays on.
+/// A provider that exits under a run is known to be gone, so its automation
+/// stays on and the next run goes on in the same chat. One answering prompts
+/// only reads: its agent is closed, and the next prompt starts afresh.
 #[test]
 fn an_automation_answering_prompts_outlives_its_provider() {
     use crate::{
@@ -1389,13 +1389,7 @@ fn an_automation_answering_prompts_outlives_its_provider() {
         };
         agent_execution::dispatch_accepted(&host, accepted.clone()).unwrap();
         let run = settled(&host, accepted.run.id);
-        assert!(
-            matches!(
-                run.state,
-                crate::agent_execution::State::Failed | crate::agent_execution::State::Interrupted
-            ),
-            "{run:?}"
-        );
+        assert!(run.provider_exit().is_some(), "{run:?}");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let ended = loop {
             let firing = registry
@@ -1405,10 +1399,9 @@ fn an_automation_answering_prompts_outlives_its_provider() {
                 .unwrap()
                 .unwrap();
             if firing.release_pending {
-                // Past the few seconds a finished provider gets to settle.
-                let settled = if answers { 0 } else { 10_000 };
-                let now = service::now().unwrap() + settled;
-                handle.release_run(&host, &firing, now).unwrap();
+                handle
+                    .release_run(&host, &firing, service::now().unwrap())
+                    .unwrap();
             }
             let ended = registry.lock().unwrap().automation(automation.id).unwrap();
             if ended.active_firing.is_none() || !ended.enabled {
@@ -1417,20 +1410,12 @@ fn an_automation_answering_prompts_outlives_its_provider() {
             assert!(std::time::Instant::now() < deadline, "{ended:?}");
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(ended.enabled, answers, "{ended:?}");
-        assert_eq!(ended.blocked.is_none(), answers, "{ended:?}");
-        if answers {
-            assert_eq!(ended.active_firing, None);
-            assert_eq!(ended.reuse_agent, None, "the next run starts afresh");
-            assert!(
-                registry
-                    .lock()
-                    .unwrap()
-                    .agent(accepted.agent.id)
-                    .unwrap()
-                    .closed
-            );
-        }
+        assert!(ended.enabled && ended.blocked.is_none(), "{ended:?}");
+        assert_eq!(ended.active_firing, None);
+        let kept = (!answers).then_some(accepted.agent.id);
+        assert_eq!(ended.reuse_agent, kept, "the chat the next run goes on in");
+        let agent = registry.lock().unwrap().agent(accepted.agent.id).unwrap();
+        assert_eq!(agent.closed, answers);
     }
 }
 
@@ -1532,6 +1517,19 @@ impl OneChat {
             crate::agent_execution::State::Succeeded,
             "{run:?}"
         );
+        run
+    }
+
+    /// Runs once with the fixture's provider ending in the middle of it, as
+    /// `flag` has it.
+    fn cut_short(&self, flag: &str, now: u64) -> crate::agent_execution::Run {
+        let flag = self.root.join(flag);
+        std::fs::write(&flag, "").unwrap();
+        let run = agent_execution::tests::settled(&self.host, self.start(now).run.id);
+        std::fs::remove_file(flag).unwrap();
+        let id = self.chat_id(run.agent);
+        let chat = self.host.lock().unwrap().chats[&id].handle();
+        soon("the provider ending", || chat.is_completed());
         run
     }
 
@@ -1718,6 +1716,99 @@ fn an_automation_keeps_a_chat_whose_provider_is_only_stopped_for_now() {
     soon("the provider being parked", || chat.provider_parked());
     let released = fixture.release(run.id);
     assert_eq!(released.reuse_agent, Some(run.agent));
+}
+
+/// A chat whose provider crashes under every run would spend one at each
+/// occurrence, so the second in a row pauses its automation. Once a person
+/// ends the chat, the automation is theirs to enable, with a new chat.
+#[test]
+fn an_automation_stops_when_its_provider_crashes_in_two_runs_in_a_row() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_stops_when_its_provider_crashes_in_two_runs_in_a_row",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let mut first = fixture.succeed(200);
+    assert_eq!(fixture.release(first.id).reuse_agent, Some(first.agent));
+    let second = fixture.cut_short("crash-mid-turn", 400);
+    assert_eq!(second.agent, first.agent);
+    assert!(second.provider_exit().is_some(), "{second:?}");
+    // As if the run before it had crashed too. This fixture's provider can't
+    // open its chat again to do so.
+    first.state = second.state;
+    first.result = second.result.clone();
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "UPDATE agent_runs SET state='failed',record=?2 WHERE id=?1",
+            [first.id.to_string(), serde_json::to_string(&first).unwrap()],
+        )
+        .unwrap();
+
+    let firing = fixture.firing(second.id);
+    // Looked at again on every later tick, it says the same.
+    for _ in 0..2 {
+        let now = service::now().unwrap();
+        fixture
+            .handle
+            .release_run(&fixture.host, &firing, now)
+            .unwrap();
+        let paused = fixture.saved();
+        assert!(!paused.enabled, "{paused:?}");
+        assert_eq!(paused.blocked.as_deref(), Some(EXITED_AGAIN));
+        assert_eq!(paused.active_firing, Some(firing.id));
+    }
+
+    let agent = fixture
+        .registry
+        .lock()
+        .unwrap()
+        .agent(second.agent)
+        .unwrap();
+    agent_execution::close_owned(&fixture.host, &agent.origin, agent.id, None).unwrap();
+    let now = service::now().unwrap();
+    fixture
+        .handle
+        .release_run(&fixture.host, &firing, now)
+        .unwrap();
+    let ended = fixture.saved();
+    assert!(!ended.enabled && ended.blocked.is_none(), "{ended:?}");
+    assert_eq!((ended.active_firing, ended.reuse_agent), (None, None));
+}
+
+/// A provider that ends without a failure leaves open what became of the run,
+/// so a person has to look before the automation goes on.
+#[test]
+fn an_automation_stops_when_a_run_in_its_chat_is_interrupted() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_stops_when_a_run_in_its_chat_is_interrupted",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let run = fixture.cut_short("exit-before-result", 200);
+    assert_eq!(
+        run.state,
+        crate::agent_execution::State::Interrupted,
+        "{run:?}"
+    );
+    let firing = fixture.firing(run.id);
+    let now = service::now().unwrap();
+    fixture
+        .handle
+        .release_run(&fixture.host, &firing, now)
+        .unwrap();
+    let paused = fixture.saved();
+    assert!(!paused.enabled && paused.blocked.is_some(), "{paused:?}");
+    assert_eq!(paused.active_firing, Some(firing.id));
 }
 
 #[test]
