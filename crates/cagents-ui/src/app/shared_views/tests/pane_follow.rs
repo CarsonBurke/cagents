@@ -226,6 +226,23 @@ fn a_pane_moved_or_closed_elsewhere_leaves_the_keyboard_where_it_is() {
     }
 }
 
+/// Has `view` list `panes`, and retires every other it had: one that is only
+/// absent from the list stays open in the strip.
+fn replace_panes(view: &mut View, panes: Vec<Pane>) {
+    let revision = view.revision + 1;
+    let gone: Vec<_> = view
+        .panes
+        .iter()
+        .map(|pane| pane.id)
+        .filter(|id| panes.iter().all(|pane| pane.id != *id))
+        .collect();
+    for id in gone {
+        view.apply(&Change::Remove { id }).unwrap();
+    }
+    view.panes = panes;
+    view.revision = revision;
+}
+
 /// As [`two_panes`] with the first in front, and in place of the other a new
 /// chat, or else a running terminal.
 fn beside(
@@ -243,8 +260,8 @@ fn beside(
         next.kind = moving_terminal_kind();
     }
     let view = &mut app.workspace_model.views[0];
-    view.revision += 1;
-    view.panes[1] = next.clone();
+    let shown = view.panes[0].clone();
+    replace_panes(view, vec![shown, next.clone()]);
     drop(app.reconcile_shared_views());
     if let CardKind::Terminal(session) = &next.kind {
         let surface = crate::app::tests::unconnected_surface(directory, session.id);
@@ -402,8 +419,7 @@ fn alone(
             .iter_mut()
             .find(|view| view.scope == scope)
             .unwrap();
-        view.revision += 1;
-        view.panes = vec![pane.clone()];
+        replace_panes(view, vec![pane.clone()]);
     }
     drop(app.reconcile_shared_views());
     attach_terminals(&mut app, &[&lone, &next], directory);
@@ -680,9 +696,7 @@ fn terminals_closed_here_in_a_row_leave_no_wait() {
     let directory = tempfile::tempdir().unwrap();
     let (mut app, source, _, [shown, _]) = two_panes(0);
     let panes = [(); 3].map(|()| terminal_like(&shown));
-    let view = &mut app.workspace_model.views[0];
-    view.revision += 1;
-    view.panes = panes.to_vec();
+    replace_panes(&mut app.workspace_model.views[0], panes.to_vec());
     drop(app.reconcile_shared_views());
     attach_terminals(&mut app, &panes.each_ref(), directory.path());
     drop(app.focus_workspace_card(panes[0].id));
@@ -725,8 +739,8 @@ fn a_chord_typed_for_an_automations_lost_terminal_does_nothing_to_the_window() {
     let gone = terminal.id;
     let view = &mut app.workspace_model.views[0];
     assert_eq!(view.panes[0].id, front);
-    view.revision += 1;
-    view.panes[0] = terminal.clone();
+    let neighbour = view.panes[1].clone();
+    replace_panes(view, vec![terminal.clone(), neighbour]);
     drop(app.reconcile_shared_views());
     attach_terminals(&mut app, &[&terminal], directory.path());
     drop(app.focus_workspace_card(gone));
