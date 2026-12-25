@@ -766,7 +766,7 @@ fn a_worktree_step_whose_device_proof_fails_was_not_sent() {
         .unwrap_err();
     assert!(client.requests_written > written);
     assert!(
-        matches!(&error, ControlError::NotSent(error) if matches!(**error, ControlError::Remote { .. })),
+        matches!(&error, ControlError::NotSent(error) if matches!(**error, ControlError::DeviceAccess(_))),
         "{error:?}"
     );
     drop(client);
