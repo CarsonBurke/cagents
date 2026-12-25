@@ -129,7 +129,17 @@ pub(super) fn failed_checks(standing: &Standing, target: &ReviewTarget) -> Strin
             "FAILURE" => "failed".to_owned(),
             other => name(&other.to_lowercase().replace('_', " ")),
         };
-        let _ = write!(text, "{}: {result}\n{}", name(&check.name), check.link);
+        text.push_str(&name(&check.name));
+        // One that failed for two events, a push and a pull request, is there
+        // for each.
+        let for_another = |other: &PullRequestCheck| {
+            other.event != check.event
+                && (&other.workflow, &other.name) == (&check.workflow, &check.name)
+        };
+        if !check.event.is_empty() && checks.iter().any(for_another) {
+            let _ = write!(text, " ({})", name(&check.event));
+        }
+        let _ = write!(text, ": {result}\n{}", check.link);
     }
     let more = checks.len().saturating_sub(CHECKS);
     if more > 0 {
@@ -489,6 +499,23 @@ mod tests {
              https://github.com/o/r/actions/runs/1/job/2\n```\n\n"
         );
         assert_eq!(Quoted::in_quote(&quote), Quoted::Checks);
+
+        // Which event it was for is said where the name alone doesn't tell.
+        let run_for = |event: &str, name: &str| PullRequestCheck {
+            event: event.into(),
+            ..check(name, "FAILURE")
+        };
+        let quote = checks(vec![
+            run_for("push", "lint"),
+            run_for("pull_request", "test"),
+            run_for("push", "test"),
+        ]);
+        for said in ["lint", "test (pull_request)", "test (push)"] {
+            assert!(
+                quote.contains(&format!("\nCI / {said}: failed\n")),
+                "{quote}"
+            );
+        }
 
         let mut many = vec![check("test", "FAILURE"); CHECKS + 2];
         many[0].workflow = String::new();
