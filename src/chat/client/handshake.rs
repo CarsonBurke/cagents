@@ -635,6 +635,13 @@ fn accept_answer(
     proof: Option<&HostSessionProof>,
     #[cfg(feature = "ui")] health_request: crate::daemon_health::Request,
 ) -> Result<ServerResponse, HandshakeError> {
+    // The last word of a daemon that leaves, in place of its greeting or of an
+    // answer. It says no more than a connection that ends.
+    if matches!(envelope.message, ServerMessage::HostShuttingDown) {
+        #[cfg(feature = "ui")]
+        crate::daemon_health::disconnected(stream, health_request);
+        return Err("Daemon disconnected".into());
+    }
     match validate_reply(&envelope, protocol, request_id) {
         Ok(()) => {}
         Err(ReplyError::UnsupportedVersion { actual }) => {

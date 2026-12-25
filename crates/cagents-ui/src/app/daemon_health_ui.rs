@@ -658,7 +658,7 @@ fn health_detail_in(
                 None => "the background service".into(),
             };
             format!(
-                "This window and {what} are different versions of Cagents, so they can't connect. Close every Cagents window and open it again, or restart the background service."
+                "This window and {what} are different versions of Cagents, so they can't connect. Close this window and open it again. The chats and terminals go on."
             )
         }
         (daemon_health::State::Stopping { since, blocked }, device) => {
