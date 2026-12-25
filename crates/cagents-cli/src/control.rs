@@ -101,6 +101,8 @@ const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// then flushes its session, which it tries for 15s when the disk is full.
 const UI_PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(25);
 const UI_PREDECESSOR_EXIT_POLL: Duration = Duration::from_millis(200);
+/// An exit this long is worth explaining to a person who waits for it.
+const UI_PREDECESSOR_NOTICE_DELAY: Duration = Duration::from_secs(3);
 /// A project name or path for the daemon. Only a local daemon shares this
 /// shell's current directory and can use it to resolve an argument.
 fn project_argument(value: PathBuf) -> Result<PathBuf, AppError> {
@@ -1583,7 +1585,8 @@ fn launch_ui(
     let executable = cagents::companion::Product::Ui
         .beside_current()
         .map_err(|error| AppError::new("launch", error))?;
-    let predecessor_deadline = Instant::now() + UI_PREDECESSOR_EXIT_TIMEOUT;
+    let mut predecessor = PredecessorWait::new();
+    let _notice = PredecessorNotice;
     loop {
         let mut command = Command::new(&executable);
         if let Some(device) = &device {
@@ -1614,17 +1617,120 @@ fn launch_ui(
         // The window's lease is held, yet nothing takes an activation: its
         // window has closed and the process is finishing its exit. Wait for
         // it to release the lease rather than report a window nobody sees.
-        let now = Instant::now();
-        if now >= predecessor_deadline {
-            return Err(AppError::new("launch", error));
+        let raised = predecessor.wait(
+            &activate,
+            || {
+                instance::release_hidden_startup_wait_notice();
+                instance::window_running(slot.unwrap_or(instance::PRIMARY_WINDOW)).unwrap_or(false)
+            },
+            || !caller_reports_startup_failure && tell_person_of_wait(&executable),
+        );
+        match raised.map_err(|error| AppError::new("launch", error))? {
+            PredecessorExit::Raised => return Ok(already_running_ui_output()),
+            // A new window explains its own wait, if it has one.
+            PredecessorExit::Released => instance::dismiss_startup_wait_notice(),
+            PredecessorExit::TimedOut => return Err(AppError::new("launch", error)),
         }
-        thread::sleep(UI_PREDECESSOR_EXIT_POLL.min(predecessor_deadline - now));
     }
     Ok(CommandOutput {
         command: "ui",
         data: json!({ "launched": true, "executable": executable }),
         human: "cagents-ui started".to_owned(),
     })
+}
+
+/// How a wait for a closed window's process ended.
+#[derive(Debug, PartialEq, Eq)]
+enum PredecessorExit {
+    /// Another launch opened the window meanwhile, and it came forward.
+    Raised,
+    /// The window's lease looks free: starting it again is worth trying.
+    Released,
+    TimedOut,
+}
+
+/// The wait for closed windows to finish exiting, over one launch.
+struct PredecessorWait {
+    since: Instant,
+    /// Whether a person sees why it takes a while, once that was tried.
+    told: Option<bool>,
+}
+
+impl PredecessorWait {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            told: None,
+        }
+    }
+
+    /// Waits until the closed window's process has gone. An exit is bounded,
+    /// except that it never cuts off work already begun, such as a checkout,
+    /// whose hooks and filters can take minutes. So a person who was told what
+    /// goes on waits as long as the process does; a program gets its answer
+    /// after the usual exit.
+    fn wait(
+        &mut self,
+        mut activate: impl FnMut() -> io::Result<bool>,
+        running: impl Fn() -> bool,
+        tell: impl Fn() -> bool,
+    ) -> io::Result<PredecessorExit> {
+        loop {
+            let waited = self.since.elapsed();
+            let held = running();
+            if held && self.told.is_none() && waited >= UI_PREDECESSOR_NOTICE_DELAY {
+                self.told = Some(tell());
+            }
+            // Past the usual exit, a free lease is worth one more start after
+            // a wait; a start refused with nothing to wait for ends here.
+            if waited >= UI_PREDECESSOR_EXIT_TIMEOUT && self.told != Some(true) {
+                return Ok(PredecessorExit::TimedOut);
+            }
+            thread::sleep(UI_PREDECESSOR_EXIT_POLL);
+            if activate()? {
+                return Ok(PredecessorExit::Raised);
+            }
+            if !held {
+                self.told = None;
+                return Ok(PredecessorExit::Released);
+            }
+        }
+    }
+}
+
+/// Tells whoever opened cagents why its window takes a while. `false` when
+/// nobody would see it.
+fn tell_person_of_wait(executable: &Path) -> bool {
+    use std::io::IsTerminal as _;
+    if !human_output() {
+        return false;
+    }
+    if io::stderr().is_terminal() {
+        eprintln!(
+            "The window you closed is still finishing something, such as creating a worktree. \
+             cagents opens as soon as that is done."
+        );
+        return true;
+    }
+    let display = !cfg!(target_os = "linux")
+        || ["WAYLAND_DISPLAY", "DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    display
+        && instance::show_startup_wait_notice(|| {
+            instance::spawn_startup_wait_notice(executable, &[instance::STARTUP_WAIT_CLOSING])
+        })
+        .inspect_err(|error| tracing::warn!(%error, "could not show the startup notice"))
+        .is_ok()
+}
+
+/// Closes the notice of a wait however the launch ends.
+struct PredecessorNotice;
+
+impl Drop for PredecessorNotice {
+    fn drop(&mut self) {
+        instance::dismiss_startup_wait_notice();
+    }
 }
 
 /// Whether a window started by this process would belong to the cagents
