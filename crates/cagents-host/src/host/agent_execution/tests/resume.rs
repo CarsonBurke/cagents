@@ -179,7 +179,7 @@ fn resume(host: &SharedHost, handle: String) -> Result<Resumed, String> {
 }
 
 /// The chat each pane in the workspace shows.
-fn panes(host: &SharedHost) -> Vec<chat::Session> {
+pub(super) fn panes(host: &SharedHost) -> Vec<chat::Session> {
     registry(host)
         .unwrap()
         .lock()

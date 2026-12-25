@@ -1745,7 +1745,7 @@ fn request_only_rows_count_toward_the_matching_caption() {
     assert!(
         texts
             .iter()
-            .any(|text| text.contains("#3 · writer-3 · Review re-requested")),
+            .any(|text| text.contains("#3 · writer-3 · Draft · Review re-requested")),
         "{texts:?}"
     );
     let rows = state.request_only_rows();
@@ -2162,9 +2162,12 @@ fn browser_rows_keep_the_destination_when_their_indicators_expire() {
         let holds = Holds::at(now, Some(read_at));
         let mut row = browser_row(
             &pr,
-            holds,
-            holds,
-            holds,
+            RowHolds {
+                state: holds,
+                evidence: holds,
+                checks: holds,
+                request: holds,
+            },
             Some("Needs your review"),
             false,
             false,
@@ -2316,6 +2319,115 @@ fn browser_credential_scoped_observation_extends_state_without_extending_checks(
         later_read.at_unix_ms
     );
     assert_eq!(state.browser_matches()[0].read_at, browser_read.at_unix_ms);
+}
+
+#[test]
+fn review_load_publishes_observed_read_when_reader_is_known() {
+    use crate::work::Read;
+
+    let (mut state, _) = state();
+    drop(state.update(Action::Open(target(7))));
+
+    // Without a known local credential digest (e.g., remote device or
+    // credential switch), Action::Loaded does not publish an observation.
+    let mut remote = loaded(Vec::new(), Vec::new());
+    remote.pull_request = pull_request(7);
+    remote.reader = None;
+    state.load_asked_ms = 1_000;
+    finish_load(&mut state, remote);
+    assert!(state.take_observed_reads().is_empty());
+
+    // A local credential-scoped load publishes the fresh PR metadata (such as
+    // a new head or MERGED state) so the shell can propagate it across panes.
+    let expected = Read::new("me", 2_500);
+    drop(state.update(Action::Refresh));
+    state.load_asked_ms = expected.at_unix_ms;
+    let mut fresh = loaded(Vec::new(), Vec::new());
+    fresh.pull_request = pull_request(7);
+    fresh.pull_request.state = RemoteValue("MERGED".into());
+    fresh.pull_request.head_ref_oid = "d".repeat(40);
+    fresh.pull_request.updated_at = "2026-01-01T00:05:00Z".into();
+    fresh.reader = Some(expected.reader);
+    finish_load(&mut state, fresh);
+
+    let observed = state.take_observed_reads();
+    assert_eq!(observed.len(), 1);
+    let (pr, read) = &observed[0];
+    assert_eq!(pr.number, 7);
+    assert_eq!(pr.state.0, "MERGED");
+    assert_eq!(pr.head_ref_oid, "d".repeat(40));
+    assert_eq!(
+        *read,
+        Some(Read {
+            at_unix_ms: expected.at_unix_ms,
+            reader: expected.reader,
+            checks_at_unix_ms: 0,
+        })
+    );
+    assert!(state.take_observed_reads().is_empty());
+}
+
+#[test]
+fn show_pull_requests_updates_open_target_lifecycle_without_moving_head_or_unmerging() {
+    use crate::pull_request_observations::Observations;
+    use crate::work::Read;
+
+    let mut state = state().0.with_merging();
+    drop(state.update(Action::Open(target(7))));
+    let mine = Read::new("me", 1_000);
+    let other = Read::new("other", 5_000);
+    state.load_asked_ms = mine.at_unix_ms;
+    let mut initial = loaded(Vec::new(), Vec::new());
+    initial.pull_request = pull_request(7);
+    initial.reader = Some(mine.reader);
+    finish_load(&mut state, initial);
+    drop(state.take_observed_reads());
+    state.cache_dirty = false;
+    assert_eq!(state.target().unwrap().pull_request.state.0, "OPEN");
+    assert!(state.merge_control(false).is_some());
+
+    // Different credentials cannot update the open review target.
+    let mut other_pr = pull_request(7);
+    other_pr.state = RemoteValue("CLOSED".into());
+    other_pr.updated_at = "2026-01-01T00:10:00Z".into();
+    let mut other_seen = Observations::default();
+    assert!(other_seen.take_listed([(&other_pr, Some(other))]));
+    state.show_pull_requests(&Arc::new(other_seen));
+    assert_eq!(state.target().unwrap().pull_request.state.0, "OPEN");
+    assert!(state.merge_control(false).is_some());
+    assert!(!state.cache_dirty);
+
+    // Same credentials with newer lifecycle metadata update title, draft, and
+    // state, while keeping head_ref_oid anchored to the loaded diff.
+    let mut newer_pr = pull_request(7);
+    newer_pr.title = "Renamed elsewhere".into();
+    newer_pr.state = RemoteValue("MERGED".into());
+    newer_pr.is_draft = true;
+    newer_pr.head_ref_oid = "e".repeat(40);
+    newer_pr.updated_at = "2026-01-01T00:05:00Z".into();
+    let mut seen = Observations::default();
+    assert!(seen.take_listed([(&newer_pr, Some(Read::new("me", 3_000)))]));
+    state.show_pull_requests(&Arc::new(seen));
+    let shown = &state.target().unwrap().pull_request;
+    assert_eq!(shown.title, "Renamed elsewhere");
+    assert_eq!(shown.state.0, "MERGED");
+    assert!(shown.is_draft);
+    assert_eq!(
+        shown.head_ref_oid,
+        "a".repeat(40),
+        "head_ref_oid stays tied to the loaded diff until refreshed"
+    );
+    assert!(state.merge_control(false).is_none());
+    assert!(state.cache_dirty);
+
+    // A stale same-second OPEN observation must never un-merge a MERGED target.
+    let mut stale_open = pull_request(7);
+    stale_open.state = RemoteValue("OPEN".into());
+    stale_open.updated_at = "2026-01-01T00:05:00Z".into();
+    let mut stale_seen = Observations::default();
+    assert!(stale_seen.take_listed([(&stale_open, Some(Read::new("me", 9_000)))]));
+    state.show_pull_requests(&Arc::new(stale_seen));
+    assert_eq!(state.target().unwrap().pull_request.state.0, "MERGED");
 }
 
 /// A pull request opened by its number has the pane from the moment it is
@@ -3730,17 +3842,7 @@ fn refresh_cannot_move_a_held_row_press_to_another_pull_request() {
             .collect::<Vec<_>>();
         let rows = pull_requests
             .iter()
-            .map(|pull_request| {
-                browser_row(
-                    pull_request,
-                    Holds::default(),
-                    Holds::default(),
-                    Holds::default(),
-                    None,
-                    false,
-                    false,
-                )
-            })
+            .map(|pull_request| browser_row(pull_request, RowHolds::default(), None, false, false))
             .collect::<Vec<_>>();
         let mut ui = UserInterface::build(
             widget::column::with_children(rows).width(Length::Fixed(320.0)),
