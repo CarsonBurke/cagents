@@ -474,6 +474,17 @@ impl Limited {
         self.continuations().continuations().look_now();
     }
 
+    /// Nothing is looked at while another conversation moves, which one does
+    /// from here on. No look has found this one where it is now.
+    fn hold_unseen(&self) {
+        let courier = self.continuations();
+        let mut state = courier.continuations().state();
+        state.moving = Some(moving_to(TerminalId::new()));
+        for followed in state.waits.values_mut() {
+            followed.unseen();
+        }
+    }
+
     /// Waits until an attempt at it has failed, and will be made again.
     fn failed_once(&self) {
         self.failed_times(1);
@@ -3487,13 +3498,10 @@ fn a_move_that_failed_is_made_again() {
     assert_eq!(chat.prompts().len(), 2, "it is asked once");
 }
 
-/// The person can write to it, and have an answer, before the daemon has seen
-/// where a failed move left it. It isn't asked to go on after that.
-#[test]
-fn a_conversation_answered_before_a_failed_move_is_looked_at_is_not_asked() {
-    if isolated("host::agent_execution::continuation::tests::a_conversation_answered_before_a_failed_move_is_looked_at_is_not_asked").is_some() {
-        return;
-    }
+/// The person has an answer in the process a failed move opened again, before
+/// the daemon has seen where that left the conversation. They may have
+/// `pressed` for the move. Returns where they wrote.
+fn answered_after_a_failed_move(pressed: bool) -> (Limited, TerminalId) {
     let refusal = |accounts: &Accounts| {
         let home = accounts.other.resolved_home().unwrap();
         home.join("refuse-start")
@@ -3503,35 +3511,65 @@ fn a_conversation_answered_before_a_failed_move_is_looked_at_is_not_asked() {
     });
     chat.run_out();
     chat.failed_once();
+    if pressed {
+        chat.plan(Some(LimitWaitChange::Start));
+        chat.failed_once();
+    }
     let running = chat.running();
     let [(reopened, _)] = running.as_slice() else {
         panic!("one process runs the conversation: {running:?}");
     };
-    let courier = chat.continuations();
-    {
-        // Nothing is looked at while another conversation moves.
-        let mut state = courier.continuations().state();
-        state.moving = Some(moving_to(TerminalId::new()));
-        for followed in state.waits.values_mut() {
-            followed.unseen();
-        }
-    }
-    let handle = chat.handle(*reopened);
-    chat.prompt(*reopened, "a message of my own");
+    let reopened = *reopened;
+    chat.hold_unseen();
+    let handle = chat.handle(reopened);
+    chat.prompt(reopened, "a message of my own");
     eventually("its turn ending", || {
         chat.prompts().len() == 2 && handle.finished_at().is_some()
     });
     assert_eq!(handle.turn_generation(), 1);
     std::fs::remove_file(refusal(&chat.accounts)).unwrap();
+    let courier = chat.continuations();
     courier.continuations().state().moving = None;
     for _ in 0..3 {
         chat.look_now();
         chat.scan();
     }
     assert!(!courier.continuations().moving());
-    assert_eq!(chat.starts(&chat.accounts.other), 1, "it stays there");
+    let moves = if pressed { 2 } else { 1 };
+    assert_eq!(chat.starts(&chat.accounts.other), moves, "it stays there");
     let prompts = chat.prompts();
     assert_eq!(prompts.len(), 2, "it is asked nothing: {prompts:?}");
+    (chat, reopened)
+}
+
+/// It isn't asked to go on after that.
+#[test]
+fn a_conversation_answered_before_a_failed_move_is_looked_at_is_not_asked() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_answered_before_a_failed_move_is_looked_at_is_not_asked").is_some() {
+        return;
+    }
+    answered_after_a_failed_move(false);
+}
+
+/// What they pressed was for the turn the limit stopped. Pressing again, after
+/// a turn of their own, has the conversation go on.
+#[test]
+fn a_press_before_an_answer_of_their_own_is_not_acted_on_but_one_after_is() {
+    if isolated("host::agent_execution::continuation::tests::a_press_before_an_answer_of_their_own_is_not_acted_on_but_one_after_is").is_some() {
+        return;
+    }
+    let (chat, reopened) = answered_after_a_failed_move(true);
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Unsure));
+    chat.hold_unseen();
+    chat.plan(Some(LimitWaitChange::Start));
+    assert!(Turn::of(&chat.host, reopened).unwrap().number > 0);
+    chat.continuations().continuations().state().moving = None;
+    chat.look_now();
+    eventually("the conversation being asked to go on", || {
+        chat.scan();
+        chat.prompts().len() == 3
+    });
+    assert!(chat.prompts()[2].contains(chat::CONTINUE_PAST_LIMIT));
 }
 
 /// The person was told when it goes on. An account that has room before then,

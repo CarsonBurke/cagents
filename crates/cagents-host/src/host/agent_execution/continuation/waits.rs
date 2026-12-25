@@ -653,12 +653,12 @@ impl Continuations {
             Some(false) => {}
             // Its owner waits for it, and learns from its answer.
             None if wait.run.is_some() => {}
-            // The person has already said to go on.
-            None if self.pressed(wait.lineage) => {}
             // An attempt that failed before it asked anything opened it again,
             // and nobody has begun a turn there since.
             None if turn.number == 0
                 && (wait.unsaid.is_some() || self.has_failed(wait.lineage)) => {}
+            // The person said to go on, and no attempt has opened it since.
+            None if self.pressed(wait.lineage) && !self.has_failed(wait.lineage) => {}
             None if wait.phase == WaitPhase::Waiting => wait.phase = WaitPhase::Asking,
             None => {}
         }
