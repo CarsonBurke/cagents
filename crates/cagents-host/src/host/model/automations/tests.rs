@@ -1791,6 +1791,9 @@ fn bind_fixture_agent(
         boot_id: crate::model::BootId::new("boot"),
         host_incarnation: crate::model::HostIncarnation::new("host"),
     });
+    session.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor {
+        protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+    };
     registry
         .bind_agent(agent.id, None, HostedSession::Chat(session))
         .unwrap()
@@ -2720,6 +2723,74 @@ fn reordering_takes_over_only_the_explicitly_opened_run_pane() {
                 .any(|pane| pane.id.as_uuid() == next_agent.id.as_uuid())
         );
     }
+}
+
+/// A daemon restart leaves the run's pane with the transcript a window read
+/// from it. The computer restarting after that must not take the reader for a
+/// conversation that went on, or opening the run would start its provider.
+#[test]
+fn a_finished_run_read_after_a_restart_stays_finished_over_a_reboot() {
+    use crate::{
+        agent_execution::HostedSession,
+        chat::NativeContinuity,
+        model::{BootId, CardId, CardKind, HostSessionProof},
+        workspace_model::views::{Change, ManagedDisplayIndex},
+    };
+
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Fresh;
+    definition.visibility = Some(Visibility::Headfull);
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    let source = agent.session.clone().unwrap();
+    registry
+        .publish_automation_dispatch(agent.id, firing.run.unwrap())
+        .unwrap();
+    registry.stop_agent_process(&source, 225).unwrap();
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    let HostedSession::Chat(ran) = &source else {
+        panic!("expected the run's chat");
+    };
+    let mut reader = ran.clone();
+    reader.proof = Some(HostSessionProof {
+        host_session_id: "restarted-daemon".into(),
+        boot_id: ran.proof.as_ref().unwrap().boot_id.clone(),
+        host_incarnation: "restarted-incarnation".into(),
+    });
+    reader.native_continuity = NativeContinuity::ReconnectOnly;
+    let card = CardId::from_uuid(agent.id.as_uuid());
+    let view = registry.pane_view(card).unwrap().unwrap();
+    let before = view.panes.into_iter().find(|pane| pane.id == card).unwrap();
+    let mut pane = before.clone();
+    pane.kind = CardKind::Chat(reader);
+    registry
+        .apply(&ModelEdit::ChangeView {
+            scope: agent.placement.clone(),
+            expected_revision: view.revision,
+            operation: Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        })
+        .unwrap();
+
+    let after_reboot = BootId::new("after-the-reboot");
+    assert_eq!(registry.adopt_reopened_panes(&after_reboot).unwrap(), 0);
+    assert!(registry.agent_process_ended(agent.id).unwrap());
+    let agent = registry.agent(agent.id).unwrap();
+    assert_eq!(agent.session, Some(source));
+    let pane = registry
+        .pane_view(card)
+        .unwrap()
+        .unwrap()
+        .panes
+        .into_iter()
+        .find(|pane| pane.id == card)
+        .unwrap();
+    let model = registry.model().unwrap();
+    assert!(
+        ManagedDisplayIndex::new(&model).permits_projection(&agent, &pane),
+        "the run can still be read"
+    );
 }
 
 #[test]

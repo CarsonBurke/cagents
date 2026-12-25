@@ -4380,12 +4380,17 @@ fn a_failure_keeps_the_raw_cause_out_of_its_headline() {
     );
 }
 
-/// The newest notice the app raised, whether or not it has been reported yet.
-fn latest_notice(app: &Cagents) -> &TransientNotice {
+/// The newest notice the app raised, whether or not it has been reported yet:
+/// an update files what its handler said among the notices as it ends. A test
+/// that expects none clears both places first.
+pub(super) fn last_notice(app: &Cagents) -> Option<&TransientNotice> {
     app.status
         .as_ref()
         .or_else(|| app.notices.recent().map(|entry| &entry.notice).next())
-        .expect("a notice was raised")
+}
+
+fn latest_notice(app: &Cagents) -> &TransientNotice {
+    last_notice(app).expect("a notice was raised")
 }
 
 /// Failures reported from the app's own handlers lead with what happened,
@@ -5836,6 +5841,7 @@ fn pull_request_failures() -> [Result<PullRequestCreationOutcome, PullRequestNot
 fn not_created() -> Result<PullRequestCreationOutcome, PullRequestNotSent> {
     Ok(PullRequestCreationOutcome::NotCreated {
         failure: pull_request_test_failure(4),
+        existing: None,
     })
 }
 
@@ -5857,6 +5863,7 @@ pub(super) fn pull_request_completion(
 ) -> Message {
     Message::PullRequestCreated {
         dialog: Box::new(dialog.clone()),
+        submission: uuid::Uuid::new_v4(),
         generation: app.dialogs.pull_request_generation,
         result,
     }
@@ -6012,6 +6019,162 @@ fn pull_request_local_rejection_preserves_authored_draft() {
     assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
 }
 
+/// GitHub couldn't be read while the form was open. That says nothing against
+/// the repository it was opened for, so its pull request can still be created
+/// there, and only there.
+#[test]
+fn a_failed_github_read_leaves_the_pull_request_form_creating() {
+    for unread in [
+        GitHubAvailability::Failed {
+            detail: "error connecting to api.github.com".into(),
+        },
+        GitHubAvailability::RateLimited {
+            limit: crate::github::polling::RateLimit::secondary(1),
+        },
+    ] {
+        let mut app = context_inspector_test_app(false);
+        let dialog = pull_request_test_dialog();
+        authorize_pull_request_test(&mut app, &dialog);
+        app.repository_load
+            .review_repositories
+            .insert(dialog.project_id, dialog.repository.clone());
+        app.dialogs.pull_request = Some(dialog.clone());
+        app.repository_load
+            .github_availability
+            .insert(dialog.project_id, unread);
+        assert!(app.pull_request_submission_allowed());
+
+        // The project's remotes name another repository since.
+        app.repository_load.review_repositories.insert(
+            dialog.project_id,
+            GitHubRepoKey::new("github.com", None, "owner", "fork").unwrap(),
+        );
+        assert!(!app.pull_request_submission_allowed());
+        drop(app.update(Message::SubmitPullRequest));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+
+        app.repository_load
+            .review_repositories
+            .insert(dialog.project_id, dialog.repository.clone());
+        drop(app.update(Message::SubmitPullRequest));
+        assert!(app.dialogs.pull_request.is_none(), "it is being created");
+    }
+}
+
+/// What still refuses a pull request is said beside Create, and reading
+/// GitHub again, by the button or by coming back to the window, lets it be
+/// created with everything as it was typed.
+#[test]
+fn a_pull_request_form_that_cannot_create_says_why_and_reads_github_again() {
+    fn words(app: &Cagents) -> Vec<String> {
+        chat_ui::tests::texts(app.dialog().unwrap(), iced::Size::new(900.0, 900.0))
+    }
+    let window = window::Id::RESERVED;
+    let ways_back = [
+        Message::PullRequestReadAgain,
+        Message::RefreshUi(refresh_ui::Action::Focused(window, true)),
+    ];
+    for read_again in ways_back {
+        let mut app = context_inspector_test_app(false);
+        app.core.set_main_window_id(Some(window));
+        let dialog = pull_request_test_dialog();
+        let project = dialog.project_id;
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "repo".into(),
+            PathBuf::from("/unaccessed"),
+            Vec::new(),
+            Vec::new(),
+        ));
+        authorize_pull_request_test(&mut app, &dialog);
+        app.dialogs.pull_request = Some(dialog.clone());
+        let retry = |words: &[String]| words.iter().any(|text| text == "Try again");
+        assert!(!retry(&words(&app)));
+
+        let signed_out = GitHubAvailability::Unauthenticated;
+        let why = signed_out.label();
+        app.repository_load
+            .github_availability
+            .insert(project, signed_out);
+        assert!(!app.pull_request_submission_allowed());
+        let shown = words(&app);
+        assert!(shown.iter().any(|text| text == why), "{shown:?}");
+        assert!(retry(&shown), "{shown:?}");
+
+        drop(app.update(read_again));
+        assert!(app.sidebar_model.project(project).unwrap().reloading);
+        assert!(app.repository_load.generations.contains_key(&project));
+        assert!(!retry(&words(&app)), "it is being read");
+
+        authorize_pull_request_test(&mut app, &dialog);
+        assert!(app.pull_request_submission_allowed());
+        assert!(!words(&app).iter().any(|text| text == why));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+
+        // Reading again can't help once the project is another repository.
+        app.repository_load.github_availability.insert(
+            project,
+            GitHubAvailability::Ready {
+                repository_key: GitHubRepoKey::new("github.com", None, "owner", "fork").unwrap(),
+                pull_requests: Vec::new(),
+                read: None,
+            },
+        );
+        assert!(!app.pull_request_submission_allowed());
+        let shown = words(&app);
+        assert!(
+            shown.iter().any(|text| text.contains("owner/fork")),
+            "{shown:?}"
+        );
+        assert!(!retry(&shown), "{shown:?}");
+    }
+}
+
+/// Someone can sign in to GitHub from a terminal beside the window, which then
+/// stays in view. Coming back reads GitHub once, and only for a form that
+/// can't create without it.
+#[test]
+fn coming_back_from_a_terminal_beside_the_window_reads_github_for_the_form() {
+    let window = window::Id::RESERVED;
+    let mut app = context_inspector_test_app(false);
+    app.core.set_main_window_id(Some(window));
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(
+        window, false,
+    ))));
+    let dialog = pull_request_test_dialog();
+    let project = dialog.project_id;
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "repo".into(),
+        PathBuf::from("/unaccessed"),
+        Vec::new(),
+        Vec::new(),
+    ));
+    authorize_pull_request_test(&mut app, &dialog);
+    app.dialogs.pull_request = Some(dialog);
+    let leave_and_return = |app: &mut Cagents| {
+        for focused in [false, true] {
+            drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
+                window, focused,
+            ))));
+        }
+    };
+    let before = app.repository_load.sequence;
+    leave_and_return(&mut app);
+    assert_eq!(app.repository_load.sequence, before, "it can create");
+
+    app.repository_load
+        .github_availability
+        .insert(project, GitHubAvailability::Unauthenticated);
+    leave_and_return(&mut app);
+    assert!(app.sidebar_model.project(project).unwrap().reloading);
+    assert_eq!(app.repository_load.sequence, before + 1);
+    leave_and_return(&mut app);
+    assert_eq!(app.repository_load.sequence, before + 1, "it is being read");
+}
+
 /// What a person wrote for a pull request is saved as they write it, comes
 /// back when they create one from the same branch, and goes once it exists.
 #[test]
@@ -6110,6 +6273,97 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     drop(app.update(Message::PullRequestTitleChanged("Again".into())));
     drop(app.update(Message::PullRequestTitleChanged(String::new())));
     assert!(app.unsent_text().is_empty());
+}
+
+/// A pull request that was there already ends what was written for it only
+/// when it says the same, and is the candidate's only when it is from the
+/// checkout's branch, where that is pushed.
+#[test]
+fn a_pull_request_that_was_there_already_drops_only_text_it_says() {
+    let mut app = context_inspector_test_app(false);
+    let dialog = PullRequestDialog {
+        worktree: Some("/repo/topic".into()),
+        ..pull_request_test_dialog()
+    };
+    authorize_pull_request_test(&mut app, &dialog);
+    let mut existing = crate::github::fixture_pull_request(7);
+    existing.title = dialog.title.clone();
+    existing.body = Some(dialog.body.0.text().replace('\n', "\r\n"));
+    let answer = |existing: Option<&crate::github::PullRequest>| {
+        let mut failure = pull_request_test_failure(1);
+        failure.stderr = b"a pull request for branch \"topic\" into branch \"main\" already exists:\nhttps://github.com/o/r/pull/7\n".to_vec();
+        Ok(PullRequestCreationOutcome::NotCreated {
+            failure,
+            existing: existing.cloned().map(Box::new),
+        })
+    };
+
+    // It says something else, or nobody knows what it says: all is kept.
+    let mut other = existing.clone();
+    other.body = Some("Somebody else's.".into());
+    let mut retitled = existing.clone();
+    retitled.title = "Another title".into();
+    let mut unread = existing.clone();
+    unread.body = None;
+    for there in [Some(&other), Some(&retitled), Some(&unread), None] {
+        app.dialogs.pull_request = Some(dialog.clone());
+        drop(app.update(Message::SubmitPullRequest));
+        drop(app.update(pull_request_completion(&app, &dialog, answer(there))));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+        let kept = app.unsent_text().pull_requests;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].body, dialog.body.0.text());
+        assert!(!kept[0].sent);
+        let said = &latest_notice(&app).message;
+        assert!(said.starts_with("Your text is kept."), "{said}");
+    }
+
+    // It says the same: it is what was sent before, and nothing is kept.
+    drop(app.update(Message::SubmitPullRequest));
+    drop(app.update(pull_request_completion(
+        &app,
+        &dialog,
+        answer(Some(&existing)),
+    )));
+    assert!(app.dialogs.pull_request.is_none());
+    assert!(app.unsent_text().is_empty());
+
+    // Whose it is doesn't depend on what it says.
+    let pushed = GitHubRepoKey::new("github.com", None, "me", "r").unwrap();
+    let mut row = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        "/repo/topic".into(),
+        Some("topic".into()),
+    );
+    row.head_repository = Some(pushed);
+    app.sidebar_model.projects.push(SidebarProject::new(
+        dialog.project_id,
+        RepositoryId::new(),
+        "repo".into(),
+        "/repo".into(),
+        vec![row],
+        Vec::new(),
+    ));
+    let from = |owner: &str, branch: &str| {
+        let mut found = other.clone();
+        found.head_ref_name = branch.into();
+        found.head_repository = Some(crate::github::GitHubHeadRepository { name: "r".into() });
+        found.head_repository_owner = Some(crate::github::GitHubActor {
+            login: owner.into(),
+            name: None,
+            is_bot: false,
+        });
+        found
+    };
+    assert!(app.is_from_checkout(&dialog, &from("me", "topic")));
+    assert!(!app.is_from_checkout(&dialog, &from("me", "another")));
+    assert!(!app.is_from_checkout(&dialog, &from("someone", "topic")));
+    assert!(!app.is_from_checkout(&dialog, &other), "it doesn't say");
+    let elsewhere = PullRequestDialog {
+        worktree: None,
+        ..dialog.clone()
+    };
+    assert!(!app.is_from_checkout(&elsewhere, &from("me", "topic")));
 }
 
 /// Escape, Cancel and a click outside all leave what was written for the
@@ -6886,6 +7140,70 @@ fn pull_request_success_does_not_reopen_submitted_draft() {
     assert!(app.dialogs.pull_request.is_none());
 }
 
+/// The dialog is gone while GitHub answers, so a notice says what goes on
+/// until each creation has its own answer, whatever that is.
+#[test]
+fn creating_a_pull_request_shows_until_its_own_answer() {
+    let running = |app: &Cagents| {
+        app.notices
+            .recent()
+            .filter_map(|entry| match &entry.notice.key {
+                Some(NoticeKey::PullRequestCreation(submission)) => {
+                    assert_eq!(entry.notice.severity, NoticeSeverity::Progress);
+                    assert_eq!(entry.notice.message, "Creating the pull request…");
+                    Some(*submission)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let outcomes: [fn() -> Result<PullRequestCreationOutcome, PullRequestNotSent>; 4] = [
+        || {
+            Ok(PullRequestCreationOutcome::Created {
+                key: crate::github::PullRequestKey::new(
+                    GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
+                    7,
+                )
+                .unwrap(),
+                url: Url::parse("https://github.com/owner/repo/pull/7").unwrap(),
+                pull_request: None,
+                normalization_warning: None,
+            })
+        },
+        not_created,
+        || {
+            Ok(PullRequestCreationOutcome::OutcomeUnknown {
+                failure: pull_request_test_failure(1),
+            })
+        },
+        || Err(PullRequestNotSent::Refused("refused".into())),
+    ];
+    for outcome in outcomes {
+        let mut app = context_inspector_test_app(false);
+        let first_dialog = submitted_pull_request(&mut app);
+        let [first] = running(&app)[..] else {
+            panic!("one is being created");
+        };
+        let second_dialog = submitted_pull_request(&mut app);
+        let submissions = running(&app);
+        assert_eq!(submissions.len(), 2);
+        let second = *submissions.iter().find(|id| **id != first).unwrap();
+        let generation = app.dialogs.pull_request_generation;
+        for (dialog, submission, left) in [
+            (second_dialog, second, vec![first]),
+            (first_dialog, first, Vec::new()),
+        ] {
+            let _ = app.update(Message::PullRequestCreated {
+                dialog: Box::new(dialog),
+                submission,
+                generation,
+                result: outcome(),
+            });
+            assert_eq!(running(&app), left);
+        }
+    }
+}
+
 #[test]
 fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let mut app = context_inspector_test_app(false);
@@ -6916,6 +7234,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let newer = app.dialogs.pull_request.clone().unwrap();
     let failure = Message::PullRequestCreated {
         dialog: Box::new(dialog),
+        submission: uuid::Uuid::new_v4(),
         generation,
         result: not_created(),
     };
@@ -15237,6 +15556,7 @@ fn undoing_a_discard_waits_for_a_fetch_or_pull_and_nothing_waits_behind_it() {
         crate::repository::SavedDiscard {
             recovery: "discard-1".into(),
             paths: vec![RepoPath::parse("a.rs").unwrap()],
+            conflict: false,
         },
     );
     let press = |app: &mut Cagents, action| drop(app.update(Message::Sidebar(action)));
@@ -16238,8 +16558,13 @@ impl<'a> Keyboard<'a> {
 
     /// Clicks `control`.
     pub(super) fn click(&mut self, control: &widget::Id) {
-        use cosmic::iced::mouse;
         let at = self.center_of(control);
+        self.click_at(at);
+    }
+
+    /// Clicks whatever is at `at`.
+    pub(super) fn click_at(&mut self, at: iced::Point) {
+        use cosmic::iced::mouse;
         let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[
@@ -20576,6 +20901,54 @@ fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
 }
 
 #[test]
+fn a_conflict_is_resolved_in_its_own_worktree_and_offers_undo() {
+    let mut app = context_inspector_test_app(true);
+    let shown = install_panel(&mut app);
+    let sibling = app
+        .sidebar_model
+        .worktree_at(Path::new("/repo/fix-sidebar"))
+        .unwrap();
+    let card = app.workspace.focused().unwrap();
+    let (mut runtime, conflict) = RepositoryRuntime::shown_conflict_fixture(card);
+    runtime.descriptor.worktree = sibling.canonical_path.clone();
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(
+        app.update(Message::Repository(RepositoryAction::ResolveConflict {
+            card,
+            shown: Box::new(conflict),
+            keep: crate::repository::ConflictSide::Theirs,
+        })),
+    );
+    assert!(
+        !app.source_control_mutations
+            .contains_key(&shown.canonical_path)
+    );
+    let mutation = &app.source_control_mutations[&sibling.canonical_path];
+    assert_eq!(mutation.kind, MutationKind::ResolveConflict);
+    let operation = mutation.id;
+    drop(app.update(Message::SourceControlDiscarded {
+        key: sibling.clone(),
+        operation,
+        report: None,
+        undo: Ok(Some(crate::repository::SavedDiscard {
+            recovery: "1".into(),
+            paths: vec![RepoPath::parse("notes.txt").unwrap()],
+            conflict: true,
+        })),
+    }));
+    assert!(app.sidebar_state.discard_undo(&sibling).is_some());
+    assert_eq!(
+        latest_notice(&app).message,
+        "Resolved notes.txt. You can undo it in Changes."
+    );
+    assert!(
+        !app.source_control_mutations
+            .contains_key(&sibling.canonical_path)
+    );
+}
+
+#[test]
 fn undo_in_a_diff_brings_back_the_change_reverted_there() {
     let mut app = context_inspector_test_app(true);
     install_panel(&mut app);
@@ -21801,6 +22174,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         undo: Ok(Some(crate::repository::SavedDiscard {
             recovery: "discard-1".into(),
             paths: vec![RepoPath::parse("a.rs").unwrap()],
+            conflict: false,
         })),
     }));
     assert!(app.sidebar_state.discard_undo(&key).is_some());
@@ -21828,7 +22202,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         if failed {
             assert_eq!(
                 latest_notice(&app).message,
-                format!("Couldn't restore the discarded files in {shown}.")
+                format!("Couldn't put the files back in {shown}.")
             );
         }
     }

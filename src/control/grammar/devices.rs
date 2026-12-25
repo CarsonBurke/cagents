@@ -73,6 +73,16 @@ pub enum DeviceCommand {
         /// Only report what an update would do, changing nothing.
         #[arg(long, conflicts_with_all = ["yes", "interrupt", "wait_for_idle"])]
         check: bool,
+        /// Start nothing: find out how the update under way there ends.
+        #[arg(long, hide = true, conflicts_with_all = ["yes", "interrupt", "wait_for_idle", "check"])]
+        follow: bool,
+        /// The update already on its record before the one to follow.
+        #[arg(long, hide = true, value_name = "JOB", requires = "follow")]
+        before: Option<String>,
+        /// Take `cancel` on standard input, whose end means the same, and say
+        /// on standard output when the update can no longer be cancelled.
+        #[arg(long, hide = true, conflicts_with = "check")]
+        controlled: bool,
     },
 }
 

@@ -661,6 +661,8 @@ fn run_page(app: &mut Cagents, card: CardId, profile: Option<crate::browser::Pro
             address: BrowserAddress::location(&page),
             typing: None,
             address_error: false,
+            unverified: false,
+            cut_off: false,
             cursor: None,
             load_state: None,
             title: None,

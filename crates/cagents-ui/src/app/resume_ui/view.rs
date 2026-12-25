@@ -75,6 +75,8 @@ const DETAILS_HEIGHT: f32 = 4.0 * design::LINE_CAPTION + 4.0 * space::XXS + spac
 /// in them in the narrowest preview.
 const PROMPT_LINES: usize = 4;
 const PROMPT_IN_VIEW: usize = 140;
+/// Lines of an unsent message it shows, which no transcript has.
+const UNSENT_LINES: usize = 12;
 
 pub(super) fn results_id() -> widget::Id {
     widget::Id::new("conversation-resume.results")
@@ -417,7 +419,7 @@ impl Cagents {
         let content = self.resume_row_content(row, now, search);
         let button = widget::button::custom(content)
             .id(row_id(row.card))
-            .name(format!("Resume {}", row.title))
+            .name(choosing_name(row))
             .selected(selected)
             .class(sidebar::navigation_row_style(selected))
             .padding(0)
@@ -453,7 +455,7 @@ impl Cagents {
             .map(|row| {
                 widget::button::custom(self.resume_row_content(row, now, None))
                     .id(widget::Id::new(format!("start.resume.{}", row.card)))
-                    .name(format!("Resume {}", row.title))
+                    .name(choosing_name(row))
                     .class(sidebar::navigation_row_style(false))
                     .padding(0)
                     .width(Length::Fill)
@@ -550,14 +552,18 @@ impl Cagents {
     }
 
     /// What a row says of the conversation's state, in the tone it says it.
-    fn row_state(
+    pub(super) fn row_state(
         &self,
         row: &Row,
     ) -> Option<(
         &'static str,
         fn(&cosmic::Theme) -> iced::widget::text::Style,
     )> {
-        if row.elsewhere {
+        // First, as it is what sets the chat apart from others open again; the
+        // preview says where it is open.
+        if let Some(unsent) = &row.unsent {
+            Some((unsent.label(), design::accent_text))
+        } else if row.elsewhere {
             Some(("Open elsewhere", design::warning_text))
         } else if row.open {
             Some(("Open", design::accent_text))
@@ -579,17 +585,34 @@ impl Cagents {
     ) -> Option<(String, fn(&cosmic::Theme) -> iced::widget::text::Style)> {
         if row.elsewhere {
             return Some((
-                "Open in another window. Continue it there.".to_owned(),
+                if row.copies_unsent_words() {
+                    "Open in another window. Choose it to copy this message."
+                } else if row.unsent.is_some() {
+                    "Open in another window. Close it there to get these files here."
+                } else {
+                    "Open in another window. Continue it there."
+                }
+                .to_owned(),
                 design::warning_text,
             ));
         }
         if row.open {
             return Some((
-                "Already open. Resuming switches to it.".to_owned(),
+                if row.unsent.is_some() {
+                    "Already open. Resuming brings this message to it."
+                } else {
+                    "Already open. Resuming switches to it."
+                }
+                .to_owned(),
                 design::accent_text,
             ));
         }
-        resume_warning(row, now, self.resume_ui.missing.contains(&row.directory))
+        let missing = self.resume_ui.missing.contains(&row.directory);
+        missing
+            .then(|| self.unsent_while_agent_runs(row))
+            .flatten()
+            .map(str::to_owned)
+            .or_else(|| resume_warning(row, now, missing))
             .map(|text| (text, design::warning_text as fn(&_) -> _))
     }
 
@@ -610,7 +633,20 @@ impl Cagents {
                 .class(cosmic::theme::Text::Custom(style))
                 .into()
         }));
-        lines.extend(resume_exchange(row));
+        // The unsent message takes the place of one line of the last exchange,
+        // so there are as many as the panel keeps room for. A chat never
+        // started has it as its title, just above.
+        let unsent: Option<Element<'a, Message>> = row
+            .unsent
+            .as_ref()
+            .and_then(unsent::Unsent::beginning)
+            .filter(|beginning| *beginning != row.title)
+            .map(|beginning| {
+                FadeText::caption(format!("Wrote: {beginning}"))
+                    .width(Length::Fill)
+                    .into()
+            });
+        lines.extend(unsent.into_iter().chain(resume_exchange(row)).take(2));
         widget::column::with_children(lines)
             .spacing(space::XXS)
             .into()
@@ -699,7 +735,7 @@ impl Cagents {
             workspace_switcher::rule(Length::Fill, Length::Fixed(design::BORDER_WIDTH)),
             crate::interaction::overflow_fade_y(
                 widget::scrollable(
-                    widget::container(self.resume_conversation(row))
+                    widget::container(self.resume_said(row))
                         .padding(design::with_vertical_rail(Padding::new(space::M)))
                         .width(Length::Fill),
                 )
@@ -718,8 +754,20 @@ impl Cagents {
 
     fn resume_preview_heading<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
         let muted = cosmic::theme::Text::Custom(design::muted_text);
+        // A chat never started is listed by what the preview shows in full
+        // just below.
+        let named_by_message = row
+            .unsent
+            .as_ref()
+            .and_then(unsent::Unsent::beginning)
+            .is_some_and(|beginning| row.never_started() && beginning == row.title);
+        let title = if named_by_message {
+            crate::workspace_model::NEW_CHAT
+        } else {
+            row.title.as_str()
+        };
         let mut lines: Vec<Element<'a, Message>> = vec![
-            FadeText::heading(&row.title).lines(2).into(),
+            FadeText::heading(title).lines(2).into(),
             FadeText::caption(resume_identity(row).join(" · "))
                 .width(Length::Fill)
                 .into(),
@@ -755,6 +803,28 @@ impl Cagents {
             .spacing(space::S),
         )
         .padding([space::S, space::M])
+        .width(Length::Fill)
+        .into()
+    }
+
+    /// What the chosen chat had not sent, then how its conversation went.
+    fn resume_said<'a>(&'a self, row: &'a Row) -> Element<'a, Message> {
+        let Some(unsent) = &row.unsent else {
+            return self.resume_conversation(row);
+        };
+        if row.never_started() {
+            return unsent_text(unsent);
+        }
+        widget::column::with_children(vec![
+            // The row says that it was not sent. This tells it from the
+            // conversation below it.
+            design::caption("You wrote")
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+            unsent_text(unsent),
+            self.resume_conversation(row),
+        ])
+        .spacing(space::M)
         .width(Length::Fill)
         .into()
     }
@@ -885,9 +955,10 @@ impl Cagents {
             // nothing to choose or resume, and without places to look Tab
             // has nowhere to go.
             let listed = !state.visible.is_empty();
+            let copies = state.selected_row().is_some_and(Row::copies_unsent_words);
             let hints: [(&[&str], &str, bool); 4] = [
                 (&["Up", "Down"], "choose", listed),
-                (&["Enter"], "resume", listed),
+                (&["Enter"], if copies { "copy" } else { "resume" }, listed),
                 (&["Tab"], "where to look", state.scope.is_some()),
                 (&["Escape"], "close", true),
             ];
@@ -966,20 +1037,63 @@ impl<'a> Search<'a> {
         Some((by_reader[index], passage))
     }
 
+    /// What to look for in `row` to come to what was said in it that it was
+    /// found by: the query where one message has all of it, else the words of
+    /// it that the message with the most of them has. Nothing where it was
+    /// found by what it had not sent, which its composer has.
+    pub(super) fn words_said(&self, row: &Row) -> Option<String> {
+        let (mut said, unsent) = self.messages(row);
+        let (index, _) = self.query.passage_of(&row.keys, &said, &[], ROW_LEAD)?;
+        if unsent.contains(&index) {
+            return None;
+        }
+        let found = said[index];
+        said.drain(unsent);
+        let words: Vec<_> = self.text.split_whitespace().collect();
+        let has = |message: &str| {
+            let message = message.to_lowercase();
+            let words = words.iter().copied();
+            words
+                .filter(|word| message.contains(&word.to_lowercase()))
+                .collect::<Vec<_>>()
+        };
+        // Of a long message only the lines around its words are told, so
+        // whether it has them all is told beside them.
+        let looked_for = if self.heard.told(row, &self.query).together
+            || said.iter().any(|message| has(message).len() == words.len())
+        {
+            words.clone()
+        } else {
+            has(found)
+        };
+        (!looked_for.is_empty()).then(|| looked_for.join(" "))
+    }
+
+    /// The messages known of `row`, and which of them it had not sent.
+    fn messages<'r>(&self, row: &'r Row) -> (Vec<&'r str>, std::ops::Range<usize>)
+    where
+        'a: 'r,
+    {
+        let summary = row.summary.as_deref();
+        let mut messages: Vec<_> = summary.into_iter().flat_map(said).collect();
+        let sent = messages.len();
+        let unsent = row.unsent.iter().flat_map(|unsent| &unsent.words);
+        messages.extend(unsent.map(String::as_str));
+        let unsent = sent..messages.len();
+        // Last, so of lines that say as much a row keeps the one it had once
+        // the daemon answers.
+        let heard = self.heard.passages(row).iter();
+        messages.extend(heard.map(|passage| passage.text.as_str()));
+        (messages, unsent)
+    }
+
     /// What was said in `row`, or else which of its facts, the search found
     /// it by, when its title and place don't say why it is listed.
     pub(super) fn passage(&self, row: &Row) -> Option<String> {
         let passage = |texts: &[&str]| self.query.passage(&row.keys, texts, &[], ROW_LEAD);
         let summary = row.summary.as_deref();
-        let heard = self.heard.passages(row).iter();
-        // Last, so of lines that say as much a row keeps the one it had once
-        // the daemon answers.
-        let said: Vec<_> = summary
-            .into_iter()
-            .flat_map(said)
-            .chain(heard.map(|passage| passage.text.as_str()))
-            .collect();
-        passage(&said).or_else(|| {
+        let (messages, _) = self.messages(row);
+        passage(&messages).or_else(|| {
             passage(&[
                 &resume_identity(row).join(" · "),
                 summary
@@ -1051,11 +1165,48 @@ fn bubble<'a>(text: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     .into()
 }
 
+/// What pressing the row of a chat does, for a reader who hears it.
+fn choosing_name(row: &Row) -> String {
+    if row.copies_unsent_words() {
+        format!("Copy the unsent message of {}", row.title)
+    } else {
+        format!("Resume {}", row.title)
+    }
+}
+
+/// What a chat had not sent: its messages, then the names of its files.
+fn unsent_text(unsent: &unsent::Unsent) -> Element<'_, Message> {
+    let mut parts: Vec<Element<'_, Message>> = unsent
+        .messages
+        .iter()
+        .map(|text| {
+            crate::ui_controls::fade_text(text.as_str())
+                .lines(UNSENT_LINES)
+                .width(Length::Fill)
+                .into()
+        })
+        .collect();
+    if !unsent.files.is_empty() {
+        parts.push(
+            FadeText::caption(unsent.files.join(", "))
+                .lines(2)
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    widget::column::with_children(parts)
+        .spacing(space::S)
+        .width(Length::Fill)
+        .into()
+}
+
 /// What may stop a conversation that is not open here from resuming as
 /// the reader expects: its folder is gone, or it may be running elsewhere.
 pub(super) fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<String> {
     if missing {
-        return Some(if row.provider == Provider::Claude {
+        return Some(if row.unsent.is_some() {
+            "Its folder no longer exists, so its unsent message opens in a new chat.".to_owned()
+        } else if row.provider == Provider::Claude {
             "Its folder no longer exists, so it opens read-only. Restore the folder to continue it."
                 .to_owned()
         } else {
@@ -1071,6 +1222,10 @@ pub(super) fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<Strin
                 row.provider.label()
             )
         });
+    }
+    // Its time is when this window closed it, not when it last ran.
+    if row.unsent.is_some() {
+        return None;
     }
     (now - row.updated_at_unix_ms < RECENT_MS).then(|| {
         "Active moments ago. It may still be running in another window or terminal.".to_owned()
@@ -1095,8 +1250,13 @@ fn resume_facts(row: &Row, now: i64) -> Vec<String> {
     }
     facts.extend(row.bytes.map(chat::approximate_size));
     if row.updated_at_unix_ms > 0 {
+        let what = if row.unsent.is_some() && !row.open {
+            "closed"
+        } else {
+            "active"
+        };
         facts.extend(
-            age(now, row.updated_at_unix_ms).map(|when| format!("active {}", when.in_sentence())),
+            age(now, row.updated_at_unix_ms).map(|when| format!("{what} {}", when.in_sentence())),
         );
     }
     facts

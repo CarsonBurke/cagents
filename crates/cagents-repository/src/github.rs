@@ -255,6 +255,21 @@ pub struct GitHubHeadRepository {
     pub name: String,
 }
 
+/// What a listing reads of the repository a pull request is opened against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubBaseRepository {
+    pub is_fork: bool,
+    /// `None` while it has no commits.
+    #[serde(default)]
+    pub default_branch_ref: Option<GitHubBranchName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubBranchName {
+    pub name: String,
+}
+
 /// Source identity is never inferred from the PR's base repository or author.
 impl PullRequest {
     /// Keeps only what its description opens with. A listing is held
@@ -318,6 +333,9 @@ pub struct PullRequest {
     /// The base branch tip as the forge last computed the pull request against.
     #[serde(default)]
     pub base_ref_oid: Option<String>,
+    /// The repository `url` names, where a listing asked about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_repository: Option<GitHubBaseRepository>,
     #[serde(default)]
     pub author: Option<GitHubActor>,
     #[serde(default)]
@@ -905,6 +923,10 @@ pub enum PullRequestCreationOutcome {
     },
     NotCreated {
         failure: ProcessFailure,
+        /// The open pull request that was there already, where it could be
+        /// read. An older device never says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        existing: Option<Box<PullRequest>>,
     },
     OutcomeUnknown {
         failure: ProcessFailure,
@@ -1645,6 +1667,9 @@ impl GitHubError {
 /// completed successful refresh. It therefore survives an in-flight refresh,
 /// which `Loading` carries forward, and is revoked only by a completed refresh
 /// that reports the repository unauthenticated, unassociated or unreadable.
+/// An unreadable one names no repository, so it opens no new mutation, but a
+/// pull request form already open may still create in the one it was opened
+/// for, as long as that is the last one known.
 /// Cached presentation rows deliberately live outside this value and cannot
 /// supply a repository to a mutation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2527,15 +2552,23 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     return Ok(PullRequestCreationOutcome::OutcomeUnknown { failure });
                 }
                 Err(failure) => {
-                    return Ok(PullRequestCreationOutcome::NotCreated { failure });
+                    return Ok(PullRequestCreationOutcome::NotCreated {
+                        failure,
+                        existing: None,
+                    });
                 }
             };
             if !output.success {
                 let failure = output.require_success(&self.gh).unwrap_err();
-                let refused =
-                    failure.exit_code == Some(4) || CreationRefusal::of(&failure).is_some();
-                return Ok(if refused {
-                    PullRequestCreationOutcome::NotCreated { failure }
+                let refusal = CreationRefusal::of(&failure);
+                return Ok(if failure.exit_code == Some(4) || refusal.is_some() {
+                    let existing = match refusal {
+                        Some(CreationRefusal::AlreadyOpen { url: Some(url) }) => {
+                            self.view_existing(&url, &request.repository)
+                        }
+                        _ => None,
+                    };
+                    PullRequestCreationOutcome::NotCreated { failure, existing }
                 } else {
                     PullRequestCreationOutcome::OutcomeUnknown { failure }
                 });
@@ -2595,6 +2628,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 normalization_warning: normalization_warning.map(Box::new),
             })
         })
+    }
+
+    /// The pull request gh said is at `url` already. Reading it is best-effort,
+    /// with a fresh token as the answer it adds to is known.
+    fn view_existing(&self, url: &Url, repository: &GitHubRepoKey) -> Option<Box<PullRequest>> {
+        let number = pull_request_number(url, repository).ok()?;
+        let key = PullRequestKey::new(repository.clone(), number).ok()?;
+        self.view(&key, &CancellationToken::new())
+            .ok()
+            .map(Box::new)
     }
 
     /// Every `gh` process goes through here so the concurrency bound holds for

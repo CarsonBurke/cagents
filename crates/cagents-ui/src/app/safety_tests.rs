@@ -1327,6 +1327,7 @@ fn every_completed_degraded_github_refresh_revokes_prior_dialog_authority() {
         GitHubAvailability::UnsupportedCli,
         GitHubAvailability::Unauthenticated,
         GitHubAvailability::NotAssociated,
+        // With nothing else naming the project's repository.
         GitHubAvailability::Failed {
             detail: "offline".into(),
         },
