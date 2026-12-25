@@ -2227,7 +2227,7 @@ impl Cagents {
                 pane_checkouts.insert(card.id, row);
             }
         }
-        let worktrees = occupied
+        let worktrees: BTreeSet<_> = occupied
             .iter()
             .flat_map(|path| index.rows(path))
             .copied()
@@ -2296,7 +2296,14 @@ impl Cagents {
                     }
                 }
                 _ => {
-                    if let Some(directory) = card_directory(card) {
+                    if !channeled.contains(&card.id)
+                        && let Some(directory) = self
+                            .durable
+                            .card_scopes
+                            .get(&card.id)
+                            .map(std::path::PathBuf::as_path)
+                            .or_else(|| card_directory(card))
+                    {
                         for project in &self.sidebar_model.projects {
                             if !projects_with_panes.contains(&project.id)
                                 && project.worktrees.is_empty()

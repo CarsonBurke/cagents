@@ -1591,10 +1591,14 @@ impl Cagents {
         // for a focus-handoff reservation. Unknown cards fall through to the
         // strip so they still report the error and advance any queued closes.
         if self.card_state(card).is_some() && !self.workspace.order().any(|id| id == card) {
-            if self
-                .card_state(card)
-                .is_some_and(|state| matches!(state.kind, CardKind::Chat(_)))
-                || self.chat_has_parked_runtime(card)
+            let placement_only = self.close_only_removes_pane(card)
+                || self.shared_views.detached_closes.contains_key(&card)
+                || self.closes_here_only(card);
+            if !placement_only
+                && (self
+                    .card_state(card)
+                    .is_some_and(|state| matches!(state.kind, CardKind::Chat(_)))
+                    || self.chat_has_parked_runtime(card))
             {
                 return self.begin_chat_close(card);
             }
