@@ -25,6 +25,7 @@ use crate::{
             background_close::{Journal, WriteRetry},
         },
         client::process_request,
+        delivery::DeliveryQueue,
         model::AutomationWait,
     },
     model::{AgentId, LaunchRecipe},
@@ -10006,6 +10007,49 @@ fn a_mode_only_the_record_names_outlasts_a_process_that_starts_slowly() {
     chat.show(id);
     chat.prompt(id, "Go on");
     assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
+}
+
+/// Its client hears that it wasn't sent, before this daemon goes. A run waits on
+/// as it did, since the next daemon takes that up by itself.
+#[test]
+fn a_message_to_a_chat_that_starts_is_answered_before_the_next_daemon() {
+    if isolated("host::agent_execution::continuation::tests::a_message_to_a_chat_that_starts_is_answered_before_the_next_daemon").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    let session = chat.session(chat.chat.id);
+    let conversation = session.launch.session_id.clone().unwrap();
+    chat.left_in(&session, "another-boot", "plan");
+    owed_modes::owe(&chat.host, &conversation, Some("plan")).unwrap();
+    std::fs::write(chat.root.join("hold-initialize"), "").unwrap();
+    // What it returns keeps the chat reserved for as long as it is held.
+    let id = resume::reopen(&chat.host, &session, resume::Basis::Boot)
+        .unwrap()
+        .session
+        .id;
+    let handle = chat.handle(id);
+    assert!(owed_mode(&chat.host, id, &handle).is_some());
+    chat.courier = None;
+    let queue = Arc::new(DeliveryQueue::new(1, 8));
+    let request = parting::carry_out(queue.take().unwrap());
+    let sent = |patience| {
+        let begun = Instant::now();
+        let until = begun + patience;
+        let refused = restored(&chat.host, id, &handle, until, until, false);
+        assert_eq!(refused.map_err(String::from), Err(STILL_STARTING.into()));
+        begun.elapsed()
+    };
+    assert!(sent(2 * POLL) >= 2 * POLL, "it waits while there is time");
+
+    let closed = Instant::now();
+    assert!(chat.host.control_gate().close(closed, closed, || false));
+    started(&chat.host, id);
+    assert!(sent(STARTING) < STARTING);
+    assert!(closed.elapsed() < STARTING, "both answer at once");
+    drop(request);
+    assert!(sent(2 * POLL) >= 2 * POLL, "a run isn't given back");
+    assert!(!handle.is_ready());
+    chat.arrive();
 }
 
 /// The person's choice counts from when they make it, also where it allows more

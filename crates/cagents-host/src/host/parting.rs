@@ -104,6 +104,15 @@ pub(super) fn owes_nothing() {
     drop(hand_over());
 }
 
+/// Whether this thread carries out a request, and nobody is let in any more, as
+/// another daemon takes this one's place. A request that still waits then ends
+/// at once, saying that it wasn't done: its answer has only [`ARRIVING`] to go
+/// out, and without one the client can't tell. Work that isn't a client's is
+/// the next daemon's to take up as it is.
+pub(super) fn is_last_moment(host: &SharedHost) -> bool {
+    REQUEST.with_borrow(Option::is_some) && host.control_gate().is_closed()
+}
+
 /// This thread was let past the control gate.
 pub(super) fn admitted() {
     REQUEST.with_borrow_mut(|request| {

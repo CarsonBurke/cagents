@@ -59,6 +59,7 @@ use crate::{
             Cause, HeldRun, KeptSettings as Kept, LimitWait, Moved, Registry, Unsaid, WaitPhase,
             WaitsFor,
         },
+        parting,
         state::LinedUp,
         unfinished::{self, Who},
     },
@@ -4849,6 +4850,8 @@ pub(super) fn narrower_mode(
 /// back only until `until`. A process that was ready just before that had no
 /// time to answer, so nothing is let go of there yet. Where the mode changes
 /// meanwhile, as one the process doesn't take can, there is time for the other.
+/// What a client sends comes back at the [last moment](parting::is_last_moment)
+/// of this daemon.
 pub(super) fn restored(
     host: &SharedHost,
     chat: TerminalId,
@@ -4864,6 +4867,9 @@ pub(super) fn restored(
     while !handle.is_completed()
         && let Some(mode) = owed_mode_before(host, chat, handle, joins_turn)
     {
+        if parting::is_last_moment(host) {
+            return Err(runtime::Rejection::Refused(STILL_STARTING.into()));
+        }
         let ready = handle.is_ready();
         if ready {
             ready_since.get_or_insert_with(Instant::now);
@@ -4954,11 +4960,14 @@ fn lets_go(host: &SharedHost, chat: TerminalId, handle: &runtime::Handle) -> boo
 /// Waits, for at most [`STARTING`], while `chat` is still to be given its
 /// permission mode by a process that isn't ready to take one, before something
 /// is sent there. The caller holds no gate, but its connection carries the
-/// chat's Stop and approvals too, which come after this.
+/// chat's Stop and approvals too, which come after this. Once the gate is
+/// closed the caller goes there at once, so that its client still hears that
+/// nothing was sent, and asks the next daemon.
 pub(in crate::host) fn started(host: &SharedHost, chat: TerminalId) {
     let until = Instant::now() + STARTING;
     while Instant::now() < until
         && !host.shutting_down()
+        && !host.control_gate().is_closed()
         && let Some(handle) = host.chat_presentation().handle(chat)
         && !handle.is_ready()
         && !handle.is_completed()
