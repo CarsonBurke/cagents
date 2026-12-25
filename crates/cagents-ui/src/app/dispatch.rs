@@ -2872,21 +2872,7 @@ impl Cagents {
                             self.latency.commit(crate::performance::Action::CardFocus);
                             self.latency_focus = self.workspace.focused();
                         }
-                        if previous == self.workspace.focused()
-                            && let Some(card) = previous
-                        {
-                            self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
-                            Task::batch([
-                                task,
-                                workspace_widget::focus_card_if_outside(
-                                    workspace_widget::card_widget_id(card),
-                                    self.card_keyboard_focus(card),
-                                )
-                                .map(cosmic::Action::App),
-                            ])
-                        } else {
-                            task
-                        }
+                        Task::batch([task, self.stayed_on_pane(previous)])
                     }
                     Err(error) => {
                         self.report_strip_error(StripAttempt::Focus, None, &error);
