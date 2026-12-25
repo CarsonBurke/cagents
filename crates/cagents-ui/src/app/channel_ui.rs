@@ -100,11 +100,11 @@ pub(super) fn awaits_service_to_stop(reason: &str) -> bool {
     reason.ends_with(STOP_UNCONFIRMED)
 }
 
-/// Why no connection was made to stop a conversation over.
+/// Why a stop couldn't be asked for, or its outcome read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ChatCloseConnectError {
+pub enum ChatCloseConnectError {
     /// No daemon runs, or it didn't answer in time, or the connection
-    /// broke: asked again later, it may well take the stop.
+    /// broke: asked again later, it may well answer.
     Unanswered(String),
     /// Asking again changes nothing by itself.
     Refused(String),
@@ -118,14 +118,32 @@ impl ChatCloseConnectError {
     }
 }
 
-/// Finding the daemon, or starting it, before a stop is tried again.
+impl From<crate::control::ControlError> for ChatCloseConnectError {
+    fn from(error: crate::control::ControlError) -> Self {
+        let reason = error.reason();
+        if unanswered(&error) {
+            Self::Unanswered(reason)
+        } else {
+            Self::Refused(reason)
+        }
+    }
+}
+
+/// Finding the daemon, or starting it, before a stop is tried again or its
+/// outcome read. One that failed to start may do so next time.
 impl From<crate::terminal::HostedTerminalStartError> for ChatCloseConnectError {
     fn from(error: crate::terminal::HostedTerminalStartError) -> Self {
         use crate::terminal::HostedTerminalStartError as E;
         let slow = match &error {
             E::Connect(error) | E::HostProtocol(error) => unanswered(error),
-            E::HostSocket { source, .. } => source.kind() != std::io::ErrorKind::PermissionDenied,
-            E::HostReadyTimeout { .. } | E::UpdateInProgress(_) => true,
+            E::HostSocket { source, .. } | E::LaunchHost { source, .. } => {
+                source.kind() != std::io::ErrorKind::PermissionDenied
+            }
+            E::HostReadyTimeout { .. }
+            | E::HostStartup(_)
+            | E::HostExited { .. }
+            | E::ReaperThread(_)
+            | E::UpdateInProgress(_) => true,
             _ => false,
         };
         let reason = error.to_string();
@@ -180,15 +198,8 @@ pub(super) fn chat_to_stop(
     source: &crate::chat::Session,
     asked_at: Option<std::time::SystemTime>,
 ) -> Result<ChatToStop, ChatCloseConnectError> {
-    let failed = |error: crate::control::ControlError| {
-        if unanswered(&error) {
-            ChatCloseConnectError::Unanswered(error.reason())
-        } else {
-            ChatCloseConnectError::Refused(error.reason())
-        }
-    };
     let refused = |reason: &str| Err(ChatCloseConnectError::Refused(reason.to_owned()));
-    let chats = client.list_chats().map_err(failed)?;
+    let chats = client.list_chats().map_err(ChatCloseConnectError::from)?;
     let live = chats.iter().find(|live| live.id == source.id);
     if live.is_some_and(|live| !same_conversation_hosted(source, live)) {
         return refused(CHAT_REPLACED);
@@ -206,7 +217,9 @@ pub(super) fn chat_to_stop(
             return refused(CHAT_WENT_ON);
         }
         if let Some(live) = live {
-            let snapshot = client.capture_chat_snapshot(live.clone()).map_err(failed)?;
+            let snapshot = client
+                .capture_chat_snapshot(live.clone())
+                .map_err(ChatCloseConnectError::from)?;
             if messaged_since(&snapshot, asked_at) {
                 return refused(CHAT_MESSAGED_SINCE);
             }

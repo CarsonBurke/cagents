@@ -24,13 +24,17 @@ fn proof() -> HostSessionProof {
 }
 
 fn respond(peer: &mut UnixStream, request_id: u64, response: ServerResponse) {
+    reply(peer, request_id, ServerMessage::Response { response });
+}
+
+fn reply(peer: &mut UnixStream, request_id: u64, message: ServerMessage) {
     write_frame(
         peer,
         &ServerEnvelope {
             version: PROTOCOL_VERSION,
             request_id: Some(request_id),
             proof: proof(),
-            message: ServerMessage::Response { response },
+            message,
         },
     )
     .unwrap();
@@ -104,7 +108,44 @@ fn read(
     socket: &std::path::Path,
     receipt: Uuid,
 ) -> Result<ChatCloseOutcome, String> {
-    reader.read(reader.connect_existing(Ok(socket.to_owned()))?, receipt)
+    reader
+        .read(reader.connect_existing(Ok(socket.to_owned()))?, receipt)
+        .map_err(ChatCloseConnectError::into_reason)
+}
+
+/// What the daemon would answer every time is told apart from what a later
+/// read can get past, a daemon that is stopping included.
+#[test]
+fn only_a_lasting_refusal_ends_the_reads() {
+    use crate::terminal::ipc::{DAEMON_DRAINING, ProtocolError};
+    for (code, message, retryable, lasts) in [
+        (ProtocolErrorCode::Internal, "not allowed", false, true),
+        (ProtocolErrorCode::Internal, "the disk is full", true, false),
+        (
+            ProtocolErrorCode::TerminalUnavailable,
+            DAEMON_DRAINING,
+            false,
+            false,
+        ),
+    ] {
+        let root = cagents::test_fixture::tempdir().unwrap();
+        let socket = root.path().join("receipt.sock");
+        let receipt = Uuid::new_v4();
+        let peer = serve(&socket, move |peer| {
+            let id = receive_read(peer, receipt);
+            let error = ProtocolError::new(code, message, retryable);
+            reply(peer, id, ServerMessage::Error(error));
+        });
+        let reader = ReceiptReader::default();
+        let daemon = reader.connect_existing(Ok(socket.clone())).unwrap();
+        let error = reader.read(daemon, receipt).unwrap_err();
+        finished(peer);
+        assert_eq!(
+            matches!(error, ChatCloseConnectError::Refused(_)),
+            lasts,
+            "{error:?}"
+        );
+    }
 }
 
 #[test]

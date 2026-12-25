@@ -873,6 +873,11 @@ fn a_slow_daemon_is_told_apart_from_one_that_refuses() {
             path: "daemon.sock".into(),
             timeout: Duration::from_secs(5),
         },
+        HostedTerminalStartError::HostStartup("the service manager is busy".into()),
+        HostedTerminalStartError::LaunchHost {
+            path: "cagentsd".into(),
+            source: std::io::ErrorKind::OutOfMemory.into(),
+        },
     ] {
         assert!(matches!(
             ChatCloseConnectError::from(slow),

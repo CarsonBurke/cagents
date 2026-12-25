@@ -29,6 +29,8 @@ const WRITE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 // immediately, so no polling delay is added to an ordinary reopen.
 const READ_WAIT: Duration = Duration::from_secs(2);
 const INTERRUPTED: &str = "The daemon stopped before it recorded whether this chat closed.";
+const UNREADABLE: &str =
+    "The record of this stop is damaged, so Cagents can't tell whether the chat stopped.";
 
 pub(in crate::host) struct Journal {
     directory: PathBuf,
@@ -61,14 +63,15 @@ struct Receipts {
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {
-    chat: TerminalId,
+    /// Absent once its file can no longer say which chat it was for.
+    chat: Option<TerminalId>,
     result: Option<Result<(), String>>,
 }
 
 pub(in crate::host) fn journal(host: &SharedHost) -> Result<Arc<Journal>, ProtocolError> {
     host.services()
         .background_chat_closes()
-        .ok_or_else(|| store_error("chat close storage is unavailable"))
+        .ok_or_else(|| store_error(io::Error::other("its storage is unavailable")))
 }
 
 impl Journal {
@@ -137,7 +140,7 @@ impl Journal {
             self.load(id)?.map(|receipt| receipt.chat)
         };
         if let Some(chat) = existing {
-            return if chat == session.id {
+            return if chat.is_none_or(|chat| chat == session.id) {
                 Ok(())
             } else {
                 Err(invalid("This receipt belongs to a different chat close"))
@@ -174,7 +177,11 @@ impl Journal {
             .not_admitted());
         }
         let chat = session.id;
-        Self::publish_at(&self.directory, id, &Receipt { chat, result: None })?;
+        let receipt = Receipt {
+            chat: Some(chat),
+            result: None,
+        };
+        Self::publish_at(&self.directory, id, &receipt)?;
         // A published pending receipt cannot be reported as a failed admission.
         if let Err(error) = sync_directory(&self.directory) {
             tracing::warn!(%id, %error, "could not sync the pending chat close receipt");
@@ -235,7 +242,7 @@ impl Journal {
     fn finish(&self, id: Uuid, chat: TerminalId, result: Result<(), String>) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let receipt = Receipt {
-            chat,
+            chat: Some(chat),
             result: Some(result),
         };
         if let Err(error) = Self::save_at(&self.directory, id, &receipt) {
@@ -362,11 +369,24 @@ impl Journal {
         Ok(Self::load_at(&self.directory.join("acknowledged"), id)?.or(active))
     }
 
+    /// A receipt that is no receipt reads the same however often it is asked
+    /// for, so it settles the close, as one whose outcome isn't known.
     fn load_at(directory: &Path, id: Uuid) -> Result<Option<Receipt>, ProtocolError> {
-        match fs::File::open(directory.join(id.to_string())) {
-            Ok(file) => serde_json::from_reader(file).map(Some).map_err(store_error),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(store_error(error)),
+        let file = match fs::File::open(directory.join(id.to_string())) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(store_error(error)),
+        };
+        match serde_json::from_reader(file) {
+            Ok(receipt) => Ok(Some(receipt)),
+            Err(error) if error.is_io() => Err(store_error(error)),
+            Err(error) => {
+                tracing::error!(%id, %error, "a chat close receipt is damaged");
+                Ok(Some(Receipt {
+                    chat: None,
+                    result: Some(Err(UNREADABLE.into())),
+                }))
+            }
         }
     }
 
@@ -425,12 +445,22 @@ fn invalid(message: &str) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
 }
 
-fn store_error(error: impl std::fmt::Display) -> ProtocolError {
-    ProtocolError::new(
-        ProtocolErrorCode::Internal,
-        format!("Could not access the chat close receipt: {error}"),
-        true,
-    )
+/// Storage that is full or busy may take the next try. Storage that may not
+/// be used stays so until someone changes that.
+fn store_error(error: impl Into<io::Error>) -> ProtocolError {
+    let error = error.into();
+    let lasting = matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    );
+    let message = if lasting {
+        format!(
+            "Cagents isn't allowed to use the folder where it records which chats it stopped. Check that folder's permissions. ({error})"
+        )
+    } else {
+        format!("Cagents couldn't use its record of which chats it stopped: {error}")
+    };
+    ProtocolError::new(ProtocolErrorCode::Internal, message, !lasting)
 }
 
 fn capture(host: &SharedHost, source: &Session) -> Result<Option<CloseTarget>, String> {
@@ -672,7 +702,11 @@ mod tests {
             .map(|_| (Uuid::new_v4(), TerminalId::new()))
             .collect::<Vec<_>>();
         for &(id, chat) in &pending {
-            Journal::save_at(&journal.directory, id, &Receipt { chat, result: None }).unwrap();
+            let receipt = Receipt {
+                chat: Some(chat),
+                result: None,
+            };
+            Journal::save_at(&journal.directory, id, &receipt).unwrap();
             journal.state.lock().unwrap().running.insert(id, chat);
         }
 
@@ -713,7 +747,7 @@ mod tests {
         let next = self::journal(&next).unwrap();
         for (id, chat) in pending {
             let saved = next.load(id).unwrap().unwrap();
-            assert_eq!(saved.chat, chat);
+            assert_eq!(saved.chat, Some(chat));
             assert_eq!(saved.result, Some(Ok(())));
         }
     }
@@ -728,7 +762,7 @@ mod tests {
             &journal.directory,
             id,
             &Receipt {
-                chat: source.id,
+                chat: Some(source.id),
                 result: None,
             },
         )
@@ -737,7 +771,7 @@ mod tests {
             &journal.directory.join("acknowledged"),
             id,
             &Receipt {
-                chat: source.id,
+                chat: Some(source.id),
                 result: Some(Ok(())),
             },
         )
@@ -750,6 +784,56 @@ mod tests {
             journal.read(id).unwrap(),
             ChatCloseOutcome::Finished(Ok(()))
         );
+    }
+
+    /// A damaged receipt settles its close, saying that nobody knows how it
+    /// went, rather than failing every read of it for ever.
+    #[test]
+    fn a_damaged_receipt_settles_its_close_as_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let (host, source, _retry) = host(root.path());
+        let journal = journal(&host).unwrap();
+        fs::create_dir(&journal.directory).unwrap();
+        for damaged in ["", "{\"chat\":", "null"] {
+            let id = Uuid::new_v4();
+            let path = journal.directory.join(id.to_string());
+            fs::write(&path, damaged).unwrap();
+            let unknown = ChatCloseOutcome::Finished(Err(UNREADABLE.into()));
+
+            assert_eq!(journal.read(id).unwrap(), unknown, "{damaged:?}");
+            journal.acknowledge(id).unwrap();
+            assert!(!path.exists(), "{damaged:?}");
+            journal.acknowledge(id).unwrap();
+            assert_eq!(journal.read(id).unwrap(), unknown, "{damaged:?}");
+        }
+
+        // The person can still have the chat stopped, under a new receipt.
+        let again = Uuid::new_v4();
+        let (mut client, server) = connect(&host, 1);
+        client.begin_chat_close(again, source).unwrap();
+        assert_eq!(
+            client.read_chat_close(again).unwrap(),
+            ChatCloseOutcome::Finished(Ok(()))
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+
+    /// Only storage that can work again by itself is worth another try.
+    #[test]
+    fn storage_cagents_may_not_use_is_not_worth_another_try() {
+        for (kind, retryable) in [
+            (io::ErrorKind::PermissionDenied, false),
+            (io::ErrorKind::ReadOnlyFilesystem, false),
+            (io::ErrorKind::StorageFull, true),
+            (io::ErrorKind::Interrupted, true),
+        ] {
+            assert_eq!(
+                store_error(io::Error::from(kind)).retryable,
+                retryable,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

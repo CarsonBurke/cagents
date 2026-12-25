@@ -22,7 +22,10 @@ use crate::persistence::SavedConversation;
 use crate::{
     control::{ControlClient, ControlError},
     device::{DeviceEndpoint, DeviceKey},
-    terminal::{ReadyDaemon, connect_ready_daemon_at, ipc::ChatCloseOutcome},
+    terminal::{
+        ReadyDaemon, connect_ready_daemon_at,
+        ipc::{ChatCloseOutcome, DAEMON_STOPPING, ProtocolErrorCode},
+    },
 };
 use std::time::SystemTime;
 use uuid::Uuid;
@@ -186,21 +189,34 @@ impl Closing {
         delay: Duration,
     ) -> Task<Message> {
         let reader = self.reader.clone();
+        let waits = Cagents::waits_for_device(self.device);
         cosmic::task::future(async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
             let outcome = close_observer(move || {
-                let daemon = if ensure_ready {
+                let connected = if ensure_ready {
                     drop(reader.take());
                     connect_ready_daemon_at(endpoint, crate::notifications::Application::Cagents)
-                        .map_err(|error| error.to_string())?
+                        .map_err(ChatCloseConnectError::from)
                 } else {
-                    reader.connect_existing(endpoint.socket_path())?
+                    // The next read starts the daemon if it must, and finds
+                    // out whether what is in the way lasts.
+                    reader
+                        .connect_existing(endpoint.socket_path())
+                        .map_err(ChatCloseConnectError::Unanswered)
                 };
-                reader.read(daemon, receipt)
+                Ok(match connected {
+                    Ok(daemon) => reader.read(daemon, receipt),
+                    // Another computer that can't be reached is waited for.
+                    Err(ChatCloseConnectError::Refused(reason)) if waits => {
+                        Err(ChatCloseConnectError::Unanswered(reason))
+                    }
+                    Err(error) => Err(error),
+                })
             })
-            .await;
+            .await
+            .unwrap_or_else(|error| Err(ChatCloseConnectError::Unanswered(error)));
             Message::ChatUi(Action::ChatCloseOutcome(target, receipt, outcome))
         })
     }
@@ -1142,7 +1158,7 @@ impl Cagents {
         &mut self,
         target: Target,
         receipt: Uuid,
-        outcome: Result<ChatCloseOutcome, String>,
+        outcome: Result<ChatCloseOutcome, ChatCloseConnectError>,
     ) -> Task<Message> {
         let Some(closing) = self
             .chat_ui
@@ -1180,7 +1196,14 @@ impl Cagents {
                     Task::none()
                 };
             }
-            Err(error) => {
+            // It would answer the same every time, so the person hears that the
+            // chat may still run rather than nothing. Its receipt is left as
+            // it is: this can't be acknowledged either.
+            Err(ChatCloseConnectError::Refused(reason)) => {
+                drop(reader.take());
+                return self.background_close_finished(target, Err(reason));
+            }
+            Err(ChatCloseConnectError::Unanswered(error)) => {
                 tracing::warn!(%error, "could not read the outcome of a closed chat");
                 if self.window_exit.exit.is_some() {
                     return Task::none();
@@ -3046,16 +3069,31 @@ impl ReceiptReader {
         Ok(ReadyDaemon { socket, client })
     }
 
-    fn read(&self, mut daemon: ReadyDaemon, receipt: Uuid) -> Result<ChatCloseOutcome, String> {
-        let outcome = daemon
-            .client
-            .read_chat_close(receipt)
-            .map_err(|error| error.reason())?;
+    fn read(
+        &self,
+        mut daemon: ReadyDaemon,
+        receipt: Uuid,
+    ) -> Result<ChatCloseOutcome, ChatCloseConnectError> {
+        let outcome = daemon.client.read_chat_close(receipt).map_err(|error| {
+            if daemon_leaves(&error) {
+                ChatCloseConnectError::Unanswered(error.reason())
+            } else {
+                error.into()
+            }
+        })?;
         if matches!(outcome, ChatCloseOutcome::Pending) {
             *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(daemon);
         }
         Ok(outcome)
     }
+}
+
+/// Whether `error` is the answer of a daemon that is stopping. It refuses the
+/// read for good, but the next daemon answers it.
+fn daemon_leaves(error: &ControlError) -> bool {
+    matches!(error, ControlError::Remote { code, message, .. }
+        if *code == ProtocolErrorCode::DaemonShutdownCommitted
+            || message.starts_with(DAEMON_STOPPING))
 }
 
 /// A pending read or flush must never keep the window's async runtime alive.
@@ -4479,7 +4517,7 @@ mod tests {
                 // says it went away: the receipt waits for it.
                 drop(app.background_close_accepted(target, CloseHandoff::Accepted));
                 drop(app.device_health_changed(health(away(), device)));
-                drop(app.background_close_outcome(target, receipt, Err("gone".into())));
+                drop(app.background_close_outcome(target, receipt, unread()));
                 let closing = &app.chat_ui.background_closes[&target];
                 assert!(closing.parked);
                 assert_eq!(closing.receipt, Some(receipt));
@@ -4516,6 +4554,46 @@ mod tests {
         assert_ne!(retry.generation, scheduled.last().unwrap().0);
     }
 
+    /// An outcome that couldn't be read yet.
+    fn unread() -> Result<ChatCloseOutcome, ChatCloseConnectError> {
+        Err(ChatCloseConnectError::Unanswered("gone".into()))
+    }
+
+    /// An outcome that can never be read isn't asked for again: the person
+    /// hears that the chat may still run and can stop it or open it. Nothing
+    /// says it stopped.
+    #[test]
+    fn an_outcome_that_can_never_be_read_is_reported() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let (_, target, source) = closing_chat(&mut app, directory.path());
+        let receipt = saved_receipt(&app, &source).expect("saved as it was sent");
+        drop(app.background_close_accepted(target, CloseHandoff::Accepted));
+        drop(app.background_close_outcome(target, receipt, unread()));
+        assert!(app.chat_ui.background_closes.contains_key(&target));
+        assert!(!app.has_close_failure_notices());
+
+        let reason = "Cagents and its background service are different versions.";
+        drop(app.background_close_outcome(
+            target,
+            receipt,
+            Err(ChatCloseConnectError::Refused(reason.into())),
+        ));
+        assert!(app.chat_ui.background_closes.is_empty());
+        assert_eq!(saved_receipt(&app, &source), None);
+        assert!(app.durable.pending_chat_close_acknowledgements.is_empty());
+        assert_eq!(said(&mut app), None);
+        let notice = app.stop_notice(source.id).expect("the person is told");
+        assert_eq!(notice.severity, NoticeSeverity::Error);
+        assert!(
+            notice.message.ends_with("It may still be running."),
+            "{}",
+            notice.message
+        );
+        assert_eq!(notice.details.as_deref(), Some(reason));
+        assert_eq!(offered(&app, source.id), ["Stop it", "Open"]);
+    }
+
     /// The primary is never waited for: a close it can't take settles as
     /// it always has.
     #[test]
@@ -4530,7 +4608,7 @@ mod tests {
         );
         let receipt = app.chat_ui.background_closes[&target].receipt.unwrap();
         drop(app.background_close_accepted(target, CloseHandoff::Accepted));
-        drop(app.background_close_outcome(target, receipt, Err("gone".into())));
+        drop(app.background_close_outcome(target, receipt, unread()));
         assert!(!app.chat_ui.background_closes[&target].parked);
         assert_eq!(saved_receipt(&app, &source), Some(receipt));
     }
