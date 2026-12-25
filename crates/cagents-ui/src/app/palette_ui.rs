@@ -497,8 +497,6 @@ enum RecentKey {
     NextFailed,
     MarkAllRead,
     SavedCommand(uuid::Uuid),
-    NewSavedCommand,
-    ManageSavedCommands,
     Commit,
     OpenAccounts,
     SettingsPage(SettingsCategory),
@@ -524,8 +522,6 @@ impl RecentKey {
             Self::NextFailed => "command:next_failed".into(),
             Self::MarkAllRead => "command:mark_all_read".into(),
             Self::SavedCommand(id) => format!("saved-command:{id}"),
-            Self::NewSavedCommand => "command:new_saved_command".into(),
-            Self::ManageSavedCommands => "command:manage_saved_commands".into(),
             Self::Commit => "command:commit".into(),
             Self::OpenAccounts => "command:open_accounts".into(),
             Self::SettingsPage(page) => format!("settings:{page:?}"),
@@ -553,12 +549,8 @@ impl RecentKey {
             Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
                 Some(Self::SavedCommand(*id))
             }
-            Message::Palette(Action::SavedCommand(command_run::Action::New)) => {
-                Some(Self::NewSavedCommand)
-            }
-            Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => {
-                Some(Self::ManageSavedCommands)
-            }
+            // Making and managing saved commands isn't remembered: under `/`
+            // the commands themselves lead, for Enter to run.
             Message::ContextSection(context_sections::Action::Commit(_)) => Some(Self::Commit),
             Message::AccountUi(account_ui::Action::OpenPane) => Some(Self::OpenAccounts),
             Message::Palette(Action::OpenSettingsPage(page)) => Some(Self::SettingsPage(*page)),
@@ -577,8 +569,6 @@ impl RecentKey {
                 "open_work" => Some(Self::OpenWork),
                 "next_failed" => Some(Self::NextFailed),
                 "mark_all_read" => Some(Self::MarkAllRead),
-                "new_saved_command" => Some(Self::NewSavedCommand),
-                "manage_saved_commands" => Some(Self::ManageSavedCommands),
                 "commit" => Some(Self::Commit),
                 "open_accounts" => Some(Self::OpenAccounts),
                 _ => KeyboardShortcuts::action_names()
@@ -2510,6 +2500,8 @@ impl Cagents {
         let [anywhere, pull_request, issue] =
             [Accepts::Nothing, Accepts::PullRequest, Accepts::Issue]
                 .map(|accepts| self.command_context(accepts));
+        // Rows name the project of a pull request in any but this one.
+        let here = self.workspace_context();
         entries.extend(self.commands.rows.iter().map(|command| {
             let context = match command.accepts {
                 Accepts::Nothing => &anywhere,
@@ -2518,7 +2510,7 @@ impl Cagents {
             };
             (
                 command.name.clone(),
-                command_run::detail(command, context, &anywhere).into(),
+                command_run::detail(command, context, &here).into(),
                 Message::Palette(Action::SavedCommand(command_run::Action::Choose(
                     command.id,
                 ))),

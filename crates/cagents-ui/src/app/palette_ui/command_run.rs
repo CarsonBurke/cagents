@@ -713,7 +713,44 @@ impl Cagents {
     pub(in crate::app) fn command_context(&self, accepts: Accepts) -> Context {
         kind_taken(accepts)
             .and_then(|kind| self.open_item_context(kind))
-            .unwrap_or_else(|| self.workspace_context())
+            .unwrap_or_else(|| self.place_context())
+    }
+
+    /// The selected workspace or, with none, where the pull request open in
+    /// the focused pane is, or the project whose pull requests that lists.
+    fn place_context(&self) -> Context {
+        let here = self.workspace_context();
+        if here.project.is_some() || self.active_workspace_destination().is_some() {
+            return here;
+        }
+        let place = self
+            .open_item_context(SubjectKind::PullRequest)
+            .or_else(|| self.listed_project_context());
+        match place {
+            Some(place) => Context {
+                subject: None,
+                ..place
+            },
+            None => here,
+        }
+    }
+
+    /// The project whose pull requests the focused pane lists.
+    fn listed_project_context(&self) -> Option<Context> {
+        let CardKind::PullRequests(view) = &self.card_state(self.workspace.focused()?)?.kind else {
+            return None;
+        };
+        let project = self
+            .sidebar_model
+            .projects
+            .iter()
+            .find(|project| project.repository == view.repository)?;
+        Some(Context {
+            project: Some(project.repository.clone()),
+            repository: Some(project.repository.clone()),
+            label: Some(project.name.clone()),
+            subject: None,
+        })
     }
 
     /// The pull request or issue open in the focused pane: its number and
@@ -764,7 +801,7 @@ impl Cagents {
     }
 
     /// The selected workspace, with the pull request of its worktree.
-    fn workspace_context(&self) -> Context {
+    pub(super) fn workspace_context(&self) -> Context {
         let path = match self.active_workspace_destination() {
             Some(WorkspaceDestination::Channel(id)) => self.channel_directory(id),
             _ => self.active_workspace.clone(),
