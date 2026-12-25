@@ -693,6 +693,68 @@ fn a_stop_ends_a_goals_turn_announced_only_after_its_answer() {
     assert!(!codex.stop_unconfirmed());
 }
 
+/// Another client has the goal go on, so its turn isn't one the stop missed.
+#[test]
+fn a_goal_another_client_sets_going_after_a_stop_keeps_its_turn() {
+    for (between, objective) in [
+        (Some(updated("Fix the build", "paused")), "Fix the build"),
+        (Some(updated("Fix the build", "paused")), "Fix the docs"),
+        // The answer overtook the usage update before the pause.
+        (None, "Fix the build"),
+    ] {
+        let resumed = between.is_some();
+        let mut codex = adapter();
+        codex.receive(updated("Fix the build", "active")).unwrap();
+        let stop = codex.interrupt_by_reader().unwrap();
+        codex
+            .receive(json!({"id":stop.writes[0]["id"],
+                "result":{"goal":goal_of("Fix the build", "paused")}}))
+            .unwrap();
+        for frame in between.into_iter().chain([updated(objective, "active")]) {
+            codex.receive(frame).unwrap();
+        }
+        codex
+            .receive(turn("turn/started", "two", "inProgress"))
+            .unwrap();
+        assert_eq!(codex.stop_unconfirmed(), !resumed, "{objective}");
+        let shown = codex.receive(works("two")).unwrap();
+        assert_eq!(
+            methods(&shown).contains(&"turn/interrupt"),
+            !resumed,
+            "{objective}"
+        );
+    }
+}
+
+/// The answer to the stop can overtake Codex's report of the `/goal` before it.
+#[test]
+fn a_late_report_of_a_goal_stopped_since_does_not_keep_its_turn() {
+    for (before, typed) in [
+        (Some("paused"), "/goal resume"),
+        (None, "/goal Fix the build"),
+    ] {
+        let mut codex = adapter();
+        if let Some(status) = before {
+            codex.receive(updated("Fix the build", status)).unwrap();
+        }
+        slash(&mut codex, typed).unwrap();
+        let stop = codex.interrupt_by_reader().unwrap();
+        codex
+            .receive(json!({"id":stop.writes[0]["id"],
+                "result":{"goal":goal_of("Fix the build", "paused")}}))
+            .unwrap();
+        for frame in [
+            updated("Fix the build", "active"),
+            updated("Fix the build", "paused"),
+            turn("turn/started", "one", "inProgress"),
+        ] {
+            codex.receive(frame).unwrap();
+        }
+        let shown = codex.receive(works("one")).unwrap();
+        assert!(methods(&shown).contains(&"turn/interrupt"), "{typed}");
+    }
+}
+
 /// Codex can compact the conversation before it takes up a turn's message.
 #[test]
 fn a_compaction_does_not_tell_whose_turn_it_is() {
@@ -1022,6 +1084,25 @@ fn a_goal_with_a_stop_unanswered_does_not_go_on_by_itself() {
     let deadline = codex.outcome_deadline().unwrap();
     codex.expire_outcome(deadline).unwrap();
     assert_eq!(methods(&carry_on(&mut codex)), ["turn/start"]);
+}
+
+/// The person had it go on after the stop, which Codex never answered.
+#[test]
+fn a_goal_set_going_after_an_unanswered_stop_goes_on_by_itself() {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    codex.interrupt_by_reader().unwrap();
+    let resumed = slash(&mut codex, "/goal resume").unwrap();
+    codex
+        .receive(json!({"id":resumed.writes[0]["id"],
+            "result":{"goal":goal_of("Fix the build", "active")}}))
+        .unwrap();
+    let deadline = codex.outcome_deadline().unwrap();
+    codex.expire_outcome(deadline).unwrap();
+    codex
+        .receive(updated("Fix the build", "usageLimited"))
+        .unwrap();
+    assert_eq!(methods(&carry_on(&mut codex)), ["thread/goal/set"]);
 }
 
 /// An adapter that fails to read an answer ends the chat.

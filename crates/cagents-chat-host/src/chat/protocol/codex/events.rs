@@ -331,6 +331,20 @@ impl Codex {
                     self.models = std::mem::take(&mut self.listing);
                     self.model_events(&mut step);
                 }
+                if let Pending::QueueStart(Some(id)) = &pending
+                    && error["code"] == -32600
+                {
+                    // Codex went on to its queue first, so the message has its
+                    // turn already. What else was written may still wait.
+                    if error["message"] == format!("queued submission not found: {id}") {
+                        self.read_queue(&mut step)?;
+                        return Ok(step);
+                    }
+                    // Another turn began first, and the queue goes after it.
+                    if error["message"] == "thread already has an active or pending turn" {
+                        return Ok(step);
+                    }
+                }
                 if let Pending::QueueDelete(id) = &pending {
                     let unsupported = error["code"].as_i64() == Some(-32601);
                     // Whatever the queue holds now, this entry was not taken
@@ -1074,7 +1088,7 @@ impl Codex {
                     self.reread(&mut step)?;
                 }
                 Pending::QueueAdd => self.read_queue(&mut step)?,
-                Pending::QueueStart => {
+                Pending::QueueStart(_) => {
                     self.turn_taken_up(&frame["id"]);
                     self.read_queue(&mut step)?;
                 }

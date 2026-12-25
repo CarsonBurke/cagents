@@ -1190,7 +1190,7 @@ impl Codex {
             && !self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueAdd | Pending::QueueStart | Pending::QueueList
+                    Pending::QueueAdd | Pending::QueueStart(_) | Pending::QueueList
                 )
             })
     }
@@ -1221,7 +1221,7 @@ impl Codex {
                 self.stop_queue();
             }
             self.read_stopped_queue(step);
-        } else if !self.stop_unconfirmed() {
+        } else if !self.stop_unconfirmed() && !self.goals.may_have_begun() {
             // A goal can have begun another turn, which such a stop is for.
             self.stopped = None;
         }
@@ -1251,7 +1251,7 @@ impl Codex {
             || self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueStart
+                    Pending::QueueStart(_)
                         | Pending::QueueDelete(_)
                         | Pending::GoalStop { until: Some(_), .. }
                 )
@@ -1264,7 +1264,7 @@ impl Codex {
             step,
             "thread/queue/start",
             json!({"threadId":self.thread,"queuedSubmissionId":id}),
-            Pending::QueueStart,
+            Pending::QueueStart(id),
         )
     }
 
