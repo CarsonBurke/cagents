@@ -553,6 +553,7 @@ impl Editor {
             snapshot_loading: false,
             snapshot_refresh_pending: false,
             close_when_saved: false,
+            leaving_for_folder: None,
             deleted: false,
             carried_text: None,
             pending_sidebar_focus: None,
@@ -1288,6 +1289,19 @@ impl Editor {
         if self.modal_open() || self.exiting {
             return Task::none();
         }
+        let mut leaving = Vec::new();
+        for tab in &mut self.tabs {
+            if !tab.runtime.blocks_navigation()
+                && let Some((direction, epoch)) = tab.leaving_for_folder.take()
+                && epoch == self.selection_epoch
+            {
+                leaving.push((tab.id, direction));
+            }
+        }
+        let mut tasks: Vec<_> = leaving
+            .into_iter()
+            .map(|(id, direction)| self.travel_to_folder(id, direction))
+            .collect();
         let pending: Vec<_> = self
             .tabs
             .iter()
@@ -1303,7 +1317,6 @@ impl Editor {
                     .flatten()
             })
             .collect();
-        let mut tasks = Vec::new();
         for (id, canonical) in pending {
             let Some(tab) = self.tab(id) else { continue };
             let Some(pending) = &tab.pending_file else {

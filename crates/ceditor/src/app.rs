@@ -498,6 +498,10 @@ struct Tab {
     open_buffer_path: Option<PathBuf>,
     /// Closing waits on the save started for it, and finishes when it lands.
     close_when_saved: bool,
+    /// Back or Forward to this tab's folder waits on the save started for
+    /// it: the step to take, and the selection it was asked for from, which
+    /// any later choice of a file or tab supersedes.
+    leaving_for_folder: Option<(Direction, u64)>,
     /// The open file was deleted from the sidebar while it held unsaved
     /// edits: saving offers a new file rather than recreating it.
     deleted: bool,

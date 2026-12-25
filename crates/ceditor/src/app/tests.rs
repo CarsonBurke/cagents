@@ -9896,6 +9896,87 @@ fn back_over_a_refused_save_refuses_rather_than_opening_beside() {
     );
 }
 
+/// A folder tab with `a.txt` opened from it and edited, which autosave
+/// still owes a save.
+fn edited_file_opened_from_its_folder() -> (tempfile::TempDir, PathBuf, Editor, CardId) {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().canonicalize().unwrap().join("folder");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "saved\n").unwrap();
+    std::fs::write(root.join("b.txt"), "beta\n").unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    app.settings.editor_auto_save = true;
+    app.tab_mut(id).unwrap().runtime.set_auto_save(true);
+    let open = app.request_file(id, "a.txt".into());
+    run_tasks(&mut app, open);
+    paste(&mut app, id, "typed ");
+    assert!(app.tab(id).unwrap().runtime.blocks_navigation());
+    (parent, root, app, id)
+}
+
+#[test]
+fn back_to_the_folder_waits_for_the_file_to_be_saved() {
+    let (_parent, root, mut app, id) = edited_file_opened_from_its_folder();
+    let back = app.update(Message::Navigate(Direction::Back));
+    // Until then the tab is still the file's, and pressing Back again asks
+    // for nothing more.
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+    assert_eq!(tab.title, "a.txt");
+    assert_eq!(tab.shown_file(), Some(root.join("a.txt").as_path()));
+    drop(app.update(Message::Navigate(Direction::Back)));
+    run_tasks_typing_during_save(&mut app, back, id, "more ");
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), None);
+    assert!(tab.owned_file.is_none());
+    assert_eq!(tab.title, root.file_name().unwrap().to_string_lossy());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "typed more saved\n"
+    );
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
+    let forward = app.update(Message::Navigate(Direction::Forward));
+    run_tasks(&mut app, forward);
+    assert_eq!(app.tab(id).unwrap().title, "a.txt");
+}
+
+#[test]
+fn back_to_the_folder_over_a_refused_save_keeps_the_file_and_the_step() {
+    let (_parent, _root, mut app, id) = edited_file_opened_from_its_folder();
+    refuse_saves(&mut app, id);
+    let back = app.update(Message::Navigate(Direction::Back));
+    run_tasks(&mut app, back);
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.title, "a.txt");
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+    assert!(tab.runtime.is_dirty());
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("Save or discard changes in a.txt before navigating.")
+    );
+    let runtime = &mut app.tab_mut(id).unwrap().runtime;
+    assert!(runtime.abandon_unsaved_changes());
+    let back = app.update(Message::Navigate(Direction::Back));
+    run_tasks(&mut app, back);
+    assert_eq!(app.tab(id).unwrap().runtime.selected_path(), None);
+}
+
+#[test]
+fn choosing_a_file_supersedes_a_step_back_to_the_folder() {
+    let (_parent, root, mut app, id) = edited_file_opened_from_its_folder();
+    let back = app.update(Message::Navigate(Direction::Back));
+    let open = app.request_file(id, "b.txt".into());
+    run_tasks(&mut app, Task::batch([back, open]));
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("b.txt")));
+    assert_eq!(tab.title, "b.txt");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "typed saved\n"
+    );
+}
+
 #[test]
 fn closing_over_a_refused_save_asks_instead() {
     let (_parent, _root, mut app, id) = dirty_tab(true);

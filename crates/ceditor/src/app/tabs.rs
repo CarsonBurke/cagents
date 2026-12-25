@@ -352,7 +352,8 @@ impl Editor {
         }
         let tab = self.tab_mut(id)?;
         tab.close_when_saved = true;
-        // An open waiting on the same save would load before the close.
+        // Anything else waiting on the same save would come before the close.
+        tab.leaving_for_folder = None;
         if tab
             .pending_file
             .as_ref()
@@ -363,12 +364,12 @@ impl Editor {
         Some(self.save_now(id))
     }
 
-    /// Finishes the close or open that waited on `id`'s save, once that save
-    /// has landed or could not start (`refused`). Edits typed while it ran
-    /// are saved straight away. A save error or conflict keeps the reader on
-    /// the file, told why; edits left unsaved otherwise stay in their tab and
-    /// the file opens beside it. An unblocked open is left to
-    /// [`Editor::resume_pending_files`].
+    /// Finishes the close, open or step to the folder that waited on `id`'s
+    /// save, once that save has landed or could not start (`refused`). Edits
+    /// typed while it ran are saved straight away. A save error or conflict
+    /// keeps the reader on the file, told why; edits left unsaved otherwise
+    /// stay in their tab and the file opens beside it. An unblocked open or
+    /// step is left to [`Editor::resume_pending_files`].
     pub(super) fn settle_awaited_save(&mut self, id: CardId, refused: bool) -> Task<Message> {
         let Some(tab) = self.tab(id) else {
             return Task::none();
@@ -377,7 +378,8 @@ impl Editor {
             .pending_file
             .as_ref()
             .is_some_and(|pending| pending.awaits_save);
-        if tab.runtime.is_saving() || !(tab.close_when_saved || opening) {
+        let leaving = self.leaves_for_folder(tab);
+        if tab.runtime.is_saving() || !(tab.close_when_saved || opening || leaving) {
             return Task::none();
         }
         let blocked = tab.runtime.blocks_navigation();
@@ -394,6 +396,22 @@ impl Editor {
         }
         let failed = tab.runtime.has_save_conflict() || tab.runtime.save_error().is_some();
         let title = tab.title.clone();
+        if !opening {
+            let tab = self.tab_mut(id).unwrap();
+            tab.leaving_for_folder = None;
+            let root = &tab.runtime.descriptor.worktree;
+            let folder = root
+                .file_name()
+                .unwrap_or(root.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            self.push_notice(if failed {
+                format!("{folder} wasn't opened because {title} couldn't be saved.")
+            } else {
+                format!("Save or discard changes in {title} before navigating.")
+            });
+            return Task::none();
+        }
         let pending = self
             .tab_mut(id)
             .and_then(|tab| tab.pending_file.take())
