@@ -9879,6 +9879,32 @@ fn a_window_opened_to_wait_stays_until_a_new_notice_is_read() {
     assert!(app.exiting);
 }
 
+/// Closing the list leaves its notices there, but they have been read.
+#[test]
+fn a_window_opened_to_wait_closes_over_notices_already_read() {
+    let control = || widget::Id::new(NOTICES_CONTROL_ID);
+    for newer in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, id) = waited_note(&directory);
+        app.push_notice("Couldn't save b.txt.".into());
+        drop(app.update(Message::Notices));
+        assert!(app.notices_open);
+        drop(app.update(Message::DismissNotices(control())));
+        assert!(app.notice.is_some() && !app.exiting);
+        if newer {
+            app.push_notice("The older version is kept in a.old.".into());
+        }
+        drop(app.update(Message::CloseTab(id)));
+        assert!(app.tabs.is_empty());
+        assert_eq!(app.exiting, !newer);
+        if newer {
+            drop(app.update(Message::Notices));
+            drop(app.update(Message::DismissNotices(control())));
+            assert!(app.exiting, "reading it is enough");
+        }
+    }
+}
+
 #[test]
 fn an_ordinary_window_stays_open_without_tabs() {
     let directory = tempfile::tempdir().unwrap();
@@ -11567,6 +11593,30 @@ fn edits_stay_while_the_chosen_file_has_edits_of_its_own() {
     assert_eq!(text_in(&app, other).as_deref(), Some("unsaved theirs"));
     let notices = app.notices_text().unwrap();
     assert!(notices.contains("its tab has other text"), "{notices}");
+}
+
+/// Where the copy is and where the edits are is one message.
+#[test]
+fn a_copy_in_a_tab_that_stays_behind_is_told_once() {
+    let (_parent, root, mut app, id) = dirty_tab(false);
+    let copy = root.with_file_name("copy.txt");
+    std::fs::write(&copy, "theirs").unwrap();
+    let open = app.add(Editor::resolve_open(copy.clone()).unwrap(), true);
+    run_tasks(&mut app, open);
+    drop(app.save_as(id));
+    let agreed = file_version(&copy);
+    let opening = app.update(Message::SavedAs(id, Ok(Some(copy.clone())), agreed));
+    // The person goes back to the first file before the copy opens.
+    drop(app.update(Message::Select(id)));
+    run_tasks(&mut app, opening);
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active, Some(id));
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+    let told = format!(
+        "Saved {}. Your unsaved edits are still in a.txt too.",
+        copy.display()
+    );
+    assert_eq!(app.notices_text(), Some(told));
 }
 
 /// The edits go only once the person has the copy in front of them, as text.

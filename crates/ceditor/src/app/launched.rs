@@ -13,8 +13,9 @@ pub(super) enum LastTab {
     Awaited,
     /// Closes the window, which is all the waiting command waits for.
     Closes {
-        /// What the notices said as the first tab opened. Anything added
-        /// since, such as where an edit was kept, is read first.
+        /// What the notices said as the first tab opened, or as their list
+        /// last closed. Anything added since, such as where an edit was kept,
+        /// is read first.
         told: Option<String>,
     },
 }

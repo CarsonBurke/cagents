@@ -1165,7 +1165,18 @@ impl Editor {
         let focus = note.selection_epoch == self.selection_epoch;
         let count = self.tabs.len();
         let file = opened.file.as_ref().map(|file| opened.root.join(file));
-        let mut tasks = vec![self.add_at(opened, focus, note.view.editor)];
+        // Where the copy is comes with where the edits are, below, rather than
+        // also as a file that is already open.
+        let told_below = edits.is_some()
+            && (!focus || self.modal_open())
+            && file
+                .as_deref()
+                .is_some_and(|file| self.file_owner(file).is_some());
+        let mut tasks = vec![if told_below {
+            self.resume_pending_files()
+        } else {
+            self.add_at(opened, focus, note.view.editor)
+        }];
         if self.tabs.len() > count {
             let mut tab = self.tabs.pop().expect("a tab was just added");
             if note.view.preview {
@@ -2317,8 +2328,17 @@ impl Editor {
         if !self.notices_open {
             return Task::none();
         }
-        self.notices_open = false;
+        self.hide_notices();
         self.resume_pending_files()
+    }
+
+    /// Hides the notices list, whose notices have then been read.
+    pub(super) fn hide_notices(&mut self) {
+        if std::mem::take(&mut self.notices_open)
+            && let launched::LastTab::Closes { told } = &mut self.last_tab
+        {
+            told.clone_from(&self.notice);
+        }
     }
 
     /// Closes the notices as Escape and their Close control do: back on the

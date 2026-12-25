@@ -809,7 +809,7 @@ impl Application for Editor {
                         tab.navigation.apply(&SidebarAction::CancelDiscard);
                     }
                     self.settings_open = false;
-                    self.notices_open = false;
+                    self.hide_notices();
                     self.exiting = true;
                     let task = self.continue_exit();
                     if self.exiting {
@@ -2154,7 +2154,7 @@ impl Application for Editor {
                         && self.file_dialog.is_none()
                         && self.pending_discard().is_none()
                     {
-                        self.notices_open = false;
+                        self.hide_notices();
                         self.settings_open = !self.settings_open;
                         if self.settings_open {
                             return self.save_settings(false);

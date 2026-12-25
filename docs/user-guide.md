@@ -2838,9 +2838,10 @@ Mac version.
   a second editor. A file or folder already open comes forward in its tab.
   `ceditor --wait` (`-w`, or `--new-instance`) opens its paths in a window of
   their own and returns when that closes, which it does with its last tab. If
-  a new notice is showing by then, the window stays until you dismiss it. It
-  doesn't reopen or save the saved tabs, takes no later launch's paths,
-  and asks about unsaved files and untitled notes before it closes. A tool that
+  there is a notice by then that you haven't read, the window stays until you
+  open the notices and close them again. It doesn't reopen or save the saved
+  tabs, takes no later launch's paths, and asks about unsaved files and untitled
+  notes before it closes. A tool that
   waits for its editor to close, such as `git commit` through `EDITOR` or
   `GIT_EDITOR`, needs `ceditor --wait`, since a plain `ceditor` returns once the
   open window has the file, and says so in the terminal.
