@@ -226,8 +226,11 @@ struct Pending {
 
 impl Pending {
     fn supersede(&mut self, sessions: &BTreeSet<TerminalId>) {
-        self.events
-            .retain(|target, _| !matches!(target, Target::Session(id) if sessions.contains(id)));
+        // Another turn decides no saved request.
+        self.events.retain(|target, event| {
+            !matches!(target, Target::Session(id) if sessions.contains(id))
+                || event.evidence.is_saved_request()
+        });
         for (event, receipt) in &mut self.committed_events {
             if matches!(event.target, Target::Session(id) if sessions.contains(&id)) {
                 receipt.admission.superseded = true;
@@ -2030,7 +2033,7 @@ fn session_settlement_admitted(shared: &Weak<Shared>, event: &Event) -> bool {
     };
     shared.upgrade().is_some_and(|shared| {
         let pending = shared.pending.lock().unwrap_or_else(|p| p.into_inner());
-        pending.started_turns.contains(&session)
+        pending.started_turns.contains(&session) && !event.evidence.is_saved_request()
             || pending
                 .cleared_waiting
                 .iter()

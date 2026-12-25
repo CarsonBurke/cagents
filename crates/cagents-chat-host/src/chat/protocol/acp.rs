@@ -1050,10 +1050,18 @@ impl Acp {
             || !self.staged_queue.is_empty()
             || self.tracked_compaction.is_some()
             || self.first_model_deadline.is_some()
-            || self
-                .pending
-                .values()
-                .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
+            || self.reply_pending()
+    }
+
+    /// Whether the agent has yet to answer a request that counts. The reply
+    /// to a prompt whose turn has ended may never come: the agent can answer
+    /// only one of a stopped turn's prompts.
+    fn reply_pending(&self) -> bool {
+        self.pending.values().any(|pending| match pending {
+            Pending::ListTitle { .. } => false,
+            Pending::Prompt => self.turn.is_some(),
+            _ => true,
+        })
     }
 
     /// The status as it stands once a mode change begins or stops waiting on
@@ -1189,6 +1197,12 @@ impl Acp {
                 )),
             ],
         );
+        // The subagents the process left at work end with it.
+        initial.events.extend(self.subagents.settle(
+            Kind::Cancelled,
+            self.session.as_deref(),
+            true,
+        ));
         fresh.queue_changed(&mut initial);
         Ok(super::ProviderRestart {
             remove: self.permission_arguments.clone(),

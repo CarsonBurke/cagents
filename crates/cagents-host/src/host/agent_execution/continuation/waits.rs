@@ -236,7 +236,7 @@ impl Continuations {
         let snapshot = handle
             .snapshot(None)
             .ok_or("its provider is no longer running")?;
-        let point = ResumePoint::capture(session.launch.provider, &snapshot)
+        let point = ResumePoint::last_sent(session.launch.provider, &snapshot)
             .or_else(|| ResumePoint::saved(&session.launch));
         // Read after the turn's own input, which a newer turn would replace.
         if Turn::of(host, chat) != Some(stop.turn) {
@@ -564,10 +564,30 @@ impl Continuations {
             .get(&wait.lineage)
             .and_then(|followed| followed.turn)
             .filter(|known| known.instance == turn.instance);
-        if let Some(known) = known {
-            return Ok(Some(known == turn));
+        if known == Some(turn) {
+            return Ok(Some(true));
         }
         let running = availability == Availability::Running;
+        if let Some(known) = known {
+            // The provider can have begun this turn by itself, for what its
+            // background work came to.
+            let stop = Stop::new(known, wait.stopped_ms);
+            if self.wrote_since(chat, &stop)
+                || self.has_ended(chat, &known)
+                || handle
+                    .snapshot(None)
+                    .and_then(|snapshot| went_on(wait, &wait.session.launch, Some(&snapshot)))
+                    != Some(false)
+            {
+                return Ok(Some(false));
+            }
+            if running && !handle.takes_courier() {
+                return Ok(None);
+            }
+            let mut state = self.state();
+            state.waits.entry(wait.lineage).or_default().turn = Some(turn);
+            return Ok(Some(true));
+        }
         let Some(snapshot) = handle
             .snapshot(None)
             .filter(|snapshot| !snapshot.history_loading && (snapshot.ready || !running))
@@ -1244,14 +1264,15 @@ fn arrived_in(
 /// `None` where its history doesn't tell.
 fn went_on(wait: &LimitWait, launch: &Launch, snapshot: Option<&Snapshot>) -> Option<bool> {
     let point = wait.point.as_ref()?;
-    if snapshot.is_some_and(|snapshot| point.advanced_in(launch.provider, snapshot))
+    let live = snapshot.and_then(|snapshot| point.followed_in(launch.provider, snapshot));
+    if live == Some(true)
+        && snapshot.is_some_and(|snapshot| point.advanced_in(launch.provider, snapshot))
         || point.advanced_on_disk(launch)
     {
         return Some(true);
     }
-    let live = snapshot.and_then(|snapshot| ResumePoint::capture(launch.provider, snapshot));
     let from_disk = live.is_none();
-    if live.or_else(|| ResumePoint::saved(launch))? == *point {
+    if !live.or_else(|| ResumePoint::saved(launch).map(|last| last != *point))? {
         return Some(false);
     }
     // Another turn is the last. That is a later one, unless the history lacks

@@ -2208,12 +2208,12 @@ fn a_pane_restarted_after_its_daemon_was_lost_keeps_working_with_its_agent() {
     crate::host::chat::process(&host, 17, send(pane.id, "Carry on")).unwrap();
 }
 
-/// A window the conversation stopped serving, because the daemon reopened it
-/// for the agent's next prompt, is told plainly that it is not connected and
-/// to reconnect, and nothing is sent on its behalf.
+/// A window that showed a conversation goes on with it when the daemon reopens
+/// it for the agent's next prompt. One that isn't connected to it is told so
+/// plainly and to reconnect, and nothing is sent on its behalf.
 #[test]
-fn a_window_left_behind_by_a_reopen_is_told_to_reconnect() {
-    if in_child("a_window_left_behind_by_a_reopen_is_told_to_reconnect") {
+fn a_window_stays_connected_through_a_reopen_and_others_are_told_to_connect() {
+    if in_child("a_window_stays_connected_through_a_reopen_and_others_are_told_to_connect") {
         return;
     }
     let (host, request, path) = fixture();
@@ -2270,13 +2270,14 @@ fn a_window_left_behind_by_a_reopen_is_told_to_reconnect() {
     idle(&host, session.id);
 
     let refused =
-        crate::host::chat::process(&host, 17, send(session.id, "From the window")).unwrap_err();
+        crate::host::chat::process(&host, 18, send(session.id, "From elsewhere")).unwrap_err();
     assert_eq!(
         refused.message,
         crate::chat::failure::delivery::DETACHED_REQUEST
     );
     let outcome = crate::chat::failure::DeliveryOutcome::parse(&refused.message).unwrap();
     assert!(!outcome.unknown && outcome.notice);
+    crate::host::chat::process(&host, 17, send(session.id, "From the window")).unwrap();
 }
 
 /// Opens a browser pane for `lineage` in the view showing its session, as

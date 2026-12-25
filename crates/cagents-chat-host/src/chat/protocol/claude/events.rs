@@ -353,6 +353,7 @@ impl Claude {
                 courier_steer,
                 // Settled above, or below once everything else is gone.
                 activity,
+                login,
                 titles,
                 usage,
                 context_usage_stale,
@@ -420,9 +421,9 @@ impl Claude {
                 compacted,
                 turn_unsupported_content,
                 turn_visible_content,
-                login,
             ],
         );
+        self.login.forget_refusal();
 
         // Re-save live report task metadata and surviving child tools into the
         // fresh `tool_bodies` cache so surviving background agents keep their
