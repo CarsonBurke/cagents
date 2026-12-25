@@ -1,0 +1,559 @@
+{
+  "client": {
+    "Container": "cagents::worktree_deletion::Request"
+  },
+  "server": {
+    "Container": "cagents::worktree_deletion::Reply"
+  },
+  "containers": {
+    "cagents::worktree_cleanup::RemovedWorktree": {
+      "Struct": [
+        [
+          "common_dir",
+          "Str"
+        ],
+        [
+          "admin_dir",
+          "Str"
+        ],
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "branch",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::worktree_deletion::Confirmed": {
+      "Struct": [
+        [
+          "repository",
+          "Str"
+        ],
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "token",
+          "Str"
+        ],
+        [
+          "sessions",
+          {
+            "Seq": {
+              "Container": "cagents::worktree_deletion::Session"
+            }
+          }
+        ],
+        [
+          "discard",
+          "Bool"
+        ],
+        [
+          "delete_branch",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::worktree_deletion::Content": {
+      "Enum": [
+        [
+          "Inspected",
+          {
+            "Newtype": {
+              "Container": "cagents_repository::worktree_content::Inspection"
+            }
+          }
+        ],
+        [
+          "Missing",
+          {
+            "Struct": [
+              [
+                "branch",
+                {
+                  "Option": "Str"
+                }
+              ],
+              [
+                "token",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Disconnected",
+          {
+            "Struct": [
+              [
+                "branch",
+                {
+                  "Option": "Str"
+                }
+              ],
+              [
+                "token",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "WithDiscards",
+          {
+            "Struct": [
+              [
+                "inspection",
+                {
+                  "Container": "cagents_repository::worktree_content::Inspection"
+                }
+              ],
+              [
+                "discarded",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::worktree_deletion::Deleted": {
+      "Struct": [
+        [
+          "worktree",
+          {
+            "Option": {
+              "Container": "cagents::worktree_cleanup::RemovedWorktree"
+            }
+          }
+        ],
+        [
+          "snapshot",
+          {
+            "Option": {
+              "Container": "cagents_repository::worktree_content::Snapshot"
+            }
+          }
+        ],
+        [
+          "deleted_branch",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "branch_error",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::worktree_deletion::Reply": {
+      "Enum": [
+        [
+          "Reviewed",
+          {
+            "Newtype": {
+              "Container": "cagents::worktree_deletion::Review"
+            }
+          }
+        ],
+        [
+          "Changed",
+          {
+            "Struct": [
+              [
+                "reason",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Deleted",
+          {
+            "Newtype": {
+              "Container": "cagents::worktree_deletion::Deleted"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::worktree_deletion::Request": {
+      "Enum": [
+        [
+          "Review",
+          {
+            "Struct": [
+              [
+                "repository",
+                "Str"
+              ],
+              [
+                "path",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Delete",
+          {
+            "Newtype": {
+              "Container": "cagents::worktree_deletion::Confirmed"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::worktree_deletion::Review": {
+      "Struct": [
+        [
+          "content",
+          {
+            "Container": "cagents::worktree_deletion::Content"
+          }
+        ],
+        [
+          "merged_pull_request",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "unpushed",
+          {
+            "Option": "U32"
+          }
+        ],
+        [
+          "sessions",
+          {
+            "Seq": {
+              "Container": "cagents::worktree_deletion::Session"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::worktree_deletion::Session": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::worktree_deletion::SessionKind"
+          }
+        ],
+        [
+          "working",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::worktree_deletion::SessionKind": {
+      "Enum": [
+        [
+          "Chat",
+          "Unit"
+        ],
+        [
+          "Terminal",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents_repository::worktree_content::Blocker": {
+      "Enum": [
+        [
+          "GitTooOld",
+          {
+            "Struct": [
+              [
+                "version",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "RefStorage",
+          "Unit"
+        ],
+        [
+          "NotRegistered",
+          "Unit"
+        ],
+        [
+          "Primary",
+          "Unit"
+        ],
+        [
+          "Bare",
+          "Unit"
+        ],
+        [
+          "Locked",
+          "Unit"
+        ],
+        [
+          "Prunable",
+          "Unit"
+        ],
+        [
+          "UnbornHead",
+          "Unit"
+        ],
+        [
+          "Operation",
+          {
+            "Newtype": {
+              "Container": "cagents_repository::worktree_content::Operation"
+            }
+          }
+        ],
+        [
+          "Unmerged",
+          "Unit"
+        ],
+        [
+          "WorktreeRefs",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "Submodule",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "NestedWorktree",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "SkipWorktree",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "Unremovable",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "MountPoint",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "TooLarge",
+          {
+            "Struct": [
+              [
+                "bytes",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "TooManyFiles",
+          {
+            "Struct": [
+              [
+                "limit",
+                "U64"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents_repository::worktree_content::IgnoredEntry": {
+      "Struct": [
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "directory",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents_repository::worktree_content::Inspection": {
+      "Struct": [
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "branch",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "head",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "verdict",
+          {
+            "Container": "cagents_repository::worktree_content::Verdict"
+          }
+        ],
+        [
+          "landed_in",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "staged",
+          "U32"
+        ],
+        [
+          "modified",
+          "U32"
+        ],
+        [
+          "untracked",
+          "U32"
+        ],
+        [
+          "untracked_bytes",
+          "U64"
+        ],
+        [
+          "filtered",
+          {
+            "Seq": "Str"
+          }
+        ],
+        [
+          "nested",
+          {
+            "Seq": "Str"
+          }
+        ],
+        [
+          "ignored",
+          {
+            "Seq": {
+              "Container": "cagents_repository::worktree_content::IgnoredEntry"
+            }
+          }
+        ],
+        [
+          "ignored_total",
+          "U32"
+        ],
+        [
+          "token",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents_repository::worktree_content::Operation": {
+      "Enum": [
+        [
+          "Merge",
+          "Unit"
+        ],
+        [
+          "Rebase",
+          "Unit"
+        ],
+        [
+          "CherryPick",
+          "Unit"
+        ],
+        [
+          "Revert",
+          "Unit"
+        ],
+        [
+          "Bisect",
+          "Unit"
+        ],
+        [
+          "Sequencer",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents_repository::worktree_content::Snapshot": {
+      "Struct": [
+        [
+          "refname",
+          "Str"
+        ],
+        [
+          "oid",
+          "Str"
+        ]
+      ]
+    },
+    "cagents_repository::worktree_content::Verdict": {
+      "Enum": [
+        [
+          "Landed",
+          "Unit"
+        ],
+        [
+          "CommitsKept",
+          "Unit"
+        ],
+        [
+          "Unsaved",
+          {
+            "Struct": [
+              [
+                "uncommitted",
+                "Bool"
+              ],
+              [
+                "unreachable",
+                "Bool"
+              ],
+              [
+                "beyond_snapshot",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "Blocked",
+          {
+            "Newtype": {
+              "Container": "cagents_repository::worktree_content::Blocker"
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -165,7 +165,7 @@ async fn a_waiting_save_is_refused_when_the_one_before_it_is_interrupted() {
     assert!(
         runtime
             .save_error()
-            .is_some_and(|error| error.starts_with("Resolve or finish earlier")),
+            .is_some_and(|error| error.contains("Resolve or finish earlier")),
         "{:?}",
         runtime.save_error()
     );
@@ -1243,6 +1243,52 @@ async fn without_autosave_an_unsaved_buffer_still_refuses_another_file() {
 /// The text an insert at the caret of a freshly opened `baseline` saves.
 fn runtime_saved_text(baseline: &str, inserted: char) -> String {
     format!("{inserted}{baseline}")
+}
+
+/// An update takes a window with unsaved text, which its copy brings back. It
+/// waits for a save that is on its way.
+#[tokio::test]
+async fn a_running_save_holds_an_update_up_and_unsaved_text_does_not() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::a_running_save_holds_an_update_up_and_unsaved_text_does_not",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    std::fs::write(directory.path().join("file.txt"), "baseline").unwrap();
+    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    assert!(runtime.unwritten_edits().is_none());
+    insert(&mut runtime, card, '!');
+    assert_eq!(runtime.restart_blocker(), None);
+    assert!(runtime.unwritten_edits().is_some());
+    let save = runtime.request_save(card, false);
+    assert!(runtime.restart_blocker().is_some());
+    finish(&mut runtime, save).await;
+    assert_eq!(runtime.restart_blocker(), None);
+    assert!(runtime.unwritten_edits().is_none());
+
+    // Nor does it take text that opening the file again wouldn't bring back.
+    insert(&mut runtime, card, '?');
+    let cause = || "refused".to_owned();
+    for (problem, waits) in [
+        (DiskProblem::Deleted, false),
+        (DiskProblem::Unreadable { cause: cause() }, true),
+        (DiskProblem::NotText { cause: cause() }, true),
+        (DiskProblem::Relinked { opens: true }, true),
+    ] {
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            panic!("editable");
+        };
+        document.note_disk_problem(problem);
+        assert_eq!(runtime.restart_blocker().is_some(), waits);
+    }
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("editable");
+    };
+    // Saved to the file it came from, which the link still doesn't lead to.
+    document.disk_problem = None;
+    document.left_link = true;
+    assert!(runtime.restart_blocker().is_some());
 }
 
 /// Saving from Preview keeps the reader in Preview: the write changes nothing

@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusManager
@@ -16,7 +17,9 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.WindowInfo
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -41,6 +44,15 @@ class ReturnFocus {
 }
 
 val LocalReturnFocus = staticCompositionLocalOf { ReturnFocus() }
+
+/**
+ * Focuses the field once [window], which it is in, has focus: one asked for
+ * while a photo picker is still closing over it would show no keyboard.
+ */
+internal suspend fun FocusRequester.focusIn(window: WindowInfo) {
+    snapshotFlow { window.isWindowFocused }.first { it }
+    runCatching { requestFocus() }
+}
 
 /**
  * Focuses the row that opens [row] when Esc has just closed it, so a

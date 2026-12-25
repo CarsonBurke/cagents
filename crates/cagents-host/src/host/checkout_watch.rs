@@ -62,6 +62,9 @@ struct Checkout {
     watched: Option<Result<(), String>>,
     /// When to find its folders and tell the monitor.
     due: Option<Instant>,
+    /// A tracked folder came into place since the monitor was last told, and
+    /// may not be watched though the plan names it.
+    folder_came: bool,
     losses: u32,
     lost_at: Instant,
     asked_at: Instant,
@@ -78,6 +81,7 @@ impl Checkout {
             untracked_due: None,
             watched: None,
             due: Some(now),
+            folder_came: false,
             losses: 0,
             lost_at: now,
             asked_at: now,
@@ -324,10 +328,15 @@ impl State {
             Ok(planned) => {
                 // The monitor answers each registration, and one that fails
                 // is due again: the same plan is registered again only when
-                // the last registration was lost.
-                if checkout.is_watched() && checkout.plan.as_deref() == Some(&planned) {
+                // the last registration was lost, or a folder it names came
+                // into place since.
+                if checkout.is_watched()
+                    && !checkout.folder_came
+                    && checkout.plan.as_deref() == Some(&planned)
+                {
                     return;
                 }
+                checkout.folder_came = false;
                 checkout.plan = Some(Arc::new(planned));
                 self.configure();
             }
@@ -378,6 +387,7 @@ impl Checkout {
 
     fn saw(&mut self, change: git_watch::Change, now: Instant) {
         let moved = change.topology || change.membership || change.rescan;
+        self.folder_came |= change.directories;
         if moved || change.references || change.configuration || !change.worktrees.is_empty() {
             self.count(now);
         } else if !change.untracked.is_empty() {
@@ -402,8 +412,9 @@ impl Checkout {
             Some(_) => self.watched = Some(Ok(())),
             None => {}
         }
-        // Folders came or went. One that isn't watched is due already.
-        if moved && self.is_watched() {
+        // Folders came or went. One that isn't watched is due already, or
+        // being registered, which a folder can come too late for.
+        if (moved || self.folder_came) && self.is_watched() {
             self.due = Some(now);
         }
     }
@@ -412,6 +423,7 @@ impl Checkout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repository::test_fixture::git::git;
 
     fn seen(checkout: &mut Checkout, now: Instant, change: git_watch::Change) -> Observed {
         checkout.saw(change, now);
@@ -547,5 +559,59 @@ mod tests {
         );
         assert_ne!(moved, edited);
         assert_eq!(checkout.due, Some(now));
+    }
+
+    /// A folder that was away while its checkout was registered isn't watched
+    /// until the same plan is registered once more.
+    #[test]
+    fn a_folder_that_comes_back_has_the_same_plan_registered_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("README"), "tracked\n").unwrap();
+        git(&root, &["add", "README"]);
+        git(&root, &["commit", "-qm", "fixture"]);
+        let now = Instant::now();
+        let planned = plan(&root, None).unwrap();
+        let mut state = State::default();
+        state.checkouts.insert(root.clone(), Checkout::new(now));
+        // Whether a plan read the same was given to the monitor again.
+        let registers = |state: &mut State| {
+            let before = state.checkouts[&root].plan.clone();
+            state.planned(&root, Ok(planned.clone()));
+            let after = &state.checkouts[&root].plan;
+            !before
+                .zip(after.clone())
+                .is_some_and(|(before, after)| Arc::ptr_eq(&before, &after))
+        };
+        assert!(registers(&mut state));
+        let saw = |state: &mut State, change| {
+            let checkout = state.checkouts.get_mut(&root).unwrap();
+            checkout.due = None;
+            checkout.saw(change, now);
+            checkout.due
+        };
+        let moved = |directories| git_watch::Change {
+            membership: true,
+            directories,
+            ..Default::default()
+        };
+        assert_eq!(saw(&mut state, covered()), None);
+
+        // Staging moves the index, not the folders.
+        assert_eq!(saw(&mut state, moved(false)), Some(now));
+        assert!(!registers(&mut state));
+
+        assert_eq!(saw(&mut state, moved(true)), Some(now));
+        assert!(registers(&mut state));
+        assert_eq!(saw(&mut state, covered()), None);
+        assert!(!registers(&mut state));
+
+        // It comes while the monitor is still at work on the last loss.
+        saw(&mut state, lost(true));
+        assert!(registers(&mut state));
+        assert_eq!(saw(&mut state, moved(true)), None);
+        assert_eq!(saw(&mut state, covered()), Some(now));
+        assert!(registers(&mut state));
     }
 }

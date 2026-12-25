@@ -131,6 +131,9 @@ impl Cagents {
                             display_path(&checkout)
                         )));
                     }
+                    if location.kind == ProjectKind::Git {
+                        crate::project_location::remember_opened_checkout(&checkout, &location.key);
+                    }
                     location
                 };
                 Ok(PickedRepository {
@@ -286,12 +289,10 @@ impl Cagents {
         {
             self.refresh_ui.forget_project(project_id);
         } else {
-            self.refresh_ui.finished(
-                project_id,
-                result
-                    .as_ref()
-                    .is_ok_and(|loaded| loaded.github.refresh_succeeded()),
-            );
+            match &result {
+                Ok(loaded) => self.refresh_ui.finished_github(project_id, &loaded.github),
+                Err(_) => self.refresh_ui.finished(project_id, false),
+            }
         }
         let mut task = Task::none();
         match result {
@@ -336,7 +337,7 @@ impl Cagents {
                 let pr_request = if let GitHubAvailability::Ready {
                     repository_key,
                     pull_requests,
-                    ..
+                    read,
                 } = &loaded.github
                 {
                     let key = repository_key.clone();
@@ -349,7 +350,13 @@ impl Cagents {
                         .iter()
                         .map(|(pr, _)| pr.clone())
                         .collect::<Vec<_>>();
-                    Some((key, worktrees, recent, loaded.head_repositories.clone()))
+                    Some((
+                        key,
+                        worktrees,
+                        recent,
+                        *read,
+                        loaded.head_repositories.clone(),
+                    ))
                 } else {
                     None
                 };
@@ -631,7 +638,7 @@ impl Cagents {
                 self.seed_loaded_worktree_paths(&loaded.canonical_paths);
                 self.sidebar_model.data_state = SidebarDataState::Ready;
                 let pr_enrichment =
-                    if let Some((key, worktrees, recent, head_repositories)) = pr_request {
+                    if let Some((key, worktrees, recent, read, head_repositories)) = pr_request {
                         let expected = self
                             .sidebar_model
                             .projects
@@ -654,7 +661,7 @@ impl Cagents {
                         let request_worktrees = worktrees.clone();
                         let request_recent = recent.clone();
                         cosmic::task::future(async move {
-                            let archived = tokio::task::spawn_blocking(move || {
+                            let mut archived = tokio::task::spawn_blocking(move || {
                                 attached_worktree_pull_requests(
                                     &GitHubService::system("gh"),
                                     &key,
@@ -666,6 +673,7 @@ impl Cagents {
                             })
                             .await
                             .unwrap_or_default();
+                            show_as_listed(&mut archived.associations, recent.iter(), read);
                             Message::AttachedWorktreePrsResolved {
                                 project_id,
                                 generation,
@@ -844,6 +852,44 @@ mod tests {
         assert_eq!(reopened.project.name, "primary");
     }
 
+    /// Another window and a restart have only the project's key to read it by.
+    #[test]
+    fn a_project_with_a_separate_git_directory_is_read_again_by_its_key() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .args([
+                "init",
+                "--template=",
+                "--separate-git-dir",
+                "metadata",
+                "primary",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (primary, metadata) = (root.join("primary"), root.join("metadata"));
+        let read = || load_repository_checkout(&metadata, None, &CancellationToken::new());
+
+        // One saved by an older version says how to bring it back.
+        let refusal = read().err().unwrap();
+        assert!(
+            refusal.contains("Open the main folder as a project"),
+            "{refusal}"
+        );
+        let picked = crate::project_location::discover_checkout(&primary).unwrap();
+        assert_eq!(picked.key, metadata);
+        let again = read().unwrap();
+        assert_eq!(again.project.name, "primary");
+        assert_eq!(again.primary, Some(primary.clone()));
+        assert_eq!(again.worktrees[0].0.path, primary);
+    }
+
     /// A submodule's Git directory names its checkout in `core.worktree`.
     /// Older versions listed and saved the directory as the main checkout.
     #[test]
@@ -892,7 +938,7 @@ mod tests {
             Some("main".into()),
         );
         let (session, _) = SessionRuntime::open(
-            &root.join("window.sqlite3"),
+            root.join("window.sqlite3"),
             crate::model::BootId::new("separate-main-checkout"),
         )
         .unwrap();

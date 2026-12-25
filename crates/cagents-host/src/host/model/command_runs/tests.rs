@@ -5,6 +5,7 @@ use crate::{
         Destination, HostedSession, Lineage, Placement, Spec, Submit, Surface, Target, Update,
     },
     commands::{Accepts, Accounts, Definition, RoutingReason, Variant},
+    host::model::Led,
     model::{ProjectKind, TerminalId},
     workspace_model::ModelEdit,
 };
@@ -99,6 +100,7 @@ impl Fixture {
             &execution(&self.project, request.agent, request.idempotency_key),
             None,
             None,
+            Led::default(),
             &Prepared {
                 request,
                 subject: Some(resolved),
@@ -564,7 +566,15 @@ fn an_existing_agents_queued_run_keeps_the_permission_ceilings_for_dispatch() {
     execution.destination = Destination::Existing(first.agent.id);
     let queued = fixture
         .registry
-        .submit_command_agent(&owner, &execution, None, None, &prepared, 11)
+        .submit_command_agent(
+            &owner,
+            &execution,
+            None,
+            None,
+            Led::default(),
+            &prepared,
+            11,
+        )
         .unwrap()
         .accepted
         .unwrap()
@@ -773,6 +783,7 @@ fn a_command_runs_in_each_worktree_and_numbers_agents_of_one_name() {
                 },
                 None,
                 None,
+                Led::default(),
                 &Prepared {
                     request: &request,
                     subject: None,

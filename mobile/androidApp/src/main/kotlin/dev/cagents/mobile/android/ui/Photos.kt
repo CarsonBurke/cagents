@@ -65,11 +65,12 @@ import kotlinx.coroutines.withContext
 @Stable
 internal class PhotoSources(val takePhoto: () -> Unit, val choosePhotos: () -> Unit)
 
-/** The [PhotoSources] adding to [attached], in a message of at most [limit] photos; [tell] says why one can't. */
+/** The [PhotoSources] adding to [attached], in a message of at most [limit] photos, after which it calls [onAdded]; [tell] says why one can't. */
 @Composable
-internal fun rememberPhotoSources(attached: Attachments, limit: Int, tell: (String) -> Unit): PhotoSources {
+internal fun rememberPhotoSources(attached: Attachments, limit: Int, tell: (String) -> Unit, onAdded: () -> Unit): PhotoSources {
     val context = LocalContext.current
     val latestLimit by rememberUpdatedState(limit)
+    val latestOnAdded by rememberUpdatedState(onAdded)
     // Where the camera writes the photo it takes, kept across the app being ended while it is open.
     var shot by rememberSaveable { mutableStateOf<String?>(null) }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
@@ -78,6 +79,7 @@ internal fun rememberPhotoSources(attached: Attachments, limit: Int, tell: (Stri
         val file = File(path)
         if (taken && file.length() > 0) {
             attached.addPhotos(context, listOf(cameraUri(context, file)), latestLimit) { file.delete() }
+            latestOnAdded()
         } else {
             file.delete()
         }
@@ -103,11 +105,15 @@ internal fun rememberPhotoSources(attached: Attachments, limit: Int, tell: (Stri
         }
     }
     val one = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) attached.addPhotos(context, listOf(uri), latestLimit)
+        if (uri != null) {
+            attached.addPhotos(context, listOf(uri), latestLimit)
+            latestOnAdded()
+        }
     }
     val pickUpTo = remember { PickUpTo() }
     val several = rememberLauncherForActivityResult(pickUpTo) { uris ->
         attached.addPhotos(context, uris, latestLimit)
+        if (uris.isNotEmpty()) latestOnAdded()
     }
     return remember(attached) {
         PhotoSources(

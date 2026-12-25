@@ -122,14 +122,40 @@ fn drafts(page: &Page) -> Vec<(&str, u32, &str)> {
         .collect()
 }
 
-fn committed(page: &mut Page, sequence: i64) {
-    page.merge(vec![Event {
-        sequence,
-        at_ms: 200,
-        kind: EventKind::Commit {
-            oid: "b".repeat(40),
+/// Answers a read of the page the daemon had something new for, and says what
+/// the page then reads.
+fn reread(page: &mut Page, events: Vec<Event>) -> Vec<Effect> {
+    let effects = page.refresh();
+    let [Effect::Show { ticket, .. }] = effects[..] else {
+        panic!("{effects:?}");
+    };
+    let shown = Shown {
+        candidate: candidate(1, "Fix", 100),
+        timeline: TimelinePage {
+            events,
+            earlier: None,
+            through_ms: None,
         },
-    }]);
+        sessions: Vec::new(),
+        revision: None,
+    };
+    page.update(Action::Shown(ticket, Ok(Some(Box::new(shown)))), true)
+}
+
+/// The tips of a branch at the commit `head` repeats, as [`compared`] has it.
+fn tips(head: &str) -> git::Tips {
+    git::Tips {
+        head: head.repeat(40),
+        merge_base: Some("0".repeat(40)),
+    }
+}
+
+/// The daemon has something new, and the branch is at the commit `head`
+/// repeats.
+fn moved_to(page: &mut Page, head: &str) -> Vec<Effect> {
+    let effects = reread(page, Vec::new());
+    assert!(matches!(effects[..], [Effect::Tips(_)]), "{effects:?}");
+    page.update(Action::Tips(Ok(tips(head))), true)
 }
 
 #[test]
@@ -139,8 +165,7 @@ fn a_comment_being_written_stays_on_its_line_while_the_agent_commits() {
     write(&mut page, "Rename this");
     // The agent commits a file listed before this one. A read of the changes
     // waits for the comment, and so does one already under way.
-    committed(&mut page, 5);
-    assert!(!reads_changes(&page.load_tab(true, false)));
+    assert!(!reads_changes(&moved_to(&mut page, "b")));
     show(&mut page, compared("b", &["README.md", "src/lib.rs"]));
     assert_eq!(editor_beneath(&page), Some(("src/lib.rs".into(), 2)));
     assert!(page.changes_wait());
@@ -160,12 +185,114 @@ fn a_comment_being_written_stays_on_its_line_while_the_agent_commits() {
     assert_eq!(page.comparison.ready().unwrap().files.len(), 2);
 }
 
+/// Two reads at once could answer in either order, and the older one last.
+#[test]
+fn the_changes_are_read_again_only_once_the_last_read_answers() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    assert!(reads_changes(&moved_to(&mut page, "b")));
+    // The agent commits again during that read.
+    let effects = reread(&mut page, Vec::new());
+    assert!(effects.is_empty(), "{effects:?}");
+    let effects = page.update(Action::Compared(Ok(compared("b", &["src/lib.rs"]))), true);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Tips(_))),
+        "{effects:?}"
+    );
+    assert!(reads_changes(
+        &page.update(Action::Tips(Ok(tips("c"))), true)
+    ));
+    let effects = page.update(Action::Compared(Ok(compared("c", &["src/lib.rs"]))), true);
+    assert!(!reads_changes(&effects), "{effects:?}");
+    assert_eq!(page.comparison.ready().unwrap().head, "c".repeat(40));
+}
+
+/// Setting a branch back to an older commit, or forward again, adds nothing to
+/// the timeline.
+#[test]
+fn a_branch_set_back_to_an_older_commit_is_read_again() {
+    let mut page = page_showing(&["src/lib.rs", "src/main.rs"]);
+    page.update(Action::Tab(PageTab::Commits), true);
+    page.update(
+        Action::Commits(Ok(git::Log {
+            tips: tips("a"),
+            commits: Vec::new(),
+        })),
+        true,
+    );
+    page.update(Action::Tab(PageTab::Files), true);
+
+    assert!(reads_changes(&moved_to(&mut page, "b")));
+    show(&mut page, compared("b", &["src/lib.rs"]));
+    assert_eq!(page.comparison.ready().unwrap().files.len(), 1);
+    // The commits are out of date too, and are read once they are shown.
+    let effects = page.update(Action::Tab(PageTab::Commits), true);
+    assert!(matches!(effects[..], [Effect::Commits(_)]), "{effects:?}");
+}
+
+/// The daemon's candidates change whenever any of them does, and most of that
+/// is no concern of this page's.
+#[test]
+fn another_candidates_change_leaves_the_changes_shown_and_the_comment_alone() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    let shown = page.comparison.ready().unwrap().clone();
+    let effects = moved_to(&mut page, "a");
+    assert!(effects.is_empty(), "{effects:?}");
+
+    page.update(Action::Comment(0, 2), true);
+    write(&mut page, "Rename this");
+    moved_to(&mut page, "a");
+    assert!(!page.changes_wait());
+    // Nor does a commit this page had read before the daemon recorded it.
+    let commit = Event {
+        sequence: 5,
+        at_ms: 200,
+        kind: EventKind::Commit {
+            oid: "a".repeat(40),
+        },
+    };
+    let effects = reread(&mut page, vec![commit]);
+    assert!(!page.changes_wait(), "{effects:?}");
+    page.update(Action::Tips(Ok(tips("a"))), true);
+    assert!(!page.changes_wait());
+    // A branch that moved and came back while the comment was written has
+    // nothing newer either.
+    moved_to(&mut page, "b");
+    assert!(page.changes_wait());
+    moved_to(&mut page, "a");
+    assert!(!page.changes_wait());
+
+    let effects = page.update(Action::SaveDraft, true);
+    assert!(effects.is_empty(), "{effects:?}");
+    // The same changes read again are kept, with their diffs.
+    let effects = page.update(Action::Compared(Ok(compared("a", &["src/lib.rs"]))), true);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(Arc::ptr_eq(page.comparison.ready().unwrap(), &shown));
+    assert_eq!(page.diffs.len(), 1);
+}
+
+/// Git failing to say where the branch is costs neither what is shown nor the
+/// news that it may have moved.
+#[test]
+fn tips_that_could_not_be_read_are_read_again() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    let effects = reread(&mut page, Vec::new());
+    assert!(matches!(effects[..], [Effect::Tips(_)]), "{effects:?}");
+    let effects = page.update(Action::Tips(Err("Git was stopped".into())), true);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(page.comparison.ready().is_some());
+    assert!(page.load_tab(true, false).is_empty(), "not at once");
+    page.age(crate::live_read::retry_wait(1));
+    assert!(matches!(page.load_tab(true, false)[..], [Effect::Tips(_)]));
+}
+
 #[test]
 fn closing_a_comment_without_saving_shows_the_changes_that_waited() {
     for close in [Action::CancelDraft, Action::Dismiss(widget::Id::unique())] {
         let mut page = page_showing(&["src/lib.rs"]);
         page.update(Action::Comment(0, 2), true);
-        committed(&mut page, 5);
+        moved_to(&mut page, "b");
         assert!(reads_changes(&page.update(close, true)));
         assert!(page.drafts.is_empty());
     }
@@ -335,6 +462,24 @@ fn turning_to_another_line_keeps_the_comment_being_written() {
     assert_eq!(drafts(&page), [("src/lib.rs", 2, "Please: Split this")]);
 }
 
+#[test]
+fn trying_earlier_events_again_takes_back_that_they_could_not_be_read() {
+    let mut page = page_showing(&[]);
+    page.earlier = Some(7);
+    page.update(Action::Earlier, true);
+    page.update(
+        Action::EarlierRead(Err("the database is locked".into())),
+        true,
+    );
+    assert!(page.notice.is_some());
+    let effects = page.update(Action::Earlier, true);
+    assert!(
+        matches!(effects[..], [Effect::Earlier { before: 7, .. }]),
+        "{effects:?}"
+    );
+    assert!(page.notice.is_none());
+}
+
 /// The turn is in the session that filed the candidate, or in the one its
 /// agent went on in once that ended.
 #[test]
@@ -367,4 +512,455 @@ fn filed_by_opens_the_session_the_author_is_in_now() {
             "{effects:?}"
         );
     }
+}
+
+fn clear_editor(page: &mut Page) {
+    page.update(Action::Draft(text_editor::Action::SelectAll), true);
+    page.update(
+        Action::Draft(text_editor::Action::Edit(text_editor::Edit::Delete)),
+        true,
+    );
+}
+
+fn sent_outgoing(effects: &[Effect]) -> Option<Outgoing> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::Feedback { outgoing, .. } => Some(outgoing.clone()),
+        _ => None,
+    })
+}
+
+fn receipt(outgoing: &Outgoing) -> FeedbackReceipt {
+    FeedbackReceipt {
+        event: Event {
+            sequence: 5,
+            at_ms: 200,
+            kind: EventKind::Feedback {
+                id: outgoing.id,
+                feedback: outgoing.feedback.clone(),
+                destination: outgoing.destination.clone(),
+                delivery: FeedbackDelivery::Pending,
+            },
+        },
+        delivery: FeedbackDelivery::Pending,
+    }
+}
+
+#[test]
+fn sending_a_review_commits_an_edited_draft_before_sending() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    page.update(Action::Comment(0, 2), true);
+    write(&mut page, "Rename this");
+    page.update(Action::SaveDraft, true);
+
+    page.update(Action::EditDraft(0), true);
+    clear_editor(&mut page);
+    write(&mut page, "Rename to parse_config");
+    moved_to(&mut page, "b");
+    assert!(page.changes_wait());
+
+    let effects = page.update(Action::SendReview, true);
+    assert!(page.editing.is_none());
+    assert!(!page.lines.contains(&Line::Editor));
+    assert!(page.lines.contains(&Line::Draft(0)));
+    assert_eq!(drafts(&page), [("src/lib.rs", 2, "Rename to parse_config")]);
+    assert!(
+        reads_changes(&effects),
+        "held changes resume once the editor closes: {effects:?}"
+    );
+    let outgoing = sent_outgoing(&effects).expect("the review is sent");
+    assert_eq!(
+        outgoing.feedback,
+        Feedback::Review(vec![InlineComment {
+            file: PathBuf::from("src/lib.rs"),
+            line: 2,
+            commit: "a".repeat(40),
+            text: "Rename to parse_config".into(),
+        }])
+    );
+
+    // A failed send keeps the committed draft visible with no open editor.
+    page.update(
+        Action::Sent(outgoing.id, Err("the author stopped".into())),
+        true,
+    );
+    assert!(page.sending().is_none());
+    assert!(page.failed.is_some());
+    assert!(page.editing.is_none());
+    assert_eq!(drafts(&page), [("src/lib.rs", 2, "Rename to parse_config")]);
+    assert!(page.lines.contains(&Line::Draft(0)));
+
+    // Sending again reuses the failed request and clears the draft on Ok.
+    let retry = sent_outgoing(&page.update(Action::SendReview, true)).expect("retry sends");
+    assert_eq!(retry.id, outgoing.id);
+    page.update(Action::Sent(retry.id, Ok(receipt(&retry))), true);
+    assert!(page.drafts.is_empty());
+    assert!(page.editing.is_none());
+    assert!(page.failed.is_none());
+    assert!(!page.lines.contains(&Line::Draft(0)));
+}
+
+#[test]
+fn sending_a_review_commits_an_open_new_comment_alongside_existing_drafts() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    page.update(Action::Comment(0, 1), true);
+    write(&mut page, "First comment");
+    page.update(Action::SaveDraft, true);
+
+    page.update(Action::Comment(0, 3), true);
+    write(&mut page, "Second comment");
+    assert!(page.editing.as_ref().unwrap().replaces.is_none());
+
+    let effects = page.update(Action::SendReview, true);
+    assert!(page.editing.is_none());
+    assert!(!page.lines.contains(&Line::Editor));
+    assert!(page.lines.contains(&Line::Draft(0)));
+    assert!(page.lines.contains(&Line::Draft(1)));
+    assert_eq!(
+        drafts(&page),
+        [
+            ("src/lib.rs", 1, "First comment"),
+            ("src/lib.rs", 3, "Second comment"),
+        ]
+    );
+    let outgoing = sent_outgoing(&effects).expect("the review is sent");
+    assert_eq!(
+        outgoing.feedback,
+        Feedback::Review(vec![
+            InlineComment {
+                file: PathBuf::from("src/lib.rs"),
+                line: 1,
+                commit: "a".repeat(40),
+                text: "First comment".into(),
+            },
+            InlineComment {
+                file: PathBuf::from("src/lib.rs"),
+                line: 3,
+                commit: "a".repeat(40),
+                text: "Second comment".into(),
+            },
+        ])
+    );
+
+    // If delivery fails, both drafts stay intact and no editor stays open.
+    page.update(
+        Action::Sent(outgoing.id, Err("the author stopped".into())),
+        true,
+    );
+    assert!(page.editing.is_none());
+    assert_eq!(
+        drafts(&page),
+        [
+            ("src/lib.rs", 1, "First comment"),
+            ("src/lib.rs", 3, "Second comment"),
+        ]
+    );
+}
+
+#[test]
+fn sending_a_review_after_clearing_the_only_draft_does_not_send_empty_review() {
+    for replacement in ["", "   "] {
+        let mut page = page_showing(&["src/lib.rs"]);
+        page.update(Action::Comment(0, 2), true);
+        write(&mut page, "Rename this");
+        page.update(Action::SaveDraft, true);
+
+        page.update(Action::EditDraft(0), true);
+        clear_editor(&mut page);
+        if !replacement.is_empty() {
+            write(&mut page, replacement);
+        }
+        moved_to(&mut page, "b");
+
+        let effects = page.update(Action::SendReview, true);
+        assert!(
+            sent_outgoing(&effects).is_none(),
+            "cleared draft must not send an empty review: {effects:?}"
+        );
+        assert!(page.sending().is_none());
+        assert!(page.editing.is_none());
+        assert!(page.drafts.is_empty());
+        assert!(!page.lines.contains(&Line::Editor));
+        assert!(!page.lines.contains(&Line::Draft(0)));
+        assert!(
+            reads_changes(&effects),
+            "held changes resume once the editor closes: {effects:?}"
+        );
+    }
+}
+
+#[test]
+fn sending_a_review_after_clearing_one_of_two_drafts_sends_only_the_remaining_draft() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    page.update(Action::Comment(0, 1), true);
+    write(&mut page, "First comment");
+    page.update(Action::Comment(0, 2), true);
+    write(&mut page, "Second comment");
+    page.update(Action::SaveDraft, true);
+
+    page.update(Action::EditDraft(0), true);
+    clear_editor(&mut page);
+
+    let effects = page.update(Action::SendReview, true);
+    assert!(page.editing.is_none());
+    assert!(!page.lines.contains(&Line::Editor));
+    assert!(page.lines.contains(&Line::Draft(0)));
+    assert!(!page.lines.contains(&Line::Draft(1)));
+    assert_eq!(drafts(&page), [("src/lib.rs", 2, "Second comment")]);
+    let outgoing = sent_outgoing(&effects).expect("remaining draft is sent");
+    assert_eq!(
+        outgoing.feedback,
+        Feedback::Review(vec![InlineComment {
+            file: PathBuf::from("src/lib.rs"),
+            line: 2,
+            commit: "a".repeat(40),
+            text: "Second comment".into(),
+        }])
+    );
+}
+
+#[test]
+fn sending_a_review_while_a_send_is_in_flight_leaves_the_open_editor_alone() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    page.update(Action::Comment(0, 1), true);
+    write(&mut page, "First comment");
+    page.update(Action::SaveDraft, true);
+    assert!(sent_outgoing(&page.update(Action::SendReview, true)).is_some());
+
+    page.update(Action::Comment(0, 3), true);
+    write(&mut page, "Next review");
+
+    let effects = page.update(Action::SendReview, true);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(page.editing.is_some());
+    assert_eq!(drafts(&page), [("src/lib.rs", 1, "First comment")]);
+}
+
+#[test]
+fn landing_a_review_closes_an_unchanged_open_editor_so_it_is_not_sent_twice() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    page.update(Action::Comment(0, 2), true);
+    write(&mut page, "Rename this");
+    page.update(Action::SaveDraft, true);
+
+    let outgoing =
+        sent_outgoing(&page.update(Action::SendReview, true)).expect("the review is sent");
+    // While the review is in flight, add another draft and open the sent one
+    // for editing without changing its text.
+    page.update(Action::Comment(0, 3), true);
+    write(&mut page, "Keep this");
+    page.update(Action::SaveDraft, true);
+    page.update(Action::EditDraft(0), true);
+    moved_to(&mut page, "b");
+    assert!(page.changes_wait());
+
+    let effects = page.update(Action::Sent(outgoing.id, Ok(receipt(&outgoing))), true);
+    assert!(page.editing.is_none());
+    assert!(!page.lines.contains(&Line::Editor));
+    assert_eq!(drafts(&page), [("src/lib.rs", 3, "Keep this")]);
+    assert_eq!(page.review_comment_count(), 1);
+    assert!(
+        reads_changes(&effects),
+        "held changes resume once the matching editor closes: {effects:?}"
+    );
+
+    // Sending again sends only the remaining draft, not the one already sent.
+    let next =
+        sent_outgoing(&page.update(Action::SendReview, true)).expect("remaining draft is sent");
+    assert_eq!(
+        next.feedback,
+        Feedback::Review(vec![InlineComment {
+            file: PathBuf::from("src/lib.rs"),
+            line: 3,
+            commit: "a".repeat(40),
+            text: "Keep this".into(),
+        }])
+    );
+
+    // Retrying a failed review while its draft is open unchanged closes the
+    // editor when the retry lands, leaving nothing to send a second time.
+    page.update(
+        Action::Sent(next.id, Err("the author stopped".into())),
+        true,
+    );
+    page.update(Action::EditDraft(0), true);
+    let retry = sent_outgoing(&page.update(Action::Retry, true)).expect("retry sends");
+    page.update(Action::Sent(retry.id, Ok(receipt(&retry))), true);
+    assert!(page.editing.is_none());
+    assert!(page.drafts.is_empty());
+    assert!(!page.lines.contains(&Line::Editor));
+    assert_eq!(page.review_comment_count(), 0);
+    assert!(sent_outgoing(&page.update(Action::SendReview, true)).is_none());
+}
+
+#[test]
+fn landing_a_review_keeps_an_open_editor_whose_text_changed_in_flight() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    page.update(Action::Comment(0, 2), true);
+    write(&mut page, "Rename this");
+    page.update(Action::SaveDraft, true);
+
+    let outgoing =
+        sent_outgoing(&page.update(Action::SendReview, true)).expect("the review is sent");
+    page.update(Action::EditDraft(0), true);
+    clear_editor(&mut page);
+    write(&mut page, "Rename to parse_config");
+
+    page.update(Action::Sent(outgoing.id, Ok(receipt(&outgoing))), true);
+    assert!(page.drafts.is_empty());
+    let editing = page.editing.as_ref().expect("edited comment stays open");
+    assert!(editing.replaces.is_none());
+    assert_eq!(editing.content.text().trim(), "Rename to parse_config");
+    assert!(page.lines.contains(&Line::Editor));
+    assert_eq!(page.review_comment_count(), 1);
+
+    let next = sent_outgoing(&page.update(Action::SendReview, true)).expect("edited draft sends");
+    assert_eq!(
+        next.feedback,
+        Feedback::Review(vec![InlineComment {
+            file: PathBuf::from("src/lib.rs"),
+            line: 2,
+            commit: "a".repeat(40),
+            text: "Rename to parse_config".into(),
+        }])
+    );
+
+    // Same text on a different line is not the comment just sent and stays open.
+    page.update(Action::Comment(0, 3), true);
+    write(&mut page, "Rename to parse_config");
+    page.update(Action::Sent(next.id, Ok(receipt(&next))), true);
+    let other = page
+        .editing
+        .as_ref()
+        .expect("comment on another line stays open");
+    assert_eq!(other.line, 3);
+    assert_eq!(other.content.text().trim(), "Rename to parse_config");
+    assert_eq!(page.review_comment_count(), 1);
+}
+
+#[test]
+fn review_comment_count_tracks_saved_drafts_and_open_editor_without_double_counting() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    assert_eq!(page.review_comment_count(), 0);
+
+    // An empty or whitespace-only new editor contributes nothing.
+    page.update(Action::Comment(0, 1), true);
+    assert_eq!(page.review_comment_count(), 0);
+    write(&mut page, "   ");
+    assert_eq!(page.review_comment_count(), 0);
+
+    // Non-empty unsaved text is counted.
+    clear_editor(&mut page);
+    write(&mut page, "First comment");
+    assert_eq!(page.review_comment_count(), 1);
+
+    // Saving keeps the count at 1.
+    page.update(Action::SaveDraft, true);
+    assert_eq!(page.review_comment_count(), 1);
+
+    // A second unsaved comment in an open editor increases the count to 2.
+    page.update(Action::Comment(0, 3), true);
+    assert_eq!(page.review_comment_count(), 1);
+    write(&mut page, "Second comment");
+    assert_eq!(page.review_comment_count(), 2);
+
+    // Cancelling the second comment returns the count to 1.
+    page.update(Action::CancelDraft, true);
+    assert_eq!(page.review_comment_count(), 1);
+
+    // Editing an already-saved draft does not double-count it.
+    page.update(Action::EditDraft(0), true);
+    assert_eq!(page.review_comment_count(), 1);
+    write(&mut page, "Updated: ");
+    assert_eq!(page.review_comment_count(), 1);
+
+    // Clearing the only saved draft in the editor drops the count to 0.
+    clear_editor(&mut page);
+    assert_eq!(page.review_comment_count(), 0);
+    page.update(Action::CancelDraft, true);
+    assert_eq!(page.review_comment_count(), 1);
+
+    // Clearing one of two saved drafts drops the count from 2 to 1.
+    page.update(Action::Comment(0, 2), true);
+    write(&mut page, "Second comment");
+    page.update(Action::SaveDraft, true);
+    assert_eq!(page.review_comment_count(), 2);
+    page.update(Action::EditDraft(0), true);
+    clear_editor(&mut page);
+    assert_eq!(page.review_comment_count(), 1);
+}
+
+#[test]
+fn viewing_a_pull_request_carries_the_candidate_project_and_number() {
+    let candidate = candidate(1, "Fix", 100);
+    let project = candidate.project.clone();
+    let mut page = Page::new(candidate.id, Some(candidate), Vec::new());
+
+    let url = "https://github.com/acme/atlas/pull/42".to_owned();
+    let effects = page.update(
+        Action::ViewPullRequest {
+            number: Some(42),
+            url: url.clone(),
+        },
+        true,
+    );
+    assert!(
+        matches!(
+            &effects[..],
+            [Effect::OpenPullRequest {
+                project: Some(effect_project),
+                number: Some(42),
+                url: effect_url,
+            }] if *effect_project == project && *effect_url == url
+        ),
+        "{effects:?}"
+    );
+
+    // Promoted CTA and timeline PR links pass `number: None` and parse it from the URL.
+    let effects = page.update(
+        Action::ViewPullRequest {
+            number: None,
+            url: url.clone(),
+        },
+        true,
+    );
+    assert!(
+        matches!(
+            &effects[..],
+            [Effect::OpenPullRequest {
+                project: Some(effect_project),
+                number: Some(42),
+                url: effect_url,
+            }] if *effect_project == project && *effect_url == url
+        ),
+        "{effects:?}"
+    );
+
+    // Non-GitHub URLs still emit OpenPullRequest with `number: None`.
+    let custom = "https://example.com/pr".to_owned();
+    let effects = page.update(
+        Action::ViewPullRequest {
+            number: None,
+            url: custom.clone(),
+        },
+        true,
+    );
+    assert!(
+        matches!(
+            &effects[..],
+            [Effect::OpenPullRequest {
+                project: Some(effect_project),
+                number: None,
+                url: effect_url,
+            }] if *effect_project == project && *effect_url == custom
+        ),
+        "{effects:?}"
+    );
+
+    // Non-PR markdown links continue to use OpenUrl.
+    let docs = "https://example.com/docs".to_owned();
+    let effects = page.update(Action::OpenUrl(docs.clone()), true);
+    assert!(
+        matches!(&effects[..], [Effect::OpenUrl(effect_url)] if *effect_url == docs),
+        "{effects:?}"
+    );
 }

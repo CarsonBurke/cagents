@@ -419,7 +419,7 @@ pub(super) fn unsandboxed_notice(
     why: cagents_browser::protocol::Unsandboxed,
     host: Option<&std::path::Path>,
 ) -> TransientNotice {
-    use cagents::pull_request_signals::shell_quote;
+    use cagents::process::shell_quote;
     use cagents_browser::protocol::Unsandboxed;
     let fix = match why {
         Unsandboxed::AppArmor => match host.and_then(installation_prefix) {

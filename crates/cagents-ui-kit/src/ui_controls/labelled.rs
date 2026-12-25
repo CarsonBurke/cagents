@@ -1,4 +1,4 @@
-//! A passive glyph that tells assistive technology what it shows.
+//! Passive content that tells assistive technology what it shows.
 
 use std::borrow::Cow;
 
@@ -22,12 +22,29 @@ pub fn labelled<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(Labelled {
         content: content.into(),
+        role: Role::Image,
         label: label.into(),
+    })
+}
+
+/// Gives assistive technology `words` as text in place of `content`, for text
+/// that reads better in other words than it is drawn in, such as a shortcut's
+/// key caps. As for [`labelled`], wrap only passive content.
+pub fn spoken<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    words: impl Into<Cow<'a, str>>,
+) -> Element<'a, Message> {
+    Element::new(Labelled {
+        content: content.into(),
+        // What text itself is.
+        role: Role::Paragraph,
+        label: words.into(),
     })
 }
 
 struct Labelled<'a, Message> {
     content: Element<'a, Message>,
+    role: Role,
     label: Cow<'a, str>,
 }
 
@@ -161,7 +178,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Labelled<'_, Message> {
         _cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
         let bounds = layout.bounds() - layout.virtual_offset();
-        let mut node = Node::new(Role::Image);
+        let mut node = Node::new(self.role);
         node.set_label(self.label.to_string());
         node.set_bounds(Rect::new(
             f64::from(bounds.x),
