@@ -687,3 +687,248 @@ fn a_read_ahead_is_joined_once_and_dropped_when_overtaken() {
     drop(app.update_automation_ui(Action::InspectRun(RunId::new())));
     assert!(app.automation_reads_ahead.take(&history).is_none());
 }
+
+fn open_dirty_draft_prompt(
+    app: &mut Cagents,
+    frames: &mut super::super::tests::AppFrames,
+    trigger: Action,
+) -> u64 {
+    let start = app.update(Message::AutomationUi(Action::New));
+    frames.settle(app, start);
+    assert_eq!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+    let edit = app.update(Message::AutomationUi(Action::Field(
+        crate::automation_ui::Field::Name,
+        "Unsaved automation".into(),
+    )));
+    frames.settle(app, edit);
+    assert!(app.automation_ui.draft_dirty());
+    let prompt = app.update(Message::AutomationUi(trigger));
+    frames.settle(app, prompt);
+    assert!(app.automation_ui.draft_dialog_open());
+    assert_eq!(
+        frames.focused,
+        Some(crate::automation_ui::draft_dialog_focus_id())
+    );
+    let Some(Action::KeepDraft(generation)) = app.automation_ui.keep_draft_action() else {
+        panic!("discard prompt must be open");
+    };
+    generation
+}
+
+/// Discarding an automation draft closes the modal and restores keyboard focus
+/// whether the deferred action finishes locally or issues a daemon request.
+#[test]
+fn discarding_automation_draft_restores_keyboard_focus() {
+    use super::super::tests::AppFrames;
+    use iced::futures::{FutureExt, StreamExt};
+
+    // Closing the draft returns None from automation_ui.update.
+    let mut app = open_automations();
+    let card = app.workspace.focused().unwrap();
+    let expected = app.card_keyboard_focus(card);
+    let mut frames = AppFrames::new();
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::CancelEdit);
+
+    let discard = app.update(Message::AutomationUi(Action::DiscardDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(!app.automation_ui.has_draft());
+    frames.settle(&mut app, discard);
+    assert_eq!(frames.focused, Some(expected));
+
+    // Switching to another automation returns Some(Effect::Request).
+    let mut app = open_automations();
+    let card = app.workspace.focused().unwrap();
+    let expected = app.card_keyboard_focus(card);
+    let mut frames = AppFrames::new();
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::Select(Uuid::new_v4()));
+
+    let discard = app.update(Message::AutomationUi(Action::DiscardDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(!app.automation_ui.has_draft());
+    let first = iced::runtime::task::into_stream(discard)
+        .expect("discarding while switching automations must restore keyboard focus")
+        .next()
+        .now_or_never();
+    let Some(Some(iced::runtime::Action::Widget(focus))) = first else {
+        panic!("keyboard focus restoration must run before the follow-up request");
+    };
+    let focus = iced::advanced::widget::operate(focus).map(|()| unreachable!());
+    frames.settle(&mut app, focus);
+    assert_eq!(frames.focused, Some(expected));
+}
+
+/// When another modal sits beneath the draft discard prompt, keeping or
+/// replacing the draft restores focus onto that remaining modal rather than
+/// moving focus to the editor behind it.
+#[test]
+fn closing_automation_draft_prompt_focuses_covered_modal_instead_of_editor() {
+    use super::super::tests::AppFrames;
+
+    // KeepDraft with Resume open underneath.
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::CancelEdit);
+    app.resume_ui.open = true;
+    assert_eq!(app.top_modal(), Some(ModalLayer::AutomationDraft));
+
+    let keep = app.update(Message::AutomationUi(Action::KeepDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(app.automation_ui.has_draft());
+    assert_eq!(app.top_modal(), Some(ModalLayer::Resume));
+    frames.settle(&mut app, keep);
+    assert_eq!(frames.focused, Some(resume_ui::focus_id()));
+    assert_ne!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+
+    // Escape (dismiss_top_modal) with Device open underneath.
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let _ = open_dirty_draft_prompt(&mut app, &mut frames, Action::CancelEdit);
+    app.device_ui.open = true;
+    assert_eq!(app.top_modal(), Some(ModalLayer::AutomationDraft));
+
+    let dismissed = app.dismiss_top_modal();
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(app.automation_ui.has_draft());
+    assert_eq!(app.top_modal(), Some(ModalLayer::Device));
+    frames.settle(&mut app, dismissed);
+    assert_eq!(frames.focused, Some(app.device_dialog_focus()));
+    assert_ne!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+
+    // DiscardDraft followed by New (has_draft() stays true) with Resume open underneath.
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::New);
+    app.resume_ui.open = true;
+    assert_eq!(app.top_modal(), Some(ModalLayer::AutomationDraft));
+
+    let discard = app.update(Message::AutomationUi(Action::DiscardDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(app.automation_ui.has_draft());
+    assert_eq!(app.top_modal(), Some(ModalLayer::Resume));
+    frames.settle(&mut app, discard);
+    assert_eq!(frames.focused, Some(resume_ui::focus_id()));
+    assert_ne!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+}
+
+/// With no other modal open, keeping a draft or discarding it into a new draft
+/// returns keyboard focus to the draft instructions editor.
+#[test]
+fn keeping_automation_draft_focuses_editor_when_no_other_modal_is_open() {
+    use super::super::tests::AppFrames;
+
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::CancelEdit);
+
+    let keep = app.update(Message::AutomationUi(Action::KeepDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(app.automation_ui.has_draft());
+    assert!(!app.modal_is_open());
+    frames.settle(&mut app, keep);
+    assert_eq!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+
+    // Discarding into Action::New also focuses the fresh draft editor.
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::New);
+
+    let discard = app.update(Message::AutomationUi(Action::DiscardDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(app.automation_ui.has_draft());
+    assert!(!app.modal_is_open());
+    frames.settle(&mut app, discard);
+    assert_eq!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+}
+
+/// Opening or closing the automation draft discard prompt while covered by a
+/// higher-precedence modal leaves keyboard focus untouched inside that
+/// covering modal.
+#[test]
+fn automation_draft_prompt_behind_higher_modal_preserves_covering_focus() {
+    use super::super::tests::AppFrames;
+
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let start = app.update(Message::AutomationUi(Action::New));
+    frames.settle(&mut app, start);
+    let edit = app.update(Message::AutomationUi(Action::Field(
+        crate::automation_ui::Field::Name,
+        "Unsaved automation".into(),
+    )));
+    frames.settle(&mut app, edit);
+    assert!(app.automation_ui.draft_dirty());
+
+    // TransientWorkClose sits above AutomationDraft in ModalLayer::ALL. Keep
+    // its close-without-saving view mounted so its non-default button stays
+    // present even after the automation draft is discarded.
+    app.dialogs.transient_work_close = Some(window::Id::unique());
+    app.dialogs.close_save_error = Some("Disk full".into());
+    assert_eq!(app.top_modal(), Some(ModalLayer::TransientWorkClose));
+    assert_eq!(
+        app.nested_modal_focus_target(),
+        Some(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
+    );
+
+    // Place focus on a non-default control inside TransientWorkClose so any
+    // spurious focus_after_dialog() would visibly reset it to Cancel.
+    let discard_close = widget::Id::new(TRANSIENT_CLOSE_DISCARD);
+    frames.settle(
+        &mut app,
+        iced::widget::operation::focus(discard_close.clone()).map(cosmic::Action::App),
+    );
+    assert_eq!(frames.focused, Some(discard_close.clone()));
+
+    // Opening AutomationDraft while covered must not steal or blur focus.
+    let opened = app.update_automation_ui(Action::CancelEdit);
+    assert!(app.automation_ui.draft_dialog_open());
+    assert_eq!(app.top_modal(), Some(ModalLayer::TransientWorkClose));
+    frames.settle(&mut app, opened);
+    assert_eq!(frames.focused, Some(discard_close.clone()));
+
+    // Closing AutomationDraft via KeepDraft while covered must not reset focus
+    // inside TransientWorkClose or move it to the draft editor behind it.
+    let Some(Action::KeepDraft(generation)) = app.automation_ui.keep_draft_action() else {
+        panic!("discard prompt must be open");
+    };
+    let kept = app.update(Message::AutomationUi(Action::KeepDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(app.automation_ui.has_draft());
+    assert_eq!(app.top_modal(), Some(ModalLayer::TransientWorkClose));
+    frames.settle(&mut app, kept);
+    assert_eq!(frames.focused, Some(discard_close.clone()));
+
+    // Re-opening and closing AutomationDraft via DiscardDraft while covered
+    // must likewise leave focus on the same control inside TransientWorkClose.
+    let reopened = app.update_automation_ui(Action::CancelEdit);
+    assert!(app.automation_ui.draft_dialog_open());
+    frames.settle(&mut app, reopened);
+    assert_eq!(frames.focused, Some(discard_close.clone()));
+
+    let Some(Action::KeepDraft(generation)) = app.automation_ui.keep_draft_action() else {
+        panic!("discard prompt must be open");
+    };
+    let discarded = app.update(Message::AutomationUi(Action::DiscardDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(!app.automation_ui.has_draft());
+    assert_eq!(app.top_modal(), Some(ModalLayer::TransientWorkClose));
+    frames.settle(&mut app, discarded);
+    assert_eq!(frames.focused, Some(discard_close));
+}
