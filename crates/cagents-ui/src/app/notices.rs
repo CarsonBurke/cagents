@@ -751,6 +751,18 @@ pub(super) fn damaged_window_notice(kept: &std::path::Path) -> TransientNotice {
     ))
 }
 
+/// This window opened without the panes it showed last, because it stopped
+/// each time it opened with them.
+pub(super) fn keeps_stopping_notice() -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Background,
+        "cagents kept stopping as it opened, so it didn't show your last panes this time.",
+    )
+    .with_details(
+        "They are in the sidebar, and nothing is lost. If cagents stops again when you open one of them, that pane is the cause.",
+    )
+}
+
 /// Says that panes this window showed of other devices are missing from it,
 /// if `unread` layouts of theirs could not be restored. Not a count of
 /// devices: a damaged value may have held any number of them.

@@ -58,16 +58,18 @@ fn fixture(root: &Path) -> Cagents {
 /// Use the same snapshot and WindowView save boundaries as shutdown, then
 /// reopen the actual SQLite store. No runtime tasks or providers are executed.
 fn restart(app: Cagents, database: &Path, legacy_view: bool) -> Cagents {
-    restart_with(app, database, legacy_view, None)
+    restart_with(app, database, legacy_view, None, false)
 }
 
 /// `scope_project` stands in for the project init reads from the saved
-/// scope's worktree record, which outlives its sidebar row.
+/// scope's worktree record, which outlives its sidebar row. With `home` the
+/// window kept stopping before.
 fn restart_with(
     mut app: Cagents,
     database: &Path,
     legacy_view: bool,
     scope_project: Option<ProjectId>,
+    home: bool,
 ) -> Cagents {
     let boot = BootId::new("window-view-fixture");
     let (session, _) = SessionRuntime::open(database, boot.clone()).unwrap();
@@ -104,7 +106,8 @@ fn restart_with(
     session.shutdown();
     drop(session);
     let (session, state) = SessionRuntime::open(database, boot).unwrap();
-    let view: WindowView = serde_json::from_str(
+    let mut state = state.unwrap();
+    let mut view: WindowView = serde_json::from_str(
         &session
             .operation_store()
             .load_window_view()
@@ -112,12 +115,15 @@ fn restart_with(
             .unwrap(),
     )
     .unwrap();
+    if home {
+        show_home(&mut state, Some(&mut view));
+    }
     let mut restored = context_inspector_test_app(false);
     restored.sidebar_model = app.sidebar_model.clone();
     // Startup seeds these boundaries from all catalog records, including
     // retired worktrees whose panes must stay separate from the parent.
     restored.known_worktree_roots = app.known_worktree_roots.clone();
-    restored.durable = Arc::new(state.unwrap());
+    restored.durable = Arc::new(state);
     restored.workspace = Cagents::rebuild_workspace(&restored.durable);
     restored.workspace.resize_viewport(300.0);
     // These presentation values are applied by init before scope restoration.
@@ -347,6 +353,47 @@ fn selected_worktree_and_channel_restore_their_focused_pane_from_stores() {
         // Back where it was saved, the panel keeps its worktree-local state.
         assert_eq!(restored.sidebar_state.files_query(), "kept");
     }
+}
+
+/// What a window showed can be what ends it at every start. Opened on Home it
+/// shows none of it, and has all of it still.
+#[test]
+fn a_window_that_kept_stopping_opens_on_home_with_every_pane_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = fixture(directory.path());
+    let project = app.sidebar_model.projects[0].id;
+    let root = app.sidebar_model.projects[0].worktrees[0].path.clone();
+    let pane = terminal(&root);
+    let id = ChannelId::new();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards = vec![pane.clone()].into();
+    durable.focused = Some(pane.id);
+    durable.active_channel = Some(id);
+    durable
+        .chat_drafts
+        .insert(pane.id, "half a sentence".into());
+    durable.channels.push(ProjectChannel {
+        id,
+        project_id: project,
+        title: "Release review".into(),
+        title_source: Default::default(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![pane.id],
+        focused: Some(pane.id),
+        checkout: None,
+    });
+    drop(app.restore_worktree_scope());
+    let database = directory.path().join("window.sqlite3");
+    let mut restored = restart_with(app, &database, false, None, true);
+    assert_eq!(restored.active_workspace, None);
+    assert_eq!(restored.durable.active_channel, None);
+    assert!(restored.workspace.cards().is_empty());
+    assert_eq!(restored.durable.channels[0].cards, [pane.id]);
+    assert_eq!(restored.durable.chat_drafts[&pane.id], "half a sentence");
+
+    drop(restored.select_channel(id));
+    assert_eq!(restored.workspace.focused(), Some(pane.id));
 }
 
 /// The Agents page was a layout of this pane, which no store ever recorded: a
@@ -585,7 +632,7 @@ fn removed_saved_worktree_restores_its_live_project_or_home_from_store() {
         durable.card_scopes.insert(main.id, primary.clone());
         durable.worktree_focus.insert(primary.clone(), main.id);
         let database = directory.path().join(format!("{name}.sqlite3"));
-        let restored = restart_with(app, &database, false, recorded.then_some(project));
+        let restored = restart_with(app, &database, false, recorded.then_some(project), false);
         let survives = nested || recorded;
         let expected = survives.then_some(primary);
         assert_eq!(restored.active_workspace, expected, "{name}");
