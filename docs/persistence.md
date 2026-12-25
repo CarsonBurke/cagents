@@ -832,6 +832,25 @@ stores, so an old copy can never feed a later upgrade or seed.
   in order, with how each came out and the run that took it. The 71 → 70 step
   drops the table and removes the automations it triggers, which an older
   daemon can't read.
+- Schema 72 keeps an agent's sandbox setting (`agent_policies.sandbox`):
+  whether every launch of it starts in its provider's sandbox, as the agent
+  that started it on the same computer does. `NULL` is an agent an earlier
+  version accepted, or one whose setting couldn't be told when it was
+  accepted. Its next launch works the setting out from the agents and terminals
+  that led to it, and keeps it unless the Work board, which knows the agents a
+  person gave their task, couldn't be read. An older daemon drops unknown
+  fields from the agent records it saves, but never saves a request again, so
+  the 72 → 71 step moves the setting into the agent's first request, from
+  which the upgrade takes it back. `agent_policies.within_lead` keeps whether
+  an agent on the same computer started it, whose permission mode then bounds
+  its first start. The 72 → 71 step drops it, and `NULL` counts as started by
+  an agent unless the Work board says a person gave it its task, or its record
+  names no permission mode, as earlier versions always gave one to an agent
+  that another started. Its sandbox setting is worked out by the same rule. The
+  step ends a prompt not yet sent to an agent without a session as cancelled,
+  with the reason and the prompt's text, up to 4,000 characters, where `within_lead` is
+  set or the agent is an Antigravity one that is to start in the sandbox. Only
+  the run's result says so.
 - An added field needs no step: a reader skips it. An automation's
   `account_chosen`, whether someone chose the account it names, is absent from
   definitions saved before it was kept, and an older daemon drops it from those

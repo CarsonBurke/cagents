@@ -19,6 +19,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
             sandbox: None,
             provider_sandbox: false,
             unproven_origin: false,
+            keeps_sandbox: KeepsSandbox::No,
         });
         let modes = provider
             .permission_modes()
@@ -33,6 +34,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
                 sandbox: None,
                 provider_sandbox: false,
                 unproven_origin: false,
+                keeps_sandbox: KeepsSandbox::No,
             });
         }
     }
@@ -45,6 +47,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
         sandbox: None,
         provider_sandbox: false,
         unproven_origin: false,
+        keeps_sandbox: KeepsSandbox::No,
     });
     for ceiling in ceilings {
         assert_eq!(
@@ -665,6 +668,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
             sandbox: None,
             provider_sandbox: false,
             unproven_origin: false,
+            keeps_sandbox: KeepsSandbox::No,
         },
         Ceiling::confirmed(Provider::Omp, Some("write")),
     ];
@@ -679,6 +683,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
                 sandbox: None,
                 provider_sandbox: false,
                 unproven_origin: false,
+                keeps_sandbox: KeepsSandbox::No,
             });
         }
     }
@@ -691,6 +696,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
             sandbox: None,
             provider_sandbox: false,
             unproven_origin: false,
+            keeps_sandbox: KeepsSandbox::No,
         });
         let named = provider
             .permission_modes()
@@ -706,6 +712,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
                 sandbox: None,
                 provider_sandbox: false,
                 unproven_origin: false,
+                keeps_sandbox: KeepsSandbox::No,
             });
         }
     }
@@ -770,6 +777,7 @@ fn a_refusal_names_the_mode_an_omitted_one_gives() {
         sandbox: None,
         provider_sandbox: false,
         unproven_origin: false,
+        keeps_sandbox: KeepsSandbox::No,
     };
     assert_eq!(
         never.child(Provider::Codex, Some("never/danger-full-access")),
@@ -1177,8 +1185,7 @@ fn a_restriction_caps_the_ceiling_at_asking() {
         Ceiling::confirmed(Provider::Antigravity, Some(BYPASS)).restricted(Restriction::Sandbox);
     assert_eq!(sandboxed.tier(), Tier::AutoEdit);
     assert!(!sandboxed.may_approve());
-    assert!(sandboxed.requires_sandbox(Provider::Antigravity));
-    assert!(!sandboxed.requires_sandbox(Provider::Claude));
+    assert_eq!(sandboxed.keeps_sandbox(), KeepsSandbox::Yes);
     assert_eq!(
         sandboxed.child(Provider::Antigravity, None).as_deref(),
         Ok(BYPASS)
@@ -1233,7 +1240,7 @@ fn a_bypassed_antigravity_terminal_follows_its_account_settings() {
     std::fs::write(&settings, r#"{"enableTerminalSandbox": true}"#).unwrap();
     let sandboxed = bypass();
     assert_eq!(sandboxed.tier(), Tier::AutoEdit);
-    assert!(sandboxed.requires_sandbox(Provider::Antigravity));
+    assert_eq!(sandboxed.keeps_sandbox(), KeepsSandbox::Yes);
     assert_eq!(
         sandboxed.child(Provider::Antigravity, None).as_deref(),
         Ok(BYPASS)
@@ -2230,7 +2237,7 @@ fn a_sandboxed_antigravity_conversation_cannot_delegate_unsandboxed_bypass() {
         let sandboxed = Ceiling::conversation(Provider::Antigravity, Some(mode), &recipe);
         assert_eq!(sandboxed.tier(), Tier::AutoEdit);
         assert!(!sandboxed.may_approve());
-        assert!(sandboxed.requires_sandbox(Provider::Antigravity));
+        assert_eq!(sandboxed.keeps_sandbox(), KeepsSandbox::Yes);
         assert_eq!(
             sandboxed.child(Provider::Antigravity, None).as_deref(),
             Ok(mode)
@@ -2258,7 +2265,7 @@ fn a_sandboxed_antigravity_conversation_cannot_delegate_unsandboxed_bypass() {
     recipe.arguments.clear();
     let unrestricted = Ceiling::conversation(Provider::Antigravity, Some(BYPASS), &recipe);
     assert!(unrestricted.may_approve());
-    assert!(!unrestricted.requires_sandbox(Provider::Antigravity));
+    assert_eq!(unrestricted.keeps_sandbox(), KeepsSandbox::No);
     assert_eq!(
         unrestricted.child(Provider::Antigravity, None).as_deref(),
         Ok(BYPASS)
@@ -2280,7 +2287,7 @@ fn a_restricted_antigravity_terminal_cannot_delegate_auto() {
     };
     let sandboxed = Ceiling::launched(&recipe(&["--mode", "auto", "--sandbox"]));
     assert_eq!(sandboxed.tier(), Tier::AutoEdit);
-    assert!(sandboxed.requires_sandbox(Provider::Antigravity));
+    assert_eq!(sandboxed.keeps_sandbox(), KeepsSandbox::Yes);
     assert_eq!(
         sandboxed
             .child(Provider::Antigravity, Some("auto"))
@@ -2543,6 +2550,31 @@ fn within_picks_stricter_mode_within_the_same_tier() {
     assert_eq!(dont_ask.clone().within(unranked), dont_ask);
 }
 
+#[test]
+fn a_ceiling_keeps_to_a_sandbox_through_any_provider() {
+    let confirmed = |provider| Ceiling::confirmed(provider, Some("default"));
+    let sandboxed = confirmed(Provider::Antigravity).restricted(Restriction::Sandbox);
+    let unreadable = confirmed(Provider::Antigravity).restricted(Restriction::UnreadableSettings);
+    for provider in Provider::ALL {
+        let own = confirmed(provider);
+        assert_eq!(own.keeps_sandbox(), KeepsSandbox::No, "{provider:?}");
+        for (other, kept) in [
+            (&sandboxed, KeepsSandbox::Yes),
+            (&unreadable, KeepsSandbox::Unknown),
+            (&Ceiling::unknown(), KeepsSandbox::Unknown),
+        ] {
+            let inner = own.clone().within(other.clone());
+            assert_eq!(inner.keeps_sandbox(), kept, "{provider:?}");
+            let outer = other.clone().within(own.clone());
+            assert_eq!(outer.keeps_sandbox(), kept, "{provider:?}");
+        }
+    }
+    assert_eq!(
+        unreadable.within(sandboxed).keeps_sandbox(),
+        KeepsSandbox::Yes
+    );
+}
+
 #[cfg(feature = "host")]
 #[test]
 fn terminal_launch_snapshot_captures_file_settings_and_skips_lazy_providers() {
@@ -2638,4 +2670,27 @@ fn unknown_or_non_provider_child_ceiling_disables_unconfined_bypass() {
             .allows_unconfined_bypass()
     );
     assert!(!claude_plan.within(child_shell).allows_unconfined_bypass());
+}
+
+/// A ceiling of which only a part is known differs from one of which nothing
+/// is, also where the mode of the known part is no longer named.
+#[cfg(feature = "host")]
+#[test]
+fn a_partly_known_ceiling_is_told_apart_from_an_unknown_one() {
+    let unknown = Ceiling::unknown;
+    assert!(!unknown().names_mode());
+    for mode in ["plan", "default", "acceptEdits", "bypassPermissions"] {
+        let known = Ceiling::confirmed(Provider::Claude, Some(mode));
+        assert!(known.names_mode(), "{mode}");
+        for partly in [
+            unknown().within(known.clone()),
+            known.clone().within(unknown()),
+        ] {
+            assert_ne!(partly, unknown(), "{mode}");
+            assert!(partly.tier() <= Tier::Ask, "{mode}");
+        }
+    }
+    let silent = Ceiling::confirmed(Provider::Claude, None);
+    assert!(!silent.names_mode());
+    assert_ne!(silent, unknown());
 }

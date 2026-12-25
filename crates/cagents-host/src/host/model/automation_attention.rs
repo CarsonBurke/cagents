@@ -1351,9 +1351,12 @@ mod tests {
                     }
                 }
                 // Schema 69 adds whether a run was asked to stop, which one under
-                // way may have been, and the mode an agent had.
+                // way may have been, and the mode an agent had. Schema 72 adds
+                // its sandbox setting and whether an agent started it.
                 if table == "agent_policies" {
                     for policy in &mut after {
+                        assert_eq!(policy.pop(), Some(rusqlite::types::Value::Null));
+                        assert_eq!(policy.pop(), Some(rusqlite::types::Value::Null));
                         assert_eq!(policy.pop(), Some(rusqlite::types::Value::Null));
                     }
                 }

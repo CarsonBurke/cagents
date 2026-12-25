@@ -720,6 +720,15 @@ pub(super) fn start_publishing(
             effort.as_deref(),
         );
     }
+    // The issued descriptor stays as it is: this start alone names the switch.
+    let assumes_sandbox = process_launch.provider == Provider::Antigravity
+        && super::super::agent_execution::sandbox::keep(
+            host,
+            [session.id, requested_source.id],
+            process_launch.session_id.as_deref(),
+            &mut process_launch.recipe,
+        )
+        .map_err(retryable_unavailable)?;
     let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
@@ -829,9 +838,13 @@ pub(super) fn start_publishing(
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
-    initial
-        .events
-        .extend(untrusted.clone().map(chat::Event::Item));
+    initial.events.extend(
+        untrusted
+            .clone()
+            .into_iter()
+            .chain(assumes_sandbox.then(super::super::agent_execution::sandbox::notice))
+            .map(chat::Event::Item),
+    );
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     if terminate_source && source.is_none() {
         return Err(error("Source termination requires an exact host proof"));
