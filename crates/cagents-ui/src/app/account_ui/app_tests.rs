@@ -5501,6 +5501,7 @@ fn code_home_ready(recovery: BlockedCodeRecovery, key: uuid::Uuid) -> Message {
         provider: Provider::Codex,
         device: true,
         recovery: Some(recovery),
+        left_out: Vec::new(),
         result: Ok((
             key,
             PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string()),
@@ -5519,6 +5520,7 @@ fn blocked_code_preparation_belongs_to_one_click_and_one_completion() {
             provider: Provider::Codex,
             device: true,
             recovery: Some(recovery),
+            left_out: Vec::new(),
             result: Err("fixture preparation error".into()),
         })
     };
@@ -6015,7 +6017,7 @@ fn sign_ins_left_pending_are_taken_up_only_when_no_window_can_still_run_them() {
     registry.begin(Provider::Codex, young, now - 60_000);
     registry.begin(Provider::Claude, old, now - 2 * RECOVER_AFTER);
     app.account_ui.set_registry(registry);
-    app.recover_logins();
+    let _ = app.recover_logins();
     let keys: Vec<_> = app
         .account_ui
         .logins
@@ -10050,4 +10052,137 @@ async fn pressing_install_again_opens_the_install_wherever_it_is() {
         "{} messages",
         sent.len()
     );
+}
+
+#[test]
+fn an_account_added_without_a_key_from_the_settings_says_so() {
+    let ready = |provider: Provider, left_out: &[&str]| {
+        let key = uuid::Uuid::from_u128(901);
+        let home = PathBuf::from("/cagents-fixture/accounts/claude").join(key.to_string());
+        Message::AccountUi(Action::HomeReady {
+            provider,
+            device: false,
+            recovery: None,
+            left_out: left_out.iter().map(|name| (*name).to_owned()).collect(),
+            result: Ok((key, home, "/opt/bin/claude".into(), None)),
+        })
+    };
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(ready(
+        Provider::Claude,
+        &["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
+    ));
+    assert_eq!(app.account_ui.logins.len(), 1);
+    assert_eq!(
+        notice_messages(&app),
+        [
+            "Your Claude settings were copied without an API key and a gateway address (ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL), so the account uses the sign-in you choose."
+        ]
+    );
+
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(ready(Provider::Claude, &[]));
+    assert_eq!(app.account_ui.logins.len(), 1);
+    assert!(notice_messages(&app).is_empty());
+
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(ready(Provider::Codex, &["model_provider"]));
+    assert_eq!(
+        notice_messages(&app),
+        [
+            "This account has its own copy of your Codex configuration without another model provider (model_provider), so it uses the sign-in you choose. Later changes to your config.toml don't reach the copy."
+        ]
+    );
+}
+
+#[test]
+fn a_sign_in_taken_up_again_says_what_its_account_was_made_without() {
+    let mut app = context_inspector_test_app(false);
+    let key = pending_login(&mut app, 15);
+    let _ = app.update(Message::AccountUi(Action::LoginLeftOut {
+        key,
+        left_out: vec!["ANTHROPIC_API_KEY".into()],
+    }));
+    let messages = notice_messages(&app);
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("without an API key (ANTHROPIC_API_KEY)"));
+
+    // Its terminal came back with the window, so its files are read again,
+    // once.
+    let mut app = context_inspector_test_app(false);
+    let homes = Homes::at("/cagents-fixture/accounts");
+    let home = homes.path(Provider::Claude, key);
+    app.account_ui.homes = Some(homes);
+    let _ = app.update(Message::AccountUi(Action::HomeReady {
+        provider: Provider::Claude,
+        device: false,
+        recovery: None,
+        left_out: Vec::new(),
+        result: Ok((key, home, "/opt/bin/claude".into(), None)),
+    }));
+    app.account_ui.logins.clear();
+    let mut registry = app.account_ui.registry.clone();
+    registry.begin(Provider::Claude, key, now_ms());
+    app.account_ui.set_registry(registry);
+    assert_eq!(app.recover_logins().units(), 1);
+    assert_eq!(app.account_ui.logins.len(), 1);
+    assert!(!app.account_ui.logins[0].recovered);
+    assert_eq!(app.recover_logins().units(), 0);
+
+    // Settled while its files were being read.
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(Message::AccountUi(Action::LoginLeftOut {
+        key,
+        left_out: vec!["ANTHROPIC_API_KEY".into()],
+    }));
+    assert!(notice_messages(&app).is_empty());
+}
+
+#[test]
+fn a_cancelled_sign_in_says_nothing_of_what_its_account_was_made_without() {
+    let mut app = context_inspector_test_app(false);
+    let original = blocked_codex_login(&mut app);
+    let recovery = prepare_blocked_code(&mut app, original);
+    let _ = app.update(Message::AccountUi(Action::CancelLogin(original)));
+    let before = notice_messages(&app);
+    let key = uuid::Uuid::from_u128(621);
+    let _ = app.update(Message::AccountUi(Action::HomeReady {
+        provider: Provider::Codex,
+        device: true,
+        recovery: Some(recovery),
+        left_out: vec!["model_provider".into()],
+        result: Ok((
+            key,
+            PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string()),
+            "/tools/codex".into(),
+            None,
+        )),
+    }));
+    let login = app.account_ui.logins.last().unwrap();
+    assert_eq!((login.key, login.phase), (key, LoginPhase::Discarding));
+    assert_eq!(notice_messages(&app), before);
+}
+
+#[test]
+fn settings_that_keep_an_account_from_being_added_are_to_be_corrected_first() {
+    let error = "Codex's config.toml is not valid TOML, so it is refused";
+    let correct = "Correct your config.toml, then add the account again.";
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(Message::AccountUi(Action::HomeReady {
+        provider: Provider::Codex,
+        device: true,
+        recovery: None,
+        left_out: Vec::new(),
+        result: Err(format!(
+            "Its home could not be created and recorded: {error}"
+        )),
+    }));
+    assert_eq!(notice_messages(&app), [correct]);
+
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(Message::AccountUi(Action::RemoteHomeReady(
+        Provider::Codex,
+        Err(RequestError::Failed(error.into())),
+    )));
+    assert_eq!(notice_messages(&app), [correct]);
 }
