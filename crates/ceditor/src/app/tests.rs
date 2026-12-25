@@ -3127,6 +3127,30 @@ fn a_late_definition_neither_changes_tabs_nor_overtakes_a_newer_jump() {
     assert_eq!(caret(&app, card), Some((1, 6)));
 }
 
+/// A server counts a file's first line without its byte order mark, as the
+/// editor does, so a definition there opens at its name.
+#[test]
+fn a_location_after_a_byte_order_mark_opens_at_its_column() {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let (mut app, directory, card, _doc) = completion_find_fixture();
+    let other = directory.path().join("other.rs");
+    std::fs::write(&other, "\u{feff}\u{1f600}name\n").unwrap();
+    // One character, two UTF-16 units, before the name.
+    let mut location = location_at(&other, 0, 2);
+    location.coordinates = cagents_ui_kit::lsp::LspCoordinates::Utf16;
+    let task = app.update(Message::OpenLocation(card, location));
+    for message in task_messages(&executor, task) {
+        drop(app.update(message));
+    }
+    let pending = app.tab(card).unwrap().pending_file.as_ref().unwrap();
+    assert_eq!(pending.path, Path::new("other.rs"));
+    assert_eq!(pending.line.as_ref().unwrap().column, Some(2));
+}
+
 /// #7817: typing a word or one of the server's trigger characters opens
 /// completions after a short pause, at the version and caret it was typed at.
 #[test]
