@@ -3,7 +3,7 @@ use crate::{
     build::tests::{TARGET, World},
     narrate,
 };
-use cagents_install::signature::Purpose;
+use cagents_install::{Wanted, signature::Purpose};
 use serde_json::json;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -107,7 +107,12 @@ fn a_version_that_cannot_use_the_copies_is_not_offered() {
     let lock = world.install.lock().unwrap();
     world
         .install
-        .update_state(&lock, |state| state.want("0.2.21", None))
+        .update_state(&lock, |state| {
+            state.want(Wanted {
+                version: "0.2.21".into(),
+                ..Wanted::default()
+            });
+        })
         .unwrap();
     drop(lock);
     assert_eq!(
@@ -173,8 +178,11 @@ fn an_offer_that_was_taken_back_is_none() {
     // For other computers only.
     say("0.2.21", status(1, &["another-target"]));
     assert!(offer(&world).unwrap().is_some());
-    assert!(world.install.state().withdrawn.is_empty());
+    assert_eq!(world.stager(false).taken_back("0.2.21").unwrap(), None);
     say("0.2.21", status(2, &["another-target", TARGET]));
+    let taken_back = world.stager(false).taken_back("0.2.21").unwrap().unwrap();
+    assert_eq!(taken_back.reason, "it is slow");
+    assert_eq!(world.stager(false).taken_back("0.2.20").unwrap(), None);
     assert!(offer(&world).unwrap().is_none());
     assert!(next(&world).is_none());
     // The version that replaces it is offered, and the other one goes.

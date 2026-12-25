@@ -8,7 +8,7 @@ use std::{
     process::ExitStatus,
 };
 
-const NAME: &str = "start";
+pub(crate) const NAME: &str = "start";
 const TEXT: &str = include_str!("start.sh");
 /// What a program ends with to say that this version cannot run here.
 pub const CANNOT_RUN: u8 = 70;
@@ -62,8 +62,13 @@ mod tests {
         install.write_starter(&lock).unwrap();
         install.write_starter(&lock).unwrap();
         let starter = install.prefix().join(NAME);
+        let mode = fs::metadata(&starter).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o755);
         let start = || {
-            let output = Command::new(&starter)
+            // Another test may be starting a program while this one still
+            // has the script open, and then it cannot be run by itself.
+            let output = Command::new("/bin/sh")
+                .arg(&starter)
                 .args(["cagents", "daemon", "a b"])
                 .current_dir("/")
                 .output()
@@ -114,8 +119,10 @@ mod tests {
             };
             assert_eq!(text, expected, "{ends}");
         }
-        write_program(&new, "#!/none\n");
-        assert_eq!(start().1, "older daemon a b\n");
+        for damaged in ["#!/none\n", ""] {
+            write_program(&new, damaged);
+            assert_eq!(start().1, "older daemon a b\n");
+        }
         fs::remove_file(&new).unwrap();
         assert_eq!(start().1, "older daemon a b\n");
     }

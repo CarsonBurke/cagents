@@ -20,7 +20,7 @@ pub use network::network;
 pub use offer::{BACK, TRY_OUT, let_others_go_first};
 pub use schedule::{Looked, Schedule};
 
-use cagents_install::{Checked, Install, Staged, Tree};
+use cagents_install::{Checked, Install, Staged, Tree, Withdrawn};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -145,6 +145,10 @@ pub struct Stager<'a> {
     pub feed: &'a Feed,
     /// Without the window and its parts, for a computer without a screen.
     pub base_only: bool,
+    /// A version to get ready before others, also one that is not offered to
+    /// everybody yet. Nobody asked to run it, so one that did not work here
+    /// stays refused.
+    pub first: Option<&'a str>,
 }
 
 /// How often a request is made again without a byte of progress in between.
@@ -160,12 +164,29 @@ struct Only {
 }
 
 /// Counts failures in a row and waits longer after each.
-#[derive(Default)]
 struct Patience {
+    attempts: u32,
     failures: u32,
 }
 
+impl Default for Patience {
+    fn default() -> Self {
+        Self {
+            attempts: ATTEMPTS,
+            failures: 0,
+        }
+    }
+}
+
 impl Patience {
+    /// For somebody who can go on without an answer.
+    fn none() -> Self {
+        Self {
+            attempts: 1,
+            failures: 0,
+        }
+    }
+
     fn progress(&mut self) {
         self.failures = 0;
     }
@@ -173,7 +194,7 @@ impl Patience {
     /// Returns once it is time to try again, or gives the error back.
     fn after(&mut self, error: FetchError) -> Result<(), FetchError> {
         self.failures += 1;
-        if !error.may_pass() || self.failures >= ATTEMPTS {
+        if !error.may_pass() || self.failures >= self.attempts {
             return Err(error);
         }
         let mut pause = FIRST_PAUSE * 2_u32.pow(self.failures - 1);
@@ -266,8 +287,12 @@ impl Stager<'_> {
         // Somebody may have asked for a version that is not offered to
         // everybody yet, or that their other computers run.
         let wanted = install.state().wanted.map(|wanted| wanted.version);
-        if let Some(wanted) = wanted.filter(|wanted| *wanted != latest) {
-            match self.ready(&wanted, &current, &mut patience, report) {
+        let first = self.first.map(str::to_owned);
+        for version in wanted.into_iter().chain(first) {
+            if version == latest {
+                break;
+            }
+            match self.ready(&version, &current, &mut patience, report) {
                 Ok(None) | Err(Error::Fetch(FetchError::Missing(_))) => {}
                 ready => return Ok((Some(latest), ready?)),
             }
@@ -322,6 +347,18 @@ impl Stager<'_> {
             });
         })?;
         Ok(Some(tree))
+    }
+
+    /// Whether its publisher took `version` back, and why, as far as one look
+    /// can tell. For a version that is about to take over: it was offered some
+    /// time ago.
+    pub fn taken_back(&self, version: &str) -> Result<Option<Withdrawn>> {
+        let mut patience = Patience::none();
+        if let Some(latest) = patience.persist(|| self.feed.latest())? {
+            self.read_status(&latest, &mut patience)?;
+        }
+        let withdrawn = self.install.state().withdrawn;
+        Ok(withdrawn.into_iter().find(|it| it.version == version))
     }
 
     /// Remembers which versions were taken back. A release without a status
