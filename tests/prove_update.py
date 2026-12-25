@@ -1091,9 +1091,26 @@ class FreshEyesTrials(unittest.TestCase):
         self.assertEqual(proof.update_button_ref(seen, "0.2.21"), "r2")
         self.assertEqual(proof.update_button_text(seen, "0.2.21"), "Update to 0.2.21")
         self.assertIsNone(proof.update_button_ref({"r1": "chat-1"}, "0.2.21"))
+        short = {"r1": "Updates", "r2": "Updated to 0.2.21", "r3": "Update failed", "r4": " Update "}
+        self.assertEqual(proof.update_button_ref(short, "0.2.21"), "r4")
+        self.assertEqual(proof.update_button_text(short, "0.2.21"), "Update")
+        self.assertIsNone(
+            proof.update_button_ref(
+                {"r1": "Updates", "r2": "Updated to 0.2.21", "r3": "Update failed"},
+                "0.2.21",
+            )
+        )
         updating = {"r1": "Updating this chat…", "r3": "Updating to 0.2.21"}
         self.assertIsNone(proof.update_button_ref(updating, "0.2.21"))
         self.assertEqual(proof.update_button_text(updating, "0.2.21", include_updating=True), "Updating to 0.2.21")
+        short_updating = {"r1": "Updating this chat…", "r4": "Updating…"}
+        self.assertIsNone(proof.update_button_ref(short_updating, "0.2.21"))
+        self.assertEqual(proof.update_button_ref(short_updating, "0.2.21", include_updating=True), "r4")
+        self.assertEqual(proof.update_button_text(short_updating, "0.2.21", include_updating=True), "Updating…")
+        self.assertEqual(
+            proof.update_button_text({"r1": "Updating..."}, "0.2.21", include_updating=True),
+            "Updating...",
+        )
         self.assertIsNone(proof.update_button_text({"r1": "Updating this chat…"}, "0.2.21", include_updating=True))
         self.assertIsNone(proof.window_update_error(seen))
         self.assertEqual(

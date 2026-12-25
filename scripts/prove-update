@@ -822,6 +822,13 @@ def _update_button_match(seen, version, *, include_updating=False):
         for reference, text in seen.items():
             if target in text:
                 return reference, target
+    exact = ["Update"]
+    if include_updating:
+        exact.extend(("Updating…", "Updating..."))
+    for label in exact:
+        for reference, text in seen.items():
+            if text.strip() == label:
+                return reference, label
     return None, None
 
 
