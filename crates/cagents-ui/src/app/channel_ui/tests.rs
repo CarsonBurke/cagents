@@ -2214,7 +2214,7 @@ fn deleting_a_channel_keeps_what_was_written_in_a_chat_still_connecting() {
         assert_eq!(
             app.notices
                 .recent()
-                .any(|entry| entry.notice.message.contains("until it closes")),
+                .any(|entry| entry.notice.message.contains("until this window closes")),
             closes
         );
         // The window still waits for the start it gave up. Only an open pane's

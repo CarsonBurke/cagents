@@ -2,7 +2,11 @@ use super::super::*;
 use cagents::account::{
     AccountId, UsageWindow,
     info::Query,
-    resets::{ConsumeOutcome, ConsumeRequest, ResetScope, UsageReset},
+    info::Report,
+    resets::{
+        ConsumeOutcome, ConsumeRequest, ConsumeStatus, RECENT_READING, ResetScope, UsageReset,
+        unrefilled,
+    },
 };
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -20,15 +24,29 @@ pub(super) fn execute(
     let key = idempotency_key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     validate_key(&key)?;
     let mut client = control_daemon_client()?;
-    let report = super::read_report(
-        &mut client,
-        authority.clone(),
-        Query {
-            provider: None,
-            account: Some(account.clone()),
-            refresh: true,
-        },
-    )?;
+    let mut read = |refresh| {
+        super::read_report(
+            &mut client,
+            authority.clone(),
+            Query {
+                provider: None,
+                account: Some(account.clone()),
+                refresh,
+            },
+        )
+    };
+    // A provider can refuse a read that soon follows another, and a recent
+    // one is enough to ask on. The daemon checks again where it must.
+    let recent = if recovery {
+        None
+    } else {
+        Some(read(false)?)
+            .filter(|report| recently_read(report, &account, scope.as_deref(), reset_id.as_deref()))
+    };
+    let report = match recent {
+        Some(report) => report,
+        None => read(true)?,
+    };
     let info = report
         .accounts
         .iter()
@@ -62,6 +80,18 @@ pub(super) fn execute(
         now,
     )
     .map_err(|error| unread_refusal(usage.resets_unread(), error))?;
+    // The refresh could not read it, so no check made now would either.
+    if !recovery
+        && selection
+            .reset
+            .as_ref()
+            .is_some_and(|reset| !still_recent(reset, report.sampled_at))
+    {
+        return Err(unread_refusal(
+            usage.resets_unread(),
+            AppError::new("account_reset", "The selected reset couldn't be checked"),
+        ));
+    }
     let hosted_agent = authority.token().is_some()
         && (cagents::device::is_remote()
             || !client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding));
@@ -120,8 +150,7 @@ pub(super) fn execute(
     let output = output(&request, &shown, &outcome, &cleared);
     if matches!(
         outcome.status,
-        cagents::account::resets::ConsumeStatus::Reset
-            | cagents::account::resets::ConsumeStatus::NotLimited
+        ConsumeStatus::Reset | ConsumeStatus::NotLimited
     ) {
         Ok(output)
     } else {
@@ -131,6 +160,36 @@ pub(super) fn execute(
             details: Some(output.data),
         })
     }
+}
+
+/// Whether a report made without a refresh already shows the reset asked for
+/// as usable, in a recent reading.
+fn recently_read(
+    report: &Report,
+    account: &AccountId,
+    scope: Option<&str>,
+    reset_id: Option<&str>,
+) -> bool {
+    let Some(info) = report.accounts.iter().find(|info| info.id == *account) else {
+        return false;
+    };
+    let Some(usage) = &info.usage else {
+        return false;
+    };
+    let now = i64::try_from(report.sampled_at / 1000).unwrap_or(i64::MAX);
+    !(info.stale || info.identity_conflict || info.detail.is_some())
+        && info.age_ms.is_some_and(|age| age < RECENT_READING)
+        && prepare_selection(&usage.resets, scope, reset_id, false, now).is_ok_and(|selection| {
+            selection
+                .reset
+                .is_some_and(|reset| still_recent(&reset, report.sampled_at))
+        })
+}
+
+/// Whether a reset kept from an earlier check was read recently enough to use.
+/// One without a time of its own was read by the reading that lists it.
+fn still_recent(reset: &UsageReset, now: u64) -> bool {
+    reset.read_recently(Some(now), now)
 }
 
 /// Why no reset could be selected: where the check could not read them all,
@@ -510,36 +569,30 @@ fn output(
     cleared: &[UsageWindow],
 ) -> CommandOutput {
     let status = match outcome.status {
-        cagents::account::resets::ConsumeStatus::Reset => "Reset",
-        cagents::account::resets::ConsumeStatus::NoCredit => "No reset left",
-        cagents::account::resets::ConsumeStatus::NotLimited => "No limit to reset",
-        cagents::account::resets::ConsumeStatus::Unconfirmed => "Not confirmed",
-        cagents::account::resets::ConsumeStatus::Unavailable => "Not reset",
+        ConsumeStatus::Reset => "Reset",
+        ConsumeStatus::NoCredit => "No reset left",
+        ConsumeStatus::NotLimited => "No limit to reset",
+        ConsumeStatus::Unconfirmed => "Not confirmed",
+        ConsumeStatus::Unavailable => "Not reset",
     };
     let mut lines = vec![format!("{shown}: {status}")];
     if let Some(message) = &outcome.message {
         lines.push(message.clone());
     }
+    // Windows the reset cleared whose refill the reading doesn't show yet.
+    let behind: Vec<&str> = outcome
+        .snapshot
+        .iter()
+        .filter(|_| outcome.status == ConsumeStatus::Reset)
+        .flat_map(|snapshot| unrefilled(cleared, &snapshot.windows))
+        .map(|window| window.label.as_str())
+        .collect();
     if let Some(snapshot) = &outcome.snapshot {
-        // A provider can take minutes to show a refill it has confirmed.
-        let behind: Vec<&str> = snapshot
-            .windows
-            .iter()
-            .filter(|_| outcome.status == cagents::account::resets::ConsumeStatus::Reset)
-            .filter(|window| {
-                cleared.iter().any(|before| {
-                    before.label == window.label
-                        && before.left() < 1.0
-                        && window.left() <= before.left()
-                })
-            })
-            .map(|window| window.label.as_str())
-            .collect();
         if behind.is_empty() {
             lines.push("Usage now:".into());
         } else {
             lines.push(format!(
-                "{} doesn't show the refill of {} yet, which can take a few minutes. Don't spend another reset; read it again with `cagents account info {} --refresh`. Usage as last read:",
+                "The reset was used. {} doesn't show the refill of {} yet; the new numbers can take a few minutes. Don't spend another reset; in a few minutes, read them with `cagents account info {} --refresh`. Usage as last read:",
                 super::provider_of(&request.account)
                     .map_or("The provider", |provider| provider.label()),
                 behind.join(" and "),
@@ -563,6 +616,11 @@ fn output(
             .into_iter()
             .map(|line| format!("  {line}")),
         );
+    } else if outcome.status == ConsumeStatus::Reset {
+        lines.push(format!(
+            "The reset was used, but current usage couldn't be read. The new numbers can take a few minutes; read them then with `cagents account info {} --refresh`.",
+            request.account
+        ));
     } else {
         lines
             .push("Current usage could not be refreshed; do not assume a reset was unused.".into());
@@ -570,7 +628,7 @@ fn output(
     CommandOutput {
         command: "account.reset",
         human: lines.join("\n"),
-        data: json!({ "request": request, "result": outcome }),
+        data: json!({ "request": request, "result": outcome, "not_yet_refilled": behind }),
     }
 }
 
@@ -591,6 +649,7 @@ mod tests {
             unused_limit_hold: None,
             restriction: None,
             claude_usage: None,
+            read_at: None,
         }
     }
 
@@ -1250,12 +1309,37 @@ mod tests {
         let late = shown(0.92, ConsumeStatus::Reset);
         assert!(
             late.starts_with(
-                "claude plan1: Reset\nClaude Code doesn't show the refill of Weekly yet, which can take a few minutes."
+                "claude plan1: Reset\nThe reset was used. Claude Code doesn't show the refill of Weekly yet; the new numbers can take a few minutes."
             ),
             "{late}"
         );
         assert!(late.contains("`cagents account info claude/system --refresh`"));
         assert!(late.contains("  Weekly: 8% remaining"), "{late}");
+        let result = |used, status| {
+            let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "fixture", 100_000);
+            snapshot.windows = vec![window("Weekly", used)];
+            let outcome = ConsumeOutcome {
+                status,
+                message: None,
+                snapshot: Some(snapshot),
+            };
+            output(&request, "claude", &outcome, &[window("Weekly", 0.92)]).data
+        };
+        let field = |data: serde_json::Value| data["not_yet_refilled"].clone();
+        assert_eq!(field(result(0.92, ConsumeStatus::Reset)), json!(["Weekly"]));
+        assert_eq!(field(result(0.0, ConsumeStatus::Reset)), json!([]));
+        assert_eq!(field(result(0.92, ConsumeStatus::NoCredit)), json!([]));
+        let unread = ConsumeOutcome {
+            status: ConsumeStatus::Reset,
+            message: None,
+            snapshot: None,
+        };
+        let unread = output(&request, "claude plan1", &unread, &[window("Weekly", 0.92)]).human;
+        assert!(
+            unread.contains("The reset was used, but current usage couldn't be read."),
+            "{unread}"
+        );
+        assert!(!unread.contains("remaining"), "{unread}");
         let refilled = shown(0.0, ConsumeStatus::Reset);
         assert!(
             refilled.starts_with("claude plan1: Reset\nUsage now:\n"),
@@ -1263,6 +1347,74 @@ mod tests {
         );
         assert!(!shown(0.92, ConsumeStatus::NotLimited).contains("refill"));
     }
+
+    /// What `account info --refresh` just read is enough to ask on, since the
+    /// provider could refuse to be read again.
+    #[test]
+    fn a_recent_reading_of_the_reset_needs_no_refresh_first() {
+        use cagents::account::{UsageSnapshot, UsageStatus, info::AccountInfo};
+        const NOW: u64 = 1_800_000_000_000;
+        let id: AccountId = "claude/system".parse().unwrap();
+        let enough = |age: u64, change: &dyn Fn(&mut AccountInfo)| {
+            let mut weekly = grant("weekly", vec![ResetScope::AccountWeekly], 1);
+            weekly.expires_at = None;
+            let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", NOW - age);
+            snapshot.resets = vec![weekly];
+            let mut account = AccountInfo {
+                id: id.clone(),
+                provider: cagents::agent::Provider::Claude,
+                label: None,
+                registered_identity: None,
+                observed_identity: None,
+                identity_conflict: false,
+                selected_by_caller: false,
+                default_for_new_chats: false,
+                archived: false,
+                usage: None,
+                remaining: vec![],
+                credits: None,
+                credits_remaining_fraction: None,
+                credits_remaining: None,
+                age_ms: None,
+                stale: false,
+                detail: None,
+            };
+            account.set_usage(snapshot, NOW);
+            change(&mut account);
+            let report = Report {
+                sampled_at: NOW,
+                caller: None,
+                accounts: vec![account],
+                diagnostics: vec![],
+            };
+            recently_read(&report, &id, Some("weekly"), None)
+        };
+        let reset = |account: &mut AccountInfo, change: &dyn Fn(&mut UsageReset)| {
+            change(&mut account.usage.as_mut().unwrap().resets[0]);
+        };
+        assert!(enough(5 * 60_000, &|_| ()));
+        assert!(!enough(RECENT_READING, &|_| ()));
+        // A check that failed since then doesn't make it older or newer.
+        assert!(enough(0, &|account| reset(account, &|reset| {
+            reset.read_at = Some(NOW - 5 * 60_000);
+        })));
+        assert!(!enough(0, &|account| reset(account, &|reset| {
+            reset.read_at = Some(NOW - RECENT_READING);
+        })));
+        assert!(!enough(0, &|account| reset(account, &|reset| {
+            reset.usable = false;
+        })));
+        assert!(!enough(0, &|account| reset(account, &|reset| {
+            reset.scopes.clear();
+        })));
+        assert!(!enough(0, &|account| account.stale = true));
+        assert!(!enough(0, &|account| account.identity_conflict = true));
+        assert!(!enough(0, &|account| account.usage = None));
+        assert!(!enough(0, &|account| {
+            account.detail = Some("The last check failed".into());
+        }));
+    }
+
     #[test]
     fn info_and_reset_result_share_grouped_scope_first_inventory() {
         use cagents::account::{

@@ -1355,8 +1355,8 @@ pub struct UsageSnapshot {
     /// Why a snapshot has no figures, in the provider's or cagents' words.
     pub detail: Option<String>,
     /// Why the last check could not read every limit reset. Resets it left
-    /// unread are kept from an earlier check and can't be spent. The reason
-    /// names no credential or login.
+    /// unread are kept from an earlier check: a usable one with that check's
+    /// time, any other as unknown. The reason names no credential or login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_unread: Option<String>,
 }

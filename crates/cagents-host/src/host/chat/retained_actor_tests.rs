@@ -1315,9 +1315,23 @@ fn retained_turn_final_action(action: &str) {
                 worker.close_checked(true),
                 crate::terminal_ipc::TerminalCloseResult::Closed
             );
-            let session = successor.lock().unwrap().descriptor(0, id).unwrap().session;
+            // The worker is done before the daemon has recorded how it exited,
+            // and a client releases only a terminal listed with its exit.
+            let listed = || successor.lock().unwrap().descriptor(0, id).unwrap().session;
+            wait_until(
+                || {
+                    matches!(
+                        listed().continuity,
+                        crate::model::TerminalContinuity::RelaunchAvailable {
+                            last_exit: Some(_),
+                            ..
+                        }
+                    )
+                },
+                "the daemon never recorded the closed terminal's exit",
+            );
             ClientRequest::ReleaseCompletedTerminal {
-                session,
+                session: listed(),
                 allow_active: true,
             }
         };
@@ -4361,6 +4375,8 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
             "console-closed",
             "console-alive",
             "console-alive-retry",
+            "retirement-refused",
+            "retirement-refused-twice",
         ] {
             let directory = tempfile::tempdir_in("/var/tmp").unwrap();
             let root = directory.path();
@@ -4413,6 +4429,7 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     let interrupted = mode != "healthy";
     let console_survives = mode.starts_with("console-alive");
     let retry = mode == "console-alive-retry";
+    let retirement_refused = mode.starts_with("retirement-refused");
     install_provider(&root.join("bin/claude"));
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let proof = |incarnation| HostSessionProof {
@@ -4636,8 +4653,43 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     if retry {
         retained_actor::paired_close_fault::arm(id);
     }
+    // The helper retires, but its receipt is not committed: once, so startup
+    // finishes it afterwards, or twice, so the pane's resume does.
+    let retirement_fault = retirement_refused.then(|| {
+        let fault = rusqlite::Connection::open(&registry_path).unwrap();
+        fault.execute_batch("CREATE TRIGGER reject_exit_retirement BEFORE INSERT ON native_actor_retirements BEGIN SELECT RAISE(ABORT, 'fixture exit retirement commit failure'); END;").unwrap();
+        fault
+    });
+    let commit_again = || {
+        if let Some(fault) = &retirement_fault {
+            fault
+                .execute_batch("DROP TRIGGER IF EXISTS reject_exit_retirement;")
+                .unwrap();
+        }
+    };
     super::restore_orphaned_native(&successor, &[]).unwrap();
+    if retirement_refused {
+        assert!(
+            successor.lock().unwrap().chats[&id]
+                .handle()
+                .is_close_only()
+        );
+        wait_until(
+            || {
+                matches!(
+                    chat::runtime::Handle::inspect_retained_retirement(&identity.record, &next),
+                    Ok(chat::runtime::RetirementInspection::Verified(_))
+                )
+            },
+            "the closed helper never retired",
+        );
+        if mode == "retirement-refused" {
+            commit_again();
+        }
+    }
+    // One chat that cannot be finished never fails startup for the others.
     retained_actor::reconcile_retired_actors(&successor).unwrap();
+    commit_again();
     // Startup's finish takes bounded waits, such as the paired console's
     // close receipt, which a loaded computer can outlast; `retry` forces that.
     // A failed finish may keep only a cleanup attachment of the closed helper,
@@ -4673,7 +4725,9 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
         assert!(state.chat_spawning.is_empty());
         !state.chats.is_empty()
     };
-    if retry {
+    if retirement_refused {
+        assert_eq!(left_for_cleanup, mode == "retirement-refused-twice");
+    } else if retry {
         assert!(
             !retained_actor::paired_close_fault::take(id),
             "startup's finish must reach the paired close the fault fails"
@@ -5674,6 +5728,101 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
     assert_eq!(
         registry.lock().unwrap().session_lineage(own.id).unwrap(),
         None
+    );
+
+    // A daemon that ends before it installs a start's helper leaves only a
+    // pending entry. It refuses the conversation while that helper runs, and
+    // no longer once the helper has left with its daemon.
+    let saved = root.join("home/.claude/projects").join(
+        session
+            .launch
+            .recipe
+            .working_directory
+            .to_str()
+            .unwrap()
+            .replace(|character: char| !character.is_ascii_alphanumeric(), "-"),
+    );
+    fs::create_dir_all(&saved).unwrap();
+    fs::write(
+        saved.join(format!(
+            "{}.jsonl",
+            session.launch.session_id.as_deref().unwrap()
+        )),
+        "{}\n",
+    )
+    .unwrap();
+    let mut lost = session.clone();
+    lost.id = TerminalId::new();
+    let current = successor.lock().unwrap().proof().clone();
+    lost.proof = Some(current.clone());
+    let context =
+        Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap());
+    let (mut spec, adapter) = chat::protocol::create(&lost.launch).unwrap();
+    spec.execution = Some(context.clone());
+    let environment = spec.environment.clone();
+    let uninstalled = Handle::start_remote_owned(
+        spec,
+        lost.clone(),
+        adapter.provider_metadata().prepared_claude_identity(),
+        environment,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let helper = uninstalled.actor_identity().unwrap();
+    let _uninstalled_cleanup = Cleanup(helper.record.clone());
+    registry
+        .lock()
+        .unwrap()
+        .register_pending_native_actor_ownership(
+            helper.instance,
+            &helper.record,
+            &lost,
+            uninstalled.launch_account_scope(),
+        )
+        .unwrap();
+    let mut elsewhere = unrecorded.clone();
+    elsewhere.id = TerminalId::new();
+    let refused = process_inner(
+        &successor,
+        24,
+        ClientRequest::ChatPrepareResume {
+            source: elsewhere.clone(),
+        },
+    )
+    .expect_err("a helper that still runs keeps its conversation");
+    assert!(
+        refused
+            .message
+            .contains("may still be writing to this Claude conversation"),
+        "{}",
+        refused.message
+    );
+    context.request_startup_cancel();
+    drop(uninstalled);
+    drop(context);
+    wait_until(
+        || Handle::inspect_abandoned_actor(&helper.record, &current).is_ok_and(|ended| ended),
+        "the uninstalled helper never left",
+    );
+    let ServerResponse::ChatResumePrepared { session: released } = process_inner(
+        &successor,
+        25,
+        ClientRequest::ChatPrepareResume {
+            source: elsewhere.clone(),
+        },
+    )
+    .unwrap() else {
+        panic!("a start that was never installed must release its conversation");
+    };
+    assert_eq!(released.launch.session_id, elsewhere.launch.session_id);
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .native_actor_ownership(helper.instance)
+            .unwrap()
+            .is_none()
     );
 
     // While any process runs a conversation, no successor of it is

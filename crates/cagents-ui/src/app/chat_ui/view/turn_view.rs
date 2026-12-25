@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat::waiting_work::For;
 
 impl Runtime {
     /// One exchange's rows in a virtual transcript: each prompt, the step
@@ -1616,10 +1617,12 @@ impl Runtime {
     /// in them can be pressed, as for the composer's other controls: the
     /// conversation takes no change then.
     ///
-    /// `width` is the composer's, which decides what a row has room to say.
+    /// `enter_sends` says which key sends, for Send now to name it. `width` is
+    /// the composer's, which decides what a row has room to say.
     pub(super) fn queue_view<'a>(
         &'a self,
         transitioning: bool,
+        enter_sends: bool,
         width: f32,
     ) -> Option<Element<'a, Message>> {
         let target = self.target;
@@ -1825,13 +1828,46 @@ impl Runtime {
                 ],
             });
         }
+        // What others gave the agent is the reader's to drop but not to
+        // change, and has no place in the order of what is.
+        let own = rows.len();
+        let own_wait = rows.iter().any(|row| row.timing.turn() == Some(1));
+        for waiting in self.waiting_work.rows() {
+            rows.push(QueueRow {
+                key: queue_row_key("waiting", waiting.id.as_bytes()),
+                timing: match waiting.waits {
+                    For::Usage => QueueTiming::WithUsage,
+                    For::Access => QueueTiming::ForAccess,
+                    For::Slot => QueueTiming::ForSlot,
+                    For::Turn if self.update_holds => QueueTiming::AfterUpdate,
+                    For::Turn if waiting.after_person && own_wait => QueueTiming::AfterReader,
+                    For::Turn if self.snapshot.stopping() && !waiting.by_cagents => {
+                        QueueTiming::AfterStop
+                    }
+                    For::Turn if self.snapshot.busy => QueueTiming::NextTurn,
+                    For::Turn => QueueTiming::Leaving,
+                },
+                text: waiting.line.as_str().into(),
+                full: &waiting.text,
+                attachments: &[],
+                copy: None,
+                controls: vec![control(
+                    Icon::Close,
+                    "Remove from the queue",
+                    "Remove from the queue",
+                    Action::RemoveWaitingWork(target, waiting.id),
+                    !transitioning && !self.waiting_work.is_leaving(waiting.id),
+                )],
+            });
+        }
         debug_assert_eq!(rows.is_empty(), self.queue_is_empty());
         if rows.is_empty() {
             return None;
         }
         let count = rows.len();
         let (label, status) = self.queue_heading(count);
-        let send_now = self.send_now_control(transitioning, count, width);
+        let status = status.filter(|_| own > 0);
+        let send_now = self.send_now_control(transitioning, enter_sends, count, width);
         let padding = [step::GAP_XS, COMPOSER_TOOLBAR_PADDING];
         // On the composer's own surface, inside its one outline, set off
         // from the draft below by a single rule.
@@ -1961,15 +1997,17 @@ impl Runtime {
             // they go, and the first says when. Where some join this turn
             // and others the next, their places would not be that order, so
             // each says when it goes instead. The first need not where the
-            // heading already does.
+            // heading already does. Others' messages each say when they go.
             let mut timings = rows
                 .iter()
+                .take(own)
                 .map(|row| row.timing)
                 .filter(|timing| timing.waits());
             let first = timings.next();
             let mixed = timings.any(|timing| Some(timing) != first);
             let send_now = self.send_now_standing();
             let heading_says = match first {
+                _ if own < count => false,
                 // The heading tells of the turn's own while one runs.
                 Some(QueueTiming::Check) if self.snapshot.busy => false,
                 Some(
@@ -1986,17 +2024,19 @@ impl Runtime {
             let mut place = 0;
             let mut list: Vec<([u8; 32], Element<'a, Message>)> =
                 Vec::with_capacity(rows.len() + 1);
-            for row in rows {
+            for (index, row) in rows.into_iter().enumerate() {
+                let theirs = index >= own;
                 let waits = row.timing.waits();
                 place += usize::from(waits);
                 let says = match row.timing {
+                    _ if theirs => true,
                     QueueTiming::Unconfirmed(_) => true,
                     // Beside others that still wait, it says it does not.
                     QueueTiming::WithAgent => first.is_some(),
                     _ => waits && (mixed || (place == 1 && !heading_says)),
                 };
                 let ends = QueueRowEnds {
-                    place: (waits && !mixed).then_some(place),
+                    place: (waits && !mixed && !theirs && own > 1).then_some(place),
                     status: says.then(|| row.timing.words().into()),
                     reason: None,
                     action: None,
@@ -2153,12 +2193,22 @@ impl Runtime {
     /// and a message that vanished until the provider answered would read
     /// as lost.
     pub(super) fn queued_view(&self, queued: &Queued) -> Element<'static, Message> {
-        let waiting = if let Some(hold) = &queued.admission {
-            hold.waiting().to_owned()
+        let status = if let Some(hold) = &queued.admission {
+            match hold.reason() {
+                Some(reason) => LocalStatus::Held {
+                    why: reason.text().to_owned(),
+                    passes: reason.passes(),
+                    control: reason.control(),
+                },
+                None => LocalStatus::Waiting(hold.waiting().to_owned()),
+            }
         } else if self.is_draft() || !self.snapshot.ready {
-            format!("Starting {}…", family_label(self.session.launch.provider))
+            LocalStatus::Waiting(format!(
+                "Starting {}…",
+                family_label(self.session.launch.provider)
+            ))
         } else {
-            "Sending…".to_owned()
+            LocalStatus::Waiting("Sending…".to_owned())
         };
         // Until the message itself is on its way it can still be taken back,
         // to be edited or sent somewhere else.
@@ -2166,11 +2216,7 @@ impl Runtime {
             .commands
             .iter()
             .any(|pending| pending.queued == Some(super::super::QueuedStep::Prompt));
-        self.local_prompt_view(
-            &queued.prompt,
-            LocalStatus::Waiting(waiting),
-            Some(!sending),
-        )
+        self.local_prompt_view(&queued.prompt, status, Some(!sending))
     }
 
     /// A message of the reader's this window holds until its conversation
@@ -2281,6 +2327,8 @@ impl Runtime {
                 .into(),
             );
         }
+        // A reason is a sentence, which can leave no room for its controls.
+        let wraps = matches!(status, LocalStatus::Held { .. });
         let mut controls = Vec::new();
         let mut status: Vec<Element<'static, Message>> = match status {
             LocalStatus::Waiting(waiting) => vec![
@@ -2293,6 +2341,30 @@ impl Runtime {
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             ],
+            LocalStatus::Held {
+                why,
+                passes,
+                control,
+            } => {
+                let line: Element<'static, Message> = widget::row::with_children(vec![
+                    if passes {
+                        crate::ui_controls::activity_spinner(
+                            f32::from(design::COMPACT_ICON_SIZE),
+                            design::accent_color,
+                        )
+                    } else {
+                        crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE)
+                    },
+                    design::caption(why)
+                        .live(Live::Polite)
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                ])
+                .spacing(step::GAP_XS)
+                .align_y(Alignment::Center)
+                .into();
+                std::iter::once(line).chain(control).collect()
+            }
             LocalStatus::Sent => vec![
                 design::caption("Sent")
                     .live(Live::Polite)
@@ -2354,12 +2426,14 @@ impl Runtime {
                     .into(),
             );
         }
-        rows.push(
-            widget::row::with_children(status)
-                .spacing(step::GAP_XS)
-                .align_y(Alignment::Center)
-                .into(),
-        );
+        let status = widget::row::with_children(status)
+            .spacing(step::GAP_XS)
+            .align_y(Alignment::Center);
+        rows.push(if wraps {
+            status.wrap().align_x(Alignment::End).into()
+        } else {
+            status.into()
+        });
         widget::column::with_children(rows)
             .spacing(step::GAP_XS)
             .align_x(Alignment::End)
@@ -3191,6 +3265,7 @@ impl Runtime {
             let has_text = preview.is_some_and(|preview| !preview.first.is_empty());
             let expanded = has_text && self.row_expanded(item);
             let mut elapsed = reasoning_elapsed(items, index, finished, finished_at);
+            let since = item.started_at.filter(|_| !finished);
             // A closed row names the thought by its text. An open one shows
             // that text beneath, once, so its header names it as a row with
             // nothing to read does.
@@ -3226,7 +3301,9 @@ impl Runtime {
                 name,
                 Icon::Reasoning,
                 (!finished).then_some(chat::ToolStatus::Running.into()),
-                elapsed.map(disclosure::Elapsed::Static),
+                since
+                    .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
+                    .or_else(|| elapsed.map(disclosure::Elapsed::Static)),
                 has_text.then_some(expanded),
                 has_text.then(|| Action::Toggle(target, self.row_target(item))),
             );

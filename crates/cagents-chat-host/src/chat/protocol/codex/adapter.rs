@@ -2,13 +2,27 @@ use super::*;
 
 impl Adapter for Codex {
     fn trust_project(&mut self, trust: crate::project_trust::CodexTrust) {
-        self.projects = Some(trust.projects);
-        // What the launch chose stands. A resumed thread keeps its own.
-        for (setting, value) in trust.modes {
-            if self.start.get(setting).is_none() {
-                self.start[setting] = value.into();
+        // What the launch chose stands, except where it would let the chat do
+        // what the project forbids. A resumed thread keeps its own.
+        for (setting, value) in &trust.modes {
+            if self.start.get(*setting).is_none() {
+                self.start[*setting] = (*value).into();
             }
         }
+        for (setting, value) in &trust.limits {
+            self.start[*setting] = (*value).into();
+        }
+        self.trust = Some(trust);
+    }
+
+    fn always_ask(&mut self) {
+        if self.start.get("approvalPolicy").is_none() {
+            self.start["approvalPolicy"] = APPROVALS[0].into();
+        }
+    }
+
+    fn fall_back_without_project(&mut self, fallback: crate::project_trust::CodexFallback) {
+        self.without_project = Some(fallback);
     }
 
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
@@ -28,7 +42,7 @@ impl Adapter for Codex {
             .pending
             .iter()
             .filter_map(|(id, pending)| match pending {
-                Pending::PermissionMode { mode } => Some((id, mode)),
+                Pending::PermissionMode { mode, .. } => Some((id, mode)),
                 _ => None,
             })
             // The IDs count up.
@@ -178,23 +192,31 @@ impl Adapter for Codex {
         }
     }
 
-    fn answer_lasts(&self, request_id: &str, action: &str) -> bool {
-        let Some(request) = self.requests.get(request_id) else {
-            return false;
-        };
-        let Some(choice) = request.actions.get(action) else {
-            return false;
-        };
-        match request.kind {
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+        let request = self.requests.get(request_id)?;
+        let choice = request.actions.get(action)?;
+        Some(match request.kind {
             // Only a plain decision for this one request; any other, such as
             // one for the session or one amending a policy, lasts.
-            RequestKind::Decision => {
-                !matches!(choice.as_str(), Some("accept" | "decline" | "cancel"))
-            }
+            RequestKind::Decision => match choice.as_str() {
+                // Codex's protocol leaves open which answers grant a folder.
+                Some("accept") => !request.frame["params"]["grantRoot"].is_null(),
+                Some("decline" | "cancel") => false,
+                _ => true,
+            },
+            // One for the turn is the narrowest Codex offers here.
             RequestKind::Permissions => choice["scope"] != "turn",
             RequestKind::Elicitation => terms::persistence(action).is_some(),
             RequestKind::Questions => false,
+        })
+    }
+
+    fn only_a_person_answers(&self, request: &crate::chat::Request) -> Option<bool> {
+        let retained = self.requests.get(&request.id)?;
+        for choice in &request.actions {
+            self.answer_lasts(&request.id, &choice.id)?;
         }
+        Some(retained.for_a_person)
     }
 
     /// A command approval reads as `Run: <command>`, whole when it asks
@@ -277,6 +299,16 @@ impl Adapter for Codex {
         self.compaction_item.as_ref().is_some_and(|(turn, _)| {
             self.activity.is_busy() && self.turn_boundary.current() == Some(turn)
         })
+    }
+
+    fn unread_prompts(&self) -> chat::UnreadPrompts {
+        // A server that outlives its client goes on with a turn, and asks its
+        // questions again, though what was steered into it is known no more.
+        let unnamed = self.activity.is_busy() && self.turn().is_none() && !self.starting_turn();
+        if self.adopted_parent_turn() || unnamed {
+            return chat::UnreadPrompts::Lost;
+        }
+        chat::UnreadPrompts::Known(self.submissions.unread())
     }
 
     fn courier_steers(&self) -> bool {
@@ -502,7 +534,11 @@ impl Adapter for Codex {
             Command::Branch { id } => {
                 if self.activity.is_busy() || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }
                 if id.as_ref().is_some_and(|id| !self.branch_points.iter().any(|point| &point.id == id)) { return Err("Choose a completed turn from this conversation".into()); }
-                self.call(&mut step, "thread/fork", json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true}), Pending::Fork)?;
+                let mut params = json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true});
+                if let Some(trust) = &self.trust {
+                    params["config"] = trust.configuration().into();
+                }
+                self.call(&mut step, "thread/fork", params, Pending::Fork)?;
             }
             Command::Answer { request_id, action, answers } => self.answer(request_id, action, answers, &mut step)?,
             Command::SetModel { model, reasoning } => {
@@ -517,7 +553,7 @@ impl Adapter for Codex {
                 if reasoning.as_ref().is_some_and(|r| !selected.reasoning.contains(r)) { return Err("The model does not advertise this reasoning effort".into()); }
                 self.selected = Some(model); self.reasoning = reasoning; self.selection_dirty = true;
                 self.model_events(&mut step);
-                step.events.push(Event::Status { busy: self.activity.is_busy(), detail: "Model/reasoning selection will apply to your next new turn, not the running turn".into() });
+                if self.goal_goes_on() { self.change_goal_model(&mut step); } else { step.events.push(self.choice_waits()); }
                 self.change_running_model(&mut step);
             }
             Command::SetFastMode { enabled } => {
@@ -556,11 +592,14 @@ impl Adapter for Codex {
                 {
                     return Ok(step);
                 }
+                let beyond_limits = self.trust.as_ref().is_some_and(|trust| {
+                    !beyond_limits(trust, &json!(approval), &json!(sandbox)).is_empty()
+                });
                 self.call(&mut step, "thread/settings/update", json!({
                     "threadId": self.thread,
                     "approvalPolicy": approval,
                     "sandboxPolicy": {"type": sandbox},
-                }), Pending::PermissionMode { mode })?;
+                }), Pending::PermissionMode { mode, beyond_limits })?;
                 self.idle_retirement.changed_settings = true;
             }
             Command::Compact => {

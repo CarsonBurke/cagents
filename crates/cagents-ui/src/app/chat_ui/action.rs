@@ -68,8 +68,8 @@ pub enum Action {
     /// Sends a first message the update restore refused, once the daemon no
     /// longer says that refusal stands.
     SendAgain(Target),
-    /// Starts again a conversation the update stopped (see
-    /// `blocked_recovery::Reopen::UpdateStopped`).
+    /// Starts again a conversation whose refusal the reader can lift (see
+    /// `blocked_recovery::Reopen::reopens`).
     ReopenStopped(CardId),
     FlowAvailable,
     /// Formulas have been rasterized, which drawing the visible
@@ -209,6 +209,9 @@ pub enum Action {
     ),
     /// What the project a draft is about to start in brings was read.
     ProjectTrustChecked(Box<project_trust::Checked>),
+    /// The settings' list of projects was read, by the read's number. `None`
+    /// where it couldn't be.
+    ProjectTrustListed(u64, Option<Vec<cagents_ui_settings::ProjectAnswer>>),
     /// The person chose whether to trust the project a draft asks about.
     AnswerProjectTrust(Target, bool),
     /// Explicitly continue a settled saved-history reader in this same pane.
@@ -303,6 +306,8 @@ pub enum Action {
     Interrupt(Target),
     /// Lets a cancel waiting for its second press lapse, if it is that one.
     DisarmInterrupt(Target, Instant),
+    /// The Stop pressed at this time has had long enough to end its turn.
+    StopOverdue(Target, Instant),
     /// Takes back the message waiting for an automatic account switch to
     /// send it, keeping it in the composer.
     CancelAutomaticSend(CardId),
@@ -466,9 +471,6 @@ pub enum Action {
     /// What in the pane's image viewer has the keyboard now, if anything.
     ImageKeyboard(Target, Option<images::ViewerFocus>),
     CloseImage(images::ViewerHost),
-    /// The image dialog closing on its own Escape, which the window then
-    /// leaves alone rather than also closing what it returns to.
-    EscapeImageDialog,
     ImageNext(images::ViewerHost, bool),
     /// The whole picture the viewer the host shows, opened as the given
     /// serial, read for the entry the string names.
@@ -506,9 +508,16 @@ pub enum Action {
     /// it again.
     ToggleQueue(Target),
     RemoveQueued(Target, QueueEntry),
+    /// Drops what another agent or the CLI queued for this chat's agent.
+    RemoveWaitingWork(Target, uuid::Uuid),
+    /// What the daemon said of that, or why it wasn't dropped.
+    WaitingWorkRemoved(Target, uuid::Uuid, Result<(), String>),
     /// Hands everything the provider holds queued to the running turn now,
     /// without stopping its subagents.
     SendQueuedNow(Target),
+    /// The send key pressed with nothing typed while messages wait: what
+    /// [`Self::SendQueuedNow`] does. Text typed since is sent in this mode.
+    SendQueueByKey(Target, PromptMode),
     /// Puts away the notice that messages a provider was holding when it
     /// stopped are back in the composer.
     DismissRestoredWaiting(Target),
@@ -523,6 +532,8 @@ pub enum Action {
         Arc<()>,
         Result<Option<crate::terminal_ipc::named::LimitWaitsReply>, String>,
     ),
+    /// What the daemon says waits for agents, as others gave it to them.
+    WaitingWorkRead(Vec<waiting_work::Answer>),
     /// The provider took a side question, by its identifier, or refused it.
     SideQuestionSent(Target, String, Result<(), String>),
     SideQuestionExpired(Target, String),
@@ -554,7 +565,10 @@ pub enum Action {
     ComposerActions(Target, bool),
     /// What the reader has typed into the `+` menu's search.
     ComposerActionsQuery(Target, String),
-    /// Enter in the `+` menu's search: its first row that can be pressed.
+    /// Down or, when true, Up in the `+` menu's search: marks another row for
+    /// Enter to take.
+    ComposerActionsStep(Target, bool),
+    /// Enter in the `+` menu's search: the row it marks.
     ComposerActionsSubmit(Target),
     /// The `+` menu's search took the keyboard or lost it.
     ComposerSearchFocus(Target, bool),
@@ -612,11 +626,13 @@ pub enum Action {
         Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ),
     Find(Target, String),
-    /// To the next newer match where it says so, or the next older one.
+    /// Back to the match before where it says so, or on to the next: through
+    /// those in one message, then to the next newer or older one.
     FindNext(Target, bool),
-    /// The same with an arrow key, which opens the list of matches.
+    /// To the next newer message with a match, or the next older one, with an
+    /// arrow key, which opens the list of matches.
     FindArrow(Target, bool),
-    /// Takes the match the list is at, or goes on to the next older one.
+    /// Takes the match the list is at, or goes on to the next one.
     FindEnter(Target),
     /// Goes to the listed match in this item.
     FindChoose(Target, String),
@@ -640,10 +656,13 @@ pub enum Action {
     /// Goes on toward the turn that filed a candidate, by the ticket of the
     /// press that asked, with what the daemon said of where it is.
     SeekFiledTurn(u64, Option<Result<Option<Box<chat::find::Found>>, String>>),
+    /// Goes on toward the place kept over a reconnect, with what the daemon
+    /// said of where it is.
+    SeekKeptPlace(Target, Option<kept_place::Answer>),
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
     /// Where the person's own message beyond the loaded window is, by the
-    /// reader's intent it was looked for with.
+    /// reader's trip it was looked for on.
     OwnMessage(
         Target,
         u64,
@@ -662,6 +681,8 @@ pub enum Action {
     SelectionPrepared(Target, selection::Prepared),
     /// Copies what is selected in the transcript, or quotes it in the message.
     TakeSelection(Target, selection::Purpose),
+    /// Copies a link's address, or the full path of the file it names.
+    CopyLink(Target, markdown::Uri),
     /// Puts words of the conversation in the message, to write about.
     QuoteWords(Target, String),
     FindResume(Target, find_navigation::Intent),
@@ -713,6 +734,8 @@ pub enum Action {
     ComposerUndo(Target, bool),
     /// The composer's selection is about to be copied or cut.
     ComposerCopied(Target),
+    /// Copies what is selected in the composer, or cuts it when `true`.
+    CopyFromComposer(Target, bool),
     /// Opens the tray's `index`th image in the image viewer.
     OpenAttachment(Target, usize),
     /// The full-size pixels of a draft image the tray asked to open.
@@ -923,6 +946,7 @@ impl Action {
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
             | Self::FindFrom(target, ..)
+            | Self::SeekKeptPlace(target, ..)
             | Self::OwnMessage(target, ..)
             | Self::FindRoomChanged(target, ..)
             | Self::FindRoomSettled(target)
@@ -1053,6 +1077,7 @@ impl Action {
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
             Self::LocalDraftStartPermissionChecked(..) => "LocalDraftStartPermissionChecked",
             Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
+            Self::ProjectTrustListed(..) => "ProjectTrustListed",
             Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
@@ -1096,6 +1121,7 @@ impl Action {
             Self::Command(..) => "Command",
             Self::Interrupt(..) => "Interrupt",
             Self::DisarmInterrupt(..) => "DisarmInterrupt",
+            Self::StopOverdue(..) => "StopOverdue",
             Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
             Self::StopCameLate(..) => "StopCameLate",
@@ -1170,7 +1196,6 @@ impl Action {
             Self::FocusImage(..) => "FocusImage",
             Self::ImageKeyboard(..) => "ImageKeyboard",
             Self::CloseImage(..) => "CloseImage",
-            Self::EscapeImageDialog => "EscapeImageDialog",
             Self::ImageNext(..) => "ImageNext",
             Self::ViewerLoaded(..) => "ViewerLoaded",
             Self::ResumeImageViewer(..) => "ResumeImageViewer",
@@ -1190,11 +1215,15 @@ impl Action {
             Self::TakeBackAllQueued(..) => "TakeBackAllQueued",
             Self::ToggleQueue(..) => "ToggleQueue",
             Self::RemoveQueued(..) => "RemoveQueued",
+            Self::RemoveWaitingWork(..) => "RemoveWaitingWork",
+            Self::WaitingWorkRemoved(..) => "WaitingWorkRemoved",
             Self::SendQueuedNow(..) => "SendQueuedNow",
+            Self::SendQueueByKey(..) => "SendQueueByKey",
             Self::DismissRestoredWaiting(..) => "DismissRestoredWaiting",
             Self::DismissComposerNote(..) => "DismissComposerNote",
             Self::ChangeLimitWait(..) => "ChangeLimitWait",
             Self::LimitWaitRead(..) => "LimitWaitRead",
+            Self::WaitingWorkRead(..) => "WaitingWorkRead",
             Self::SideQuestionSent(..) => "SideQuestionSent",
             Self::SideQuestionExpired(..) => "SideQuestionExpired",
             Self::DismissSideQuestion(..) => "DismissSideQuestion",
@@ -1202,6 +1231,7 @@ impl Action {
             Self::MoveDraftOffMissingProvider(..) => "MoveDraftOffMissingProvider",
             Self::ComposerActions(..) => "ComposerActions",
             Self::ComposerActionsQuery(..) => "ComposerActionsQuery",
+            Self::ComposerActionsStep(..) => "ComposerActionsStep",
             Self::ComposerActionsSubmit(..) => "ComposerActionsSubmit",
             Self::ComposerSearchFocus(..) => "ComposerSearchFocus",
             Self::ComposerName(..) => "ComposerName",
@@ -1237,6 +1267,7 @@ impl Action {
             Self::FindGroups(..) => "FindGroups",
             Self::FindWhole(..) => "FindWhole",
             Self::SeekFiledTurn(..) => "SeekFiledTurn",
+            Self::SeekKeptPlace(..) => "SeekKeptPlace",
             Self::FindFrom(..) => "FindFrom",
             Self::OwnMessage(..) => "OwnMessage",
             Self::FindTryAgain(..) => "FindTryAgain",
@@ -1245,6 +1276,7 @@ impl Action {
             Self::SelectionRequested(..) => "SelectionRequested",
             Self::SelectionPrepared(..) => "SelectionPrepared",
             Self::TakeSelection(..) => "TakeSelection",
+            Self::CopyLink(..) => "CopyLink",
             Self::QuoteWords(..) => "QuoteWords",
             Self::FindResume(..) => "FindResume",
             Self::FindExpired(..) => "FindExpired",
@@ -1265,6 +1297,7 @@ impl Action {
             Self::ToggleLocalQuote(..) => "ToggleLocalQuote",
             Self::ComposerUndo(..) => "ComposerUndo",
             Self::ComposerCopied(..) => "ComposerCopied",
+            Self::CopyFromComposer(..) => "CopyFromComposer",
             Self::OpenAttachment(..) => "OpenAttachment",
             Self::AttachmentOpened(..) => "AttachmentOpened",
             Self::Model(..) => "Model",
@@ -1334,154 +1367,393 @@ impl Action {
         }
     }
 
-    pub(in crate::app) fn allowed_while_modal(&self) -> bool {
-        matches!(
-            self,
-            Self::Ready(..)
-                | Self::SavedViewOpened(..)
-                | Self::ReopeningReady(..)
-                | Self::ReadyAfterExitedQueue(..)
-                | Self::DraftStartCheckpointed(..)
-                | Self::RoutingUsageReady(..)
-                | Self::RoutingUsageTimedOut(..)
-                | Self::CapacityRouted(..)
-                | Self::HistoryResumeCheckpointed(..)
-                | Self::DeviceDraftStartPermissionChecked(..)
-                | Self::LocalDraftStartPermissionChecked(..)
-                | Self::ProjectTrustChecked(..)
-                | Self::DraftPermissionResolved(..)
-                | Self::DraftModelConfigured(..)
-                | Self::RefreshDraftPermissions
-                | Self::FindAvailable
-                | Self::FindGroups(..)
-                | Self::FindWhole(..)
-                | Self::SeekFiledTurn(..)
-                | Self::FindFrom(..)
-                | Self::OwnMessage(..)
-                // The sensor reports a size once.
-                | Self::FindRoomChanged(..)
-                | Self::FindRoomSettled(..)
-                | Self::FindHighlight(..)
-                | Self::FindHighlighted(..)
-                | Self::FindResume(..)
-                | Self::FindExpired(..)
-                | Self::FindIndexed(..)
-                | Self::FindLocated(..)
-                | Self::PreparationAvailable
-                | Self::FlowAvailable
-                | Self::MathRendered
-                | Self::EditPreviewsRead
-                | Self::FlowRequest(..)
-                | Self::FlowReady(..)
-                | Self::AccountCommitted(..)
-                | Self::UpgradeCommitted(..)
-                | Self::ReopeningCommitted(..)
-                | Self::ReopeningExpired(..)
-                | Self::ResumeCommitted(..)
-                | Self::RetainedCopyCommitted(..)
-                | Self::Wake(..)
-                // A timer fires once: one dropped under a dialog would leave
-                // its conversations waiting for an attempt nothing makes.
-                | Self::ReattachDue(..)
-                // Each step of the update recovery watch must reach its handler.
-                | Self::UpdateRecoveryDue
-                | Self::UpdateRecoveryAnswered(..)
-                | Self::UpdateRecoveryReady
-                | Self::UpdatesAcknowledged(..)
-                | Self::CommandFinished(..)
-                | Self::StopCameLate(..)
-                | Self::ProviderParkedBeforeSend(..)
-                | Self::UnconfirmedBecame(..)
-                | Self::AskDeliveringAgain(..)
-                | Self::CommandsDue(..)
-                | Self::ChangesLoaded(..)
-                // A step stays plain until its colours arrive.
-                | Self::DetailColoured(..)
-                | Self::ChangesRecoloured(..)
-                | Self::RequestRead(..)
-                | Self::RequestsSettled(..)
-                // Its card says it on every frame until it is heard.
-                | Self::RequestEndSeen(..)
-                | Self::RequestKeyboard(..)
-                | Self::ChangedFileResolved(..)
-                | Self::MessageCopied(..)
-                | Self::LogicalProseRead(..)
-                | Self::LogicalProsePrefix(..)
-                | Self::Attached(..)
-                | Self::PastedImage(..)
-                | Self::PastedText(..)
-                | Self::PastedPlainText(..)
-                | Self::PasteRefused(..)
-                | Self::DictationUpdate(..)
-                | Self::DictationIdle(..)
-                | Self::DictationOverdue(..)
-                | Self::ImageSaved(..)
-                | Self::AttachmentsPrepared(..)
-                | Self::DropPrepared(..)
-                | Self::AttachmentProgress(..)
-                | Self::ImageLoaded(..)
-                | Self::LoadFigure(..)
-                | Self::FigureLoaded(..)
-                | Self::LoadPagePreview(..)
-                | Self::PagePreviewLoaded(..)
-                | Self::RecheckPagePreview(..)
-                | Self::ProbeFigures(..)
-                | Self::FiguresProbed(..)
-                | Self::MakeImageRoom
-                | Self::RecheckFigure(..)
-                | Self::FigureOutOfSight
-                | Self::SelectionPrepared(..)
-                | Self::MarkdownPrepared(..)
-                | Self::LocalPromptPrepared(..)
-                | Self::ThumbnailLoaded(..)
-                | Self::HandoffFinished(..)
-                | Self::ReturnedLocally(..)
-                | Self::CloseFinished(..)
-                | Self::HeldCloseFinished(..)
-                | Self::FreshCloseFinished(..)
-                | Self::LocalFreshRecorded(..)
-                | Self::CloseHolders(..)
-                | Self::CloseHoldersEnded(..)
-                | Self::UnnamedAgentRunning(..)
-                | Self::UnnamedAgentEnded(..)
-                | Self::Retired(..)
-                | Self::FirstSendRollbackRead(..)
-                | Self::ChatCloseAccepted(..)
-                | Self::ChatCloseOutcome(..)
-                | Self::ChatCloseAcknowledgementsFinished { .. }
-                | Self::RetryChatCloseAcknowledgements(..)
-                | Self::DispatchQueued(..)
-                | Self::RestoredPromptHistory(..)
-                | Self::ClearCopied(..)
-                | Self::DisarmInterrupt(..)
-                | Self::Files(..)
-                | Self::Tick
-                | Self::AccountPicker(_, false)
-                | Self::ScopePicker(_, _, false)
-                | Self::DeviceWindowOpened(..)
-                | Self::ChatHandedOver(..)
-                | Self::ReceiveNewChat
-                | Self::DismissPicker(..)
-                // The dialog's own controls; a pane's viewer sits under a
-                // dialog like the rest of its pane.
-                | Self::CloseImage(images::ViewerHost::Dialog)
-                | Self::EscapeImageDialog
-                | Self::ImageNext(images::ViewerHost::Dialog, _)
-                | Self::ImageFit(images::ViewerHost::Dialog)
-                | Self::ImageZoom(images::ViewerHost::Dialog, _)
-                | Self::ImageExternal(images::ViewerHost::Dialog)
-                | Self::Image(images::ImageRef::Viewer(images::ViewerHost::Dialog, _), _)
-                // A read finishing is no input, so it lands in any viewer.
-                | Self::ViewerLoaded(..)
-                | Self::ResumeImageViewer(..)
-                // Nor is the canvas reporting what it draws, or the viewer
-                // that the keyboard came or went.
-                | Self::ImageZoomed(..)
-                | Self::ImageKeyboard(..)
-                | Self::ImageCopied(..)
-                | Self::ImageWritten(..)
-                | Self::TextWritten(..)
-        )
+    /// Whether this is something the person did: a click, a key or a choice.
+    /// Only that is refused while a dialog, menu or rename is open, or an
+    /// update is prepared. Everything else is an answer, a timer or a report
+    /// of what is on screen; it comes once, so it is always heard, and its
+    /// handler must leave the keyboard and what is open over the chat alone.
+    ///
+    /// Every action is named so that a new one has to choose.
+    pub(in crate::app) fn is_from_reader(&self) -> bool {
+        match self {
+            // Closing a picker also comes of what opened over it.
+            Self::AccountPicker(_, open) | Self::ScopePicker(_, _, open) => *open,
+            // A file that has left must not keep its drop target lit.
+            Self::DropHover(_, hovering) => *hovering,
+            // Without words to copy, the layout asks for the selection it draws.
+            Self::SelectionRequested(_, copy) => copy.is_some(),
+            // Without a direction, the layout reports where it came to rest.
+            Self::Scrolled(_, _, _, page) => page.is_some(),
+            // The image dialog's own controls; a pane's viewer sits under a
+            // dialog like the rest of its pane.
+            Self::CloseImage(host)
+            | Self::ImageNext(host, _)
+            | Self::ImageFit(host)
+            | Self::ImageZoom(host, _)
+            | Self::ImageExternal(host) => matches!(host, images::ViewerHost::Pane(_)),
+            Self::Image(image, _) => !matches!(
+                image,
+                images::ImageRef::Viewer(images::ViewerHost::Dialog, _)
+            ),
+            Self::SendAgain(..)
+            | Self::ReopenStopped(..)
+            | Self::DraftModel(..)
+            | Self::ChooseAccount(..)
+            | Self::NewChatOnAvailableAccount(..)
+            | Self::MoveDraftToNewChat(..)
+            | Self::RecoverAccount(..)
+            | Self::RestoreAccount(..)
+            | Self::ScopeQuery(..)
+            | Self::ChooseProject(..)
+            | Self::OpenProjectFolder(..)
+            | Self::ChooseDevice(..)
+            | Self::ConnectDevice(..)
+            | Self::KeepChatHere(..)
+            | Self::CancelQueued(..)
+            | Self::RetryRefusedView(..)
+            | Self::Switch(..)
+            | Self::Reconnect(..)
+            | Self::AnswerProjectTrust(..)
+            | Self::ResumeSaved(..)
+            | Self::CopyClosedDraft(..)
+            | Self::DiscardClosedDraft(..)
+            | Self::SignIn(..)
+            | Self::ResumeAfterSignIn(..)
+            | Self::StartFresh(..)
+            | Self::Composer(..)
+            | Self::ReadComposer(..)
+            | Self::ComposerUp(..)
+            | Self::ComposerCursor(..)
+            | Self::Paste(..)
+            | Self::CopyFromComposer(..)
+            | Self::CancelAttachmentTransfers(..)
+            | Self::RetryUnsentAttachments(..)
+            | Self::DiscardUnsentAttachments(..)
+            | Self::Submit(..)
+            | Self::SubmitControl(..)
+            | Self::SubmitDraftWithPermission(..)
+            | Self::HistoryOlder(..)
+            | Self::HistoryNewer(..)
+            | Self::AppendProviderDraft(..)
+            | Self::Command(..)
+            | Self::Interrupt(..)
+            | Self::CancelAutomaticSend(..)
+            | Self::RetryUnconfirmed(..)
+            | Self::DismissUnconfirmed(..)
+            | Self::Toggle(..)
+            | Self::ToggleTurn(..)
+            | Self::OpenTurn(..)
+            | Self::ToggleFold(..)
+            | Self::SelectSubagent(..)
+            | Self::AgentsFinished(..)
+            | Self::AgentsMore(..)
+            | Self::OpenStartedAgent(..)
+            | Self::OpenAutomation(..)
+            | Self::AutomationsMore(..)
+            | Self::OpenAutomations(..)
+            | Self::ShowInInspector(..)
+            | Self::SearchType(..)
+            | Self::SearchFocused(..)
+            | Self::ToggleFailure(..)
+            | Self::ContinueOn(..)
+            | Self::ToggleContinueOn(..)
+            | Self::CopyFailure(..)
+            | Self::Unfold(..)
+            | Self::OpenSession(..)
+            | Self::OpenAgent(..)
+            | Self::Copy(..)
+            | Self::CopyMessage(..)
+            | Self::CopyStep(..)
+            | Self::RetryMarkdown(..)
+            | Self::OpenUrl(..)
+            | Self::OpenArtifact(..)
+            | Self::OpenDocument(..)
+            | Self::OpenSharedDocument(..)
+            | Self::OpenSharedUrl(..)
+            | Self::OpenDocumentFrom(..)
+            | Self::OpenChangedFile(..)
+            | Self::OpenImage(..)
+            | Self::LoadImage(..)
+            | Self::OpenImageExternally(..)
+            | Self::OpenAttachedFile(..)
+            | Self::Figure(..)
+            | Self::FocusImage(..)
+            | Self::CopyLiteral(..)
+            | Self::CopySharedCode(..)
+            | Self::CopyQueued(..)
+            | Self::Latest(..)
+            | Self::TakeBackQueued(..)
+            | Self::TakeBackAllQueued(..)
+            | Self::ToggleQueue(..)
+            | Self::RemoveQueued(..)
+            | Self::RemoveWaitingWork(..)
+            | Self::SendQueuedNow(..)
+            | Self::SendQueueByKey(..)
+            | Self::DismissRestoredWaiting(..)
+            | Self::DismissComposerNote(..)
+            | Self::ChangeLimitWait(..)
+            | Self::DismissSideQuestion(..)
+            | Self::CopySideAnswer(..)
+            | Self::Dictate(..)
+            | Self::DictationStop(..)
+            | Self::DictationDiscard(..)
+            | Self::DictationDownload(..)
+            | Self::DictationDismiss(..)
+            | Self::DictationCancelDownload
+            | Self::DictationInstall(..)
+            | Self::DictationRemove(..)
+            | Self::ComposerActions(..)
+            | Self::ComposerActionsQuery(..)
+            | Self::ComposerActionsStep(..)
+            | Self::ComposerActionsSubmit(..)
+            | Self::ComposerName(..)
+            | Self::BranchPicker(..)
+            | Self::StopScheduled(..)
+            | Self::RunMissed(..)
+            | Self::ScheduleShown(..)
+            | Self::ChangesPicker(..)
+            | Self::ChangeFiles(..)
+            | Self::ChangeSelect(..)
+            | Self::ChangeBack(..)
+            | Self::ChangePatches(..)
+            | Self::ChangePatch(..)
+            | Self::OpenEdit(..)
+            | Self::ReviewTurnEdits(..)
+            | Self::UnfoldEdits(..)
+            | Self::ChangePatchView(..)
+            | Self::Find(..)
+            | Self::FindNext(..)
+            | Self::FindArrow(..)
+            | Self::FindEnter(..)
+            | Self::FindChoose(..)
+            | Self::FindSteps(..)
+            | Self::FindListScrolled(..)
+            | Self::FindRetry(..)
+            | Self::FindTryAgain(..)
+            | Self::TakeSelection(..)
+            | Self::CopyLink(..)
+            | Self::CloseFind(..)
+            | Self::LeaveFind(..)
+            | Self::Attach(..)
+            | Self::Dropped(..)
+            | Self::RemoveAttachment(..)
+            | Self::Quote(..)
+            | Self::RemoveQuote(..)
+            | Self::ToggleQuote(..)
+            | Self::ToggleLocalQuote(..)
+            | Self::ComposerUndo(..)
+            | Self::ComposerCopied(..)
+            | Self::OpenAttachment(..)
+            | Self::Model(..)
+            | Self::Reasoning(..)
+            | Self::PermissionMode(..)
+            | Self::PermissionRetry(..)
+            | Self::PermissionDismiss(..)
+            | Self::PermissionPage(..)
+            | Self::MakeDefault(..)
+            | Self::RemoveDefault(..)
+            | Self::OpenAgentSettings
+            | Self::PermissionRuleText(..)
+            | Self::PermissionBehavior(..)
+            | Self::PermissionEnvironmentText(..)
+            | Self::PermissionSetting(..)
+            | Self::Field(..)
+            | Self::RequestFile(..)
+            | Self::OpenRequestWhole(..)
+            | Self::AskForChangesWithDraft(..)
+            | Self::DenialNote(..)
+            | Self::CloseDenialNote(..)
+            | Self::FocusRequest(..)
+            | Self::RefuseRequest(..)
+            | Self::RevealRequestAnswer(..)
+            | Self::LinkCardClosed(..)
+            | Self::RequestKeyIgnored
+            | Self::Choice(..)
+            | Self::Answer(..)
+            | Self::PromptAnswering(..)
+            | Self::Complete(..)
+            | Self::AcceptSuggestion(..)
+            | Self::CheckAndContinue(..)
+            | Self::SendUnanswered(..)
+            | Self::TryAgain(..)
+            | Self::CompletionMove(..)
+            | Self::CompletionDismiss(..)
+            | Self::ToggleBlockedDetails(..)
+            | Self::CopyBlockedDetails(..)
+            | Self::CopyBlockedDraft(..)
+            | Self::EndCloseHolders(..)
+            | Self::DismissCloseRefusal(..)
+            | Self::ReopenRefusedClose(..)
+            | Self::StopRefusedChat(..)
+            | Self::DismissCloseFailure(..)
+            | Self::KeepRunningParkedStop(..)
+            | Self::DismissParkedStop(..)
+            | Self::RetryEarlierHistory(..)
+            | Self::ModelPicker(..)
+            | Self::PermissionPicker(..)
+            | Self::ResolvePermissions(..)
+            | Self::ModelQuery(..)
+            | Self::AccountQuery(..)
+            | Self::ModelRail(..) => true,
+            Self::PreparationAvailable
+            | Self::UpdateRecoveryAnswered(..)
+            | Self::UpdateRecoveryDue
+            // A timer fires once: one dropped here would leave its
+            // conversations waiting for an attempt nothing makes.
+            | Self::ReattachDue(..)
+            | Self::UpdateRecoveryReady
+            | Self::FlowAvailable
+            | Self::MathRendered
+            | Self::EditPreviewsRead
+            | Self::FlowRequest(..)
+            | Self::FlowReady(..)
+            | Self::AccountRestored(..)
+            | Self::DraftSkills(..)
+            | Self::DraftPermissionResolved(..)
+            | Self::DraftModelConfigured(..)
+            | Self::RefreshDraftPermissions
+            | Self::DeviceWindowOpened(..)
+            | Self::ChatHandedOver(..)
+            | Self::ReceiveNewChat
+            | Self::DispatchQueued(..)
+            | Self::RestoredPromptHistory(..)
+            | Self::Ready(..)
+            | Self::ReopeningReady(..)
+            | Self::ReadyAfterExitedQueue(..)
+            | Self::AccountCommitted(..)
+            | Self::UpgradeCommitted(..)
+            | Self::ReopeningCommitted(..)
+            | Self::ReopeningExpired(..)
+            | Self::ResumeCommitted(..)
+            | Self::RetainedCopyCommitted(..)
+            | Self::Retired(..)
+            | Self::FirstSendRollbackRead(..)
+            | Self::ChatCloseAccepted(..)
+            | Self::ChatCloseOutcome(..)
+            | Self::ChatCloseAcknowledgementsFinished { .. }
+            | Self::RetryChatCloseAcknowledgements(..)
+            | Self::ReturnedLocally(..)
+            | Self::Wake(..)
+            | Self::SavedViewOpened(..)
+            | Self::OpeningName(..)
+            | Self::RetryOpeningName(..)
+            | Self::MuseTitles(..)
+            | Self::UpdatesAcknowledged(..)
+            | Self::DraftStartCheckpointed(..)
+            | Self::DeviceDraftStartPermissionChecked(..)
+            | Self::LocalDraftStartPermissionChecked(..)
+            | Self::ProjectTrustChecked(..)
+            | Self::ProjectTrustListed(..)
+            | Self::HistoryResumeCheckpointed(..)
+            | Self::PastedImage(..)
+            | Self::PastedText(..)
+            | Self::PastedPlainText(..)
+            | Self::PasteRefused(..)
+            | Self::ImageSaved(..)
+            | Self::AttachmentsPrepared(..)
+            | Self::DropPrepared(..)
+            | Self::AttachmentProgress(..)
+            | Self::RoutingUsageReady(..)
+            | Self::RoutingUsageTimedOut(..)
+            | Self::CapacityRouted(..)
+            | Self::DisarmInterrupt(..)
+            | Self::StopOverdue(..)
+            | Self::CommandFinished(..)
+            | Self::StopCameLate(..)
+            | Self::ProviderParkedBeforeSend(..)
+            | Self::UnconfirmedBecame(..)
+            | Self::AskDeliveringAgain(..)
+            | Self::CommandsDue(..)
+            | Self::AgentsHover(..)
+            | Self::ContinuedOn(..)
+            | Self::FailureCopied(..)
+            | Self::SessionResolved(..)
+            | Self::SessionLinkOpened(..)
+            | Self::SessionLinkWindowBackend(..)
+            | Self::SessionLinkToken(..)
+            | Self::MessageCopied(..)
+            | Self::LogicalProseRead(..)
+            | Self::LogicalProsePrefix(..)
+            | Self::MarkdownPrepared(..)
+            | Self::LocalPromptPrepared(..)
+            | Self::ChangedFileResolved(..)
+            | Self::ImageLoaded(..)
+            | Self::MakeImageRoom
+            | Self::LoadFigure(..)
+            | Self::FigureLoaded(..)
+            | Self::ProbeFigures(..)
+            | Self::FiguresProbed(..)
+            | Self::RecheckFigure(..)
+            | Self::FigureOutOfSight
+            | Self::LoadPagePreview(..)
+            | Self::PagePreviewLoaded(..)
+            | Self::RecheckPagePreview(..)
+            | Self::ThumbnailLoaded(..)
+            | Self::ImageKeyboard(..)
+            | Self::ViewerLoaded(..)
+            | Self::ResumeImageViewer(..)
+            | Self::ImageZoomed(..)
+            | Self::ImageCopied(..)
+            | Self::ImageWritten(..)
+            | Self::TextWritten(..)
+            | Self::LimitWaitRead(..)
+            | Self::WaitingWorkRead(..)
+            | Self::WaitingWorkRemoved(..)
+            | Self::SideQuestionSent(..)
+            | Self::SideQuestionExpired(..)
+            | Self::MoveDraftOffMissingProvider(..)
+            | Self::DictationUpdate(..)
+            | Self::DictationIdle(..)
+            | Self::DictationOverdue(..)
+            | Self::ComposerSearchFocus(..)
+            | Self::ChangesLoaded(..)
+            | Self::DetailColoured(..)
+            | Self::ChangesRecoloured(..)
+            | Self::Files(..)
+            | Self::FindRoomChanged(..)
+            | Self::FindRoomSettled(..)
+            | Self::FindAvailable
+            | Self::FindGroups(..)
+            | Self::FindWhole(..)
+            | Self::SeekFiledTurn(..)
+            | Self::SeekKeptPlace(..)
+            | Self::FindFrom(..)
+            | Self::OwnMessage(..)
+            | Self::FindHighlight(..)
+            | Self::FindHighlighted(..)
+            | Self::SelectionPrepared(..)
+            | Self::QuoteWords(..)
+            | Self::FindResume(..)
+            | Self::FindExpired(..)
+            | Self::FindIndexed(..)
+            | Self::FindLocated(..)
+            | Self::Tick
+            | Self::RelabelTimes
+            | Self::SchedulesDue
+            | Self::ClearCopied(..)
+            | Self::Attached(..)
+            | Self::AttachmentOpened(..)
+            | Self::RequestRead(..)
+            | Self::RequestsSettled(..)
+            | Self::RequestEndSeen(..)
+            | Self::RequestKeyboard(..)
+            | Self::ComposerRests
+            | Self::HandoffFinished(..)
+            | Self::CloseFinished(..)
+            | Self::HeldCloseFinished(..)
+            | Self::FreshCloseFinished(..)
+            | Self::LocalFreshRecorded(..)
+            | Self::UnnamedAgentRunning(..)
+            | Self::UnnamedAgentEnded(..)
+            | Self::AskCloseHolders(..)
+            | Self::CloseHolders(..)
+            | Self::CloseHoldersEnded(..)
+            | Self::RetryParkedStop(..)
+            | Self::HistoryViewportChanged(..)
+            | Self::ReadingMoved(..)
+            // Closing what is open is never refused.
+            | Self::DismissPicker(..) => false,
+        }
     }
 
     /// The card whose provider session this action starts afresh.
@@ -1588,7 +1860,9 @@ impl Action {
             | Self::TakeBackAllQueued(target)
             | Self::ToggleQueue(target)
             | Self::RemoveQueued(target, _)
+            | Self::RemoveWaitingWork(target, _)
             | Self::SendQueuedNow(target)
+            | Self::SendQueueByKey(target, _)
             | Self::Model(target, _)
             | Self::Reasoning(target, _, _)
             | Self::PermissionMode(target, _)

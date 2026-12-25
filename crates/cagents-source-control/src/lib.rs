@@ -31,7 +31,7 @@ pub use device_review::{
     DeviceReview, device_polling_scope, review_outdated, window_picture, window_review,
 };
 pub use history_mutations::HistoryMutations;
-pub use index::Index;
+pub use index::{DiscardedFile, Index};
 
 use cagents::github::{
     BranchHead, BranchPullRequest, GitHubAvailability, GitHubRepoKey, GitHubService, PullRequest,
@@ -308,6 +308,15 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     branches: &[(std::path::PathBuf, String)],
     cancellation: &CancellationToken,
 ) -> GitHubRead {
+    // Before GitHub, whose answer can use up the request's time.
+    let head_repositories = cagents::github::worktree_head_repositories(
+        service,
+        github,
+        branches
+            .iter()
+            .map(|(checkout, branch)| (checkout.as_path(), branch.as_str())),
+        cancellation,
+    );
     let mut availability = match service.remotes(worktree, cancellation) {
         Ok(remotes) => {
             github
@@ -320,10 +329,8 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     };
     let sources = branches
         .iter()
-        .filter_map(|(checkout, branch)| {
-            let key = cagents::github::worktree_head_repository(checkout, branch, cancellation)?;
-            Some((checkout, branch, key))
-        })
+        .zip(head_repositories)
+        .filter_map(|((checkout, branch), key)| Some((checkout, branch, key?)))
         .collect::<Vec<_>>();
     if let GitHubAvailability::Ready {
         repository_key,

@@ -9,7 +9,8 @@ use std::{
 };
 
 use super::{
-    CancellationToken, ContentError, DISCARDING, abandoned_in, analysis, branch, forget_in, restore,
+    CancellationToken, ContentError, DISCARDING, abandoned_in, analysis, branch,
+    discards::Discards, forget_in, restore,
 };
 use crate::{
     host::{
@@ -42,8 +43,9 @@ const HALF_REMOVED: &str = "Git no longer tracks this folder, so cagents can't t
      be lost. Move anything you need out of it and delete the folder, then delete the worktree \
      again.";
 
-/// Why a worktree stays whose abandoned commits can't be kept, and the way out.
-fn unkept(error: ContentError) -> String {
+/// Why a worktree stays whose abandoned commits can't be kept, or whose discards
+/// can't be read, and the way out.
+fn unkept(error: impl std::fmt::Display) -> String {
     format!("{error}. In a terminal, `cagents work rm --discard` {DISCARDING}")
 }
 
@@ -226,13 +228,24 @@ pub(in crate::host) fn review(
     let (content, merged_pull_request) = match &folder {
         Some(folder) => {
             let (request, merged) = judged_against(host, repository, folder, &record)?;
-            let inspection =
+            let mut inspection =
                 analysis::inspect(&request, cancellation).map_err(|error| error.to_string())?;
-            // Better said now than once its sessions are closed.
-            if inspection.token.is_some() {
+            let mut lost = None;
+            if let Some(token) = &mut inspection.token {
+                // Better said now than once its sessions are closed.
                 abandoned_in(folder, true, cancellation).map_err(unkept)?;
+                let discards = Discards::in_worktree(folder).map_err(unkept)?;
+                *token = discards.bind(token);
+                lost = discards.lost();
             }
-            (Content::Inspected(inspection), merged)
+            let content = match lost {
+                Some(lost) => Content::WithDiscards {
+                    inspection,
+                    discarded: format!("It {lost}."),
+                },
+                None => Content::Inspected(inspection),
+            };
+            (content, merged)
         }
         None => {
             service().refuse_losing_detached_commits(repository, &record, cancellation)?;
@@ -354,7 +367,11 @@ pub(in crate::host) fn delete(
             return Ok(changed(CONTENT_CHANGED));
         }
         let working = sessions.iter().any(|session| session.working);
-        let same = inspection.token.as_deref() == Some(confirmed.token.as_str());
+        let discards = Discards::in_worktree(&folder).map_err(unkept)?;
+        let same = inspection
+            .token
+            .as_deref()
+            .is_some_and(|token| discards.bind(token) == confirmed.token);
         if !working && !same {
             return Ok(changed(CONTENT_CHANGING));
         }
@@ -441,10 +458,15 @@ pub(in crate::host) fn delete(
                     analysis::inspect_to_store(&request, cancellation)
                 }
                 .map_err(|error| error.to_string())?;
-                if inspection.token.as_deref() != Some(confirmed.token.as_str()) {
+                let discards = Discards::in_worktree(&folder).map_err(unkept)?;
+                let Some(token) = inspection
+                    .token
+                    .as_deref()
+                    .filter(|token| discards.bind(token) == confirmed.token)
+                else {
                     content_changed = true;
                     return Err(CONTENT_CHANGED.into());
-                }
+                };
                 if loses_unconfirmed(&inspection, confirmed) {
                     return Err(UNCONFIRMED_LOSS.into());
                 }
@@ -453,7 +475,7 @@ pub(in crate::host) fn delete(
                 let saved = match content {
                     Some(content) => Some(content.store(inspection.branch.as_deref(), &abandoned)),
                     None => (snapshot.is_none() && keeps_work)
-                        .then(|| analysis::snapshot(&request, &confirmed.token, &[], cancellation)),
+                        .then(|| analysis::snapshot(&request, token, &[], cancellation)),
                 };
                 if let Some(saved) = saved {
                     snapshot = Some(saved.map_err(|error| {

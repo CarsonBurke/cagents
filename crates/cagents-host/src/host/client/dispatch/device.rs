@@ -209,13 +209,20 @@ fn execute(
                     drop(shared);
                     device_service::execute(operation)
                 }
-                // Reads, which may wait for a creation.
+                // Both reads may wait for a creation.
                 operation @ Operation::Git {
-                    operation: GitOperation::Worktrees | GitOperation::CheckWorktreeRemoval { .. },
+                    operation: GitOperation::Worktrees,
                     ..
                 } => {
                     drop(shared);
                     device_service::execute(operation)
+                }
+                Operation::Git {
+                    root,
+                    operation: GitOperation::CheckWorktreeRemoval { name },
+                } => {
+                    drop(shared);
+                    check_worktree_removal(root, name)
                 }
                 operation => device_service::execute(operation),
             };
@@ -225,6 +232,28 @@ fn execute(
         }
     };
     Ok((ServerResponse::DeviceOperation { reply }, Vec::new(), false))
+}
+
+/// Answers a window from before it could review a deletion: nothing, or why the
+/// worktree stays.
+fn check_worktree_removal(
+    root: std::path::PathBuf,
+    name: String,
+) -> Result<crate::device_service::Reply, String> {
+    use crate::device_service::{GitOperation, Operation, PreparedWorktreeRemoval, Reply};
+    let reply = crate::device_service::execute(Operation::Git {
+        root: root.clone(),
+        operation: GitOperation::CheckWorktreeRemoval { name: name.clone() },
+    })?;
+    if !matches!(&reply, Reply::Text(refusal) if refusal.is_empty()) {
+        return Ok(reply);
+    }
+    let kept = PreparedWorktreeRemoval::prepare(root, &name).and_then(|removal| {
+        crate::host::work::removal::discards::ensure_none_for_older_window(
+            removal.checkout().path(),
+        )
+    });
+    Ok(Reply::Text(kept.err().unwrap_or_default()))
 }
 
 /// Git and GitHub can take over a minute to answer, and a terminal can't close

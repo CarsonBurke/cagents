@@ -43,6 +43,7 @@ mod retention;
 pub(super) mod services;
 pub(super) use retention::{Retirement, TerminalRetirements};
 mod setup_restore;
+mod side_by_side;
 mod subscriptions;
 mod transcript;
 pub(in crate::host) mod watchers;
@@ -1697,6 +1698,9 @@ enum PublicationSource {
 
 pub(in crate::host) struct ClientPeer {
     pid: Option<u32>,
+    /// That process by its identity, for a peer in one of the daemon's
+    /// terminals or providers.
+    process: Option<crate::daemon::holder_registry::Process>,
     requires_session_authority: bool,
     /// Whether the kernel proved this peer runs outside OS confinement on Linux.
     unconfined: bool,
@@ -1750,6 +1754,7 @@ impl SharedClientStanding {
         &self,
         client: ClientId,
         pid: Option<u32>,
+        process: Option<crate::daemon::holder_registry::Process>,
         requires_session_authority: bool,
         unconfined: bool,
         presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
@@ -1758,6 +1763,7 @@ impl SharedClientStanding {
             client,
             ClientPeer {
                 pid,
+                process,
                 requires_session_authority,
                 unconfined,
                 presenter,
@@ -1804,6 +1810,16 @@ impl SharedClientStanding {
         self.lock().peers.get(&client).and_then(|peer| peer.pid)
     }
 
+    pub(in crate::host) fn peer_process(
+        &self,
+        client: ClientId,
+    ) -> Option<crate::daemon::holder_registry::Process> {
+        self.lock()
+            .peers
+            .get(&client)
+            .and_then(|peer| peer.process.clone())
+    }
+
     pub(in crate::host) fn requires_session_authority(&self, client: ClientId) -> bool {
         self.lock()
             .peers
@@ -1828,6 +1844,7 @@ impl SharedClientStanding {
                 client,
                 ClientPeer {
                     pid: None,
+                    process: None,
                     requires_session_authority: false,
                     unconfined,
                     presenter: None,
@@ -2103,7 +2120,8 @@ pub(crate) struct HostState {
     pub(super) chat_handoffs: BTreeMap<TerminalId, super::chat::TerminalHandoff>,
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
-    pub(super) chat_spawning: BTreeMap<TerminalId, crate::chat::Session>,
+    /// Chats being started, closed, moved, released or opened to read.
+    pub(super) chat_spawning: super::chat::capacity::Reservations,
     /// The session taking over each conversation that is changing accounts.
     /// The original stays in `chat_spawning` until the successor has taken
     /// its place, though the move leaves the control gate in between.
@@ -2213,6 +2231,15 @@ impl HostState {
         })
     }
 
+    /// Whether this daemon has a record of the conversation's own process, not
+    /// only a page of its saved history, which a window can open once the
+    /// process is gone.
+    pub(super) fn hosts_chat(&self, id: TerminalId) -> bool {
+        self.chats
+            .get(&id)
+            .is_some_and(|record| !record.handle().is_read_only_history())
+    }
+
     /// Keep the Claude settings watcher aligned with whether `id` is a live
     /// attached Claude conversation.
     pub(super) fn sync_claude_settings_watch(&self, id: TerminalId) {
@@ -2310,8 +2337,12 @@ impl HostState {
     pub(crate) fn new(proof: HostSessionProof) -> Self {
         let leaf_watch = super::lock::LeafWatchSet::new();
         let proof = Arc::new(proof);
-        let watchers_state =
-            watchers::SharedWatchers::new(Arc::clone(&proof), Arc::clone(&leaf_watch));
+        let mail_posted = Arc::<super::model::MailPosted>::default();
+        let watchers_state = watchers::SharedWatchers::new(
+            Arc::clone(&proof),
+            Arc::clone(&leaf_watch),
+            Arc::clone(&mail_posted),
+        );
         let presentation = presentation::SharedPresentation::new(
             Arc::clone(&proof),
             watchers_state.clone(),
@@ -2375,7 +2406,7 @@ impl HostState {
             services: services::ServiceHandles::default(),
             rollouts: Arc::default(),
             device_stats: Default::default(),
-            mail_posted: Arc::default(),
+            mail_posted,
             execution: execution::ExecutionCoordination::default(),
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
@@ -2408,7 +2439,7 @@ impl HostState {
             held_followups: SharedHeldFollowups::new(Arc::clone(&leaf_watch)),
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
-            chat_spawning: BTreeMap::new(),
+            chat_spawning: Default::default(),
             account_moves: BTreeMap::new(),
             transcript_handoffs: 0,
             chat_releases: BTreeSet::new(),
@@ -2481,6 +2512,7 @@ impl HostState {
             self.client_standing.record_peer(
                 client,
                 pid,
+                None,
                 requires_session_authority,
                 false,
                 presenter,
@@ -3163,7 +3195,7 @@ impl HostState {
         resident.extend(self.terminal_retirements.keys().copied());
         resident.extend(self.publication_pending.keys().copied());
         resident.extend(self.chats.keys().copied());
-        resident.extend(self.chat_spawning.keys().copied());
+        resident.extend(self.chat_spawning.all().map(|session| session.id));
         resident.extend(self.chat_handoffs.keys().copied());
         resident.extend(self.chat_close_reservations.keys().copied());
         resident.extend(self.historical_chat_retirements.keys().copied());
@@ -3187,11 +3219,7 @@ impl HostState {
                 .values()
                 .filter_map(|record| conversation_transcript(&record.session())),
         );
-        transcripts.extend(
-            self.chat_spawning
-                .values()
-                .filter_map(conversation_transcript),
-        );
+        transcripts.extend(self.chat_spawning.all().filter_map(conversation_transcript));
         transcripts.extend(
             self.chat_close_reservations
                 .values()
@@ -3521,16 +3549,17 @@ impl HostState {
         // second writer of it, and a Close of that pane proves none can start
         // while it reads (see `settle_lost_execution`). A pane's own claim
         // covers its terminal view, its paired console and the terminal it
-        // is returning to. Adopting a holder launches nothing.
+        // is returning to. Adopting a holder launches nothing, and a reader's
+        // claim writes nothing.
         let handoff = self.handoff_terminals.get(&terminal_id);
         if let Some(spawned) = spawned.filter(|_| !adopting)
             && self
                 .chat_spawning
-                .iter()
-                .chain(local_startups.map(|source| (&source.id, source)))
-                .any(|(id, claim)| {
-                    *id != terminal_id
-                        && Some(id) != handoff
+                .owners()
+                .chain(local_startups)
+                .any(|claim| {
+                    claim.id != terminal_id
+                        && Some(&claim.id) != handoff
                         && claim
                             .terminal
                             .as_ref()

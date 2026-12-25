@@ -20,6 +20,8 @@ pub(super) struct Waits {
     asked: Option<Arc<()>>,
     /// Whether that question carries what the person just pressed.
     changing: bool,
+    /// Whether what they pressed was to leave a chat stopped that was cut off.
+    stops_cut: bool,
     /// Why the daemon refused what they pressed.
     refused: Option<String>,
     /// Whether `view` is the daemon's answer, also where that is none.
@@ -41,6 +43,15 @@ impl Waits {
         }
         self.changing = false;
         self.refused = None;
+    }
+
+    /// Whether the daemon has yet to answer what the person pressed.
+    pub(super) fn is_changing(&self) -> bool {
+        self.changing
+    }
+
+    pub(super) fn refused(&self) -> Option<&str> {
+        self.refused.as_deref()
     }
 
     #[cfg(test)]
@@ -642,10 +653,12 @@ impl Cagents {
             return Task::none();
         };
         if runtime.is_draft()
-            || !matches!(
-                runtime.session.launch.provider,
-                Provider::Claude | Provider::Codex
-            )
+            // Only these wait for usage, but any can have been cut off.
+            || change.is_none()
+                && !matches!(
+                    runtime.session.launch.provider,
+                    Provider::Claude | Provider::Codex
+                )
             // What the person pressed is answered before anything else.
             || change.is_none() && runtime.limit_wait.changing
         {
@@ -656,6 +669,8 @@ impl Cagents {
         runtime.limit_wait.changing = change.is_some();
         if change.is_some() {
             runtime.limit_wait.refused = None;
+            runtime.limit_wait.stops_cut =
+                change == Some(LimitWaitChange::Stop) && runtime.cut_off_waits();
         }
         let request = LimitWaits {
             chats: vec![runtime.session.id],
@@ -701,6 +716,7 @@ impl Cagents {
         }
         waits.asked = None;
         let changed = std::mem::take(&mut waits.changing);
+        let stopped_cut = std::mem::take(&mut waits.stops_cut) && answer.is_ok();
         match answer {
             Ok(reply) => {
                 // None from a daemon that has nothing go on by itself.
@@ -708,16 +724,24 @@ impl Cagents {
                 let shown = waits.view.is_some();
                 waits.view.clone_from(&view);
                 waits.read = true;
-                if view.is_none() {
+                if view.is_none() && !runtime.cut_off_waits() {
                     // What was refused was about a wait that is over.
-                    waits.refused = None;
+                    runtime.limit_wait.refused = None;
                 }
+                if stopped_cut {
+                    let provider = runtime.session.launch.provider.label();
+                    runtime.note_attempt(format!("{provider} won’t continue by itself."));
+                }
+                let stopped = stopped_cut.then(|| runtime.session.clone());
                 if shown != view.is_some() {
                     // The transcript and this line take turns to say it.
                     runtime.refresh_failure_ui();
                 }
                 let chat = runtime.session.id;
                 self.limit_wait_told(chat, view);
+                if let Some(session) = stopped {
+                    self.waits_no_more_after_cut(&session);
+                }
                 Task::none()
             }
             Err(error) if changed => {

@@ -1636,6 +1636,161 @@ fn a_discard_is_undone_only_in_the_worktree_it_was_made_in() {
     );
 }
 
+/// Where nothing above a worktree can keep what is discarded in it, Git's
+/// directory for it does, and goes with it.
+#[test]
+fn a_discard_in_the_git_directory_counts_until_it_is_undone_or_due_to_go() {
+    let fixture = tempfile::tempdir().unwrap();
+    let main = fixture.path().canonicalize().unwrap().join("main");
+    fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["config", "user.name", "Fixture"]);
+    git(&main, &["config", "user.email", "fixture@example.com"]);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    git(&main, &["worktree", "add", "-q", ".worktrees/linked"]);
+    let (linked, admin) = (
+        main.join(".worktrees/linked"),
+        main.join(".git/worktrees/linked"),
+    );
+    let service = service();
+    let index = Index::new(&service);
+    let going = || index.discarded_files(&linked).unwrap().len();
+    assert_eq!(going(), 0);
+
+    let draft = path("draft");
+    fs::write(linked.join("draft"), "unsaved").unwrap();
+    let id = {
+        let open = |path| fs_safety::Root::open(path).unwrap();
+        let (checkout, private) = (open(&linked), open(&admin));
+        let store = Store::in_repository(&checkout, &private, true, None)
+            .unwrap()
+            .unwrap();
+        // Empty.
+        drop(store);
+        assert_eq!(going(), 0);
+        let store = Store::in_repository(&checkout, &private, true, None)
+            .unwrap()
+            .unwrap();
+        let metadata = fs::metadata(linked.join("draft")).unwrap();
+        let mut batch = store
+            .begin(&checkout, std::slice::from_ref(&draft))
+            .unwrap();
+        batch
+            .preserve(&checkout, draft.as_os_str(), 0, &metadata)
+            .unwrap();
+        let id = batch.id();
+        assert!(store.finish(batch).unwrap());
+        id
+    };
+    assert_eq!(going(), 1);
+
+    let user = fs::metadata(&admin).unwrap().uid();
+    let kept = admin.join(format!(".cagents-discard-{user}")).join(&id);
+    let changed = |ago: u64| {
+        let now = std::time::SystemTime::now();
+        fs::File::open(&kept)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(ago))
+            .unwrap();
+    };
+    changed(8 * 24 * 60 * 60);
+    assert_eq!(going(), 0);
+    changed(6 * 24 * 60 * 60);
+    assert_eq!(going(), 1);
+
+    // One that can't be read isn't none.
+    let paths = kept.join("original-paths");
+    let whole = fs::read(&paths).unwrap();
+    fs::write(&paths, "cut").unwrap();
+    assert!(index.discarded_files(&linked).is_err());
+    fs::write(&paths, whole).unwrap();
+
+    index
+        .restore_discarded(&linked, None, &id, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(fs::read(linked.join("draft")).unwrap(), b"unsaved");
+    assert_eq!(going(), 0);
+}
+
+/// The folder above holds the copies of every worktree there, so a damaged one
+/// concerns only the worktree it may be from, and only for a week.
+#[test]
+fn a_worktree_answers_for_its_own_discards_in_the_folder_it_shares() {
+    let fixture = tempfile::tempdir().unwrap();
+    let above = fixture.path().canonicalize().unwrap();
+    let main = above.join("main");
+    fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["config", "user.name", "Fixture"]);
+    git(&main, &["config", "user.email", "fixture@example.com"]);
+    for name in ["edited", "deleted"] {
+        fs::write(main.join(name), "committed").unwrap();
+    }
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-qm", "base"]);
+    let worktrees = ["fix-login", "sibling"].map(|name| {
+        git(&main, &["worktree", "add", "-q", &format!("../{name}")]);
+        above.join(name)
+    });
+    let [login, sibling] = &worktrees;
+    let service = service();
+    let index = Index::new(&service);
+    let discard = |worktree: &Path| {
+        fs::write(worktree.join("edited"), "an hour of work").unwrap();
+        fs::remove_file(worktree.join("deleted")).unwrap();
+        fs::write(worktree.join("draft"), "unsaved").unwrap();
+        let request = DiscardRequest {
+            worktree: worktree.to_path_buf(),
+            tracked: ["edited", "deleted"]
+                .map(|name| PathSelection::new(path(name)))
+                .to_vec(),
+            untracked: vec![path("draft")],
+            confirmed: true,
+        };
+        let cancel = CancellationToken::new();
+        undoable(index.discard_undoably(&request, &cancel).unwrap())
+    };
+    let files = |worktree: &Path| index.discarded_files(worktree);
+    let recovery = discard(login);
+    assert!(files(sibling).unwrap().is_empty());
+
+    // Nothing is lost with a file that had been deleted.
+    let kept = files(login).unwrap();
+    let names = kept.iter().map(|file| &file.path).collect::<Vec<_>>();
+    assert_eq!(names, [&path("draft"), &path("edited")]);
+    let copy = |file: &DiscardedFile| fs::read_to_string(&file.copy).unwrap();
+    assert_eq!(copy(&kept[0]), "unsaved");
+    assert_eq!(copy(&kept[1]), "an hour of work");
+    let user = fs::metadata(&above).unwrap().uid();
+    let store = above.join(format!(".cagents-discard-{user}"));
+    assert!(kept.iter().all(|file| file.copy.starts_with(&store)));
+
+    let batch = store.join(discard(sibling));
+    let paths = batch.join("original-paths");
+    let whole = fs::read(&paths).unwrap();
+    fs::write(&paths, &whole[..whole.len() - 1]).unwrap();
+    let error = files(sibling).unwrap_err().to_string();
+    assert!(error.contains(batch.to_str().unwrap()), "{error}");
+    assert_eq!(files(login).unwrap(), kept);
+    // This could be from either.
+    fs::write(&paths, "cut").unwrap();
+    for worktree in &worktrees {
+        assert!(files(worktree).is_err());
+    }
+    let ago = std::time::Duration::from_secs(8 * 24 * 60 * 60);
+    fs::File::open(&batch)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - ago)
+        .unwrap();
+    assert!(files(sibling).unwrap().is_empty());
+    assert_eq!(files(login).unwrap(), kept);
+
+    index
+        .restore_discarded(login, None, &recovery, &CancellationToken::new())
+        .unwrap();
+    assert!(files(login).unwrap().is_empty());
+}
+
 /// Git calls some of its own files changed the moment it writes them: one
 /// added without its contents, and one whose filter doesn't round-trip.
 #[test]

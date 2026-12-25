@@ -3524,7 +3524,14 @@ fn account_gauge(
                 if group.count == 1 { "" } else { "s" }
             );
             let row = TipRow::new(label, group.count.to_string());
-            let expiry = account::resets::inventory_expiry(&group, now_seconds);
+            let parts: Vec<_> = [
+                account::resets::inventory_age(&group, now_seconds),
+                account::resets::inventory_expiry(&group, now_seconds),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let expiry = (!parts.is_empty()).then(|| parts.join(" · "));
             match group.availability.qualifier(now_seconds) {
                 None => row.detail_maybe(expiry),
                 Some(qualifier) => {

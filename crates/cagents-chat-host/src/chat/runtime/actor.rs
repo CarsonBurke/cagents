@@ -182,12 +182,19 @@ impl Actor {
                 return Err("History reader attempted a provider write".into());
             }
             self.retry_receipts();
-            if self.dirty && self.visible.load(Ordering::Acquire) {
+            // Pages read on follow one another faster than a window is worth
+            // drawing for.
+            if self.dirty
+                && self.visible.load(Ordering::Acquire)
+                && (!self.reads_on || self.last_present.elapsed() >= PRESENT_INTERVAL)
+            {
                 self.dirty = false;
+                self.last_present = Instant::now();
                 (self.notify)(Update::Presentation);
             }
             self.publish_resident_metadata();
-            if idle_close_granted || !self.incoming.is_empty() {
+            let reads_on = std::mem::take(&mut self.reads_on);
+            if idle_close_granted || reads_on || !self.incoming.is_empty() {
                 continue;
             }
             let (timeout, slack) = self.metadata_wait(-1);
@@ -255,11 +262,12 @@ impl Actor {
         self.started = Instant::now();
         let child = spawn_provider(spec, &self.stop, wake, self.adapter.needs_private_temp())?
             .ok_or("Provider process unavailable")?;
-        *provider_process.lock().unwrap_or_else(|p| p.into_inner()) = Some(
-            crate::daemon::holder_registry::Process::read(child.child.id() as i32)
-                .map_err(|error| error.to_string())?,
-        );
+        let process = crate::daemon::holder_registry::Process::read(child.child.id() as i32)
+            .map_err(|error| error.to_string())?;
+        self.request_ids.follow(&process);
+        *provider_process.lock().unwrap_or_else(|p| p.into_inner()) = Some(process);
         self.child = Some(child);
+        self.withdraw_requests();
         *self
             .provider_policy
             .lock()
@@ -656,6 +664,7 @@ impl Actor {
             }
             let timeout = if provider_exited
                 || frames_ready
+                || std::mem::take(&mut self.reads_on)
                 || (self.queued <= QUEUE_BACKPRESSURE && !self.incoming.is_empty())
             {
                 0
@@ -932,10 +941,20 @@ impl Actor {
         if !pending {
             return Err(crate::chat::REVIEW_SUPERSEDED);
         }
+        let Some(raw) = self.request_ids.raw(&expected.id) else {
+            return Err(crate::chat::REVIEW_SUPERSEDED);
+        };
+        // Leaving it for the person stays open to anyone.
+        let action = match answer {
+            None => return Ok(()),
+            Some(Command::Answer { action, .. }) => action,
+            Some(_) => return Err(crate::chat::PERSON_ONLY),
+        };
+        if !guard.by_person {
+            return self.guard_non_person_answer(expected, action);
+        }
         // The provider's reading of the answer is the one that counts.
-        if let Some(Command::Answer { action, .. }) = answer
-            && self.adapter.answer_lasts(&expected.id, action)
-        {
+        if self.adapter.answer_lasts(raw, action) == Some(true) {
             return Err(guard.lasting);
         }
         Ok(())
@@ -959,6 +978,79 @@ impl Actor {
             }
         }
         self.incoming = crossbeam_channel::never();
+    }
+
+    /// Whether an agent may give `action` to the request pending as
+    /// `request_id`.
+    fn guard_agent_answer(&self, request_id: &str, action: &str) -> Result<(), &'static str> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let request = state
+            .requests
+            .iter()
+            .find(|request| request.id == request_id)
+            .ok_or(crate::chat::PROMPT_GONE)?;
+        self.guard_non_person_answer(request, action)
+    }
+
+    /// Whether anyone but the person may give `action` to the request `shown`:
+    /// only where a person needn't answer, and only for that request alone,
+    /// both as the provider reads them under its own id. A request the
+    /// provider doesn't know, or an action it wasn't shown with, is the
+    /// person's.
+    fn guard_non_person_answer(
+        &self,
+        shown: &crate::chat::Request,
+        action: &str,
+    ) -> Result<(), &'static str> {
+        let asked = self
+            .request_ids
+            .raw_request(shown)
+            .ok_or(crate::chat::PROMPT_GONE)?;
+        if self.adapter.only_a_person_answers(&asked) != Some(false)
+            || !shown.actions.iter().any(|choice| choice.id == action)
+        {
+            return Err(crate::chat::PERSON_ONLY);
+        }
+        match self.adapter.answer_lasts(&asked.id, action) {
+            Some(false) => Ok(()),
+            Some(true) => Err(crate::chat::REVIEW_LASTING),
+            None => Err(crate::chat::PERSON_ONLY),
+        }
+    }
+
+    /// Whether the provider reads `action` as refusing the open prompt shown
+    /// as `shown`.
+    fn answer_declines(&self, shown: &str, action: &str) -> bool {
+        self.request_ids
+            .raw(shown)
+            .is_some_and(|raw| self.adapter.answer_declines(raw, action))
+    }
+
+    /// Names a prompt in `command` as the provider does, or says that the
+    /// prompt no longer waits.
+    fn address_to_provider(&self, command: &mut Command) -> Result<(), &'static str> {
+        if let Command::Answer { request_id, .. } | Command::RevisePlan { request_id, .. } = command
+        {
+            *request_id = self
+                .request_ids
+                .raw(request_id)
+                .ok_or(crate::chat::PROMPT_GONE)?
+                .to_owned();
+        }
+        Ok(())
+    }
+
+    /// Takes down what a provider process that has ended asked.
+    fn withdraw_requests(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.requests.is_empty() {
+            return;
+        }
+        state.requests.clear();
+        state.request_readings.clear();
+        state.generation = state.generation.saturating_add(1);
+        self.dirty = true;
+        self.resident_dirty = true;
     }
 
     /// Returns whether this batch granted an idle close.
@@ -1009,12 +1101,14 @@ impl Actor {
                     run,
                     command,
                     decline_only,
+                    by_agent,
                     effects,
                 } => (
                     ActorCommand::Provider {
                         run,
                         command,
                         decline_only,
+                        by_agent,
                     },
                     Some(effects),
                 ),
@@ -1080,9 +1174,16 @@ impl Actor {
                     ..
                 }
             );
+            let courier_prompt = matches!(
+                command,
+                ActorCommand::CourierPrompt {
+                    entry: CourierEntry::Prompt,
+                    ..
+                }
+            );
             let mut written = None;
             let mut review_note = None;
-            let (run, command) = match command {
+            let (run, mut command) = match command {
                 ActorCommand::RetainedProvider { .. } => {
                     unreachable!("retained inputs normalized above")
                 }
@@ -1097,6 +1198,7 @@ impl Actor {
                     let guard = AnswerGuard {
                         late: crate::chat::REVIEW_LATE,
                         lasting: crate::chat::REVIEW_LASTING,
+                        by_person: false,
                     };
                     if let Err(reason) =
                         self.guard_answer(&expected, answer.as_ref(), expires_at_ms, guard)
@@ -1107,7 +1209,7 @@ impl Actor {
                     // The provider's reading of the answer is the one that
                     // counts: the reviewer's note says what the answer does.
                     if let Some(Command::Answer { action, .. }) = &answer
-                        && self.adapter.answer_declines(&expected.id, action) != declines
+                        && self.answer_declines(&expected.id, action) != declines
                     {
                         let _ = refuse(crate::chat::REVIEW_DECLINES_OTHERWISE.into());
                         continue;
@@ -1132,6 +1234,7 @@ impl Actor {
                     let guard = AnswerGuard {
                         late: crate::chat::ANSWER_LATE,
                         lasting: crate::chat::ANSWER_LASTING,
+                        by_person: true,
                     };
                     if let Err(reason) =
                         self.guard_answer(&expected, Some(&answer), expires_at_ms, guard)
@@ -1150,7 +1253,12 @@ impl Actor {
                         // the turn or that it reads neither way. A reading
                         // the provider gave when it asked and no longer
                         // gives is for a request it has let go of.
-                        if self.adapter.plain_answer(&expected, action).is_none() {
+                        if self
+                            .request_ids
+                            .raw_request(&expected)
+                            .and_then(|asked| self.adapter.plain_answer(&asked, action))
+                            .is_none()
+                        {
                             let forgotten = self
                                 .state
                                 .lock()
@@ -1208,7 +1316,17 @@ impl Actor {
                     run,
                     command,
                     decline_only,
+                    by_agent,
                 } => {
+                    if by_agent
+                        && let Command::Answer {
+                            request_id, action, ..
+                        } = &command
+                        && let Err(reason) = self.guard_agent_answer(request_id, action)
+                    {
+                        let _ = refuse(reason.into());
+                        continue;
+                    }
                     if decline_only {
                         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                         let valid = match &command {
@@ -1218,10 +1336,20 @@ impl Actor {
                                 state.requests.iter().any(|request| {
                                     request.id == *request_id
                                         && request.actions.iter().any(|choice| choice.id == *action)
-                                }) && self.adapter.answer_declines(request_id, action)
+                                }) && self.answer_declines(request_id, action)
                             }
                             _ => false,
                         };
+                        let gone = matches!(
+                            &command,
+                            Command::Answer { request_id, .. }
+                                if self.request_ids.raw(request_id).is_none()
+                        );
+                        drop(state);
+                        if gone {
+                            let _ = refuse(crate::chat::PROMPT_GONE.into());
+                            continue;
+                        }
                         if !valid {
                             let _ = refuse(NOT_A_DECLINE.into());
                             continue;
@@ -1380,7 +1508,18 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                     continue;
                 }
+                ActorCommand::ModeWait(wait) => {
+                    let _ = wait.send(self.adapter.mode_wait());
+                    let _ = reply.send(Ok(()));
+                    continue;
+                }
             };
+            // Checked here, in the order the provider hears it, so an answer
+            // to a prompt that has since gone never reaches another.
+            if let Err(reason) = self.address_to_provider(&mut command) {
+                let _ = refuse(reason.into());
+                continue;
+            }
             if matches!(
                 command,
                 Command::LoadEarlier | Command::LoadLater | Command::Refresh | Command::Seek { .. }
@@ -1533,6 +1672,8 @@ impl Actor {
                 self.adapter.tracked_compaction()
             } else if courier_steer {
                 self.adapter.courier_steer(command)
+            } else if courier_prompt {
+                self.adapter.courier_prompt(command)
             } else {
                 match run {
                     Some(run) => self.adapter.command_for_run(run, command),
@@ -1729,8 +1870,9 @@ impl Actor {
             IdleClose::AccountSwitch(_) | IdleClose::Default
         ) && self.adapter.mode_pending()
         {
-            // The conversation goes on in the mode it shows. The answer
-            // changes that, and the switch can be asked for from there.
+            // The conversation goes on in the mode it shows. The answer changes
+            // that, and the switch can be asked for from there. Whoever tells
+            // a person of this asks [`Handle::mode_wait`] what it waits for.
             Ok(IdleCloseOutcome::Changed)
         } else if state.generation == request.generation
             && retirement
@@ -1806,7 +1948,23 @@ impl Actor {
     /// Only while someone has the conversation shown: the host reads windows
     /// of conversations nobody shows, and a page arriving there would change
     /// the generation that its release and retirement checks hold.
+    ///
+    /// While pages are read on, as many as fit in [`READ_ON_SLICE`]: what the
+    /// provider says and what people do is attended to between two slices.
+    /// Only one page while a message from the provider is arriving, a piece of
+    /// which is read between slices.
     pub(super) fn fill_history(&mut self) -> Result<(), String> {
+        let started = Instant::now();
+        while self.fill_page()? {
+            if started.elapsed() >= READ_ON_SLICE || !self.output.is_empty() {
+                self.reads_on = true;
+                break;
+            }
+        }
+        Ok(())
+    }
+    /// Whether a page was asked for and has arrived.
+    fn fill_page(&mut self) -> Result<bool, String> {
         if self.stop.load(Ordering::Acquire)
             || !self.visible.load(Ordering::Acquire)
             || self.queued > QUEUE_BACKPRESSURE
@@ -1817,10 +1975,34 @@ impl Actor {
                 .history_loading
             || !self.store.lock().unwrap_or_else(|p| p.into_inner()).fill()
         {
-            return Ok(());
+            return Ok(false);
         }
-        match self.adapter.command(Command::LoadEarlier) {
-            Ok(step) => {
+        // A search, or someone paging back, waits for these pages, whatever
+        // they take to read.
+        let waited_for = self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reading_on();
+        let page = if waited_for {
+            self.adapter.command(Command::LoadEarlier).map(Some)
+        } else {
+            self.adapter.fill_earlier()
+        };
+        match page {
+            // It waits until someone pages back.
+            Ok(None) => {
+                self.store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .history_failed();
+                Ok(false)
+            }
+            Ok(Some(step)) => {
+                let arrived = step
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::History { .. }));
                 // A provider may decline without saying so, as one with no
                 // history to page yet does.
                 let answered = step.events.iter().any(|event| {
@@ -1838,7 +2020,7 @@ impl Actor {
                         .unwrap_or_else(|p| p.into_inner())
                         .history_failed();
                 }
-                Ok(())
+                Ok(arrived)
             }
             // Nobody asked for this page, so its failure is nobody's error.
             // The reader can still ask for it, and hear why it failed.
@@ -1848,7 +2030,7 @@ impl Actor {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .history_failed();
-                Ok(())
+                Ok(false)
             }
         }
     }
@@ -2919,9 +3101,52 @@ impl Actor {
         mut event: Event,
         preview_observed: bool,
     ) -> bool {
-        // Before anything reads the request, so all of it is one size.
-        if let Event::Request(request) = &mut event {
-            self.change_files.carry(request, &state.requests);
+        if !matches!(
+            event,
+            Event::Request(_) | Event::RequestResolved { .. } | Event::Reset { .. }
+        ) {
+            self.request_ids.end_reset();
+        }
+        match &mut event {
+            Event::Request(request) => {
+                // How the provider reads the request, kept while it waits, so
+                // a one-tap answer is chosen by what it gives, not by its ID,
+                // for a request the provider says its line shows whole.
+                let answers = request
+                    .actions
+                    .iter()
+                    .filter_map(|action| {
+                        self.adapter
+                            .plain_answer(request, &action.id)
+                            .map(|reading| (action.id.clone(), reading))
+                    })
+                    .collect();
+                let reading = crate::chat::RequestReading {
+                    line: self.adapter.approval_line(request),
+                    answers,
+                };
+                // Made from the whole request, before what is too large for
+                // it goes, so any difference makes another id.
+                let (shown, replaced) = self.request_ids.bind(request);
+                request.id = shown;
+                if let Some(replaced) = replaced
+                    && let Some(old) = state.requests.iter_mut().find(|old| old.id == replaced)
+                {
+                    // The one it replaces gives up its place to it below.
+                    old.id.clone_from(&request.id);
+                }
+                // Before anything else reads the request, so all of it is one
+                // size.
+                self.change_files.carry(request, &state.requests);
+                state.request_readings.insert(request.id.clone(), reading);
+            }
+            Event::RequestResolved { id } => match self.request_ids.resolve(id) {
+                Some(shown) => *id = shown,
+                // It asked nothing under this id, or it is settled already.
+                None => return false,
+            },
+            Event::Reset { .. } => self.request_ids.reset(),
+            _ => {}
         }
         recover_login_error(&mut state.error, &mut self.login_recovery, &event);
         if self.login_recovery.is_none()
@@ -2944,25 +3169,6 @@ impl Actor {
             Event::Reset { .. } => state.session_id.is_some() || state.opening_title.is_some(),
             _ => false,
         };
-        // How the provider reads the request, kept while it waits, so a
-        // one-tap answer is chosen by what it gives, not by its ID, for a
-        // request the provider says its line shows whole.
-        if let Event::Request(request) = &event {
-            let answers = request
-                .actions
-                .iter()
-                .filter_map(|action| {
-                    self.adapter
-                        .plain_answer(request, &action.id)
-                        .map(|reading| (action.id.clone(), reading))
-                })
-                .collect();
-            let reading = crate::chat::RequestReading {
-                line: self.adapter.approval_line(request),
-                answers,
-            };
-            state.request_readings.insert(request.id.clone(), reading);
-        }
         match &event {
             Event::TurnStarted => {
                 state.scheduled_turn = std::mem::take(&mut self.pending_scheduled_turn);
@@ -3070,6 +3276,12 @@ impl Actor {
             state.generation = state.generation.saturating_add(1);
             self.dirty = true;
         }
+        // No reader is shown these, so they publish nothing.
+        state.unread_prompts = if state.exited {
+            crate::chat::UnreadPrompts::Known(Vec::new())
+        } else {
+            self.adapter.unread_prompts()
+        };
         let activity = state.activity();
         let background = state.background();
         let unknown = (state.has_finished()
@@ -3085,7 +3297,9 @@ impl Actor {
         .flatten();
         let generation = state.generation;
         let waiting_fingerprint = if activity.waits_on_user() {
-            super::super::notification::waiting_fingerprint(&state.requests)
+            super::super::notification::waiting_fingerprint(&state.requests, |shown| {
+                self.request_ids.raw(shown)
+            })
         } else {
             None
         };
