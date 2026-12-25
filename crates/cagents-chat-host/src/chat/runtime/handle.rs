@@ -1733,6 +1733,15 @@ impl Handle {
             Owner::Remote(remote) => remote.decide_detached_work(detached),
         }
     }
+    /// Whether a retained conversation has ended with nobody having closed it,
+    /// as when its provider exits by itself. Its helper still runs, and has
+    /// published nothing of how the conversation ended.
+    pub fn awaits_close(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => false,
+            Owner::Remote(remote) => remote.awaits_close(),
+        }
+    }
     pub fn close_for_resume(&self) -> Result<(), String> {
         match &self.0 {
             Owner::Local(local) => local.close_for_resume(),
