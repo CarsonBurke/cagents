@@ -889,6 +889,17 @@ impl BrowserHandle {
             .collect()
     }
 
+    /// The addresses the page was sent to since this was last asked.
+    #[cfg(all(test, feature = "browser-protocol-fixture"))]
+    pub(crate) fn sent_navigations(&self) -> Vec<Url> {
+        std::iter::from_fn(|| self.mailbox.try_recv())
+            .filter_map(|command| match command {
+                Command::Navigate(url) => Some(url),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The context menu answers sent to the page so far, in order.
     #[cfg(test)]
     pub(crate) fn sent_context_menu_answers(&self) -> Vec<(u64, super::ContextMenuCommand)> {

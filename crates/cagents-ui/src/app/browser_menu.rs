@@ -597,9 +597,9 @@ impl Cagents {
                             None => Task::none(),
                         }
                     }
-                    Entry::OpenLinkInSystem => {
-                        link.map_or_else(Task::none, |url| self.open_external_url(url))
-                    }
+                    Entry::OpenLinkInSystem => link.map_or_else(Task::none, |url| {
+                        self.open_page_link(url, LinkOpenDestination::SystemDefault)
+                    }),
                     Entry::CopyLink | Entry::CopyImage => {
                         match if entry == Entry::CopyLink {
                             link
