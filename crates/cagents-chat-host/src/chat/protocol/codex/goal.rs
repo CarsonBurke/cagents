@@ -210,7 +210,7 @@ fn changed(status: &str) -> &'static str {
             "Goal blocked: Codex can't get further by itself. Send /goal resume to try again."
         }
         "usageLimited" => {
-            "Goal stopped by a usage limit. Send /goal resume once this account has usage again, or the whole goal after moving to another."
+            "Goal stopped by a usage limit. If the chat continues but the goal doesn't, send /goal resume. After moving to another account, send the whole goal again."
         }
         "budgetLimited" => "Goal stopped: it used up its token budget.",
         "complete" => "Goal done.",
