@@ -1125,7 +1125,7 @@ fn normal_terminal_holder_close_returns_its_original_child_credit() {
     assert_eq!(reaper.free(), 0);
     // Normal worker shutdown waits for the holder's post-reap root report
     // before releasing the holder. Raw Held drop only promises a hangup.
-    let root_identity = super::super::RootIdentity::capture(root.pid, None, None).unwrap();
+    let root_identity = super::super::RootIdentity::capture(root.pid, None, None, None).unwrap();
     super::super::shutdown_child_exit(
         &held.child,
         Some(&root_identity),
