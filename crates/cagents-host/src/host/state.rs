@@ -4528,6 +4528,14 @@ impl HostState {
         self.startup_recovery.as_deref()
     }
 
+    /// Whether the session `id` was taken up, though others still are being. A
+    /// recovery that failed as a whole holds that one too.
+    pub(super) fn is_back(&self, id: TerminalId) -> bool {
+        self.failed_recovery().is_none()
+            && (self.terminals.contains_key(&id) || self.chats.contains_key(&id))
+            && !self.startup_custody_contains(id)
+    }
+
     /// Whether a terminal this daemon was asked to start runs, or may yet.
     pub(super) fn may_still_run(&self, id: TerminalId) -> bool {
         self.terminals
