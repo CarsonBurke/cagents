@@ -433,6 +433,13 @@ JOBS = (
                        ".github/release-runner-setup"),
               syntax=(("bash", "scripts/release-actions"), ("bash", ".github/release-runner-setup"),
                       ("bash", ".github/release-macos-steps"))),
+        Suite("update status", "tests/release_status.py",
+              sources=("scripts/release-status", "scripts/release-metadata", "scripts/script_loader.py",
+                       "scripts/release-actions", "scripts/release-github-tags.sh",
+                       ".github/workflows/release-status.yml"),
+              # Installed builds read what it writes.
+              reads=("crates/cagents-stage/src/feed.rs", "crates/cagents-install/src/signature.rs",
+                     "crates/cagents-install/src/state.rs")),
         Suite("GitHub status bootstrap", "tests/gh-pr-status.py", sources=LANDING),
         Suite("GitHub request telemetry", "tests/gh-observe.py",
               sources=("scripts/gh-observe", "scripts/script_loader.py")),

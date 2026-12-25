@@ -62,6 +62,12 @@
 #                 Verify the combined desktop bundle DIR, then sign its
 #                 metadata with RELEASE_SIGNING_KEY and check the signature
 #                 against RELEASE_SIGNING_PUBLIC_KEY. Write metadata_sha256=.
+#   require-status-environment
+#                 Require the one setting without which
+#                 .github/workflows/release-status.yml cannot sign.
+#   sign-status DOCUMENT SHA256 STATUS
+#                 Sign DOCUMENT, whose SHA-256 somebody approved, as the update
+#                 status with RELEASE_SIGNING_KEY (see scripts/release-status).
 set -euo pipefail
 
 PROGRAM=release-actions
@@ -589,6 +595,28 @@ sign() {
     notice "Signed the metadata of $version ($metadata_sha256)."
 }
 
+# GitHub would refuse the signing job too, but not say which setting it needs.
+require_status_environment() {
+    local policies
+    policies=$(gh api --method GET "repos/$REPOSITORY/environments/release/deployment-branch-policies" -F per_page=100) \
+        || fail 'cannot read which branches and tags may use the environment "release"'
+    jq -e 'any(.branch_policies[]; .name == "main" and .type == "branch")' <<< "$policies" >/dev/null \
+        || fail 'The environment "release" does not let the branch main use its signing key: it needs a deployment branch rule "main" of type branch, beside "v*" of type tag. See .github/workflows/release-status.yml'
+}
+
+sign_status() {
+    local document=$1 approved=$2 status=$3 actual private
+    actual=$(sha256sum "$document") || fail "cannot read $document"
+    [[ ${actual%% *} == "$approved" ]] || fail "the document has SHA-256 ${actual%% *}, not the approved $approved"
+    [[ -n ${RELEASE_SIGNING_KEY:-} ]] || fail 'RELEASE_SIGNING_KEY is not available to this job'
+    # As for a release: the key is only in memory, and only while it signs.
+    make_scratch sign
+    private=$SCRATCH/key
+    (umask 077 && printf '%s\n' "$RELEASE_SIGNING_KEY" > "$private")
+    "$ROOT_DIR/scripts/release-status" sign "$document" --key "$private" --output "$status" || fail 'cannot sign the status'
+    rm -f -- "$private"
+}
+
 keygen() {
     local repository=$REPOSITORY public trusted secrets
     [[ -n ${GH_TOKEN:-} ]] || fail 'keygen needs GH_TOKEN (the RELEASE_KEYGEN_TOKEN secret)'
@@ -628,6 +656,8 @@ case ${1:-} in
     prepared-bundle) (($# == 2 || $# == 3)) || fail 'usage: prepared-bundle COMMIT [linux|macos]'; prepared_bundle "$2" "${3:-linux}" ;;
     qualified-commits) (($# == 1)) || fail 'usage: qualified-commits'; qualified_commits ;;
     sign) (($# == 4)) || fail 'usage: sign DIR VERSION COMMIT'; sign "$2" "$3" "$4" ;;
+    require-status-environment) (($# == 1)) || fail 'usage: require-status-environment'; require_status_environment ;;
+    sign-status) (($# == 4)) || fail 'usage: sign-status DOCUMENT SHA256 STATUS'; sign_status "$2" "$3" "$4" ;;
     -h|--help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0" ;;
     *) fail 'use release-actions --help for usage' ;;
 esac

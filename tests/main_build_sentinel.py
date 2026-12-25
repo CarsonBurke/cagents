@@ -3448,7 +3448,7 @@ for name in BINS:
                "-c", "tag.gpgSign=false", "tag"]
         # The newest by version, not by name.
         subprocess.run([*tag, "-am", "v0.2.11", "v0.2.11", released], check=True)
-        for name in ("v0.2.9", "v0.3.0-rc1"):
+        for name in ("v0.2.9", "v0.3.0-rc1", "update-status"):
             subprocess.run([*tag, name, f"{released}~1"], check=True)
         self.tick()
         self.assertEqual(self.saved()["tests_last_good"], released)

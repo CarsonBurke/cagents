@@ -778,7 +778,7 @@ class ReleaseActions(unittest.TestCase):
         self.git("push", "-q", "origin", "v0.2.4", cwd=clone)
         maintenance = self.git("rev-parse", "v0.2.4^{commit}", cwd=clone)
         # A later release does not read this one.
-        (self.root / "published").write_text("v0.2.3\nv0.2.4\nv0.3.0\n")
+        (self.root / "published").write_text("update-status\nv0.2.3\nv0.2.4\nv0.3.0\n")
         sha = self.release_commit("0.2.5", "security", protocol=11, released=(9,), retired=(10,))
         result = self.run_actions("require-update-sources", sha, "0.2.5")
         self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -804,7 +804,7 @@ class ReleaseActions(unittest.TestCase):
         self.git("tag", "-a", "v0.2.4", "-m", "v0.2.4", cwd=clone)
         self.git("push", "-q", "origin", "v0.2.4", cwd=clone)
         maintenance = self.git("rev-parse", "v0.2.4^{commit}", cwd=clone)
-        (self.root / "published").write_text("v0.2.3\nv0.2.4\n")
+        (self.root / "published").write_text("update-status\nv0.2.3\nv0.2.4\n")
         # Main still declaring a published version, as between a publication
         # and its bump, is no exemption.
         sha = self.release_commit("0.2.4", "security", protocol=11, released=(9,), retired=(10,))

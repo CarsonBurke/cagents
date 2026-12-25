@@ -278,9 +278,11 @@ if { "$DRAFT" || [[ -n $PROMOTE ]]; } && ! version_after 0.2.5 "$VERSION"; then
     METADATA_CHECK_OPTIONS=(--require-assets desktop)
 fi
 
+# Only versions: the release `update-status` holds what installed builds ask, and
+# may change while this runs.
 published_candidates() {
     jq -rs '
-        .[][] | select(.draft == false) | .tag_name as $tag |
+        .[][] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name as $tag |
         ($tag | ltrimstr("v")) as $version |
         [$tag, any(.assets[]?; .name == "cagents-\($version)-aarch64-apple-darwin.tar.gz")] | @tsv
     ' | sort -uV

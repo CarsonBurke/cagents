@@ -638,6 +638,18 @@ class PublisherSignatures(unittest.TestCase):
         self.assertIn('"draft": true', draft.read_text())
         self.assertRefused(self.publish("0.2.6", candidate), "needs the Apple Silicon build")
 
+    def test_the_update_status_is_no_release_of_cagents_and_may_appear_meanwhile(self):
+        self.publish_draft_predecessors()
+        status = self.directory / "github/releases/update-status"
+        (status / "assets").mkdir(parents=True)
+        (status / "assets/cagents-update-status.json").write_text("{}")
+        (status / "release.json").write_text('{"id": 99, "tag_name": "update-status", "draft": true, "body": ""}')
+        pending = self.directory / "github/publish-after-download/v0.2.5"
+        pending.parent.mkdir(parents=True)
+        pending.write_text("update-status\n")
+        self.leave_draft("0.2.5", self.desktop_bundle())
+        self.assertIn('"draft": false', (status / "release.json").read_text())
+
     def test_publication_keeps_the_protocol_of_every_shipped_release(self):
         self.release("0.2.6", ["new"], generation=1, protocol=253)
         self.published("0.2.6", self.bundle("0.2.6", ["new"]), {

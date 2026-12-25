@@ -101,6 +101,9 @@ class OlderReleases(unittest.TestCase):
             self.publish(version)
         self.publish("0.2.10", draft=True)
         self.publish("0.2.6", metadata="release-metadata.json")
+        # Published, but no release of cagents.
+        (self.github / "update-status").mkdir()
+        (self.github / "update-status/cagents-update-status.json").touch()
         self.assertEqual(self.fetched(), self.archives("0.2.9", "0.2.8"))
         # By number, not by text, and never what this one replaces.
         self.assertEqual(self.fetched(version="0.2.12"), self.archives("0.2.11", "0.2.9"))
