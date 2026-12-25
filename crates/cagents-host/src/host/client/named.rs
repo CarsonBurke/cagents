@@ -13,20 +13,22 @@ use crate::terminal_ipc::named::{
     CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
     ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
     ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow,
-    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRunningCommands,
-    ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
-    ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
-    HostedChat, InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest,
-    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
-    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
-    PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
-    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
-    WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime, ChatRequestTimes,
+    ChatRequestTimesReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply,
+    ChatSettle, ChatStop, ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished,
+    ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
+    DaemonShutdownWaiting, DaemonShutdownWaitingReply, HostedChat, InterruptAgent, LimitWaitChange,
+    LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions,
+    MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
+    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
+    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
+    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    WorktreeCreation,
 };
 
 mod accounts;
@@ -95,6 +97,12 @@ pub(super) fn serve(
         && let Err(error) = taking_up.wait_for(host, needs(&frame, capability))
     {
         return push_error(delivery, host, frame.request_id, error).is_ok();
+    }
+    if capability == Some(ChatTaskStop::CAPABILITY) {
+        return match chats::stop_task(host, client_id, delivery, &frame, &proof) {
+            Ok(()) => true,
+            Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
+        };
     }
     let replay =
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
@@ -238,6 +246,17 @@ fn dispatch(
         Some(crate::device_trust::RelayStatuses::CAPABILITY) => {
             device::relay_statuses(host, client_id, frame, proof)
         }
+        Some(DaemonShutdownWaiting::CAPABILITY) => {
+            let DaemonShutdownWaiting = payload::<DaemonShutdownWaiting>(frame)?;
+            reply::<DaemonShutdownWaiting>(
+                frame,
+                proof,
+                DaemonShutdownWaitingReply {
+                    waiting: host.lifecycle().shutdown_waiting(),
+                },
+                Vec::new(),
+            )
+        }
         Some(crate::device_trust::Sessions::CAPABILITY) => {
             device::sessions(host, client_id, frame, proof)
         }
@@ -268,6 +287,9 @@ fn dispatch(
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
         Some(ChatOwnWindow::CAPABILITY) => chats::own_window(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
+        Some(terminals::EndCodexForChat::CAPABILITY) => {
+            terminals::end_codex_for_chat(host, client_id, frame, proof)
+        }
         Some(ChatStop::CAPABILITY) => chats::stop(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
@@ -371,6 +393,9 @@ fn dispatch(
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
         }
+        Some(crate::work::RemovalBlocker::CAPABILITY) => {
+            worktrees::removal_blocker(host, client_id, frame, proof)
+        }
         Some(WorkFetch::CAPABILITY) => worktrees::fetch(host, client_id, frame, proof),
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             device::receive_terminal_file(host, client_id, frame, proof)
@@ -391,6 +416,7 @@ fn dispatch(
         Some(ChatPendingRequests::CAPABILITY) => {
             chats::pending_requests(host, client_id, stream, frame, proof)
         }
+        Some(ChatRequestTimes::CAPABILITY) => chats::request_times(host, client_id, frame, proof),
         Some(ArtifactShow::CAPABILITY) => agents::show_artifact_page(host, frame, proof),
         Some(crate::mobile::access::Request::CAPABILITY) => {
             device::phone_access(host, client_id, frame, proof)
@@ -645,6 +671,7 @@ fn reopen_observed_project(
 /// request.
 fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
     match capability {
+        Some(DaemonShutdownWaiting::CAPABILITY) => Needs::Nothing,
         Some(AttachCheckedTerminal::CAPABILITY) => payload::<AttachCheckedTerminal>(frame)
             .map_or(Needs::Nothing, |attach| {
                 Needs::Session(Kind::Terminal, attach.terminal_id)

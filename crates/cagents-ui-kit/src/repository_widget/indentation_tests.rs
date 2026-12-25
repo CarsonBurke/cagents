@@ -969,3 +969,130 @@ fn a_remounted_editor_reports_where_focus_is() {
     }
     assert!(!runtime.keyboard_focus);
 }
+
+/// The editor can get the keyboard while the pointer is down on a button of
+/// its notice, and the hint about Tab appears with it. The button stays under
+/// the pointer and still answers the release.
+#[test]
+fn a_press_on_a_notice_survives_the_tab_hint() {
+    use crate::ui_controls::accessibility_probe::{control_bounds, headless_renderer};
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, mouse};
+
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", NESTED);
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("the fixture opens an editable buffer");
+    };
+    document.ask_about(DiskVersionOrigin::Changed);
+    fn view(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
+        editor_between_controls(card, runtime, TabFocus::default())
+    }
+    let compare = |runtime: &RepositoryRuntime| {
+        control_bounds(view(card, runtime), 600.0)
+            .into_iter()
+            .find(|(name, _)| name == "Compare")
+            .expect("the notice offers a comparison")
+            .1
+    };
+    for (before, after) in [(false, true), (true, false)] {
+        runtime.keyboard_focus = before;
+        let bounds = compare(&runtime);
+        let at = bounds.center();
+        let mut renderer = headless_renderer();
+        let mut published = Vec::new();
+        let mut cache = Cache::new();
+        for (keyboard_focus, button) in [
+            (before, mouse::Event::ButtonPressed(mouse::Button::Left)),
+            (after, mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            runtime.keyboard_focus = keyboard_focus;
+            assert!(
+                compare(&runtime).contains(at),
+                "the button moved from under the pointer: {before} to {after}"
+            );
+            let mut ui = UserInterface::build(
+                view(card, &runtime),
+                Size::new(600.0, 400.0),
+                cache,
+                &mut renderer,
+            );
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                    Event::Mouse(button),
+                ],
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut published,
+            );
+            cache = ui.into_cache();
+        }
+        assert!(
+            published
+                .iter()
+                .any(|action| matches!(action, RepositoryAction::CompareWithDisk { .. })),
+            "{before} to {after}: {published:?}"
+        );
+    }
+}
+
+/// Focus follows the pointer into a pane, also when a key came before it, so
+/// only a key makes the editor explain Tab.
+#[test]
+fn the_pointer_moving_into_the_editor_is_not_the_keyboard() {
+    use cosmic::iced::advanced::{clipboard, widget::operation::focusable};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Size, mouse};
+
+    let card = CardId::new();
+    let (runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", NESTED);
+    let at = Point::new(300.0, 200.0);
+    let moved = Event::Mouse(mouse::Event::CursorMoved { position: at });
+    let key = key_press(keyboard::key::Named::Shift, keyboard::Modifiers::empty());
+    for (events, expected) in [
+        (
+            [key.clone(), moved.clone()],
+            text_editor::FocusChange::Pointer,
+        ),
+        ([moved, key], text_editor::FocusChange::Keyboard),
+    ] {
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui = UserInterface::build(
+            editor_between_controls(card, &runtime, TabFocus::default()),
+            Size::new(600.0, 400.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut published = Vec::new();
+        let mut update = |ui: &mut UserInterface<'_, _, _, _>, events: &[Event]| {
+            let _ = ui.update(
+                events,
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut published,
+            );
+        };
+        update(&mut ui, &events);
+        ui.operate(
+            &crate::ui_controls::accessibility_probe::headless_renderer(),
+            &mut focusable::focus::<()>(editor_focus_id(card)),
+        );
+        update(
+            &mut ui,
+            &[Event::Window(cosmic::iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            ))],
+        );
+        assert!(
+            published.iter().any(|action| matches!(
+                action,
+                RepositoryAction::EditorFocus { change, .. } if *change == expected
+            )),
+            "{expected:?}: {published:?}"
+        );
+    }
+}

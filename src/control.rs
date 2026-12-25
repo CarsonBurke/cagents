@@ -3327,6 +3327,22 @@ impl ControlClient {
         }
     }
 
+    /// Like [`Self::daemon_status`], bounded by `deadline`.
+    pub fn daemon_status_before(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<terminal::ipc::DaemonStatus, ControlError> {
+        if self.protocol() < terminal::ipc::DAEMON_STATUS_PROTOCOL {
+            return Err(ControlError::UnsupportedVersion {
+                actual: self.protocol(),
+            });
+        }
+        match self.request_with_deadline(ClientRequest::DaemonStatus, deadline)? {
+            ServerResponse::DaemonStatus(status) => Ok(status),
+            response => Err(unexpected_response("daemon status", &response)),
+        }
+    }
+
     pub fn candidates(
         &mut self,
         authority: Authority,

@@ -81,6 +81,24 @@ impl Handle {
         Ok(subject.plan(inspection))
     }
 
+    /// Why the card's worktree could not be removed right now, attributed to
+    /// `caller` with the same rules as [`Self::remove_for`]. `Ok(None)` when
+    /// nothing blocks removal.
+    pub(in crate::host) fn removal_blocker_for(
+        &self,
+        host: &SharedHost,
+        request: &crate::work::RemovalBlocker,
+        caller: super::super::worktree_removal::RemovalCaller,
+    ) -> Result<Option<String>, String> {
+        let subject = self.subject(host, &request.scope, &request.item)?;
+        Ok(super::super::worktree_removal::ensure_removable_now_for(
+            host,
+            &subject.request.path,
+            caller,
+        )
+        .err())
+    }
+
     pub(super) fn remove_for(
         &self,
         host: &SharedHost,

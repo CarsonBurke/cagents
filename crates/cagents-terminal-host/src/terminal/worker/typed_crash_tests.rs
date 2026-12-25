@@ -70,6 +70,7 @@ fn daemon(directory: &Path) -> ! {
                 execution_environment: None,
                 execution_recipe: None,
                 archived_history: None,
+                launched_ceiling: None,
             },
             None,
         )
@@ -79,6 +80,7 @@ fn daemon(directory: &Path) -> ! {
         boot_id: proof.boot_id,
         host_incarnation: proof.host_incarnation,
     };
+    let adopted = adoption.is_some();
     let handle = TerminalHandle::spawn(
         recovery.source.clone(),
         TerminalConfig {
@@ -89,7 +91,14 @@ fn daemon(directory: &Path) -> ! {
         |_| {},
     )
     .unwrap();
-    super::tests::wait_for_text(&handle, "ready");
+    super::tests::wait_for_text(
+        &handle,
+        if adopted && !cfg!(target_os = "linux") {
+            "Earlier terminal output was not kept"
+        } else {
+            "ready"
+        },
+    );
     if std::env::var_os(COST).is_some() {
         measure(&handle, &directory.join("received"));
     }
@@ -280,7 +289,11 @@ fn what_is_typed_survives_killed_daemons_exactly_once() {
     let last = 1 + DAEMONS as u64 * (ANSWERED + UNANSWERED) + 1;
     let input = |number: u64| match number {
         1 => TypedInput::Key(letter(KeyAction::Press)),
-        _ if number == last => TypedInput::HeldKey(letter(KeyAction::Release)),
+        // Crash history replays the kitty keyboard mode across SIGKILL only on Linux.
+        _ if number == last && cfg!(target_os = "linux") => {
+            TypedInput::HeldKey(letter(KeyAction::Release))
+        }
+        _ if number == last => TypedInput::Bytes(b"done\n".to_vec()),
         _ => TypedInput::Bytes(format!("{number}\n").into_bytes()),
     };
     let mut execution = None;
@@ -348,10 +361,15 @@ fn what_is_typed_survives_killed_daemons_exactly_once() {
         .filter(|number| !uncertain.contains(number))
         .map(|number| number.to_string())
         .collect::<Vec<_>>();
+    let end_marker = if cfg!(target_os = "linux") {
+        ":3u"
+    } else {
+        "done\n"
+    };
     let deadline = Instant::now() + EVENTUALLY;
     let text = loop {
         let text = fs::read_to_string(&received).unwrap_or_default();
-        if text.ends_with(":3u") {
+        if text.ends_with(end_marker) {
             break text;
         }
         assert!(Instant::now() < deadline, "no release in {text:?}");
@@ -359,8 +377,13 @@ fn what_is_typed_survives_killed_daemons_exactly_once() {
     };
     let (press, rest) = text.split_once('u').unwrap();
     assert!(press.starts_with("\x1b[97"), "{press:?}");
-    let (lines, release) = rest.rsplit_once('\n').unwrap();
-    assert_eq!(release.matches('\x1b').count(), 1, "{release:?}");
+    let lines = if cfg!(target_os = "linux") {
+        let (lines, release) = rest.rsplit_once('\n').unwrap();
+        assert_eq!(release.matches('\x1b').count(), 1, "{release:?}");
+        lines
+    } else {
+        rest.strip_suffix("done\n").unwrap()
+    };
     // One that may have arrived may stand there or not, but only once.
     let mut arrived = lines.lines().collect::<Vec<_>>();
     arrived.dedup_by(|one, other| {

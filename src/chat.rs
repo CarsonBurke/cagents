@@ -1118,7 +1118,7 @@ impl Session {
     /// Without a remote, a begun thread joins the account's shared daemon just
     /// as a bare `unix://` does. A Codex that a person ran by hand in a
     /// terminal is saved that way.
-    fn codex_arguments_naming_remote(&self) -> Vec<String> {
+    pub(crate) fn codex_arguments_naming_remote(&self) -> Vec<String> {
         let mut arguments = self.launch.recipe.arguments.clone();
         if self.launch.provider == Provider::Codex
             && self.launch.session_id.is_some()
@@ -1393,13 +1393,10 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub request_readings: std::collections::BTreeMap<String, RequestReading>,
-    /// Action IDs the provider reads as declining each pending request, by
-    /// request ID, kept by the conversation that reads them; absent when no
-    /// recording is available (such as from a retained helper that predates
-    /// it).
+    /// Unix milliseconds when each pending request was first observed, by request ID.
     #[serde(skip)]
     #[doc(hidden)]
-    pub request_declines: std::collections::BTreeMap<String, Vec<String>>,
+    pub request_asked_at: std::collections::BTreeMap<String, u64>,
     pub capabilities: Capabilities,
     pub models: Vec<Model>,
     pub selected_model: Option<String>,
@@ -2986,6 +2983,21 @@ pub struct ReviewedAnswer {
     pub expires_at_ms: u64,
 }
 
+/// How a request to stop one task left running went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskStop {
+    /// The agent took it. The task leaves
+    /// [`Snapshot::left_running`] once it has ended.
+    Taken,
+    /// It wasn't stopped, and why.
+    Refused(String),
+    /// Nobody said whether it was.
+    Unanswered,
+}
+
+/// Why one task left running wasn't stopped: it had ended by itself.
+pub const TASK_NOT_RUNNING: &str = "It's no longer running";
+
 /// Why an answer was refused: no prompt waits under the id it was read by.
 /// An id names one prompt as it was asked, so another in its place has its own.
 pub const PROMPT_GONE: &str = "That prompt is no longer waiting: it was answered, withdrawn or changed after you read it. Nothing was answered. Read what the chat asks now.";
@@ -3005,10 +3017,6 @@ pub const REVIEW_LATE: &str = "The reviewer's answer reached the session too lat
 /// Why an answer that isn't the person's own was refused: its request is
 /// theirs alone; see [`Request::only_a_person_answers`].
 pub const PERSON_ONLY: &str = "Only a person can answer this request";
-/// Why a decline-only answer was refused: its action does not turn the pending
-/// request down, or the request is no longer pending.
-pub const SETTLED_RUN_DECLINE_ONLY: &str =
-    "A settled run may only decline a current pending request";
 
 impl ReviewedAnswer {
     /// Whether the answer, if any, answers `expected` and nothing else.

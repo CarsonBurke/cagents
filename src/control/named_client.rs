@@ -29,6 +29,7 @@ const RESUME_CHAT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How long a conversation may take to go on under another account.
 const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+const END_CODEX_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 struct RequestBudget {
@@ -132,6 +133,18 @@ impl ControlClient {
         request: crate::work::PlanClearing,
         timeout: Duration,
     ) -> Result<Option<crate::work::ClearingPlan>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
+    /// Whether a card's worktree is currently blocked from removal by hosted
+    /// work or a running process, attributed to this connection's caller.
+    /// `Ok(None)` from a daemon that predates it; `Ok(Some(None))` when
+    /// nothing blocks removal.
+    pub fn removal_blocker(
+        &mut self,
+        request: crate::work::RemovalBlocker,
+        timeout: Duration,
+    ) -> Result<Option<Option<String>>, ControlError> {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
@@ -277,6 +290,24 @@ impl ControlClient {
         }
     }
 
+    /// What an in-progress daemon shutdown is currently waiting on, if
+    /// anything. `Ok(None)` from a daemon that predates it.
+    pub fn daemon_shutdown_waiting(&mut self) -> Result<Option<Option<String>>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::DaemonShutdownWaiting)?
+            .map(|reply| reply.waiting))
+    }
+
+    /// Like [`Self::daemon_shutdown_waiting`], bounded by `deadline`.
+    pub fn daemon_shutdown_waiting_before(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<Option<String>>, ControlError> {
+        Ok(self
+            .request_named_until(crate::terminal_ipc::named::DaemonShutdownWaiting, deadline)?
+            .map(|reply| reply.waiting))
+    }
+
     /// The commands agents run in the background, which stopping the daemon
     /// would end; see [`crate::chat::running_commands`]. Empty from a daemon
     /// that predates it.
@@ -360,6 +391,22 @@ impl ControlClient {
         // It may wait for another move, reopen a paused conversation, and
         // then takes as long as a provider does to start.
         self.request_named_until(request, Instant::now() + CONTINUE_TIMEOUT)
+    }
+
+    /// Ends the Codex a person runs by hand in a terminal, for its
+    /// conversation to go on in chat; see
+    /// [`crate::terminal_ipc::named::EndCodexForChat`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn end_codex_for_chat(
+        &mut self,
+        terminal: crate::model::TerminalId,
+        end_turn: bool,
+    ) -> Result<Option<crate::terminal_ipc::named::EndCodexForChatReply>, ControlError> {
+        // Its processes are inspected, frozen and stopped, each in bounds.
+        self.request_named_until(
+            crate::terminal_ipc::named::EndCodexForChat { terminal, end_turn },
+            Instant::now() + END_CODEX_TIMEOUT,
+        )
     }
 
     /// Finds a conversation the daemon hosts, also one whose provider it let
@@ -498,6 +545,29 @@ impl ControlClient {
             .0
             .into_iter()
             .filter_map(|agent| Some((agent.session, Standing::named(&agent.standing)?)))
+            .collect())
+    }
+
+    /// Unix milliseconds when each currently pending request was first
+    /// observed, keyed by `(chat_id, request_id)`; see
+    /// [`crate::terminal_ipc::named::ChatRequestTimes`]. Empty from a daemon
+    /// that predates it.
+    pub fn chat_request_times(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<std::collections::BTreeMap<(crate::model::TerminalId, String), u64>, ControlError>
+    {
+        use crate::terminal_ipc::named::ChatRequestTimes;
+        if !self.supports(ChatRequestTimes::CAPABILITY) {
+            return Ok(Default::default());
+        }
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named(ChatRequestTimes { authority })?;
+        Ok(reply
+            .unwrap_or_default()
+            .0
+            .into_iter()
+            .map(|entry| ((entry.chat_id, entry.request_id), entry.asked_at_ms))
             .collect())
     }
 
@@ -1396,6 +1466,19 @@ mod tests {
                     force: true,
                     sign_in: crate::terminal_ipc::named::SignIn::Finished,
                 })
+                .unwrap(),
+            None
+        );
+        // Nor can it say whether a worktree removal is currently blocked.
+        assert_eq!(
+            client
+                .removal_blocker(
+                    crate::work::RemovalBlocker {
+                        scope: crate::work::Scope::All,
+                        item: "feature".into(),
+                    },
+                    Duration::from_secs(5),
+                )
                 .unwrap(),
             None
         );

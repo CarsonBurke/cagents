@@ -38,7 +38,10 @@ pub(super) enum Act {
     /// Kill it and see that it has ended, so that it holds nothing any more.
     EndNew,
     /// See to the new program from outside this process, which ends now.
-    Watch,
+    /// `shown` is whether its first picture has arrived already.
+    Watch {
+        shown: bool,
+    },
     /// End this process, whatever its window hangs on.
     Leave,
     /// This attempt is over.
@@ -163,7 +166,7 @@ impl Swap {
 
             // What it had is the new one's already.
             (Stage::Taking, Event::OldEnded) => {
-                let mut acts = vec![Act::Watch];
+                let mut acts = vec![Act::Watch { shown: false }];
                 acts.extend(self.over(Outcome::Replaced));
                 acts
             }
@@ -183,7 +186,7 @@ impl Swap {
                     if self.closed {
                         Act::TellNew(Word::End)
                     } else {
-                        Act::Watch
+                        Act::Watch { shown: true }
                     },
                     Act::TellOld(Word::End),
                 ];
@@ -240,7 +243,10 @@ impl Swap {
 
     /// The new program has the window with whatever the old one has written.
     fn give_up_old(&mut self) -> Vec<Act> {
-        let mut acts = vec![Act::Watch, Act::TellNew(Word::Yours(Facts::new()))];
+        let mut acts = vec![
+            Act::Watch { shown: false },
+            Act::TellNew(Word::Yours(Facts::new())),
+        ];
         acts.extend(self.over(Outcome::Replaced));
         acts
     }
@@ -349,7 +355,7 @@ mod tests {
         assert_eq!(
             host.sees(Event::New(Word::Show)),
             [
-                Act::Watch,
+                Act::Watch { shown: true },
                 Act::TellOld(Word::End),
                 Act::Over(Outcome::Replaced)
             ]
@@ -425,7 +431,7 @@ mod tests {
             assert_eq!(
                 host.sees(Event::OldEnded),
                 [
-                    Act::Watch,
+                    Act::Watch { shown: false },
                     Act::TellNew(Word::Yours(Facts::new())),
                     Act::Over(Outcome::Replaced)
                 ]
@@ -434,7 +440,7 @@ mod tests {
         }
         assert_eq!(
             Host::taking().sees(Event::OldEnded),
-            [Act::Watch, Act::Over(Outcome::Replaced)]
+            [Act::Watch { shown: false }, Act::Over(Outcome::Replaced)]
         );
     }
 
@@ -570,7 +576,7 @@ mod tests {
         assert_eq!(
             host.after(LET_GO),
             [
-                Act::Watch,
+                Act::Watch { shown: false },
                 Act::TellNew(Word::Yours(Facts::new())),
                 Act::Leave,
                 Act::Over(Outcome::Replaced)

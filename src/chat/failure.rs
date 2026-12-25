@@ -1832,14 +1832,18 @@ delivery_outcomes! {
     unknown conversation STOPPED_INPUT: "Claude's conversation process stopped before confirming this, so it may or may not have gone through.",
         "Check the conversation before trying again.";
     /// A new input while the proxy reattaches to its helper.
-    refused send RECONNECTING_INPUT: "Claude is still reconnecting to this conversation, so this was not sent.",
+    refused send RECONNECTING_INPUT: "The agent is still reconnecting to this conversation, so this was not sent.",
         "Try again in a moment.";
     /// A new input beyond the requests already waiting.
     refused send CROWDED_INPUT: "Too many requests are waiting for Claude, so this was not sent.",
         "Try again in a moment.";
     /// A new input while completed ones are still being retired.
-    refused send RETIRING_INPUT: "Claude is still finishing earlier requests, so this was not sent.",
+    refused send RETIRING_INPUT: "The agent is still finishing earlier requests, so this was not sent.",
         "Try again in a moment.";
+    /// A message for an idle conversation that met a turn begun just before
+    /// it, where the provider keeps no queue for it to wait in.
+    refused send TURN_BEGAN: "The agent had just begun another turn, so this was not sent.",
+        "Send it again when that turn has ended.";
     /// An input too large for one protocol frame.
     refused send OVERSIZED_INPUT: "This is too large, so it was not sent.",
         "Shorten it or split it into smaller messages.";
@@ -2169,6 +2173,7 @@ mod tests {
             RECONNECTING_INPUT,
             CROWDED_INPUT,
             RETIRING_INPUT,
+            TURN_BEGAN,
             OVERSIZED_INPUT,
             HANDOVER_INPUT,
             DAMAGED_INPUT,

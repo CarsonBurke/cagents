@@ -3187,6 +3187,25 @@ fn a_message_codex_refuses_after_a_stop_does_not_start_the_queue() {
     }
 }
 
+/// No turn runs by then, so a close has none to wait for.
+#[test]
+fn a_stop_before_the_queue_starts_again_keeps_it() {
+    let (mut adapter, older) = turn_with_a_queue();
+    adapter.command(Command::Interrupt).unwrap();
+    queue_turn(&mut adapter, "first", "interrupted");
+    let (request, since) = queue_message(&mut adapter, "since");
+    assert!(
+        adapter
+            .command(Command::Interrupt)
+            .unwrap()
+            .writes
+            .is_empty()
+    );
+    assert!(adapter.interrupted_turn_ended());
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    assert!(queue_started(&mut adapter, &[&older, &since]).is_none());
+}
+
 /// Codex can refuse what would have started a turn after it closed the
 /// conversation, whose queue is then left alone.
 #[test]
@@ -4166,6 +4185,61 @@ fn fast_mode_settings_notifications_win_over_delayed_acknowledgements() {
     );
 }
 
+/// The tiers are what Codex 0.177.1 answers after `fast` and after `null`.
+#[test]
+fn a_chat_that_codex_says_is_on_priority_is_in_fast_mode() {
+    let mode = |step: &Step| {
+        step.events.iter().rev().find_map(|event| match event {
+            Event::FastMode(mode) => Some(mode.enabled()),
+            _ => None,
+        })
+    };
+    for (tier, fast) in [
+        (json!("priority"), true),
+        (json!("default"), false),
+        (Value::Null, false),
+    ] {
+        let mut adapter = adapter();
+        adapter.fast_models.insert("model".into());
+        adapter.pending.insert(
+            json!("attach").to_string(),
+            Pending::Attach {
+                renamed: None,
+                source_order: 1,
+            },
+        );
+        let opened = adapter
+            .receive(json!({"id":"attach","result":{"thread":{"id":"thread-exact","canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"model","serviceTier":tier,"initialTurnsPage":{"data":[],"nextCursor":null}}}))
+            .unwrap();
+        assert_eq!(mode(&opened), Some(fast), "{tier}");
+    }
+
+    // Codex answers first and then tells of the setting.
+    let mut adapter = adapter();
+    adapter.fast_models.insert("model".into());
+    for (enabled, sent, told) in [
+        (true, json!("fast"), "priority"),
+        (false, Value::Null, "default"),
+    ] {
+        let request = adapter.command(Command::SetFastMode { enabled }).unwrap();
+        assert_eq!(request.writes[0]["params"]["serviceTier"], sent);
+        adapter
+            .receive(json!({"id":request.writes[0]["id"],"result":{}}))
+            .unwrap();
+        let updated = adapter
+            .receive(json!({"method":"thread/settings/updated","params":{"threadId":"thread-exact","threadSettings":{"model":"model","effort":null,"serviceTier":told}}}))
+            .unwrap();
+        assert_eq!(mode(&updated), Some(enabled), "{told}");
+        // A fork goes on at this speed, whatever the account's default is.
+        let fork = adapter.command(Command::Branch { id: None }).unwrap();
+        assert_eq!(fork.writes[0]["method"], "thread/fork");
+        assert_eq!(fork.writes[0]["params"]["serviceTier"], sent);
+        adapter
+            .pending
+            .retain(|_, pending| !matches!(pending, Pending::Fork));
+    }
+}
+
 #[test]
 fn fast_mode_is_advertised_only_by_selected_model_service_tiers() {
     let mut adapter = adapter();
@@ -4177,6 +4251,8 @@ fn fast_mode_is_advertised_only_by_selected_model_service_tiers() {
     for field in [
         json!({"serviceTiers":[{"id":"fast","name":"Fast","description":"Faster generation"}]}),
         json!({"additionalSpeedTiers":["fast"]}),
+        // As Codex 0.177.1 lists it.
+        json!({"additionalSpeedTiers":["fast"],"serviceTiers":[{"id":"priority","name":"Fast","description":"2x speed, increased usage"}],"defaultServiceTier":null}),
     ] {
         let mut value =
             json!({"model":"model","displayName":"Model","supportedReasoningEfforts":[]});
@@ -4333,6 +4409,7 @@ pub(super) fn adapter() -> Codex {
         turn_pricing: Default::default(),
         history_turn: None,
         held_stop: HeldStop::None,
+        interrupted: Default::default(),
         stopped: None,
         turn_boundary: NamedTurnBoundary::default(),
         notification_revision: 0,
@@ -6678,6 +6755,42 @@ fn queue_mutations_and_forks_use_exact_provider_identifiers() {
     }
     assert!(response.events.contains(&Event::Forked(fork_id.into())));
     assert_eq!(adapter.thread.as_deref(), Some("thread-exact"));
+}
+
+/// Codex gives a fork the account's defaults for whatever it isn't told.
+#[test]
+fn a_fork_keeps_the_settings_of_the_chat_it_came_from() {
+    let mut adapter = adapter();
+    adapter.trust = Some(crate::project_trust::CodexTrust {
+        projects: json!({"/work":{"trust_level":"trusted"}}),
+        ..crate::project_trust::CodexTrust::default()
+    });
+    adapter.service_tier = Some("fast".into());
+    adapter.fast_models.insert("model".into());
+    adapter.models[0].reasoning = vec!["high".into()];
+    // Chosen for the next message, so that Codex hasn't heard of it yet.
+    adapter
+        .command(Command::SetModel {
+            model: "model".into(),
+            reasoning: Some("high".into()),
+        })
+        .unwrap();
+    let fork = adapter.command(Command::Branch { id: None }).unwrap();
+    assert_eq!(fork.writes[0]["method"], "thread/fork");
+    assert_eq!(
+        fork.writes[0]["params"],
+        json!({
+            "threadId":"thread-exact",
+            "lastTurnId":null,
+            "excludeTurns":true,
+            "model":"model",
+            "serviceTier":"fast",
+            "config":{
+                "projects":{"/work":{"trust_level":"trusted"}},
+                "model_reasoning_effort":"high",
+            },
+        })
+    );
 }
 
 #[test]
@@ -15644,6 +15757,293 @@ fn a_command_left_running_is_named_until_it_ends() {
     assert_eq!(codex.says(), (ActivityState::Idle, None));
     assert!(codex.snapshot.background_commands.is_empty());
     assert_eq!(codex.row("one", "build"), Some(ToolStatus::Succeeded));
+}
+
+/// Stopping one command ends its process alone. Whoever asked hears what
+/// Codex says of it, and Codex is asked again what still runs.
+#[test]
+fn stopping_one_command_ends_its_process_and_no_other() {
+    let mut codex = Backgrounds::new();
+    codex.turn_starts("one");
+    codex.command("one", "server", "npm run dev", false);
+    codex.command("one", "log", "tail -f log", false);
+    let asked = codex.turn_ends("one", "completed").unwrap();
+    codex.receive(json!({"id":asked["id"],"result":{"data":[
+        {"itemId":"server","processId":"7","command":"npm run dev","cwd":"/tmp"},
+        {"itemId":"log","processId":"8","command":"tail -f log","cwd":"/tmp"}
+    ],"nextCursor":null}}));
+    let server = item_key("one", "server");
+    let unsupported = "This version of Codex can't stop one command";
+    for (answer, heard) in [
+        (
+            json!({"error":{"code":-32601,"message":"unknown"}}),
+            Err(unsupported.to_owned()),
+        ),
+        (
+            json!({"error":{"code":-32000,"message":"busy"}}),
+            Err("busy".to_owned()),
+        ),
+        (
+            json!({"result":{"terminated":false}}),
+            Err(chat::TASK_NOT_RUNNING.to_owned()),
+        ),
+        (json!({"result":{"terminated":true}}), Ok(())),
+    ] {
+        let step = codex.adapter.stop_task(&server).unwrap();
+        assert_eq!(step.writes.len(), 1);
+        let write = &step.writes[0];
+        assert_eq!(write["method"], "thread/backgroundTerminals/terminate");
+        assert_eq!(
+            write["params"],
+            json!({"threadId":"thread-exact","processId":"7"})
+        );
+        let id = write["id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            &step.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Pending(request)) if *request == id
+        ));
+        let mut frame = answer;
+        frame["id"] = json!(id);
+        let step = codex.adapter.receive(frame).unwrap();
+        crate::chat::runtime::project_events_for_test(&mut codex.snapshot, step.events);
+        let Some(PromptAcknowledgement::Settled { request, result }) = step.prompt_acknowledgement
+        else {
+            panic!("whoever asked hears how it went");
+        };
+        assert_eq!((request, result), (id, heard));
+        assert_eq!(codex.snapshot.error, None);
+        // What still runs is Codex's to say.
+        let asked = step
+            .writes
+            .iter()
+            .find(|write| write["method"] == "thread/backgroundTerminals/list")
+            .expect("asks what still runs");
+        codex.receive(json!({"id":asked["id"],"result":{"data":[
+            {"itemId":"server","processId":"7","command":"npm run dev","cwd":"/tmp"},
+            {"itemId":"log","processId":"8","command":"tail -f log","cwd":"/tmp"}
+        ],"nextCursor":null}}));
+        assert_eq!(codex.snapshot.left_running.len(), 2);
+    }
+
+    codex.command("one", "server", "npm run dev", true);
+    let left = &codex.snapshot.left_running.listed;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].label, "tail -f log");
+    assert_eq!(
+        codex.adapter.stop_task(&server).err().as_deref(),
+        Some(chat::TASK_NOT_RUNNING)
+    );
+}
+
+/// A command's end as Codex 0.177.1 reports it, with the status and exit code
+/// it gave.
+fn ended_command(id: &str, status: &str, exit_code: i32) -> Value {
+    json!({"type":"commandExecution","id":id,"pluginId":null,"scriptPath":null,
+        "command":"/usr/bin/bash -lc 'echo start-one; sleep 601 & wait'","cwd":"/project","processId":"56766",
+        "source":"unifiedExecStartup","status":status,
+        "commandActions":[{"type":"unknown","command":"echo start-one; sleep 601 & wait"}],
+        "aggregatedOutput":"start-one\n","exitCode":exit_code,"durationMs":2524,
+        "startedAtMs":1_798_161_561_428_i64,"completedAtMs":1_798_161_563_953_i64})
+}
+
+impl Backgrounds {
+    /// Turn `one` ended while each of `items` runs on.
+    fn with_left(items: &[&str]) -> Self {
+        let mut codex = Self::new();
+        codex.turn_starts("one");
+        for item in items {
+            codex.command("one", item, "npm run dev", false);
+        }
+        let asked = codex.turn_ends("one", "completed").unwrap();
+        let running = items.iter().map(|item| (*item, "npm run dev"));
+        codex.lists(&asked, &running.collect::<Vec<_>>());
+        codex
+    }
+
+    /// Presses Stop for `id`, and returns the request to end its process.
+    fn stops(&mut self, id: &str) -> Value {
+        let mut step = self.adapter.stop_task(&item_key("one", id)).unwrap();
+        step.writes.remove(0)
+    }
+
+    /// Codex answers that request. Returns its next question of what runs.
+    fn says_terminated(&mut self, asked: &Value, terminated: bool) -> Option<Value> {
+        self.receive(json!({"id":asked["id"],"result":{"terminated":terminated}}))
+    }
+
+    fn command_ends(&mut self, id: &str, status: &str, exit_code: i32) {
+        self.receive(json!({"method":"item/completed","params":{"item":ended_command(id, status, exit_code),
+            "threadId":"thread-exact","turnId":"one","contentTokenCount":null,"completedAtMs":1_798_161_563_953_i64},
+            "emittedAtMs":1_798_161_563_954_i64}));
+    }
+
+    /// Codex's history holds `items` for turn `one`, for a window that opens
+    /// the conversation anew.
+    fn reads_history(&mut self, items: Value) {
+        self.snapshot = chat::Snapshot::default();
+        let mut history = Step::default();
+        self.adapter.history(&mut history, None).unwrap();
+        self.receive(json!({"id":history.writes[0]["id"],"result":{"data":[
+            {"id":"one","status":"completed","items":items}],"nextCursor":null}}));
+    }
+
+    /// `thread` opened by an adapter that has seen none of it, over a history
+    /// in which Codex says that its two commands failed.
+    fn reopened(root: &std::path::Path, thread: &str) -> Self {
+        let mut codex = Self::new();
+        codex.adapter.thread = Some(thread.into());
+        codex.adapter.terminals = terminals::Terminals::new(false, Some(root.into()), Some(thread));
+        codex.reads_history(json!([
+            ended_command("server", "failed", -1),
+            ended_command("watch", "failed", -1)
+        ]));
+        codex
+    }
+
+    /// How the row of `id` says that it ended, and what it printed.
+    fn ending(&self, id: &str) -> (ToolStatus, Option<i32>, &str) {
+        let row = item_key("one", id);
+        let item = self.snapshot.items.iter().find(|item| item.id == row);
+        match &item.unwrap().content {
+            ItemContent::Command {
+                status,
+                exit_code,
+                output,
+                ..
+            } => (*status, *exit_code, output.trim_end()),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Codex reports the command it stopped as failed, before or after it answers
+/// and lists what still runs.
+#[test]
+fn a_command_stopped_here_never_reads_as_failed() {
+    let stopped = (ToolStatus::Stopped, None, "start-one");
+
+    let mut listed_first = Backgrounds::with_left(&["server"]);
+    let asked = listed_first.stops("server");
+    let list = listed_first.says_terminated(&asked, true).unwrap();
+    listed_first.lists(&list, &[]);
+    assert_eq!(listed_first.row("one", "server"), Some(ToolStatus::Stopped));
+    listed_first.command_ends("server", "failed", -1);
+    assert_eq!(listed_first.ending("server"), stopped);
+
+    let mut answered_first = Backgrounds::with_left(&["server"]);
+    let asked = answered_first.stops("server");
+    let list = answered_first.says_terminated(&asked, true).unwrap();
+    answered_first.command_ends("server", "failed", -1);
+    assert_eq!(answered_first.ending("server"), stopped);
+    // The command ended while that list was read, so Codex is asked again.
+    let list = answered_first.lists(&list, &[]).unwrap();
+    answered_first.lists(&list, &[]);
+    assert_eq!(answered_first.ending("server"), stopped);
+
+    let mut ended_first = Backgrounds::with_left(&["server"]);
+    let asked = ended_first.stops("server");
+    ended_first.command_ends("server", "failed", -1);
+    assert_eq!(ended_first.ending("server"), stopped);
+    let list = ended_first.says_terminated(&asked, true).unwrap();
+    ended_first.lists(&list, &[]);
+    assert_eq!(ended_first.ending("server"), stopped);
+
+    ended_first.reads_history(json!([ended_command("server", "failed", -1)]));
+    assert_eq!(ended_first.ending("server"), stopped);
+}
+
+#[test]
+fn a_command_that_failed_by_itself_still_says_so() {
+    // Nobody stopped it: a signal did, or its own exit. Another command's
+    // stop, still unanswered, says nothing of it.
+    for exit_code in [-1, 1] {
+        let mut codex = Backgrounds::with_left(&["server", "watch"]);
+        codex.stops("watch");
+        codex.command_ends("server", "failed", exit_code);
+        assert_eq!(
+            codex.ending("server"),
+            (ToolStatus::Failed, Some(exit_code), "start-one")
+        );
+    }
+
+    // It failed just before the stop reached it, which Codex still answers
+    // as though it had ended it.
+    let mut codex = Backgrounds::with_left(&["server"]);
+    let asked = codex.stops("server");
+    codex.command_ends("server", "failed", 1);
+    codex.says_terminated(&asked, true);
+    assert_eq!(
+        codex.ending("server"),
+        (ToolStatus::Failed, Some(1), "start-one")
+    );
+
+    // One that Codex left running, and that a signal ended later.
+    let mut codex = Backgrounds::with_left(&["server"]);
+    let asked = codex.stops("server");
+    codex.says_terminated(&asked, false);
+    codex.command_ends("server", "failed", -1);
+    assert_eq!(
+        codex.ending("server"),
+        (ToolStatus::Failed, Some(-1), "start-one")
+    );
+}
+
+/// Codex never answers the request to end the command, and a signal ends it
+/// long after.
+#[test]
+fn an_unanswered_stop_does_not_claim_a_later_failure() {
+    let mut codex = Backgrounds::with_left(&["server"]);
+    codex.stops("server");
+    for pending in codex.adapter.pending.values_mut() {
+        if let Pending::StopTerminal { asked, .. } = pending {
+            *asked = asked
+                .checked_sub(std::time::Duration::from_secs(30))
+                .unwrap();
+        }
+    }
+    codex.command_ends("server", "failed", -1);
+    assert_eq!(
+        codex.ending("server"),
+        (ToolStatus::Failed, Some(-1), "start-one")
+    );
+}
+
+/// Codex keeps saying that the command failed after the chat is closed or the
+/// daemon restarts, so what was stopped here is read back.
+#[test]
+fn a_command_stopped_here_still_reads_as_stopped_when_opened_again() {
+    // A thread as Codex names one, which what is kept of it is filed under.
+    const THREAD: &str = "019b4f6e-0c1a-7d32-9a51-3f0c6f1e2a01";
+    let root = tempfile::tempdir().unwrap();
+    let stopped = (ToolStatus::Stopped, None, "start-one");
+    let failed = (ToolStatus::Failed, Some(-1), "start-one");
+    let mut codex = Backgrounds::with_left(&["server", "watch"]);
+    codex.adapter.thread = Some(THREAD.into());
+    codex.adapter.terminals.saved_root = Some(root.path().into());
+    let asked = codex.stops("server");
+    assert_eq!(
+        Backgrounds::reopened(root.path(), THREAD).ending("server"),
+        failed,
+        "nothing is kept before Codex confirms the stop"
+    );
+    codex.says_terminated(&asked, true);
+
+    let reopened = Backgrounds::reopened(root.path(), THREAD);
+    assert_eq!(reopened.ending("server"), stopped);
+    assert_eq!(reopened.ending("watch"), failed);
+    let other = Backgrounds::reopened(root.path(), "019b4f6e-0c1a-7d32-9a51-3f0c6f1e2a02");
+    assert_eq!(other.ending("server"), failed);
+
+    // A record that can't be read says nothing, and the chat still opens.
+    let kept = root.path().join("codex-stopped-commands").join(THREAD);
+    for file in std::fs::read_dir(kept).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|kind| kind == "json") {
+            std::fs::write(path, "{").unwrap();
+        }
+    }
+    let damaged = Backgrounds::reopened(root.path(), THREAD);
+    assert_eq!(damaged.ending("server"), failed);
 }
 
 /// A command whose end was never reported stops with its turn once Codex

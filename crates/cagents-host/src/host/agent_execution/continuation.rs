@@ -45,7 +45,9 @@ use crate::{
     agent_execution::{
         Agent, Authority, HostedSession, Lineage, State as RunState, Update,
         directory::UsageLimit,
-        permission::{acts_unasked, allows_no_more, goes_on_without},
+        permission::{
+            LiveModeOutcome, acts_unasked, allows_no_more, claude_terminal_mode, goes_on_without,
+        },
     },
     chat::{
         self, Command,
@@ -63,7 +65,7 @@ use crate::{
         state::LinedUp,
         unfinished::{self, Who},
     },
-    model::{AgentId, LaunchRecipe, RunId, TerminalId},
+    model::{AgentId, LaunchRecipe, RunId, TerminalId, agent_recovery::AgentProcess},
     moment::{Calendar, timestamp_ms},
     terminal_ipc::{
         ProtocolError, ProtocolErrorCode, ServerResponse,
@@ -82,9 +84,9 @@ pub(in crate::host) mod network;
 mod waits;
 pub(in crate::host) use automation::{Routed, may_bill, route};
 use waits::{After, Begin, Followed};
+pub(super) use waits::{chats_out_of_usage, out_of_usage};
 pub(in crate::host) use waits::{
-    choosing_mode, folders_waited_in, plan, saved_limit, settings_chosen, waits_for_usage,
-    waits_for_usage_until,
+    choosing_mode, folders_waited_in, plan, settings_chosen, waits_for_usage, waits_for_usage_until,
 };
 
 /// What a run says that was to go on under an account the person archived.
@@ -4635,6 +4637,20 @@ fn starts_in(recipe: &LaunchRecipe, provider: Provider) -> PermissionPreview {
     }
 }
 
+/// Whether the next process of `chat` would start in a mode known to allow more
+/// than `mode`. The caller doesn't hold the host.
+fn starts_in_more(host: &SharedHost, chat: TerminalId, mode: &str) -> bool {
+    let launch = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let record = state.chats.get(&chat);
+        record.map(|record| record.current_session().launch)
+    };
+    launch.is_some_and(|launch| {
+        let provider = launch.provider;
+        allows_less(provider, mode, &starts_in(&launch.recipe, provider))
+    })
+}
+
 fn place(host: &SharedHost, chat: TerminalId) -> Option<Place> {
     let place = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -5513,6 +5529,26 @@ pub(in crate::host) fn taken_over(host: &SharedHost, session: &chat::Session) {
     }
 }
 
+/// The permission mode the conversation of `launch` goes on with in a chat,
+/// where somebody chose one in its terminal since the agent `process` started
+/// there, and that allows less than the launch. Claude Code's own record names
+/// it. One that can't be told from there counts as asking.
+pub(in crate::host) fn narrowed_in_terminal(
+    process: &AgentProcess,
+    launch: &chat::Launch,
+) -> Option<String> {
+    let provider = launch.provider;
+    let since_it_started = || {
+        claude_terminal_mode(&process.recovery, (process.pid, process.start))
+            != LiveModeOutcome::NoFreshMode
+    };
+    if provider != Provider::Claude || !since_it_started() {
+        return None;
+    }
+    let mode = super::transcript::last_mode(launch).unwrap_or_else(|| "manual".to_owned());
+    allows_less(provider, &mode, &starts_in(&launch.recipe, provider)).then_some(mode)
+}
+
 /// The permission mode the conversation of `session` goes on with in a
 /// terminal, where its process in `handle` shows `shown`. A Codex terminal
 /// keeps the one its thread has, so a thread that is still to be given another
@@ -6186,13 +6222,12 @@ pub(in crate::host) fn owe_ended_modes(
 
 /// Owes each conversation of a service that an update killed the permission
 /// mode it `had` there. Nothing opened any of them yet.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::host) fn owe_modes_had(
     host: &SharedHost,
     had: &[crate::update::EndedMode],
 ) -> Result<(), String> {
     let modes = host.services().owed_modes();
-    let until = now();
     let mut known = Vec::new();
     for ended in had.iter().filter(|ended| changes_modes(ended.provider)) {
         let unnamed = ended.chat.to_string();
@@ -6206,8 +6241,10 @@ pub(in crate::host) fn owe_modes_had(
         if !ended.as_launched && !is_kept(conversation) && !is_kept(&unnamed) {
             held.owe(Some(&ended.mode));
         }
-        // What its provider's record names is older.
-        modes.knows(conversation, until);
+        // What its provider's record names from before that is older.
+        if let Some(until) = ended.known_until {
+            modes.knows(conversation, until);
+        }
         known.push(ended.chat);
     }
     if known.is_empty() {

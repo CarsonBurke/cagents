@@ -383,6 +383,7 @@ impl Cagents {
         }
         let seen = &self.pull_request_observations;
         let forgot = self.merge_pull_request.forget_merged(seen);
+        self.carried.forget_merged_unsent_asides(seen);
         for project in &mut self.sidebar_model.projects {
             project.show_newest_pull_requests(seen);
         }

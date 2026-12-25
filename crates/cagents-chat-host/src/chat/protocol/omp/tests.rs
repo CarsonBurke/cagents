@@ -5837,6 +5837,77 @@ fn history_restores_only_the_latest_assistant_error_after_all_pages() {
 }
 
 #[test]
+fn a_reopened_conversation_shows_what_its_ended_process_left_running_as_stopped() {
+    use crate::chat::runtime::history_test::HistoryHarness;
+
+    let call = |id: &str| {
+        json!({"role":"assistant","timestamp":1,"content":[
+            {"type":"toolCall","id":id,"name":"bash","arguments":{"command":format!("make {id}")}},
+            {"type":"toolCall","id":format!("{id}-look"),"name":"look","arguments":{"at":id}}]})
+    };
+    let result = |id: &str| {
+        json!({"role":"toolResult","timestamp":2,"toolCallId":id,"toolName":"bash",
+            "content":[{"type":"text","text":"Built"}]})
+    };
+    let status = |shown: &HistoryHarness, id: &str| {
+        shown
+            .items
+            .iter()
+            .find(|item| item.id == format!("tool:{id}"))
+            .and_then(|item| item.content.status())
+    };
+    for turn_began in [false, true] {
+        let mut adapter = Omp::default();
+        let mut shown = HistoryHarness::default();
+        let request = adapter.history_page(None);
+        let first = adapter
+            .receive(
+                json!({"type":"response","command":"get_messages_page","id":request["id"],
+                "success":true,"data":{"messages":[call("done")],"nextCursor":"next"}}),
+            )
+            .unwrap();
+        let request = first.writes[0].clone();
+        shown.apply_step(first);
+        // Its result may be on the next page.
+        assert_eq!(status(&shown, "done"), Some(ToolStatus::Running));
+        if turn_began {
+            shown.apply_step(adapter.receive(json!({"type":"agent_start"})).unwrap());
+        }
+        shown.apply_step(
+            adapter
+                .receive(
+                    json!({"type":"response","command":"get_messages_page","id":request["id"],
+                    "success":true,"data":{"messages":[
+                        result("done"), result("done-look"), call("cut"),
+                    ],"nextCursor":null}}),
+                )
+                .unwrap(),
+        );
+        assert_eq!(status(&shown, "done"), Some(ToolStatus::Succeeded));
+        assert_eq!(status(&shown, "done-look"), Some(ToolStatus::Succeeded));
+        // The last calls can be those of a turn that began meanwhile.
+        let left = if turn_began {
+            ToolStatus::Running
+        } else {
+            ToolStatus::Stopped
+        };
+        assert_eq!(status(&shown, "cut"), Some(left));
+        assert_eq!(status(&shown, "cut-look"), Some(left));
+
+        // What runs from now on isn't the history's.
+        shown.apply_step(
+            adapter
+                .receive(
+                    json!({"type":"tool_execution_start","toolCallId":"new","toolName":"bash",
+                    "args":{"command":"make new"}}),
+                )
+                .unwrap(),
+        );
+        assert_eq!(status(&shown, "new"), Some(ToolStatus::Running));
+    }
+}
+
+#[test]
 fn live_turn_invalidates_the_error_in_pending_history_pages() {
     let mut adapter = Omp::default();
     let request = adapter.history_page(None);

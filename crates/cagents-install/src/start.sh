@@ -11,6 +11,7 @@ program=$1
 shift
 
 # A power cut can leave an empty file, which a shell runs without complaint.
+unset CAGENTS_REPLACED_CURRENT
 code=127
 if [ -s "$prefix/current/bin/$program" ]; then
     "$prefix/current/bin/$program" "$@"
@@ -27,4 +28,11 @@ case $code in
     *) exit "$code" ;;
 esac
 [ -s "$prefix/previous/bin/$program" ] || exit "$code"
+broken=$(readlink "$prefix/current" 2>/dev/null || :)
+case $broken in
+    versions/*)
+        broken=${broken#versions/}
+        case $broken in */* | '') ;; *) export CAGENTS_REPLACED_CURRENT=$broken ;; esac
+        ;;
+esac
 exec "$prefix/previous/bin/$program" "$@"

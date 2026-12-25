@@ -1242,6 +1242,7 @@ impl Runtime {
             None
         } else {
             self.followups_wait_for_access(&self.snapshot)
+                .filter(|&kind| self.access_wait_recovers_automatically(kind))
         };
         match self.snapshot.send_now {
             _ if self.holds_until_connected() => {
@@ -2342,7 +2343,11 @@ impl Runtime {
             None => self.row_expanded(item),
         };
         if detail && raw {
-            let drawn = step::drawn_call(&item.content, cached);
+            let drawn = step::drawn_call(
+                &item.content,
+                cached,
+                &self.session.launch.recipe.working_directory,
+            );
             if drawn.input
                 && let Some(input) = &cached.tool_input
             {

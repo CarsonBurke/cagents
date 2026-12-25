@@ -268,6 +268,7 @@ impl Actor {
         self.output_read = false;
         self.write_started = None;
         self.started = Instant::now();
+        let policy = ProviderPolicy::of(self.adapter.as_ref(), spec);
         let child = spawn_provider(spec, &self.stop, wake, self.adapter.needs_private_temp())?
             .ok_or("Provider process unavailable")?;
         let process = crate::daemon::holder_registry::Process::read(child.child.id() as i32)
@@ -279,8 +280,17 @@ impl Actor {
         *self
             .provider_policy
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = ProviderPolicy::of(self.adapter.as_ref());
+            .unwrap_or_else(|p| p.into_inner()) = policy;
         Ok(initial)
+    }
+
+    /// Whether the turn a close interrupted has ended, so that what runs is one
+    /// the provider began by itself since. Interrupting that too would only
+    /// have it begin the next, and it ends with the provider's process. A
+    /// server shared with others keeps running, so there it is still waited for.
+    pub(super) fn only_a_later_turn_runs(&self) -> bool {
+        (self.child.is_some() || self.native_holder.is_some())
+            && self.adapter.interrupted_turn_ended()
     }
 
     pub(super) fn run(&mut self, initial: Step) -> Result<(), String> {
@@ -341,8 +351,10 @@ impl Actor {
                 let courier_only = self.adapter.busy_only_for_courier();
                 let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
                 // One read can bring the end of the interrupted turn together
-                // with the start of another, which needs its own interrupt.
-                let unstopped = !interrupt_sent || self.adapter.unstopped_turn_runs();
+                // with the start of another, which needs its own interrupt
+                // unless it ends with the process.
+                let unstopped = !interrupt_sent
+                    || self.adapter.unstopped_turn_runs() && !self.only_a_later_turn_runs();
                 if busy && !courier_only && unstopped && self.pending.is_empty() {
                     match self.adapter.interrupt_for_close() {
                         Ok(step) => {
@@ -361,7 +373,9 @@ impl Actor {
                 // Keep draining while a settled turn's outcome is pending,
                 // so a matching reply still has a chance to confirm Stop.
                 let settled = self.pending.is_empty()
-                    && (courier_only || !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy);
+                    && (courier_only
+                        || !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy
+                        || interrupt_sent && self.only_a_later_turn_runs());
                 if settled && !self.adapter.outcome_pending() {
                     return Ok(());
                 }
@@ -495,6 +509,7 @@ impl Actor {
             // outcome, even if it takes another pass to reach it.
             if !frames_ready {
                 let now = Instant::now();
+                self.expire_task_stops(now);
                 while let Some(step) = self.adapter.expire_outcome(now) {
                     self.provider_step(step)?;
                 }
@@ -516,9 +531,25 @@ impl Actor {
                     .as_mut()
                     .and_then(login_probe::Probe::completed)
             {
-                #[cfg(test)]
-                let recovered = matches!(event, Event::LoginRecovered { .. });
+                let recovered = matches!(
+                    &event,
+                    Event::LoginRecovered { failure }
+                        if self.login_recovery.as_ref() == Some(failure)
+                            && self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .error
+                                .as_ref()
+                                == Some(failure)
+                );
                 self.apply(event);
+                if recovered && stdin_closed.is_none() {
+                    self.adapter.login_recovered();
+                    if self.adapter.queued_turn_pending() {
+                        self.stage_queued_turn()?;
+                    }
+                }
                 #[cfg(test)]
                 (self.notify)(Update::LoginVerificationFinished { recovered });
             }
@@ -698,6 +729,7 @@ impl Actor {
             let deadline = [
                 self.adapter.outcome_deadline(),
                 self.adapter.observation_deadline(),
+                self.task_stop_deadline(),
             ]
             .into_iter()
             .flatten()
@@ -941,6 +973,19 @@ impl Actor {
             write.on_flush.clear();
         }
     }
+
+    pub(super) fn expire_task_stops(&mut self, now: Instant) {
+        for (_, _, reply) in self
+            .task_stops
+            .extract_if(.., |(_, until, _)| *until <= now)
+        {
+            let _ = reply.send(Err(unacknowledged_command()));
+        }
+    }
+
+    pub(super) fn task_stop_deadline(&self) -> Option<Instant> {
+        self.task_stops.iter().map(|(_, until, _)| *until).min()
+    }
     /// The provider read input or wrote more than text, so it may be about
     /// to start a command: move it to a leaf of its own soon.
     pub(super) fn poke_scope(&self) {
@@ -1124,7 +1169,7 @@ impl Actor {
         }
         state.requests.clear();
         state.request_readings.clear();
-        state.request_declines.clear();
+        state.request_asked_at.clear();
         state.generation = state.generation.saturating_add(1);
         self.dirty = true;
         self.resident_dirty = true;
@@ -1523,6 +1568,25 @@ impl Actor {
                     }
                     continue;
                 }
+                ActorCommand::StopTask(item) => {
+                    // Whoever asked hears how it went. Nothing of it touches
+                    // the turn, and a refusal leaves the conversation as is.
+                    match self.adapter.stop_task(&item) {
+                        Ok(step) => {
+                            if let Some(PromptAcknowledgement::Pending(request)) =
+                                &step.prompt_acknowledgement
+                            {
+                                let until = Instant::now() + COMMAND_ACKNOWLEDGEMENT;
+                                self.task_stops.push((request.clone(), until, reply));
+                            }
+                            self.step(step)?;
+                        }
+                        Err(error) => {
+                            let _ = refuse(error);
+                        }
+                    }
+                    continue;
+                }
                 interrupt @ (ActorCommand::Interrupt { .. }
                 | ActorCommand::InterruptTurn { .. }) => {
                     let including_subagents = match interrupt {
@@ -1583,6 +1647,12 @@ impl Actor {
                     let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     let _ = readiness.send(self.update_readiness(&state));
                     let _ = reply.send(Ok(()));
+                    continue;
+                }
+                ActorCommand::GoalStayedBehind(goal) => {
+                    let step = self.adapter.goal_stayed_behind(goal);
+                    let _ = reply.send(Ok(()));
+                    self.step(step)?;
                     continue;
                 }
                 ActorCommand::ModeWait(wait) => {
@@ -1895,6 +1965,10 @@ impl Actor {
                         tracing::debug!(%message, "the provider refused a courier steer");
                     } else if scheduled_run {
                         tracing::debug!(%message, "the provider refused a scheduled run");
+                    } else if message == crate::chat::failure::delivery::TURN_BEGAN {
+                        // Whoever sent it is told, and may hold it for the next
+                        // turn; the one under way has not failed.
+                        tracing::debug!("a message met a turn that had just begun");
                     } else if !side_question && login_recovery.is_none() {
                         self.apply(Event::Error {
                             message: message.clone(),
@@ -1933,6 +2007,8 @@ impl Actor {
             Ok(IdleCloseOutcome::Unready)
         } else if readiness != UpdateReadiness::Idle {
             decline(idle_close_refusal(readiness, &state))
+        } else if self.adapter.next_turn_due() {
+            Ok(IdleCloseOutcome::Unready)
         } else if retirement
             && (!self.adapter.can_reopen_after_idle_retirement()
                 || self
@@ -2978,22 +3054,30 @@ impl Actor {
             .prompt_acknowledgement
             .map_or_else(Vec::new, PromptAcknowledgement::settled)
         {
+            let result = result.map_err(|reason| {
+                // The adapter may be unable to tell what became of it.
+                if crate::chat::failure::DeliveryOutcome::parse(&reason)
+                    .is_some_and(|outcome| outcome.unknown)
+                {
+                    Rejection::Unacknowledged(reason)
+                } else {
+                    Rejection::Refused(reason)
+                }
+            });
             if let Some(index) = self
                 .prompt_replies
                 .iter()
                 .position(|(pending, _)| *pending == request)
                 && let Some((_, reply)) = self.prompt_replies.remove(index)
             {
-                let _ = reply.send(result.map_err(|reason| {
-                    // The adapter may be unable to tell what became of it.
-                    if crate::chat::failure::DeliveryOutcome::parse(&reason)
-                        .is_some_and(|outcome| outcome.unknown)
-                    {
-                        Rejection::Unacknowledged(reason)
-                    } else {
-                        Rejection::Refused(reason)
-                    }
-                }));
+                let _ = reply.send(result);
+            } else if let Some(index) = self
+                .task_stops
+                .iter()
+                .position(|(pending, ..)| *pending == request)
+            {
+                let (_, _, reply) = self.task_stops.swap_remove(index);
+                let _ = reply.send(result);
             }
         }
         if self.first_model_reply.is_some()
@@ -3228,19 +3312,14 @@ impl Actor {
                             .map(|reading| (action.id.clone(), reading))
                     })
                     .collect();
-                let declines: Vec<String> = request
-                    .actions
-                    .iter()
-                    .filter(|action| self.adapter.answer_declines(&request.id, &action.id))
-                    .map(|action| action.id.clone())
-                    .collect();
                 let reading = crate::chat::RequestReading {
                     line: self.adapter.approval_line(request),
                     answers,
                 };
                 // Made from the whole request, before what is too large for
                 // it goes, so any difference makes another id.
-                let (shown, replaced) = self.request_ids.bind(request);
+                let (shown, replaced, asked_at_ms) =
+                    self.request_ids.bind(request, crate::chat::now_ms());
                 request.id = shown;
                 if let Some(replaced) = replaced
                     && let Some(old) = state.requests.iter_mut().find(|old| old.id == replaced)
@@ -3252,7 +3331,11 @@ impl Actor {
                 // size.
                 self.change_files.carry(request, &state.requests);
                 state.request_readings.insert(request.id.clone(), reading);
-                state.request_declines.insert(request.id.clone(), declines);
+                if let Some(asked_at_ms) = asked_at_ms {
+                    state
+                        .request_asked_at
+                        .insert(request.id.clone(), asked_at_ms);
+                }
             }
             Event::RequestResolved { id } => match self.request_ids.resolve(id) {
                 Some(shown) => *id = shown,
@@ -3309,10 +3392,10 @@ impl Actor {
                 .request_readings
                 .retain(|id, _| requests.iter().any(|request| &request.id == id));
         }
-        if !state.request_declines.is_empty() {
+        if !state.request_asked_at.is_empty() {
             let requests = &state.requests;
             state
-                .request_declines
+                .request_asked_at
                 .retain(|id, _| requests.iter().any(|request| &request.id == id));
         }
         name_changed

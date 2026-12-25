@@ -1649,6 +1649,8 @@ impl Cagents {
         if !already_ended {
             self.terminal_end_seen(card);
         }
+        // A Codex ended for chat was asked to, and its conversation opens next.
+        let intentional = intentional || self.codex_ending_for_chat(card);
         // An install says how it went once its agent has been looked for.
         let installs = matches!(
             self.card_state(card).map(|state| &state.kind),
@@ -1711,6 +1713,7 @@ impl Cagents {
             .is_none_or(|state| !state.existence.is_open())
             || self.pane_close_owned(card)
             || self.chat_start_pending(card)
+            || self.codex_ending_for_chat(card)
             || self.chat_retry_blocked(card)
             || self.antigravity_recovery_home(card).is_some()
             // Its pane says Retry can't start anything, and disables it.

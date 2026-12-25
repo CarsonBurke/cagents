@@ -4,7 +4,7 @@
 //! https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.236/sdk.d.ts
 use super::change_description;
 use super::saved_plan::SavedPlan;
-use super::{Adapter, EmbeddedFrame, ProcessSpec, QueuedInput, Step};
+use super::{Adapter, EmbeddedFrame, ProcessSpec, PromptAcknowledgement, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
 use crate::agent::background::{Task, Tasks};
@@ -760,7 +760,7 @@ pub(crate) fn apply_subagent_cache(
 }
 
 pub(crate) fn apply_spawn_attribution(spec: &mut ProcessSpec, store: &Path) {
-    let recipe = spawn_attribution_recipe(spec);
+    let recipe = spawned_launch(spec);
     apply_spawn_attribution_with(
         &mut spec.arguments,
         &recipe,
@@ -769,18 +769,23 @@ pub(crate) fn apply_spawn_attribution(spec: &mut ProcessSpec, store: &Path) {
     );
 }
 
-fn spawn_attribution_recipe(spec: &ProcessSpec) -> crate::model::LaunchRecipe {
+/// The launch `spec` starts, for finding the settings its process goes by.
+fn spawned_launch(spec: &ProcessSpec) -> crate::model::LaunchRecipe {
     // The provider's spawn clears the inherited environment. A missing
     // key belongs to this exact execution, never the helper's own account.
     let mut unset_environment = spec.unset_environment.clone();
-    for name in ["HOME", "CLAUDE_CONFIG_DIR"] {
+    for name in [
+        "HOME",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+    ] {
         if !spec.environment.contains_key(name) {
             unset_environment.insert(name.to_owned());
         }
     }
     crate::model::LaunchRecipe {
         program: spec.program.clone(),
-        arguments: Vec::new(),
+        arguments: spec.arguments.clone(),
         working_directory: spec.working_directory.clone(),
         environment: spec.environment.clone(),
         unset_environment,
@@ -1229,12 +1234,23 @@ struct RememberedOutcome {
     summary: Body<String>,
 }
 
+/// Whether the summary of a command that ended as `status` tells how it did.
+/// That of a stopped one can be its description alone.
+fn tells_ending(status: ToolStatus, summary: &str) -> bool {
+    status != ToolStatus::Stopped || background_command_outcome(summary.trim()).is_some()
+}
+
 impl TaskOutcome {
     fn new(status: ToolStatus, summary: &str) -> Self {
+        let summary = summary.trim();
         Self {
             status,
             exit_code: summary_exit_code(summary),
-            summary: summary.trim().to_owned(),
+            summary: if tells_ending(status, summary) {
+                summary.to_owned()
+            } else {
+                String::new()
+            },
         }
     }
 
@@ -3903,6 +3919,12 @@ impl Claude {
                     self.foreground_tasks.retain(|known| known != task);
                 }
                 let resumed = ended.is_none() && waiting;
+                // A foreground command's summary repeats the command.
+                let of_command = matches!(item.content, ItemContent::Command { .. });
+                let summary = patch["summary"].as_str().filter(|summary| {
+                    !foreground
+                        && (!of_command || ended.is_none_or(|status| tells_ending(status, summary)))
+                });
                 let fields = match &mut item.content {
                     ItemContent::Tool {
                         input,
@@ -3944,10 +3966,7 @@ impl Claude {
                     _ => None,
                 };
                 if let Some((output, status)) = fields {
-                    // A foreground command's summary repeats the command.
-                    if let Some(summary) = patch["summary"].as_str()
-                        && !foreground
-                    {
+                    if let Some(summary) = summary {
                         *output = summary.into();
                     }
                     // `SendMessage` restarts a finished agent under the same task.
@@ -4024,10 +4043,7 @@ impl Claude {
                     }
                     if !represented && self.visible_task_rows.contains(&item.id) {
                         let exit_code = patch["summary"].as_str().and_then(summary_exit_code);
-                        let output = patch["summary"]
-                            .as_str()
-                            .filter(|_| !foreground)
-                            .map(str::to_owned);
+                        let output = summary.map(str::to_owned);
                         step.events.push(key.settlement(status, exit_code, output));
                     }
                 } else {
