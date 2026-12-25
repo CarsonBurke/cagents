@@ -213,7 +213,7 @@ impl Runtime {
 
     /// [`Self::answer_begun`] for a secret, which is never saved. A chat
     /// behind its terminal doesn't show what was answered there, so the
-    /// question has to be open still.
+    /// question has to be open still, and not another that has its ID.
     pub(super) fn secret_answer_begun(&self) -> bool {
         self.changed_answers()
             .filter(|(_, field, values)| {
@@ -222,7 +222,9 @@ impl Runtime {
             .any(|(request, ..)| {
                 self.handle().is_none_or(|handle| {
                     let open = handle.snapshot();
-                    open.requests.iter().any(|open| open.id == request.id)
+                    open.requests
+                        .iter()
+                        .any(|open| open.id == request.id && asks_the_same(request, open))
                 })
             })
     }
@@ -344,7 +346,8 @@ impl Runtime {
                         .fields
                         .iter()
                         .find(|field| field.id == saved.field)?;
-                    (!field.secret && asked(request, field) == saved.asked).then_some(field)
+                    let takes = AskedField::of(request, field).takes(&saved);
+                    (!field.secret && takes).then_some(field)
                 });
             let Some(field) = field else {
                 self.saved_answers.push(saved);
@@ -842,6 +845,15 @@ pub(super) mod tests {
 
         let handle = app.chat_ui.parked[&card].handle().unwrap().clone();
         let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.requests[0].title = "Another question".into();
+        handle.replace_snapshot_for_test(snapshot.clone());
+        assert_eq!(
+            app.window_close_transient_blocker(),
+            None,
+            "another question that took its ID isn't the one answered"
+        );
+
         snapshot.generation += 1;
         snapshot.requests.clear();
         handle.replace_snapshot_for_test(snapshot);
