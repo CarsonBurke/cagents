@@ -343,10 +343,15 @@ pub(crate) fn main_with_before_start(
     let result = run(options, inherited, false);
     drop(send_diagnostics);
     if let Err(error) = &result
-        && error.is::<take_over::Told>()
+        && let Some(take_over::Told(why)) = error.downcast_ref()
     {
         tracing::warn!(%error, "this program can't have the window");
-        return std::process::ExitCode::FAILURE;
+        // Any other status counts as a crash of this version.
+        return if why.is::<take_over::Unreached>() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
     }
     // Whatever ended startup explains itself from here; the wait is over.
     cagents::instance::dismiss_startup_wait_notice();
@@ -819,6 +824,7 @@ fn run(
         // program, so the person has to hear of that one.
         let host = host.filter(|_| takes_over);
         let told = error.is::<take_over::NotOurs>()
+            || error.is::<take_over::Unreached>()
             || host.is_some_and(|host| host.say(Word::Cant(error.to_string())).is_ok());
         if told && !cagents::instance::ui_window_opened() {
             take_over::Told(error).into()
@@ -865,7 +871,10 @@ fn open(
         }
     }
     // A program that takes a window over shows nothing before it has it.
-    prepare_device(caller_reports_startup_failure || takes_over)?;
+    match prepare_device(caller_reports_startup_failure || takes_over) {
+        Err(error) if takes_over => return Err(take_over::Unreached(error).into()),
+        prepared => prepared?,
+    }
     if !first_frame_probe
         && !takes_over
         && !cagents::device::is_remote()
