@@ -1502,6 +1502,27 @@ fn accepts_prompt(state: &Snapshot) -> bool {
     state.ready && !state.busy && !state.waiting && !state.exited && state.requests.is_empty()
 }
 
+/// The person's `command` as it goes now. A message written for an idle
+/// conversation asks for a turn of its own. When another turn began before it
+/// arrived, by itself or for another window, it waits for the next one. A
+/// slash command may only mean something between turns, so it is refused.
+fn meets_turn(state: &Snapshot, command: Command) -> Command {
+    match command {
+        Command::Prompt {
+            text,
+            attachments,
+            mode: super::PromptMode::Send,
+        } if state.busy && state.capabilities.queue && !text.trim_start().starts_with('/') => {
+            Command::Prompt {
+                text,
+                attachments,
+                mode: super::PromptMode::Queue,
+            }
+        }
+        command => command,
+    }
+}
+
 /// Whether the courier may start a turn: the conversation takes a prompt,
 /// and the provider holds nothing the person queued, which goes first.
 fn accepts_courier(state: &Snapshot) -> bool {
