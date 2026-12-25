@@ -460,6 +460,18 @@ Drafts are written through the daemon (`EditDraft { pane, revision, text,
 attachments }`), debounced in the window per pane and applied with a revision
 check, so a stale window cannot overwrite a newer draft from another window.
 
+### A damaged window database is replaced
+
+SQLite refuses a database with a damaged page, and a window that can't open its
+own could neither show its panes nor save. When a person opens such a window,
+its rows are copied to a new database, those on damaged pages left out, and the
+window says so. The damaged file stays beside it as `sessions.sqlite3.damaged`
+(`.damaged-2` and so on for later ones, eight at most); nothing deletes it, and
+while it is there no transcript is removed as orphaned, since only that file may
+name its terminal. A window that is open when a save meets a damaged page
+notes it, and is repaired when it is next opened. Windows an update brings back
+are not repaired.
+
 ## Conversation history retention
 
 Claude and Codex own their transcript and rollout files. Cagents resolves them

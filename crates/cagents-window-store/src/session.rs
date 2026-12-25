@@ -192,7 +192,7 @@ impl SaveFailureCategory {
                 "Restore the database directory or mounted storage, then retry."
             }
             Self::Corrupt => {
-                "Back up the database, then repair it or restore a healthy backup before retrying. Editing the item cannot repair stored data."
+                "Restart cagents. If the file is damaged, cagents keeps it and restores what can still be read. Editing the item cannot repair stored data."
             }
             // Restarting is no longer the remedy: the writer re-reads the
             // stored generations and retries the same snapshot itself, so a
@@ -754,6 +754,8 @@ pub struct SessionRuntime {
     restore_warnings: Vec<RestoreWarning>,
     /// How many other devices' layouts storage held but could not restore.
     unread_device_layouts: usize,
+    /// Where the database is kept that this one replaced as it was damaged.
+    damaged_copy: Option<PathBuf>,
     operation_store: Arc<StateStore>,
 }
 
@@ -772,7 +774,8 @@ pub struct SessionRuntime {
 /// the window databases name the rest. Owners claim files by name, because a
 /// terminal returned from a conversation appends to its predecessor's. If the
 /// daemon cannot answer, nothing is removed; if any window's claims are
-/// incomplete, no transcript is removed as orphaned.
+/// incomplete, or its database replaced a damaged one that is still kept, no
+/// transcript is removed as orphaned.
 pub struct TranscriptPruner {
     store: Arc<StateStore>,
     database_path: PathBuf,
@@ -823,6 +826,10 @@ impl TranscriptPruner {
         match window_databases() {
             Ok(paths) => {
                 for path in paths {
+                    // Its damaged copy can name terminals nothing else does.
+                    if crate::persistence::has_damaged_copy(&path) {
+                        owners.every_window_read = false;
+                    }
                     if path == self.database_path {
                         continue;
                     }
@@ -930,6 +937,38 @@ impl SessionRuntime {
         Self::open(Self::default_database_path()?, current_boot_id()?)
     }
 
+    /// As [`Self::open_default`], and replaces a damaged database: see
+    /// [`Self::open_or_repair`].
+    pub fn open_or_repair_default() -> Result<(Self, Option<WorkspaceState>), SessionError> {
+        Self::open_or_repair(Self::default_database_path()?, current_boot_id()?)
+    }
+
+    /// Opens the database, or one with what can still be read of it where the
+    /// file is damaged, which is [kept](Self::damaged_copy). Nothing else may
+    /// have it open for writing.
+    pub fn open_or_repair(
+        database_path: impl AsRef<Path>,
+        boot_id: BootId,
+    ) -> Result<(Self, Option<WorkspaceState>), SessionError> {
+        let path = database_path.as_ref();
+        let damage = match crate::persistence::noted_damage(path) {
+            Some(damage) => damage,
+            None => match Self::open(path, boot_id.clone()) {
+                Err(SessionError::Store(error)) if crate::persistence::is_damaged(&error) => {
+                    error.to_string()
+                }
+                opened => return opened,
+            },
+        };
+        tracing::error!(database = %path.display(), %damage, "a window's database is damaged");
+        let kept = crate::persistence::replace_damaged(path, &boot_id, |store| {
+            restore_session(store).is_ok()
+        })?;
+        let (mut session, restored) = Self::open(path, boot_id)?;
+        session.damaged_copy = Some(kept);
+        Ok((session, restored))
+    }
+
     pub fn open(
         database_path: impl AsRef<Path>,
         boot_id: BootId,
@@ -977,6 +1016,7 @@ impl SessionRuntime {
                 restored_worktrees: worktrees,
                 restore_warnings,
                 unread_device_layouts,
+                damaged_copy: None,
                 operation_store,
             },
             restored,
@@ -1413,6 +1453,12 @@ impl SessionRuntime {
     /// How many other devices' layouts storage held but could not restore.
     pub fn unread_device_layouts(&self) -> usize {
         self.unread_device_layouts
+    }
+
+    /// Where the damaged database is kept that this session's replaced, if it
+    /// did as it was opened.
+    pub fn damaged_copy(&self) -> Option<&Path> {
+        self.damaged_copy.as_deref()
     }
 
     /// What reclaims the terminal transcripts nothing owns any more, to run
@@ -2146,6 +2192,8 @@ trait SessionStore {
     /// Housekeeping the writer lane runs after a flush lands. Storage with no
     /// write-ahead log of its own has nothing to do here.
     fn checkpoint_wal_if_large(&self) {}
+    /// Has the window's next start repair storage a write found damaged.
+    fn note_damage(&self) {}
 }
 
 impl SessionStore for StateStore {
@@ -2285,6 +2333,10 @@ impl SessionStore for StateStore {
     fn checkpoint_wal_if_large(&self) {
         report_checkpoint(Self::checkpoint_wal_if_large(self));
     }
+
+    fn note_damage(&self) {
+        Self::note_damage(self);
+    }
 }
 
 impl SessionStore for Arc<StateStore> {
@@ -2411,6 +2463,9 @@ impl SessionStore for Arc<StateStore> {
     }
     fn checkpoint_wal_if_large(&self) {
         report_checkpoint(StateStore::checkpoint_wal_if_large(self));
+    }
+    fn note_damage(&self) {
+        StateStore::note_damage(self);
     }
 }
 
@@ -3434,6 +3489,9 @@ fn persistence_loop(
                 // first failure of a cycle and the attempt that gives up are
                 // recorded.
                 if attempts_this_cycle == 1 || retry_exhausted {
+                    if errors.iter().any(crate::persistence::is_damaged) {
+                        store.note_damage();
+                    }
                     crate::diagnostics::record(crate::diagnostics::Event::PersistenceFailed {
                         category: failure.unwrap_or(SaveFailureCategory::Database).into(),
                         exhausted: retry_exhausted,

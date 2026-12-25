@@ -856,7 +856,11 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         if let Err(error) = cagents_ui_kit::window_system::lose_graphics_on_signal() {
             tracing::warn!(%error, "SIGUSR2 won't take the graphics device away");
         }
-        let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe)?;
+        // An update that brings windows back fails over a damaged one instead,
+        // so that the version before it still finds everything as it left it.
+        let repair = !first_frame_probe
+            && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly;
+        let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe, repair)?;
         cagents_ui_kit::ui_trace::startup("workspace read");
         Ok((lease, (listener, activation_rx), restored, termination))
     })();
