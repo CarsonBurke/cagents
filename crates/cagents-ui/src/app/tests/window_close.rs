@@ -103,6 +103,14 @@ async fn refused_window_save_keeps_the_draft_and_retry_saves_before_exit() {
             .contains("Close the window again to retry")
     );
 
+    // It asks whether to close all the same, and keeps the window otherwise.
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+    assert!(app.modal_view().is_some());
+    drop(app.update(Message::CancelTransientWorkClose));
+    assert!(app.dialogs.close_save_error.is_none());
+    drop(app.update(Message::CloseWithoutSaving));
+    assert!(app.window_exit.exit.is_none(), "nothing asks any more");
+
     let CardKind::Chat(chat) = &mut app.card_state_mut(card).unwrap().kind else {
         panic!("chat card");
     };
@@ -206,4 +214,10 @@ fn window_close_keeps_the_window_if_the_writer_is_unavailable() {
             .iter()
             .any(|entry| { entry.notice.key == Some(NoticeKey::WindowCloseSave) })
     );
+
+    // Trying again asks again, and the person can always leave.
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert!(app.window_exit.exit.is_none());
+    drop(app.update(Message::CloseWithoutSaving));
+    assert_eq!(app.window_exit.exit.unwrap().closing, Some(window));
 }
