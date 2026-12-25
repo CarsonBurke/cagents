@@ -20,7 +20,8 @@ pub(super) enum Failure {
     },
     Terminal(Box<Details>),
     /// Another cagents window's browser has the profile they share, so this
-    /// page can't show here meanwhile.
+    /// page can't show here meanwhile. Only Linux has browser panes.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     BrowserInUse,
 }
 impl Failure {

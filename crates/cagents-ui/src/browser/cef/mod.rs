@@ -2477,6 +2477,7 @@ impl Client {
             | Event::Snapshot { .. }
             | Event::CookiesImported { .. }
             | Event::OfferImport { .. }
+            | Event::ProfileInUse
             | Event::CookiesWithoutKeyring => {}
         }
         for (pool, buffer) in released {
