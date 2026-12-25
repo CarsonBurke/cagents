@@ -44,7 +44,7 @@ impl Updates {
 
 /// How long names the disk had no room for wait before they are tried again:
 /// a full disk may stay full for hours.
-const FULL_DISK_WAIT: Duration = Duration::from_secs(5);
+pub(super) const FULL_DISK_WAIT: Duration = Duration::from_secs(5);
 
 pub(in crate::host) fn install(host: &SharedHost) {
     if host.services().workspace_registry().is_none() {

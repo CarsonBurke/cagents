@@ -1,0 +1,36 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::StartAttached"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::StartAttachedReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::StartAttached": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "request",
+          "Str"
+        ],
+        [
+          "attachments",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::StartAttachedReply": {
+      "Struct": [
+        [
+          "accepted",
+          "Str"
+        ]
+      ]
+    }
+  }
+}

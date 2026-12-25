@@ -102,7 +102,7 @@ impl Policy {
             || environment["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]
                 .as_str()
                 .is_some_and(|value| !value.is_empty())
-            || settings["autoUpdates"] == false;
+            || opted_out(settings);
         match &settings["autoUpdatesChannel"] {
             Value::Null => {}
             value if value == "latest" => self.latest = true,
@@ -147,6 +147,14 @@ impl Policy {
                 .as_ref()
                 .is_none_or(|maximum| version <= maximum)
     }
+}
+
+/// Claude Code's native installer turns off the older npm updater with the
+/// same `autoUpdates` a person's opt-out uses, and marks it as its own.
+fn opted_out(settings: &Value) -> bool {
+    settings["autoUpdates"] == false
+        && !(settings["installMethod"] == "native"
+            && settings["autoUpdatesProtectedForNative"] == true)
 }
 
 fn enabled(value: &std::ffi::OsStr) -> bool {
@@ -227,6 +235,28 @@ fn read_settings(path: &Path) -> Result<Option<Value>, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_native_installers_own_mark_is_not_an_opt_out() {
+        let automatic = |settings: Value| {
+            let mut policy = Policy::default();
+            policy.include(&settings).unwrap();
+            policy.channel(true)
+        };
+        assert_eq!(
+            automatic(json!({"installMethod": "native", "autoUpdates": false,
+                "autoUpdatesProtectedForNative": true})),
+            Ok("latest")
+        );
+        for opt_out in [
+            json!({"autoUpdates": false}),
+            json!({"installMethod": "native", "autoUpdates": false}),
+            json!({"installMethod": "global", "autoUpdates": false,
+                "autoUpdatesProtectedForNative": true}),
+        ] {
+            assert!(automatic(opt_out).is_err());
+        }
+    }
 
     #[test]
     fn updates_cannot_bypass_a_pin_or_opt_out_in_another_config() {

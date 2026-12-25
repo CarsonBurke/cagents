@@ -1,0 +1,194 @@
+name: Update status
+
+# Tells installed builds which versions were taken back, and which one is offered
+# early: makes the signed update status that follows the published one, and
+# replaces it. See docs/releasing.md#the-update-status.
+#
+# Run it twice. Without `sha256` it shows the exact document and signs nothing.
+# Run again with the same inputs and the SHA-256 that it showed, it signs that
+# document and no other, and publishes it.
+#
+# It signs with a key for update statuses and nothing else, which lies in the
+# environment "update-status", usable only from the branch main. That key counts
+# only by a release key's statement in packaging/update-status-keys, and only for
+# the turn it names. It can't ask computers to go back from a version, and doesn't
+# take over what an earlier status key signed: make such a status by hand.
+# scripts/release-status does the same on a computer that has a release key, and
+# needs none of this.
+
+on:
+  workflow_dispatch:
+    inputs:
+      withdraw:
+        description: A version to take back, like 0.2.21
+        type: string
+        default: ""
+      reason:
+        description: Why, in one line that people read
+        type: string
+        default: ""
+      platform:
+        description: Where it is taken back
+        type: choice
+        options:
+          - all
+          - x86_64-unknown-linux-gnu
+          - aarch64-apple-darwin
+        default: all
+      restore:
+        description: A version that is no longer taken back
+        type: string
+        default: ""
+      candidate:
+        description: A version to offer early, or none
+        type: string
+        default: ""
+      latest:
+        description: The version offered to everybody, as a note, or none
+        type: string
+        default: ""
+      sha256:
+        description: The SHA-256 of the document that an earlier run showed, to sign it
+        type: string
+        default: ""
+
+permissions: {}
+
+# One status at a time, as each follows the one before.
+concurrency:
+  group: update-status
+  cancel-in-progress: false
+
+jobs:
+  document:
+    name: Show the status
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      # Before any job names it: GitHub makes one that is missing, open to every branch.
+      - name: Require an environment that only main can use
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-actions require-status-environment
+      - name: Make the status that follows the published one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WITHDRAW: ${{ inputs.withdraw }}
+          REASON: ${{ inputs.reason }}
+          PLATFORM: ${{ inputs.platform }}
+          RESTORE: ${{ inputs.restore }}
+          CANDIDATE: ${{ inputs.candidate }}
+          LATEST: ${{ inputs.latest }}
+          APPROVED: ${{ inputs.sha256 }}
+        run: |
+          arguments=()
+          [[ -z $WITHDRAW ]] || arguments+=("--withdraw=$WITHDRAW")
+          [[ -z $REASON ]] || arguments+=("--reason=$REASON")
+          [[ $PLATFORM == all ]] || arguments+=("--target=$PLATFORM")
+          [[ -z $RESTORE ]] || arguments+=("--restore=$RESTORE")
+          [[ -z $CANDIDATE ]] || arguments+=("--candidate=$CANDIDATE")
+          [[ -z $LATEST ]] || arguments+=("--latest=$LATEST")
+          document=$RUNNER_TEMP/update-status.json
+          set -o pipefail
+          scripts/release-status make "${arguments[@]}" --status-key --output "$document" | tee "$RUNNER_TEMP/said"
+          sha256=$(sha256sum "$document")
+          sha256=${sha256%% *}
+          {
+            sed 's/^/    /' "$RUNNER_TEMP/said"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ -z $APPROVED ]]; then
+            echo 'Nothing is signed. To sign and publish exactly this, run the workflow again with the same inputs and this SHA-256.' >> "$GITHUB_STEP_SUMMARY"
+          elif [[ $APPROVED != "$sha256" ]]; then
+            echo "::error::The approved document has SHA-256 $APPROVED, this one $sha256. Look at it again."
+            exit 1
+          fi
+      - name: Keep the approved document for signing
+        id: upload
+        if: inputs.sha256 != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-status-document-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/update-status.json
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    name: Sign the status
+    needs: document
+    if: github.ref == 'refs/heads/main' && inputs.sha256 != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    # Only this job can read the signing key.
+    environment: update-status
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Take the approved document
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.document.outputs.artifact_id }}
+          path: ${{ runner.temp }}/document
+      - name: Sign it
+        env:
+          UPDATE_STATUS_SIGNING_KEY: ${{ secrets.UPDATE_STATUS_SIGNING_KEY }}
+          APPROVED: ${{ inputs.sha256 }}
+        run: |
+          mkdir "$RUNNER_TEMP/status"
+          scripts/release-actions sign-status "$RUNNER_TEMP/document/update-status.json" "$APPROVED" \
+            "$RUNNER_TEMP/status/cagents-update-status.json"
+      - name: Keep the signed status for publishing
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-status-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/status
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish the status
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Take the signed status
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
+          path: ${{ runner.temp }}/status
+      - name: Check it again and replace the published one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESTORE: ${{ inputs.restore }}
+        run: |
+          arguments=()
+          [[ -z $RESTORE ]] || arguments+=("--restore=$RESTORE")
+          scripts/release-status publish "$RUNNER_TEMP/status/cagents-update-status.json" "${arguments[@]}" --yes
+      # It is better published for some than for none, but somebody has to see that.
+      - name: Require that every release accepts what is published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-status check
