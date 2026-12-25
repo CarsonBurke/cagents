@@ -12875,6 +12875,8 @@ fn find_goes_through_the_matches_of_a_report_in_the_row_that_holds_it() {
     search_needles(&mut app, target);
     for (at, byte) in [(1, 4), (2, 24)] {
         preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+        // The search before it gives its place back on another thread.
+        preparation::retirement_barrier();
         let task = app.resume_current_find(target, false);
         let reply = find_navigation::finish_indexing_for_test(&mut app, task);
         drop(app.handle_chat_ui(reply));
