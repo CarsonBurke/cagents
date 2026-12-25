@@ -747,66 +747,24 @@ pub fn send(
 
 /// Cancellation shared by one transfer and its UI owner: a terminal's, or a
 /// chat attachment's. Each file uses its own connection, which cancelling
-/// hangs up, so a part the device is slow to take ends at once and the
-/// device releases its partial.
+/// hangs up, so a device still being reached is given up at once, a part the
+/// device is slow to take ends at once, and the device releases its partial.
 #[cfg(feature = "ui")]
 #[derive(Debug, Default)]
-pub struct Cancellation(std::sync::Mutex<CancellationState>);
-
-#[cfg(feature = "ui")]
-#[derive(Debug, Default)]
-struct CancellationState {
-    cancelled: bool,
-    connection: Option<crate::control::Hangup>,
-}
+pub struct Cancellation(pub(super) crate::process::CancellationToken);
 
 #[cfg(feature = "ui")]
 impl Cancellation {
-    fn state(&self) -> std::sync::MutexGuard<'_, CancellationState> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     pub fn cancel(&self) {
-        let mut state = self.state();
-        state.cancelled = true;
-        if let Some(connection) = state.connection.take() {
-            connection.hang_up();
-        }
+        self.0.cancel();
     }
 
     pub fn check(&self) -> Result<(), String> {
-        if self.state().cancelled {
+        if self.0.is_cancelled() {
             Err("The terminal closed or restarted.".into())
         } else {
             Ok(())
         }
-    }
-
-    pub(super) fn register(
-        &self,
-        client: &crate::control::ControlClient,
-    ) -> Result<UploadConnection<'_>, SendError> {
-        let connection = client
-            .hangup()
-            .map_err(|error| SendError::Failed(error.to_string()))?;
-        let mut state = self.state();
-        if state.cancelled {
-            return Err(SendError::Refused("The transfer was cancelled.".into()));
-        }
-        state.connection = Some(connection);
-        Ok(UploadConnection(self))
-    }
-}
-
-#[cfg(feature = "ui")]
-pub(super) struct UploadConnection<'a>(&'a Cancellation);
-
-#[cfg(feature = "ui")]
-impl Drop for UploadConnection<'_> {
-    fn drop(&mut self) {
-        self.0.state().connection = None;
     }
 }
 
@@ -894,12 +852,16 @@ fn send_source(
 ) -> Result<std::path::PathBuf, SendError> {
     use crate::terminal_ipc::named::Operation as _;
     let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
+    active().map_err(SendError::Refused)?;
+    if cancellation.0.is_cancelled() {
+        return Err(SendError::Refused("The transfer was cancelled.".into()));
+    }
     let mut source = open()?;
     active().map_err(SendError::Refused)?;
-    let mut client = super::image_upload::connect_for_transfer(device, |failure, device| {
-        failure_message(failure, device, rule)
-    })?;
-    let _connection = cancellation.register(&client)?;
+    let (mut client, _connection) =
+        super::image_upload::connect_for_transfer(device, cancellation, |failure, device| {
+            failure_message(failure, device, rule)
+        })?;
     let legacy = match rule {
         Rule::Chat(provider) => Some(provider),
         Rule::Terminal if !client.supports(TerminalFilePart::CAPABILITY) => {
@@ -915,8 +877,11 @@ fn send_source(
         |received| sent(received, total),
         active,
         |part| {
+            if cancellation.0.is_cancelled() {
+                return Err(SendError::Refused("The transfer was cancelled.".into()));
+            }
             let until = std::time::Instant::now() + patience(&part);
-            match legacy {
+            let result = match legacy {
                 Some(provider) => client
                     .device_operation_until(
                         crate::device_service::Operation::StageFilePart(part.legacy(provider)),
@@ -926,9 +891,16 @@ fn send_source(
                     .and_then(|reply| legacy_reply(reply, device, rule)),
                 None => client
                     .request_named_until(part, until)
-                    .map_err(|error| part_failure(error, device, rule))?
-                    .ok_or_else(|| unexpected_reply(device, rule)),
-            }
+                    .map_err(|error| part_failure(error, device, rule))
+                    .and_then(|reply| reply.ok_or_else(|| unexpected_reply(device, rule))),
+            };
+            result.map_err(|error| {
+                if cancellation.0.is_cancelled() {
+                    SendError::Refused("The transfer was cancelled.".into())
+                } else {
+                    error
+                }
+            })
         },
     )
 }

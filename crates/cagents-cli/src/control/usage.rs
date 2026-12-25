@@ -38,14 +38,10 @@ pub(super) fn execute(arguments: UsageArgs) -> Result<CommandOutput, AppError> {
             )
         })?;
     if !human_output() {
-        let mut data =
-            serde_json::to_value(&report).map_err(|error| AppError::new("usage", error))?;
-        data["by"] = json!(query.by);
-        data["days"] = json!(query.days);
         return Ok(CommandOutput {
             command: "usage",
             human: String::new(),
-            data,
+            data: json_data(report, &query, arguments.limit)?,
         });
     }
     // Only the names come from it, and the report reads without them.
@@ -62,6 +58,26 @@ pub(super) fn execute(arguments: UsageArgs) -> Result<CommandOutput, AppError> {
         ),
         data: Value::Null,
     })
+}
+
+fn json_data(mut report: Report, query: &Query, limit: Option<usize>) -> Result<Value, AppError> {
+    // Scripts get every group and chat unless they ask for fewer.
+    let omitted = limit.map(|limit| {
+        let cap = budget::rows(Some(limit));
+        let groups = omitted_groups(&report.groups[cap.min(report.groups.len())..]);
+        let conversations = report.conversations.len().saturating_sub(cap);
+        report.groups.truncate(cap);
+        report.conversations.truncate(cap);
+        (groups, conversations)
+    });
+    let mut data = serde_json::to_value(&report).map_err(|error| AppError::new("usage", error))?;
+    data["by"] = json!(query.by);
+    data["days"] = json!(query.days);
+    if let Some((groups, conversations)) = omitted {
+        data["omitted_groups"] = json!(groups);
+        data["omitted_conversations"] = json!(conversations);
+    }
+    Ok(data)
 }
 
 fn text(
@@ -931,5 +947,51 @@ mod tests {
         let shown = shown(&report, None);
         assert!(!shown.contains("0 tokens"), "{shown}");
         assert!(!shown.contains("No price is known"), "{shown}");
+    }
+
+    #[test]
+    fn json_respects_explicit_limit_and_keeps_all_by_default() {
+        let chat = |session: &str| Conversation {
+            provider: Provider::Claude,
+            session: session.into(),
+            title: Some(session.into()),
+            hosted: true,
+            project: "shop".into(),
+            worktree: None,
+            models: vec!["claude-opus-5-6".into()],
+            from_ms: 0,
+            until_ms: 1,
+            figures: figures(0.25),
+        };
+        let mut report = report();
+        report.groups.push(Group {
+            others: 3,
+            figures: figures(0.05),
+            ..Group::default()
+        });
+        report.conversations = vec![chat("c1"), chat("c2"), chat("c3")];
+
+        let query = query();
+        let all = json_data(report.clone(), &query, None).unwrap();
+        assert_eq!(all["groups"].as_array().unwrap().len(), 3);
+        assert_eq!(all["conversations"].as_array().unwrap().len(), 3);
+        assert!(all.get("omitted_groups").is_none());
+        assert!(all.get("omitted_conversations").is_none());
+        assert_eq!(all["by"], "project");
+        assert_eq!(all["days"], json!(query.days));
+
+        let limited = json_data(report.clone(), &query, Some(1)).unwrap();
+        assert_eq!(limited["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["groups"][0]["name"], "shop");
+        assert_eq!(limited["conversations"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["conversations"][0]["session"], "c1");
+        assert_eq!(limited["omitted_groups"], 4);
+        assert_eq!(limited["omitted_conversations"], 2);
+
+        let unlimited = json_data(report, &query, Some(0)).unwrap();
+        assert_eq!(unlimited["groups"].as_array().unwrap().len(), 3);
+        assert_eq!(unlimited["conversations"].as_array().unwrap().len(), 3);
+        assert_eq!(unlimited["omitted_groups"], 0);
+        assert_eq!(unlimited["omitted_conversations"], 0);
     }
 }

@@ -1600,10 +1600,10 @@ mod tests {
         // Narrow 260px pane: action stacks beneath the body, aligned with it,
         // and stays within the available width without crushing the body.
         let narrow = lay_out(wide_action_notice(), 260.0);
-        let [narrow_icon, narrow_main] = &narrow.children()[0].children()[..] else {
+        let [narrow_icon, narrow_main] = narrow.children()[0].children() else {
             panic!("expected icon and labeled_controls: {narrow:?}");
         };
-        let [narrow_body, narrow_action] = &narrow_main.children()[..] else {
+        let [narrow_body, narrow_action] = narrow_main.children() else {
             panic!("expected body and action: {narrow_main:?}");
         };
         let narrow_body = narrow_body.bounds();
@@ -1629,10 +1629,10 @@ mod tests {
 
         // Wide 600px pane: body and action stay inline on one row.
         let wide = lay_out(wide_action_notice(), 600.0);
-        let [_, wide_main] = &wide.children()[0].children()[..] else {
+        let [_, wide_main] = wide.children()[0].children() else {
             panic!("expected icon and labeled_controls: {wide:?}");
         };
-        let [wide_body, wide_action] = &wide_main.children()[..] else {
+        let [wide_body, wide_action] = wide_main.children() else {
             panic!("expected body and action: {wide_main:?}");
         };
         let wide_body = wide_body.bounds();
@@ -1671,10 +1671,10 @@ mod tests {
             )),
         );
         let popover = lay_out(popover_notice, 380.0);
-        let [_, popover_main] = &popover.children()[0].children()[..] else {
+        let [_, popover_main] = popover.children()[0].children() else {
             panic!("expected icon and labeled_controls: {popover:?}");
         };
-        let [popover_body, popover_dismiss] = &popover_main.children()[..] else {
+        let [popover_body, popover_dismiss] = popover_main.children() else {
             panic!("expected body and dismiss: {popover_main:?}");
         };
         let popover_body = popover_body.bounds();
