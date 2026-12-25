@@ -168,6 +168,13 @@ impl Submissions {
         self.queued.first().map(|queued| queued.id.as_str())
     }
 
+    /// Whether the queue, as last listed, holds a message of `clients`.
+    pub(super) fn queued_any(&self, clients: &[String]) -> bool {
+        self.queued
+            .iter()
+            .any(|queued| clients.contains(&queued.submission.client))
+    }
+
     /// Codex's whole queue, as it stands now.
     pub(super) fn listed(&mut self, listing: Vec<Queued>) {
         let mut gone = std::mem::replace(&mut self.queued, listing)

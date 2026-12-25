@@ -906,6 +906,7 @@ impl Codex {
                 } => {
                     self.materialized = true;
                     let id = string(&result["turn"], "id")?;
+                    self.turn_taken_up(&frame["id"]);
                     let owns_current = notification_revision == self.notification_revision
                         || self.turn_boundary.current() == Some(id);
                     let early_completion = early.remove(id);
@@ -1042,7 +1043,11 @@ impl Codex {
                     }
                     self.reread(&mut step)?;
                 }
-                Pending::QueueAdd | Pending::QueueStart => self.read_queue(&mut step)?,
+                Pending::QueueAdd => self.read_queue(&mut step)?,
+                Pending::QueueStart => {
+                    self.turn_taken_up(&frame["id"]);
+                    self.read_queue(&mut step)?;
+                }
                 Pending::QueueDelete(id) => {
                     self.submissions.removed(&id);
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {

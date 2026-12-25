@@ -1195,33 +1195,58 @@ impl Codex {
             })
     }
 
+    pub(super) fn stop_queue(&mut self) {
+        self.stopped = Some(Stopped {
+            after: self.next_id,
+            written: Vec::new(),
+        });
+    }
+
+    /// Codex took up `request`, which starts a turn, and goes on to its queue
+    /// after that one, unless a stop has been asked for since.
+    pub(super) fn turn_taken_up(&mut self, request: &Value) {
+        let number = request
+            .as_str()
+            .and_then(|id| id.strip_prefix("cagents-")?.parse::<u64>().ok());
+        if let Some(stopped) = &self.stopped
+            && number.is_some_and(|number| number > stopped.after)
+        {
+            self.stopped = None;
+        }
+    }
+
     pub(super) fn queue_after_turn(&mut self, interrupted: bool, step: &mut Step) {
         if !interrupted {
-            self.stopped_queue = StoppedQueue::Runs;
-        } else if self.stopped_queue != StoppedQueue::Goes {
-            self.stopped_queue = StoppedQueue::Held;
-        } else if let Err(error) = self.read_queue(step) {
+            self.stopped = None;
+            return;
+        }
+        let Some(stopped) = &self.stopped else {
+            self.stop_queue();
+            return;
+        };
+        if !stopped.written.is_empty()
+            && let Err(error) = self.read_queue(step)
+        {
             tracing::debug!(%error, "Could not read the queue to start after a stop");
         }
     }
 
-    /// Starts the queue a message has joined since the stop, now that all of
-    /// it is listed. Codex goes on to the rest once that turn completes.
+    /// Starts the queue if it holds a message written since the stop, now
+    /// that all of it is listed. Codex goes on to the rest after that turn.
     fn start_stopped_queue(&mut self, step: &mut Step) -> Result<(), String> {
-        if self.stopped_queue != StoppedQueue::Goes
-            || self.activity.is_busy()
+        let Some(stopped) = &self.stopped else {
+            return Ok(());
+        };
+        if self.activity.is_busy()
+            || !self.submissions.queued_any(&stopped.written)
             || self
                 .pending
                 .values()
-                .any(|pending| matches!(pending, Pending::QueueAdd | Pending::QueueStart))
+                .any(|pending| matches!(pending, Pending::QueueStart))
         {
             return Ok(());
         }
-        let Some(id) = self.submissions.next_queued().map(str::to_owned) else {
-            return Ok(());
-        };
-        // Until the turn completes. Refused, the queue is as the stop left it.
-        self.stopped_queue = StoppedQueue::Held;
+        let id = self.submissions.next_queued().map(str::to_owned);
         self.call(
             step,
             "thread/queue/start",
@@ -2746,6 +2771,12 @@ impl Codex {
                 .is_some();
         step.writes
             .push(json!({"id":request.frame["id"],"result":result}));
+        // Codex stops the turn that asked for it, as for a Stop.
+        if result["decision"] == "cancel"
+            && request.frame["params"]["threadId"].as_str() == self.thread.as_deref()
+        {
+            self.stop_queue();
+        }
         self.requests.remove(&id);
         step.events.push(Event::RequestResolved { id });
         Ok(())

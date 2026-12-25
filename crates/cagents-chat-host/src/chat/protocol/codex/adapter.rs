@@ -109,7 +109,7 @@ impl Adapter for Codex {
         } else {
             return Err(inactive.into());
         }
-        self.stopped_queue = StoppedQueue::Held;
+        self.stop_queue();
         self.stop_with_goal(Ok(step), "automatic")
     }
 
@@ -388,9 +388,13 @@ impl Adapter for Codex {
                 match self.turn().map(str::to_owned) {
                     Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
                     None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
+                    // The turn has stopped, and what was written since is
+                    // about to start the next.
+                    None if self.stopped.as_ref().is_some_and(|stopped| !stopped.written.is_empty())
+                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart)) => {}
                     None => return Err("There is no known active Codex turn to interrupt".into()),
                 }
-                self.stopped_queue = StoppedQueue::Held;
+                self.stop_queue();
             }
             // The client's form of the model's own `interrupt_agent`: a child
             // is a thread of its own, so interrupting its turn reaches neither
@@ -676,8 +680,8 @@ impl Codex {
                     step,
                     "thread/queue/add",
                 )?));
-                if self.stopped_queue == StoppedQueue::Held {
-                    self.stopped_queue = StoppedQueue::Goes;
+                if let Some(stopped) = &mut self.stopped {
+                    stopped.written.push(client);
                 }
             }
         }
