@@ -1248,6 +1248,7 @@ pub(super) fn left_by_git(batch: &Root) -> io::Result<HashMap<OsString, String>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cagents::repository::GitFileLock;
     use std::{
         fs::{self, Permissions},
         os::unix::fs::PermissionsExt,
@@ -1627,6 +1628,22 @@ mod tests {
         restore().unwrap();
         assert_eq!(fs::read(undo.file()).unwrap(), b"draft");
         assert!(!kept.exists());
+    }
+
+    /// Without the index's lock, nothing there could be discarded or undone.
+    #[test]
+    fn the_index_is_locked_without_an_exclusive_rename() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = Root::open(&folder.path().canonicalize().unwrap()).unwrap();
+        let _fault = fs_safety::fixture_no_exclusive_rename();
+        let index = OsStr::new("index");
+        let mut lock = GitFileLock::acquire_beneath(&folder, index).unwrap();
+        lock.check().unwrap();
+        let taken = GitFileLock::acquire_beneath(&folder, index).err().unwrap();
+        assert!(taken.contains("another Git command is using it"), "{taken}");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+        lock.release().unwrap();
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
     }
 
     /// Someone can write to the file after undo has looked at it, there too.
