@@ -836,7 +836,7 @@ impl Cagents {
                     return task;
                 }
                 // Why no pane could open here, which this notice gives.
-                self.status.take().map(|notice| notice.message)
+                self.status.take().map(TransientNotice::into_text)
             }
             Err(error) => Some(error),
         };
