@@ -2972,6 +2972,50 @@ mod tests {
         );
     }
 
+    /// A dialog that opens while the shortcut is held has the keys pressed
+    /// from then on. Letting go of this one still ends push-to-talk.
+    #[test]
+    fn letting_go_of_push_to_talk_under_a_dialog_stops_the_microphone() {
+        use crate::app::overlay_stack::ModalLayer;
+        let key = keyboard::key::Physical::Code(keyboard::key::Code::F9);
+        let dialogs: [(ModalLayer, fn(&mut Cagents)); 5] = [
+            (
+                ModalLayer::AutomationApproval,
+                crate::app::automation_approval::tests::ask,
+            ),
+            (ModalLayer::TransientWorkClose, |app| {
+                app.dialogs.transient_work_close = Some(cosmic::iced::window::Id::unique());
+            }),
+            (ModalLayer::DaemonHealth, |app| {
+                app.daemon_health_ui.confirmation = true;
+            }),
+            (ModalLayer::Device, |app| app.device_ui.open = true),
+            (ModalLayer::Resume, |app| app.resume_ui.open = true),
+        ];
+        for (layer, open) in dialogs {
+            let (mut app, card, _) = dictating("Fix the build", 13);
+            app.chat_ui.dictation.held = Some((key, Instant::now() - HOLD));
+            open(&mut app);
+            assert_eq!(app.top_modal(), Some(layer));
+            drop(app.update(Message::KeyEvent {
+                event: keyboard::Event::KeyReleased {
+                    key: keyboard::Key::Named(keyboard::key::Named::F9),
+                    modified_key: keyboard::Key::Named(keyboard::key::Named::F9),
+                    physical_key: key,
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                },
+                captured: false,
+            }));
+            assert!(app.chat_ui.dictation.held.is_none(), "{layer:?}");
+            assert!(
+                !super::super::tests::chat_runtime(&app, card).dictating(),
+                "{layer:?}"
+            );
+            assert_eq!(app.top_modal(), Some(layer), "the dialog stays");
+        }
+    }
+
     /// Leaving the window while holding the shortcut ends push-to-talk,
     /// since the release never comes, and keeps the words without sending
     /// them even when stopping sends.

@@ -1514,35 +1514,41 @@ fn closes_waiting_on_a_question_go_on_when_it_ends_elsewhere() {
 /// question, which the reader has not seen.
 #[test]
 fn an_answer_to_a_question_that_ended_does_not_answer_the_next() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let mut working = |thread| super::tests::working_chat(&mut app, thread);
-    let asked = working("asked-thread");
-    let next = working("next-thread");
+    for answer in [
+        Message::ConfirmChatClose,
+        Message::EscapeDialog,
+        Message::CancelDialog,
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let mut working = |thread| super::tests::working_chat(&mut app, thread);
+        let asked = working("asked-thread");
+        let next = working("next-thread");
 
-    drop(app.update(Message::EndCard(asked)));
-    assert!(app.chat_close_asked(asked));
-    drop(app.begin_card_close(next));
-    assert_eq!(app.terminal_close_state.queued.len(), 1);
-    let Some(CardKind::Chat(session)) = app.card_state(asked).map(|state| state.kind.clone())
-    else {
-        panic!("expected a chat");
-    };
-    app.replace_chat_conversation(
-        asked,
-        chat::Session {
-            id: TerminalId::new(),
-            ..session
-        },
-    );
+        drop(app.update(Message::EndCard(asked)));
+        assert!(app.chat_close_asked(asked));
+        drop(app.begin_card_close(next));
+        assert_eq!(app.terminal_close_state.queued.len(), 1);
+        let Some(CardKind::Chat(session)) = app.card_state(asked).map(|state| state.kind.clone())
+        else {
+            panic!("expected a chat");
+        };
+        app.replace_chat_conversation(
+            asked,
+            chat::Session {
+                id: TerminalId::new(),
+                ..session
+            },
+        );
 
-    drop(app.update(Message::ConfirmChatClose));
+        drop(app.update(answer));
 
-    assert!(app.chat_close_asked(next));
-    assert!(!app.chat_close_owned(next));
-    assert!(
-        app.card_state(next)
-            .is_some_and(|state| state.existence.is_open())
-    );
+        assert!(app.chat_close_asked(next));
+        assert!(!app.chat_close_owned(next));
+        assert!(
+            app.card_state(next)
+                .is_some_and(|state| state.existence.is_open())
+        );
+    }
 }
 
 /// A window attached to a conversation another window is starting holds its

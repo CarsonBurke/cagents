@@ -26,20 +26,28 @@ impl Cagents {
         message: Message,
     ) -> ControlFlow<Task<Message>, (Message, Task<Message>)> {
         let mut settled = Vec::new();
+        // A question whose subject has gone is not drawn again, but a key or
+        // press that reached it while it was arrives here after it went.
+        let asked =
+            self.dialogs.chat_close_confirm.is_some() && !self.modal_covers(ModalLayer::ChatClose);
         if let Some(task) = self.settle_chat_close_confirm() {
             // The question has gone and the close queue has moved on, which
             // the chrome shows.
             self.owe_projection(OwedProjection::full());
             // An answer to the question that just ended must not answer the
-            // next one, which the reader has not seen.
+            // next one, which the reader has not seen, nor close the dialog
+            // that was beneath it.
             if matches!(
                 message,
                 Message::ConfirmChatClose | Message::CancelChatClose
-            ) {
+            ) || (asked && self.spent_dismissal(&message))
+            {
                 return ControlFlow::Break(task);
             }
             settled.push(task);
         }
+        let asked = self.dialogs.dirty_repository_close.is_some()
+            && !self.modal_covers(ModalLayer::DirtyRepositoryClose);
         if let Some(task) = self.settle_dirty_close() {
             self.owe_projection(OwedProjection::full());
             // As above, for the question about an editor's unsaved changes.
@@ -49,7 +57,8 @@ impl Cagents {
                     | Message::SaveAndCloseRepository(_)
                     | Message::OverwriteAndCloseRepository(_)
                     | Message::DiscardAndCloseRepository(_)
-            ) {
+            ) || (asked && self.spent_dismissal(&message))
+            {
                 settled.push(task);
                 return ControlFlow::Break(Task::batch(settled));
             }
@@ -78,6 +87,15 @@ impl Cagents {
                 ControlFlow::Break(Task::batch(settled))
             }
         }
+    }
+
+    /// Whether `message` dismisses the dialog on top, when that was a question
+    /// which has just gone. Its Escape is answered with that, so the window
+    /// does nothing more with the key.
+    fn spent_dismissal(&mut self, message: &Message) -> bool {
+        let escape = matches!(message, Message::EscapeDialog);
+        self.input_focus.escape_answered |= escape;
+        escape || matches!(message, Message::CancelDialog)
     }
 
     /// Holds `message` to the gates every message passes before its handler

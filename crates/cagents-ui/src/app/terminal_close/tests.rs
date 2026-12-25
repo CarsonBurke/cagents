@@ -2103,6 +2103,38 @@ fn an_update_holds_the_queue_until_it_lets_go() {
     assert!(app.status.is_none());
 }
 
+/// A pane told that it closes once the reader decides about unsaved changes
+/// closes when they cancel, and when the question goes with its own pane.
+#[test]
+fn a_pane_behind_a_question_about_unsaved_changes_closes_once_that_ends() {
+    for cancelled in [true, false] {
+        let (mut app, first) = retry_close_fixture();
+        let behind = queued_terminal(&mut app, first);
+        super::super::tests::insert_dirty_repository(&mut app, first);
+        drop(app.update(Message::CloseCard(first)));
+        app.queue_card_close_behind(behind, first, false);
+        drop(app.next_queued_card_close());
+        assert!(app.close_waiting_its_turn(behind), "the question holds it");
+
+        if cancelled {
+            drop(app.update(Message::CancelRepositoryClose));
+        } else {
+            app.cards.remove(&first);
+            drop(app.update(Message::DismissStatus));
+        }
+        assert!(app.dialogs.dirty_repository_close.is_none());
+        assert!(app.terminal_close_state.queued.is_empty());
+        assert_eq!(
+            app.terminal_close_state
+                .intent
+                .as_ref()
+                .map(|intent| intent.card),
+            Some(behind),
+            "cancelled {cancelled}"
+        );
+    }
+}
+
 /// A pane behind a discard dialog or in a group is spoken for, so Retry can't
 /// replace its terminal and another pane's close has to wait.
 #[test]

@@ -1853,7 +1853,7 @@ impl Cagents {
             return None;
         }
         let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
-            return Some(Task::none());
+            return None;
         };
         if !self.approval_action_is_current(
             proposal.id(),
@@ -2093,7 +2093,7 @@ fn approval_control_at(generation: u64, index: usize) -> widget::Id {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     mod authority;
 
     use super::*;
@@ -2104,6 +2104,11 @@ mod tests {
             Definition, DirectoryIdentity, Schedule, SchedulePattern, SessionMode, When,
         },
     };
+
+    /// Asks `app` to approve an automation.
+    pub(in crate::app) fn ask(app: &mut Cagents) {
+        app.automation_approval.proposal = Some(Proposal::from(proposal()));
+    }
 
     fn proposal() -> crate::automations::Proposal {
         let definition = Definition {

@@ -186,6 +186,21 @@ fn an_enter_meant_for_the_way_out_never_merges() {
     assert!(confirms(&typed(&app, confirm_focus_id(), enter(false))));
 }
 
+/// One Escape closes the question from the message being written, whose
+/// fields would take the key to blur themselves.
+#[test]
+fn one_escape_closes_the_question_from_its_message() {
+    for focused in [title_focus_id(), body_focus_id()] {
+        let mut app = asked(question(Vec::new(), None));
+        drop(dialog_ui::tests::press(
+            &mut app,
+            focused.clone(),
+            dialog_ui::tests::key_press(keyboard::key::Named::Escape),
+        ));
+        assert!(!app.merge_pull_request.is_open(), "{focused:?}");
+    }
+}
+
 #[test]
 fn enter_merges_nothing_while_something_stands_against_it() {
     let mut app = crate::app::tests::context_inspector_test_app(true);
@@ -1051,20 +1066,5 @@ fn an_edited_message_goes_when_its_pull_request_is_seen_merged_elsewhere() {
             kept,
             "{number} {state}, after a restart"
         );
-    }
-}
-
-/// One Escape closes the question from the message being written, whose
-/// fields would take the key to blur themselves.
-#[test]
-fn one_escape_closes_the_question_from_its_message() {
-    for focused in [title_focus_id(), body_focus_id()] {
-        let mut app = asked(question(Vec::new(), None));
-        drop(dialog_ui::tests::press(
-            &mut app,
-            focused.clone(),
-            dialog_ui::tests::key_press(keyboard::key::Named::Escape),
-        ));
-        assert!(!app.merge_pull_request.is_open(), "{focused:?}");
     }
 }

@@ -236,8 +236,8 @@ impl Cagents {
 
     /// Answers a key while a dialog is open, for the one on top alone: a
     /// dialog it covers is out of the person's sight, and does nothing with
-    /// it. `None` with no dialog open, and for a key the dialog on top leaves
-    /// to the controls drawn in it.
+    /// it. `None` with no dialog open, for a key the dialog on top leaves to
+    /// the controls drawn in it, and for a key let go.
     ///
     /// Escape dismisses. It arrives as [`Message::EscapeDialog`] from the
     /// dialog drawn, which every dialog is through `dialog_ui::overlay`, or
@@ -249,6 +249,11 @@ impl Cagents {
         captured: bool,
     ) -> Option<(Task<Message>, Projection)> {
         let layer = self.top_modal()?;
+        // Letting go ends what the key began, which may have been before the
+        // dialog opened, such as push-to-talk: that is the window's to end.
+        if !matches!(event, keyboard::Event::KeyPressed { .. }) {
+            return None;
+        }
         if is_escape_press(event) {
             return Some(if captured {
                 (Task::none(), Projection::Unchanged)
@@ -1367,6 +1372,53 @@ mod tests {
                 assert_eq!(app.top_modal(), Some(ModalLayer::Resume));
             }
             assert!(app.card_state(card).unwrap().existence.is_open());
+        }
+    }
+
+    /// An Escape or Cancel that reached a question about unsaved changes just
+    /// as its pane went is spent on it: the next question stays, as does a
+    /// dialog beneath. One meant for a dialog drawn above still closes that.
+    #[test]
+    fn a_dismissal_of_a_question_that_has_gone_dismisses_nothing_else() {
+        let asked = |app: &Cagents| {
+            app.dialogs
+                .dirty_repository_close
+                .as_ref()
+                .map(|close| close.card)
+        };
+        for dismissal in [Message::EscapeDialog, Message::CancelDialog] {
+            for (another, covered) in [(false, false), (true, false), (true, true)] {
+                let mut app = crate::app::tests::context_inspector_test_app(true);
+                let card = app.workspace.focused().unwrap();
+                let next = CardId::new();
+                if another {
+                    let mut state = app.card_state(card).unwrap().clone();
+                    state.id = next;
+                    Arc::make_mut(&mut app.durable).cards.push(state);
+                    crate::app::tests::insert_dirty_repository(&mut app, next);
+                }
+                app.resume_ui.open = true;
+                app.device_ui.open = covered;
+                app.dialogs.dirty_repository_close = Some(DirtyRepositoryClose {
+                    card,
+                    remaining: VecDeque::from([next]),
+                    intent: DirtyCloseIntent::Card(card),
+                });
+                app.cards.remove(&card);
+
+                drop(app.update(dismissal.clone()));
+                if matches!(dismissal, Message::EscapeDialog) {
+                    drop(app.update(Message::KeyEvent {
+                        event: escape(),
+                        captured: true,
+                    }));
+                    assert!(!app.input_focus.escape_answered, "the key is spent once");
+                }
+                let case = format!("{dismissal:?}, another {another}, covered {covered}");
+                assert_eq!(asked(&app), another.then_some(next), "{case}");
+                assert!(app.resume_ui.open, "{case}");
+                assert!(!app.device_ui.open, "{case}");
+            }
         }
     }
 
