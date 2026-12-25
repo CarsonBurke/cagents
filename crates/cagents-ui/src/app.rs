@@ -1091,6 +1091,10 @@ impl Cagents {
             let workspace = &mut bootstrap.workspace;
             carried = carried_state::State::open(&session.operation_store(), workspace.id);
             carried.put_back_typed(workspace);
+            let unrestored = (bootstrap.restore_warnings.iter())
+                .map(|warning| warning.card)
+                .collect();
+            carried.put_back_chats(workspace, &unrestored);
         }
         if keeps_stopping {
             tracing::warn!("this window kept stopping as it opened, so it opens on Home");
@@ -1965,6 +1969,7 @@ impl Application for Cagents {
         app.sidebar_state
             .restore_unread_updates(app.durable.agent_updates.clone());
         app.restore_unsent_text(app.durable.unsent_text.clone());
+        app.restore_carets();
         app.sidebar_model
             .apply_project_order(&app.durable.project_order);
         app.sidebar_state

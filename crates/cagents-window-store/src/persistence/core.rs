@@ -24,11 +24,11 @@ use thiserror::Error;
 
 use crate::{
     model::{
-        BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, Cards,
-        ChannelId, Existence, HostSessionProof, KeptChatDraft, OperationId, ProjectChannel,
-        ProjectId, ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession,
-        Tombstone, TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState,
-        WorktreeId, WorktreeState, normalize_project_channels,
+        BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, ChannelId,
+        Existence, HostSessionProof, KeptChatDraft, OperationId, ProjectChannel, ProjectId,
+        ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession, Tombstone,
+        TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState, WorktreeId,
+        WorktreeState, normalize_project_channels,
     },
     secure_file::{
         migrate_existing_private_file, prepare_private_directory, validate_and_privatize_open_file,
@@ -2778,78 +2778,11 @@ impl StateStore {
             pending_chat_admissions: manifest.pending_chat_admissions,
             pending_terminal_creations: manifest.pending_terminal_creations,
         };
-        let open_chats = open_chat_sessions(&state.cards);
-        let shown_or_unrestored =
-            |id: &CardId| open_chats.contains_key(id) || unrestored.contains_key(id);
-        state.chat_draft_deliveries.retain(|id, delivery| {
-            open_chats.get(id).map_or_else(
-                || unrestored.contains_key(id),
-                |session| delivery.matches_session(session),
-            ) && state
-                .chat_drafts
-                .get(id)
-                .is_some_and(|text| delivery.matches_draft(text))
-                && state
-                    .chat_draft_attachments
-                    .get(id)
-                    .is_none_or(Vec::is_empty)
-        });
-        state.chat_drafts_sending.retain(|id, _| {
-            shown_or_unrestored(id)
-                && (state.chat_drafts.contains_key(id)
-                    || state.chat_draft_attachments.contains_key(id))
-        });
-
+        let open_chats = state.cards.open_chats();
         state
             .pending_chat_admissions
             .retain(|id, source| open_chats.get(id).is_some_and(|open| **open == *source));
-        state
-            .chat_update_held
-            .retain(|id, held| shown_or_unrestored(id) && !held.is_empty());
-        state
-            .chat_unconfirmed
-            .retain(|id, messages| shown_or_unrestored(id) && !messages.is_empty());
-        state.chat_waiting_messages.retain(|id, queue| {
-            let source = open_chats.get(id);
-            if source.is_none() && !unrestored.contains_key(id) {
-                return false;
-            }
-            queue.restored = queue
-                .restored
-                .take()
-                .filter(|receipt| source.is_none_or(|source| receipt.source == source.id));
-            !queue.is_empty()
-        });
-        // A choice applies only to the draft it was made in. A replacement
-        // committed before the snapshot that would have dropped the choice
-        // does not inherit it.
-        state.chat_draft_models.retain(|id, model| {
-            open_chats.get(id).map_or_else(
-                || unrestored.contains_key(id),
-                |session| model.applies_to(session),
-            )
-        });
-        for (origin, draft) in &mut state.kept_chat_drafts {
-            if draft
-                .confirmed_waiting
-                .as_ref()
-                .and_then(|proof| proof.receipt_key())
-                .is_some_and(|receipt| {
-                    state
-                        .returned_chat_queues
-                        .get(origin)
-                        .is_some_and(|queues| queues.contains_key(&receipt))
-                })
-            {
-                draft.confirmed_waiting = None;
-                draft.waiting.clear();
-            }
-        }
-        // A closed chat's draft waits for that chat to reopen as another card.
-        state
-            .kept_chat_drafts
-            .retain(|id, draft| !open_chats.contains_key(id) || draft.keeps_queue_at_origin());
-        crate::model::KeptChatDraft::retain_recent(&mut state.kept_chat_drafts, now_unix_ms());
+        state.settle_unsent(|card| unrestored.contains_key(card), now_unix_ms());
         if !warnings.is_empty() {
             retarget_dropped_cards(&mut state);
         }

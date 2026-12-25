@@ -205,7 +205,7 @@ pub(super) fn save_workspace_transaction(
         .map(|(id, _)| *id)
         .collect::<BTreeSet<_>>();
     // Only an open chat can come back to show what its provider held.
-    let open_chats = open_chat_sessions(&state.cards);
+    let open_chats = state.cards.open_chats();
     let folded = held_queue::Folded::of(state, |id| open_chats.contains_key(id));
     set_chat_metadata(
         transaction,
@@ -636,18 +636,6 @@ fn set_chat_metadata<V: Serialize>(
 fn savepoint(transaction: &Transaction<'_>, statement: &str) -> Result<()> {
     transaction.prepare_cached(statement)?.execute([])?;
     Ok(())
-}
-
-/// The conversation each open chat card holds, by card.
-pub(super) fn open_chat_sessions(cards: &Cards) -> HashMap<CardId, &crate::chat::Session> {
-    cards
-        .iter()
-        .filter(|card| card.existence.is_open())
-        .filter_map(|card| match &card.kind {
-            CardKind::Chat(session) => Some((card.id, session)),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Writes a card the snapshot holds open.
