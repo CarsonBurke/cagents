@@ -16,6 +16,8 @@
 //!   change is logged with the agent's lineage, a request that carries an
 //!   authority must carry its own, so the services that record who acted
 //!   record the agent, and an agent it acts on keeps its owner and controls.
+//!   Only one it gave more than a limited owner may have takes no more work
+//!   from that owner: see [`super::ownership::giving`].
 //! - What would say that the person did it stays the person's whatever the
 //!   agent's approvals: words recorded as theirs, what they have seen, and
 //!   the authority they give another device. [`Guardrail`] lists those
