@@ -15,13 +15,21 @@
 //!
 //! What was released stays readable for good, so every field is optional,
 //! unknown fields are ignored, words are plain text rather than enums, and a
-//! field is only ever added. `tests` holds what each release says.
+//! field is only ever added. A field with nothing to say is left out, as `null`
+//! makes an earlier release fail to read the whole line. And since that release
+//! does what it was asked without what it doesn't know, whatever limits or
+//! delays a question needs a word of its own. `tests` holds what each release
+//! says.
+//!
+//! No line is longer than 64 KiB, its end included. A longer one ends the
+//! conversation, so names are cut to [`NAME`] letters and sentences to
+//! [`SENTENCE`], neither with any control characters. Empty lines say nothing.
 
 mod answer;
 mod plan;
 mod talk;
 
-pub use answer::{Here, Running, Service, answer_to, serve};
+pub use answer::{Here, Running, Service, TARGET, answer_to, serve};
 pub use plan::{Own, Step, aims, computer, follows, forget, is_stale, own, pause, press, stands};
 pub use talk::{Standing, Talk, Turn};
 
@@ -31,6 +39,11 @@ use std::io::{BufRead, BufReader, Read};
 
 /// The longest line read.
 const LONGEST: u64 = 64 * 1024;
+
+/// The longest name of a computer, a press or a question that is taken in.
+pub const NAME: usize = 100;
+/// The longest sentence for a person that is sent.
+pub const SENTENCE: usize = 300;
 
 pub const HELLO: &str = "hello";
 pub const STATUS: &str = "status";
@@ -44,11 +57,13 @@ pub const WATCH: &str = "watch";
 #[serde(default)]
 pub struct Ask {
     pub ask: String,
-    /// With [`PREPARE`] and [`GO`]: the release that is meant.
+    /// With [`GO`]: the release that is meant. With [`PREPARE`] too, where it
+    /// can be left out for the newest one offered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// With [`GO`]: which press of a button it is, a name nobody gave another
-    /// one. Hearing of the same one again is no new wish.
+    /// one, no longer than [`NAME`]. Hearing of the same one again is no new
+    /// wish.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub press: Option<String>,
     /// With [`GO`]: the name of the computer it was pressed on.
@@ -72,7 +87,8 @@ impl Ask {
 
 /// Exactly one field is set, named for the question it answers, or saying why
 /// there is no answer. To [`WATCH`] it is `status`, and again whenever that
-/// changes, until the next question.
+/// changes, until the next question. While nothing does, an empty line every
+/// minute says that somebody is still there.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Answer {
@@ -160,8 +176,9 @@ pub struct Hello {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Status {
-    /// The version of the service. Absent where none runs, and no version for
-    /// one that doesn't say.
+    /// The version of the service. Absent where none runs, and
+    /// [`Status::UNKNOWN`] for one that doesn't say: it is from before 0.2.20,
+    /// or just being replaced.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running: Option<String>,
     /// Whether that service answers ordinary requests.
@@ -178,8 +195,12 @@ pub struct Status {
     /// The version it is to bring itself to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wanted: Option<String>,
+    /// Why the service doesn't go on by itself, in one sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trouble: Option<String>,
     /// The last presses it heard of. One that is here while its version is
-    /// neither wanted nor running has had its outcome.
+    /// neither wanted nor running has had its outcome. One that gave way to a
+    /// later version isn't here, so that it counts once that one is over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub presses: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -190,6 +211,10 @@ pub struct Status {
     /// Why this computer never updates itself, in one sentence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cant: Option<String>,
+}
+
+impl Status {
+    pub const UNKNOWN: &str = "unknown";
 }
 
 /// The words are those its service uses for itself.
@@ -254,6 +279,8 @@ impl Refused {
     pub const CANT: &str = "cant";
     /// That version was tried for this press and did not work here.
     pub const FAILED: &str = "failed";
+    /// That press was heard before, and its version isn't wanted here any more.
+    pub const OVER: &str = "over";
     /// Its publisher took that version back.
     pub const WITHDRAWN: &str = "withdrawn";
     /// Whoever asks may not, however often.

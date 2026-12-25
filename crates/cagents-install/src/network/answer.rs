@@ -1,8 +1,8 @@
 //! The side that is asked.
 
 use super::{
-    Accepted, Answer, Ask, Failure, GO, HELLO, Hello, PREPARE, Preparing, Refused, STATUS, Status,
-    WATCH, is_release, later, reaches, read_lines,
+    Accepted, Answer, Ask, Failure, GO, HELLO, Hello, NAME, PREPARE, Preparing, Refused, SENTENCE,
+    STATUS, Status, WATCH, is_release, later, reaches, read_lines,
 };
 use crate::{Error, Install, Result, State, Wanted};
 use std::{
@@ -10,16 +10,17 @@ use std::{
     path::PathBuf,
     sync::mpsc::{self, RecvTimeoutError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How often somebody who watches is told what changed.
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
-/// The longest name or word from another computer that is kept.
-const WORD: usize = 100;
+/// How long somebody who watches hears nothing at most. It also has a
+/// connection end that nobody is left on.
+const SILENCE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 60_000 });
 
 /// The platform this program is built for, as its releases name it.
-const TARGET: &str = if cfg!(target_os = "macos") {
+pub const TARGET: &str = if cfg!(target_os = "macos") {
     "aarch64-apple-darwin"
 } else {
     "x86_64-unknown-linux-gnu"
@@ -53,6 +54,8 @@ pub struct Running {
     /// The folder of its version, if it has one.
     pub tree: Option<PathBuf>,
     pub preparing: Option<Preparing>,
+    /// Why it doesn't go on by itself.
+    pub trouble: Option<String>,
 }
 
 /// Answers every line of `input` until it ends or nobody reads the answers.
@@ -67,6 +70,11 @@ pub fn serve(
         .name("cagents-network-asked".into())
         .spawn(move || read_questions(input, |question| questions.send(question).is_ok()))?;
     let mut watched: Option<Answer> = None;
+    let mut spoke = Instant::now();
+    let mut say = |line: &str| {
+        output.write_all(line.as_bytes())?;
+        output.flush()
+    };
     loop {
         let question = if watched.is_some() {
             asked.recv_timeout(LOOK)
@@ -86,6 +94,10 @@ pub fn serve(
             Err(RecvTimeoutError::Timeout) => {
                 let answer = answer_to(&Ask::new(STATUS), here);
                 if watched.as_ref() == Some(&answer) {
+                    if spoke.elapsed() >= SILENCE {
+                        say("\n")?;
+                        spoke = Instant::now();
+                    }
                     continue;
                 }
                 watched = Some(answer.clone());
@@ -93,8 +105,8 @@ pub fn serve(
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
-        output.write_all(answer.line().as_bytes())?;
-        output.flush()?;
+        say(&answer.line())?;
+        spoke = Instant::now();
     }
 }
 
@@ -111,7 +123,10 @@ fn read_questions(input: impl Read, mut pass: impl FnMut(Result<Ask, String>) ->
 
 fn refused(refused: Refused) -> Answer {
     Answer {
-        refused: Some(refused),
+        refused: Some(Refused {
+            why: plain(&refused.why, SENTENCE),
+            ..refused
+        }),
         ..Answer::default()
     }
 }
@@ -122,7 +137,7 @@ pub fn answer_to(ask: &Ask, here: &Here) -> Answer {
     if here.agent {
         return refused(Refused::because(
             Refused::CALLER,
-            "An agent's own programs can't ask for this; use the cagents command",
+            "This answers other computers. Run `cagents update` to update this one",
         ));
     }
     match ask.ask.as_str() {
@@ -155,16 +170,20 @@ pub fn answer_to(ask: &Ask, here: &Here) -> Answer {
             Err(why) => refused(why),
         },
         word => Answer {
-            unsupported: Some(plain(word)),
+            unsupported: Some(plain(word, NAME)),
             ..none
         },
     }
 }
 
-/// What another computer says about itself, fit to be kept and shown.
-fn plain(words: &str) -> String {
+/// The first `most` letters of `words`, fit to be kept, sent and shown.
+fn plain(words: &str, most: usize) -> String {
     let words = words.chars().filter(|letter| !letter.is_control());
-    words.take(WORD).collect()
+    words.take(most).collect()
+}
+
+fn sentence(words: String) -> String {
+    plain(&words, SENTENCE)
 }
 
 fn cant(error: &Error) -> String {
@@ -186,22 +205,26 @@ fn status(here: &Here) -> Status {
     let install = match &here.install {
         Ok(install) => install,
         Err(error) => {
-            status.cant = Some(cant(error));
+            status.cant = Some(sentence(cant(error)));
             return status;
         }
     };
     match install.current() {
         Ok(current) => status.selected = Some(current.version().to_owned()),
-        Err(error) => status.cant = Some(cant(&error)),
+        Err(error) => status.cant = Some(sentence(cant(&error))),
     }
-    let (tree, preparing) = running.map_or((None, None), |it| (it.tree, it.preparing));
-    status.preparing = preparing;
+    let running = running.unwrap_or_default();
+    status.trouble = running.trouble.map(sentence);
+    status.preparing = running.preparing.map(|it| Preparing {
+        why: it.why.map(sentence),
+        ..it
+    });
     // For its first minute the version that runs is still the next one.
     status.ready = install
         .next()
         .ok()
         .flatten()
-        .filter(|next| tree.as_deref() != Some(next.root()))
+        .filter(|next| running.tree.as_deref() != Some(next.root()))
         .map(|next| next.version().to_owned());
     let state = install.state();
     status.wanted = state.wanted.map(|wanted| wanted.version);
@@ -211,25 +234,28 @@ fn status(here: &Here) -> Status {
         .into_iter()
         .map(|failed| Failure {
             version: failed.version,
-            reason: failed.reason,
+            reason: sentence(failed.reason),
         })
         .collect();
     status.withdrawn = state.withdrawn.into_iter().map(|it| it.version).collect();
     status
 }
 
-/// The release that `ask` names, and the installation that is to have it.
-/// None if that one has it already.
-fn release<'a>(ask: &'a Ask, here: &'a Here) -> Result<Option<(&'a str, &'a Install)>, Refused> {
-    let install = match &here.install {
-        Ok(install) => install,
-        Err(error) => return Err(Refused::because(Refused::CANT, cant(error))),
-    };
+fn installed<'a>(here: &'a Here) -> Result<&'a Install, Refused> {
+    let install = here.install.as_ref();
+    install.map_err(|error| Refused::because(Refused::CANT, cant(error)))
+}
+
+/// The release that `ask` names.
+fn release(ask: &Ask) -> Result<&str, Refused> {
     let version = ask.version.as_deref().filter(|version| is_release(version));
-    let version = version.ok_or_else(|| unreadable("The question names no released version"))?;
+    version.ok_or_else(|| unreadable("The question names no released version"))
+}
+
+/// Whether everything here starts `version` or a later one already.
+fn has(install: &Install, version: &str) -> bool {
     let current = install.current();
-    let has = current.is_ok_and(|current| reaches(current.version(), version));
-    Ok((!has).then_some((version, install)))
+    current.is_ok_and(|current| reaches(current.version(), version))
 }
 
 fn unreadable(why: &str) -> Refused {
@@ -244,56 +270,86 @@ fn not_withdrawn(state: &State, version: &str) -> Result<(), Refused> {
 }
 
 fn prepare(ask: &Ask, here: &Here) -> Result<(), Refused> {
-    let Some((version, install)) = release(ask, here)? else {
-        return Ok(());
-    };
-    let next = install.next().ok().flatten();
-    if next.is_some_and(|next| reaches(next.version(), version)) {
-        return Ok(());
+    let install = installed(here)?;
+    if ask.version.is_some() {
+        let version = release(ask)?;
+        let next = install.next().ok().flatten();
+        let ready = next.is_some_and(|next| reaches(next.version(), version));
+        if ready || has(install, version) {
+            return Ok(());
+        }
+        not_withdrawn(&install.state(), version)?;
     }
-    not_withdrawn(&install.state(), version)?;
     here.service.look()
 }
 
 fn go(ask: &Ask, here: &Here) -> Result<(), Refused> {
-    let press = ask.press.as_deref().map(plain);
+    let name = |name: &Option<String>| {
+        let name = name.as_deref().map(|name| plain(name, NAME));
+        name.filter(|name| !name.is_empty())
+    };
     // Without its name, one that failed would be tried again and again.
-    let press = press.filter(|press| !press.is_empty());
+    let press = name(&ask.press);
     let press = press.ok_or_else(|| unreadable("The question doesn't say which press it is"))?;
-    let Some((version, install)) = release(ask, here)? else {
-        return Ok(());
+    let install = installed(here)?;
+    let wanted = Wanted {
+        version: release(ask)?.to_owned(),
+        by: name(&ask.by),
+        press: None,
     };
-    let mut outcome = Ok(());
-    let want = |state: &mut State| {
-        outcome = not_withdrawn(state, version).and_then(|()| {
-            let wanted = state.wanted.as_ref();
-            if wanted.is_some_and(|wanted| later(&wanted.version, version)) {
-                return Ok(());
-            }
-            state.want(Wanted {
-                version: version.to_owned(),
-                by: ask.by.as_deref().map(plain),
-                press: Some(press),
-            });
-            // Unless that press was counted already, this is forgotten now.
-            match state.failed.iter().find(|it| it.version == version) {
-                Some(failed) => Err(Refused::because(Refused::FAILED, &failed.reason)),
-                None => Ok(()),
-            }
-        });
-    };
+    let mut outcome = Ok(false);
     install
         .lock()
-        .and_then(|lock| install.update_state(&lock, want))
+        .and_then(|lock| {
+            install.update_state(&lock, |state| {
+                let has = has(install, &wanted.version);
+                outcome = hear(state, wanted, press, has);
+            })
+        })
         .map_err(|error| Refused {
             why: error.to_string(),
             retry: true,
             reason: None,
         })?;
-    if outcome.is_ok() {
+    if outcome? {
         // It would find out by itself, only later. One that isn't there reads
         // what is wanted when it starts.
         let _ = here.service.look();
     }
-    outcome
+    Ok(())
+}
+
+/// Takes in that `press` was for the version `wanted`, which this computer may
+/// have already. Returns whether there is anything to do for it.
+fn hear(state: &mut State, wanted: Wanted, press: String, has: bool) -> Result<bool, Refused> {
+    let version = wanted.version.as_str();
+    if has {
+        // It had its outcome, which somebody may go back from.
+        state.count(press);
+        return Ok(false);
+    }
+    not_withdrawn(state, version)?;
+    let now = state.wanted.as_ref().map(|now| now.version.as_str());
+    let now = now.filter(|now| not_withdrawn(state, now).is_ok());
+    if now.is_some_and(|now| later(now, version)) {
+        return Ok(true);
+    }
+    if !state.presses.contains(&press) {
+        state.want(Wanted {
+            press: Some(press),
+            ..wanted
+        });
+        return Ok(true);
+    }
+    // One that didn't work may be tried again after a while.
+    if now == Some(version) {
+        return Ok(true);
+    }
+    Err(match state.failed.iter().find(|it| it.version == version) {
+        Some(failed) => Refused::because(Refused::FAILED, &failed.reason),
+        None => Refused::because(
+            Refused::OVER,
+            format!("cagents {version} isn't wanted there any more"),
+        ),
+    })
 }

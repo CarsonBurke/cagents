@@ -8,17 +8,20 @@ use std::{
 
 /// What 0.2.20 says, letter by letter. A later version adds lines here for
 /// what it says and changes none: computers are updated at different times.
-const ASKS_0_2_20: [&str; 5] = [
+const ASKS_0_2_20: [&str; 6] = [
     r#"{"ask":"hello"}"#,
     r#"{"ask":"status"}"#,
+    r#"{"ask":"prepare"}"#,
     r#"{"ask":"prepare","version":"0.2.21"}"#,
     r#"{"ask":"go","version":"0.2.21","press":"5e1f","by":"laptop"}"#,
     r#"{"ask":"watch"}"#,
 ];
-const ANSWERS_0_2_20: [&str; 9] = [
+const ANSWERS_0_2_20: [&str; 11] = [
     r#"{"hello":{"version":"0.2.20","target":"x86_64-unknown-linux-gnu","asks":["hello","status","prepare","go","watch"]}}"#,
     r#"{"status":{"running":"0.2.20","serving":true,"selected":"0.2.20","ready":"0.2.21","preparing":{"state":"fetching","version":"0.2.22","received":5,"size":9},"wanted":"0.2.21","presses":["5e1e","5e1f"],"failed":[{"version":"0.2.19","reason":"It did not open"}],"withdrawn":["0.2.18"]}}"#,
     r#"{"status":{"running":"0.2.20","serving":true,"selected":"0.2.20","preparing":{"state":"failed","why":"It needs 300 MB more space on the disk"}}}"#,
+    r#"{"status":{"running":"unknown","serving":false,"selected":"0.2.20","ready":"0.2.21"}}"#,
+    r#"{"status":{"running":"0.2.20","serving":true,"selected":"0.2.20","ready":"0.2.21","wanted":"0.2.21","trouble":"It is still restoring","presses":["5e1f"]}}"#,
     r#"{"status":{"serving":false,"cant":"It was built from source"}}"#,
     r#"{"prepare":{"accepted":true}}"#,
     r#"{"go":{"accepted":true}}"#,
@@ -97,7 +100,7 @@ impl Told {
                 version: tree.version().into(),
                 serving: true,
                 tree: Some(tree.root().into()),
-                preparing: None,
+                ..Running::default()
             }),
             ..Self::default()
         }
@@ -192,6 +195,10 @@ fn a_press_is_followed_once() {
     assert_eq!(again.refused.unwrap().why, "it did not open");
     assert_eq!(asked.status().wanted, None);
     assert_eq!(asked.status().failed.len(), 1);
+    // Also where the failure is forgotten, nothing begins anew.
+    asked.change(|state| state.failed.clear());
+    assert_eq!(outcome(&asked.answer(&go("0.2.21", "one"))), Refused::OVER);
+    assert_eq!(asked.status().wanted, None);
 
     assert_eq!(outcome(&asked.answer(&go("0.2.21", "two"))), "accepted");
     assert_eq!(asked.status().presses, ["one", "two"]);
@@ -203,6 +210,51 @@ fn a_press_is_followed_once() {
     assert_eq!(outcome(&asked.answer(&nameless)), Refused::UNREADABLE);
 }
 
+/// What failed for want of room on the disk is tried again by itself, so
+/// whoever repeats that press must not take it for over.
+#[test]
+fn a_press_lasts_as_long_as_its_version_is_wanted() {
+    let asked = Asked::new();
+    assert_eq!(outcome(&asked.answer(&go("0.2.21", "one"))), "accepted");
+    let (tree, pause) = (&asked.trees[1], Duration::from_secs(60));
+    asked
+        .install()
+        .refuse(&asked.fixture.lock(), tree, "no room", Some(pause))
+        .unwrap();
+    assert_eq!(outcome(&asked.answer(&go("0.2.21", "one"))), "accepted");
+    let status = asked.status();
+    assert_eq!(status.wanted.as_deref(), Some("0.2.21"));
+    assert_eq!(status.failed[0].reason, "no room");
+}
+
+/// Somebody who goes back from a version has the last word over the press that
+/// brought it, however late that one is repeated.
+#[test]
+fn a_press_for_what_is_there_already_counts_too() {
+    let asked = Asked::new();
+    let install = asked.install();
+    install
+        .keep(&asked.fixture.lock(), &asked.trees[1])
+        .unwrap();
+    assert_eq!(outcome(&asked.answer(&go("0.2.21", "one"))), "accepted");
+    assert_eq!(asked.status().presses, ["one"]);
+
+    install
+        .keep(&asked.fixture.lock(), &asked.trees[0])
+        .unwrap();
+    install
+        .refuse(
+            &asked.fixture.lock(),
+            &asked.trees[1],
+            "somebody went back",
+            None,
+        )
+        .unwrap();
+    let again = asked.answer(&go("0.2.21", "one"));
+    assert_eq!(outcome(&again), Refused::FAILED);
+    assert_eq!(asked.status().wanted, None);
+}
+
 #[test]
 fn what_is_asked_for_is_no_way_back_and_no_way_around() {
     let asked = Asked::new();
@@ -212,7 +264,8 @@ fn what_is_asked_for_is_no_way_back_and_no_way_around() {
     assert_eq!(outcome(&asked.answer(&go("0.2.22", "b"))), "accepted");
     assert_eq!(outcome(&asked.answer(&go("0.2.21", "c"))), "accepted");
     assert_eq!(asked.status().wanted.as_deref(), Some("0.2.22"));
-    assert_eq!(asked.status().presses, ["b"]);
+    // Not "c", which may still be needed if nothing comes of the later one.
+    assert_eq!(asked.status().presses, ["a", "b"]);
 
     asked.change(|state| {
         state.withdrawn = vec![Withdrawn {
@@ -228,6 +281,10 @@ fn what_is_asked_for_is_no_way_back_and_no_way_around() {
         assert_eq!(outcome(&answer), Refused::UNREADABLE, "{version}");
     }
     assert_eq!(asked.status().wanted.as_deref(), Some("0.2.22"));
+    // One that was taken back is in nobody's way.
+    asked.change(|state| state.withdrawn[0].version = "0.2.22".into());
+    assert_eq!(outcome(&asked.answer(&go("0.2.21", "c"))), "accepted");
+    assert_eq!(asked.status().wanted.as_deref(), Some("0.2.21"));
 
     let nobody = Told::default();
     let agent = Here {
@@ -268,6 +325,52 @@ fn names_from_elsewhere_are_kept_short_and_plain() {
     assert_eq!(unknown.unsupported.unwrap().len(), 100);
 }
 
+/// What a version printed as it failed may be long, and a line that is too
+/// long would end every conversation until that is forgotten.
+#[test]
+fn no_answer_is_too_long_to_be_read() {
+    let asked = Asked::new();
+    let long = "\u{1f980}\n".repeat(2_000);
+    asked.change(|state| {
+        for number in 0..16 {
+            let press = format!("{number:0>100}");
+            state.want(Wanted {
+                version: "0.2.21".into(),
+                press: Some(press),
+                ..Wanted::default()
+            });
+        }
+    });
+    let lock = asked.fixture.lock();
+    for number in 0..16 {
+        let (tree, version) = (format!("tree-{number}"), format!("0.2.{number}"));
+        let install = asked.install();
+        install
+            .refuse_named(&lock, &tree, &version, &long, None)
+            .unwrap();
+    }
+    asked
+        .install()
+        .refuse(&lock, &asked.trees[1], &long, None)
+        .unwrap();
+    drop(lock);
+    let mut service = Told::runs(&asked.trees[0]);
+    let running = service.running.as_mut().unwrap();
+    running.trouble = Some(long.clone());
+    running.preparing = Some(Preparing {
+        why: Some(long.clone()),
+        ..Preparing::default()
+    });
+    let here = asked.here(&service);
+    let answer = answer_to(&Ask::new(STATUS), &here);
+    let status = answer.status.as_ref().unwrap();
+    assert_eq!((status.failed.len(), status.presses.len()), (16, 16));
+    assert!(answer.line().len() < 32 * 1024);
+    let refused = answer_to(&go("0.2.21", &format!("{:0>100}", 5)), &here);
+    assert_eq!(outcome(&refused), Refused::FAILED);
+    assert!(refused.line().len() < 2048);
+}
+
 #[test]
 fn the_service_gets_ready_what_isnt_yet() {
     let asked = Asked::new();
@@ -286,11 +389,19 @@ fn the_service_gets_ready_what_isnt_yet() {
     asked.is_ready(1);
     assert_eq!(prepare(&service, "0.2.21"), 0);
     assert_eq!(prepare(&service, "0.2.22"), 1);
+    // Whatever is offered there.
+    let any = answer_to(&Ask::new(PREPARE), &asked.here(&service));
+    assert_eq!((outcome(&any), service.looks.take()), ("accepted", 1));
     // Wanting to run it is another question.
     assert_eq!(asked.install().state(), State::default());
-    for (press, looks) in [("one", 1), ("one", 1), ("", 0)] {
-        answer_to(&go("0.2.21", press), &asked.here(&service));
-        assert_eq!(service.looks.take(), looks, "{press:?}");
+    for (version, press, looks) in [
+        ("0.2.21", "one", 1),
+        ("0.2.21", "one", 1),
+        ("0.2.21", "", 0),
+        ("0.2.20", "two", 0),
+    ] {
+        answer_to(&go(version, press), &asked.here(&service));
+        assert_eq!(service.looks.take(), looks, "{version} {press:?}");
     }
     asked.change(|state| *state = State::default());
 
@@ -323,9 +434,14 @@ fn a_connection_carries_many_questions_and_tells_what_changes() {
     let (answers, output) = std::io::pipe().unwrap();
     let mut answers = BufReader::new(answers);
     let mut hear = || {
-        let mut line = String::new();
-        answers.read_line(&mut line).unwrap();
-        Answer::read(&line).unwrap()
+        loop {
+            let mut line = String::new();
+            answers.read_line(&mut line).unwrap();
+            // Nothing changed for a while.
+            if line != "\n" {
+                return Answer::read(&line).unwrap();
+            }
+        }
     };
     let prefix = asked.install().prefix().to_owned();
     let served = std::thread::spawn(move || {
@@ -356,4 +472,41 @@ fn a_connection_carries_many_questions_and_tells_what_changes() {
     drop(ask);
     assert_eq!(outcome(&hear()), Refused::UNREADABLE);
     served.join().unwrap().unwrap();
+}
+
+/// Neither side may wait for good on a connection that ended without a word.
+#[test]
+fn who_watches_is_told_that_somebody_is_still_there() {
+    let asked = Asked::new();
+    let (questions, mut ask) = std::io::pipe().unwrap();
+    let (answers, output) = std::io::pipe().unwrap();
+    let prefix = asked.install().prefix().to_owned();
+    let served = std::thread::spawn(move || {
+        let here = Here {
+            version: "0.2.20",
+            install: Install::at(&prefix),
+            service: &Told::default(),
+            agent: false,
+        };
+        serve(questions, output, &here)
+    });
+    ask.write_all(Ask::new(WATCH).line().as_bytes()).unwrap();
+    let mut lines = BufReader::new(answers).lines().map(Result::unwrap);
+    assert!(Answer::read(&lines.next().unwrap()).is_some());
+    assert_eq!(lines.next().unwrap(), "");
+    assert_eq!(lines.next().unwrap(), "");
+    // It ends with the questions, although nobody asked it to stop.
+    drop(ask);
+    served.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_question_without_an_end_is_not_read_for_good() {
+    let asked = Asked::new();
+    let mut said = Vec::new();
+    let question = std::io::Cursor::new(vec![b'a'; 65 * 1024]);
+    serve(question, &mut said, &asked.here(&Told::default())).unwrap();
+    let said = String::from_utf8(said).unwrap();
+    assert_eq!(said.lines().count(), 1);
+    assert_eq!(outcome(&Answer::read(&said).unwrap()), Refused::UNREADABLE);
 }

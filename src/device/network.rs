@@ -11,7 +11,7 @@ use super::find_runtime_directory;
 use crate::{
     install::{
         Install,
-        network::{self, Here, Preparing, Refused, Running, Service},
+        network::{self, Here, Preparing, Refused, Running, Service, Status},
     },
     terminal::ipc::{
         any_version::{self, Answer, Ask, AskError},
@@ -20,6 +20,7 @@ use crate::{
 };
 use std::{
     io,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -34,47 +35,69 @@ pub fn serve_network() -> io::Result<()> {
     let here = Here {
         version: crate::version(),
         install: Install::of_running().map(|(install, _)| install),
-        service: &Daemon,
+        service: &Daemon {
+            socket: local_daemon_socket_path().ok(),
+        },
         agent: std::env::var_os(crate::agent_execution::AUTHORITY_ENV).is_some(),
     };
     network::serve(io::stdin(), io::stdout().lock(), &here)
 }
 
 /// The background service, whatever its version.
-struct Daemon;
+struct Daemon {
+    /// Where it would listen, if there can be one.
+    socket: Option<PathBuf>,
+}
 
-fn ask(ask: &Ask) -> Result<Answer, AskError> {
-    let socket = local_daemon_socket_path().map_err(AskError::Unreachable)?;
-    any_version::ask(&socket, ask, Instant::now() + PATIENCE)
+impl Daemon {
+    /// None if nobody is there.
+    fn ask(&self, word: &str) -> Option<Result<Answer, AskError>> {
+        let socket = self.socket.as_deref()?;
+        let (ask, deadline) = (Ask::new(word), Instant::now() + PATIENCE);
+        let answer = match any_version::ask(socket, &ask, deadline) {
+            // One that lets another version take over ends its conversations,
+            // and the other one answers at the same place.
+            Err(AskError::Closed | AskError::Busy) => any_version::ask(socket, &ask, deadline),
+            answer => answer,
+        };
+        match answer {
+            // Anything else, as too many who wait, is somebody.
+            Err(AskError::Unreachable(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                None
+            }
+            answer => Some(answer),
+        }
+    }
 }
 
 impl Service for Daemon {
     fn running(&self) -> Option<Running> {
-        let hello = match ask(&Ask::new(any_version::HELLO)) {
-            Ok(answer) => answer.hello,
-            Err(AskError::Unreachable(_)) => return None,
-            // It is from before this contract, or has no time to answer.
-            Err(_) => None,
-        };
-        let Some(hello) = hello else {
+        let hello = self.ask(any_version::HELLO)?;
+        let Some(hello) = hello.ok().and_then(|answer| answer.hello) else {
             return Some(Running {
-                version: "unknown".into(),
+                version: Status::UNKNOWN.into(),
                 ..Running::default()
             });
         };
-        let status = ask(&Ask::new(any_version::STATUS)).ok();
-        let preparing = status.and_then(|answer| answer.status?.preparing);
+        let status = self.ask(any_version::STATUS).and_then(Result::ok);
+        let status = status.and_then(|answer| answer.status).unwrap_or_default();
         Some(Running {
             version: hello.version,
             serving: hello.serving,
             tree: hello.tree,
-            preparing: preparing.map(|it| Preparing {
+            preparing: status.preparing.map(|it| Preparing {
                 state: it.state,
                 version: it.version,
                 received: it.received,
                 size: it.size,
                 why: it.why,
             }),
+            trouble: status.trouble,
         })
     }
 
@@ -84,15 +107,16 @@ impl Service for Daemon {
             retry: true,
             reason: None,
         };
-        match ask(&Ask::new(any_version::PREPARE)) {
-            Ok(Answer {
+        match self.ask(any_version::PREPARE) {
+            None => Err(later("The background service isn't running there".into())),
+            Some(Ok(Answer {
                 prepare: Some(prepare),
                 ..
-            }) if prepare.accepted => Ok(()),
-            Ok(Answer {
+            })) if prepare.accepted => Ok(()),
+            Some(Ok(Answer {
                 refused: Some(refused),
                 ..
-            }) => Err(Refused {
+            })) => Err(Refused {
                 reason: match refused.reason.as_deref() {
                     Some(any_version::Refused::INSTALLER) => Some(Refused::CANT.into()),
                     Some(any_version::Refused::CALLER) => Some(Refused::CALLER.into()),
@@ -101,11 +125,11 @@ impl Service for Daemon {
                 why: refused.why,
                 retry: refused.retry,
             }),
-            Ok(_) => Err(later("The background service there is an older one".into())),
-            Err(AskError::Unreachable(_)) => {
-                Err(later("The background service isn't running there".into()))
-            }
-            Err(error) => Err(later(error.to_string())),
+            Some(Ok(_)) => Err(later("The background service there is an older one".into())),
+            Some(Err(error)) => Err(later(error.to_string())),
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -151,16 +151,24 @@ impl State {
     /// Returns false, and changes nothing, for a press that was counted
     /// already: whatever came of it stands.
     pub fn want(&mut self, wanted: Wanted) -> bool {
-        if let Some(press) = &wanted.press {
-            if self.presses.contains(press) {
-                return false;
-            }
-            self.presses.push(press.clone());
+        if let Some(press) = &wanted.press
+            && !self.count(press.clone())
+        {
+            return false;
         }
         self.failed
             .retain(|failed| failed.version != wanted.version);
         self.wanted = Some(wanted);
         true
+    }
+
+    /// Remembers that `press` was heard. Returns false if it was before.
+    pub(crate) fn count(&mut self, press: String) -> bool {
+        let new = !self.presses.contains(&press);
+        if new {
+            self.presses.push(press);
+        }
+        new
     }
 
     /// `tree` is selected, also if it did not work here on another day.

@@ -731,6 +731,7 @@ fn local_lifecycle_refuses_remote_selection_before_local_or_remote_effects() {
                 "/missing-installer",
             ],
             vec!["restart-windows", "--instance", "missing-instance"],
+            vec!["network"],
         ] {
             let mut args = vec!["--device", device];
             args.extend(command);
