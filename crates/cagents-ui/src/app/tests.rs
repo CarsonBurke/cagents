@@ -15306,28 +15306,65 @@ fn lsp_state(app: &mut Cagents, card: CardId) -> &mut LspInspectorState {
     app.lsp_ui.contexts.entry(card).or_default()
 }
 
-#[tokio::test]
-async fn duplicate_editor_can_attach_after_its_language_server_owner_closes() {
+/// Language tools for Rust from a program that isn't in `directory`.
+fn absent_server(directory: &Path) -> LspManager {
     use crate::settings::{LanguageServerLanguage, LanguageServerSettings};
-    let directory = tempfile::tempdir().unwrap();
-    let mut app = lsp_test_app();
-    app.lsp_ui.manager = LspManager::new(vec![LanguageServerSettings {
+    LspManager::new(vec![LanguageServerSettings {
         id: "fixture".into(),
         languages: vec![LanguageServerLanguage {
             language_id: "rust".into(),
             extensions: vec!["rs".into()],
         }],
-        command: vec![
-            directory
-                .path()
-                .join("absent-server")
-                .to_str()
-                .unwrap()
-                .into(),
-        ],
+        command: vec![directory.join("absent-server").to_str().unwrap().into()],
         root_markers: Vec::new(),
         initialization_options: None,
-    }]);
+    }])
+}
+
+/// A server that is still missing fails again at once, with the same words.
+#[tokio::test]
+async fn a_retry_that_finds_the_server_still_missing_shows_that_it_ran() {
+    async fn failure(app: &mut Cagents, card: CardId) -> String {
+        let events = app.lsp_ui.manager.events();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !matches!(
+                app.lsp_context(card).unwrap().status,
+                Some(LspStatus::Missing { .. } | LspStatus::Unavailable { .. })
+            ) {
+                app.apply_lsp_event(events.recv().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        let lines = crate::inspector::status_lines(card, app.lsp_context(card).unwrap());
+        lines[0].summary.clone()
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = lsp_test_app();
+    app.lsp_ui.manager = absent_server(directory.path());
+    let card = repository_card(&mut app, "/repo");
+    let (runtime, _) = RepositoryRuntime::open_fixture(card, "shared.rs", "fn main() {}\n");
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(app.drain_lsp_intents(card));
+
+    let first = failure(&mut app, card).await;
+    for tried in ["Retried", "Retried 2 times"] {
+        drop(app.update_lsp(InspectorAction::RestartLanguageServer(card)));
+        assert_eq!(
+            app.lsp_context(card).unwrap().status,
+            Some(LspStatus::Starting)
+        );
+        assert_eq!(failure(&mut app, card).await, format!("{tried}: {first}"));
+    }
+    app.close_lsp_document(card);
+}
+
+#[tokio::test]
+async fn duplicate_editor_can_attach_after_its_language_server_owner_closes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = lsp_test_app();
+    app.lsp_ui.manager = absent_server(directory.path());
     let first = repository_card(&mut app, "/repo");
     let second = repository_card(&mut app, "/repo");
     for card in [first, second] {
@@ -15345,6 +15382,14 @@ async fn duplicate_editor_can_attach_after_its_language_server_owner_closes() {
         app.lsp_context(second).unwrap().status,
         Some(LspStatus::Unavailable { .. })
     ));
+
+    // Still open there: each Retry fails the same way, and says that it ran.
+    for tried in ["Retried: ", "Retried 2 times: "] {
+        drop(app.update_lsp(InspectorAction::RestartLanguageServer(second)));
+        assert!(app.lsp_ui.contexts[&second].blocked_by_other_buffer);
+        let lines = crate::inspector::status_lines(second, app.lsp_context(second).unwrap());
+        assert!(lines[0].summary.starts_with(tried), "{lines:?}");
+    }
 
     app.close_lsp_document(first);
     assert_eq!(app.lsp_ui.manager.document_version(original), None);

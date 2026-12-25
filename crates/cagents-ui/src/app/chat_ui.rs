@@ -4539,8 +4539,10 @@ pub(super) struct Runtime {
     /// Whether each subagent status counts has a row in the transcript, for
     /// the snapshot and grouping it was read from.
     helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,
-    /// The user action awaiting an exact idle resume of a silently parked chat.
-    idle_resume: Option<(Target, IdleResumeAction)>,
+    /// The user action awaiting an exact idle resume of a silently parked chat,
+    /// or this chat's next connection, with the start it waits for. `None` is
+    /// whichever start brings back a chat that reconnects quietly.
+    idle_resume: Option<(Option<Target>, IdleResumeAction)>,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.

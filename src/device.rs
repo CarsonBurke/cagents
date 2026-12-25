@@ -35,6 +35,8 @@ pub use key::{DeviceKey, DeviceUnavailable};
 mod multiplex;
 mod network;
 pub use network::serve_network;
+#[cfg(feature = "host")]
+pub use network::{Call, Ended, Heard};
 #[cfg(test)]
 mod no_start_tests;
 pub mod placement;
@@ -1548,6 +1550,52 @@ fn known_from_path(path: &Path) -> io::Result<Vec<(DeviceId, Device)>> {
         }
     }
     Ok(known)
+}
+
+/// A saved device as this computer's updates see it.
+#[cfg(feature = "host")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Linked {
+    pub device: Device,
+    /// Whether it is updated together with this computer. It is unless
+    /// `devices.json` says `"update_together": false` for it.
+    pub together: bool,
+}
+
+/// Every saved device that this version can connect to, each once however many
+/// names it is saved under.
+#[cfg(feature = "host")]
+pub fn linked() -> io::Result<Vec<Linked>> {
+    linked_from_path(&configuration_path()?)
+}
+
+#[cfg(feature = "host")]
+fn linked_from_path(path: &Path) -> io::Result<Vec<Linked>> {
+    let mut known = std::collections::BTreeMap::new();
+    let mut linked: Vec<Linked> = Vec::new();
+    for saved in read_devices(path)? {
+        let apart = saved.extra.get("update_together");
+        let together = apart.is_none_or(|it| it.get() != "false");
+        let id = saved.device_id;
+        let Ok(device) = saved.into_connectable() else {
+            continue;
+        };
+        let next = linked.len();
+        let place = id.map_or(next, |id| *known.entry(id).or_insert(next));
+        match linked.get_mut(place) {
+            // Under any of its names it can be kept apart.
+            Some(same) => same.together &= together,
+            None => linked.push(Linked { device, together }),
+        }
+    }
+    Ok(linked)
+}
+
+/// When a window or command of this user last reached `device`, as far as is
+/// known since this computer started. It asks nobody.
+#[cfg(feature = "host")]
+pub fn last_reached(device: &Device) -> Option<std::time::SystemTime> {
+    shared_ssh::reached(&device.host)
 }
 
 /// The names saved devices had when this process last read or wrote
@@ -3194,44 +3242,51 @@ pub fn serve_multiplexed(carried: Option<std::os::fd::RawFd>) -> io::Result<()> 
 /// absent or between owners is a typed error the bridge reports as such.
 ///
 /// Whoever listens is the daemon, of whatever version, and what it can do for
-/// the computer at the other end is between those two. Only where nobody does
-/// is one started, and not by a bridge that was `replaced`: where the selected
-/// version can't be used by it, it would bring back the one before an update.
+/// the computer at the other end is between those two. One that only holds the
+/// lease is about to serve, or to end. Where there is neither, one is started,
+/// and not by a bridge that was `replaced`: where the selected version can't be
+/// used by it, it would bring back the one before an update.
 fn connect_bridged_daemon(replaced: impl Fn() -> bool) -> io::Result<UnixStream> {
     let connect =
         |path: &Path| crate::control::connect_control_socket(path, Duration::from_secs(5));
     let path = crate::terminal::ipc::daemon_socket_path()?;
-    let stream = match connect(&path) {
-        Ok(stream) => stream,
-        Err(error)
-            if !matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Err(error);
+    let until = Instant::now() + crate::control::takeover_time();
+    let mut pauses = crate::control::Pauses::begin();
+    loop {
+        match connect(&path) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) => {}
+            connected => return connected,
         }
-        Err(_) if crate::control::daemon_autostart_disabled() => {
-            if crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)? {
-                // Only a definitive answer can refine the legacy receipt.
-                // A daemon starting up may not have published its PID yet.
-                let reservation_only = crate::daemon::RuntimePaths::discover()
-                    .and_then(|paths| crate::daemon::daemon_process_alive_at(&paths))
-                    .is_ok_and(|present| !present);
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    DaemonTransitioning { reservation_only },
-                ));
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                DaemonNotRunning,
-            ));
+        let starts_none = crate::control::daemon_autostart_disabled();
+        if !starts_none && !replaced() {
+            return connect(&bridge_daemon_socket()?);
         }
-        Err(_) if replaced() => return Err(io::Error::other(BridgeReplaced)),
-        Err(_) => connect(&bridge_daemon_socket()?)?,
-    };
-    Ok(stream)
+        let held = crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)?;
+        // Only a definitive answer can refine the legacy receipt.
+        // A daemon starting up may not have published its PID yet.
+        let reservation_only = held
+            && crate::daemon::RuntimePaths::discover()
+                .and_then(|paths| crate::daemon::daemon_process_alive_at(&paths))
+                .is_ok_and(|present| !present);
+        if held && !reservation_only && Instant::now() < until {
+            pauses.pause(until);
+            continue;
+        }
+        return Err(if !starts_none {
+            io::Error::other(BridgeReplaced)
+        } else if held {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                DaemonTransitioning { reservation_only },
+            )
+        } else {
+            io::Error::new(io::ErrorKind::NotConnected, DaemonNotRunning)
+        });
+    }
 }
 
 fn relay_stdio(

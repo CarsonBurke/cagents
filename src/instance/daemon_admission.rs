@@ -140,48 +140,6 @@ fn validate_private_file(metadata: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(feature = "host", test))]
-fn compatible_window(window: &VerifiedWindow) -> io::Result<()> {
-    if !window.still_owns_lease()? {
-        return Err(io::Error::other(
-            "window ownership changed during background service admission",
-        ));
-    }
-    let before = window.lease.metadata()?;
-    validate_private_file(&before)?;
-    if before.len() == 0 || before.len() > MAX_CAPABILITY_BYTES as u64 {
-        return Err(io::Error::other(
-            "live window has no authenticated protocol capability; close it through a reviewed handoff",
-        ));
-    }
-    let mut bytes = vec![0; before.len() as usize];
-    window.lease.read_exact_at(&mut bytes, 0)?;
-    let capability: WindowCapability = serde_json::from_slice(&bytes)
-        .map_err(|_| io::Error::other("live window protocol capability is invalid"))?;
-    let owner = ProcessIdentity::read(window.pid)?;
-    let after = window.lease.metadata()?;
-    if capability.format != 1
-        || capability.owner != owner
-        || before.len() != after.len()
-        || before.mtime() != after.mtime()
-        || before.mtime_nsec() != after.mtime_nsec()
-        || !window.still_owns_lease()?
-        || ProcessIdentity::read(window.pid)? != owner
-    {
-        return Err(io::Error::other(
-            "live window protocol capability does not belong to its current owner",
-        ));
-    }
-    if capability.protocol != crate::terminal_ipc::PROTOCOL_VERSION {
-        return Err(io::Error::other(format!(
-            "live window requires background service protocol {}; this background service provides {}; finish the reviewed window handoff first",
-            capability.protocol,
-            crate::terminal_ipc::PROTOCOL_VERSION,
-        )));
-    }
-    Ok(())
-}
-
 /// Own locks explicitly unlock at scope exit; inherited descriptors only close.
 /// In particular, a child must never unlock its parent's shared description.
 pub(crate) enum LaunchFence {
@@ -541,11 +499,11 @@ pub fn inherit_daemon_fence(command: &mut process::Command) -> io::Result<()> {
 }
 
 /// Acquire before mutable daemon ownership/socket/store operations and keep
-/// through listener readiness. No live window can publish midway through admit.
+/// through listener readiness: no update runs, and no window opens, meanwhile.
 #[cfg(any(feature = "host", test))]
 pub struct DaemonAdmissionGuard {
     _launch: DaemonLaunch,
-    _legacy: OwnedLock,
+    _legacy: Option<OwnedLock>,
     #[cfg(target_os = "macos")]
     _publication: Option<OwnedLock>,
 }
@@ -614,7 +572,7 @@ impl DaemonAdmissionGuard {
                 _fence: AdmissionFence::acquire_in(&runtime)?,
             }
         };
-        let legacy = admit_windows(&runtime)?;
+        let legacy = hold_off_legacy_windows(&runtime)?;
         Ok(Self {
             _launch: launch,
             _legacy: legacy,
@@ -637,19 +595,17 @@ fn upgrade_fence(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Shares the application lock as a window does, which keeps one from before
+/// window slots, whose lock is exclusive, from opening until this daemon
+/// serves. No open window keeps a daemon from starting. One that speaks another
+/// protocol is told so when it connects, and one from before window slots runs
+/// on with the lock it already has.
 #[cfg(any(feature = "host", test))]
-fn admit_windows(runtime: &Path) -> io::Result<OwnedLock> {
-    let legacy = owned_lock(
-        &runtime.join(APPLICATION_LOCK_FILE),
-        libc::LOCK_SH | libc::LOCK_NB,
-    )
-    .map_err(|_| {
-        io::Error::other("an unknown legacy window owns this background service runtime")
-    })?;
-    for window in verified_window_lease_owners_in(runtime, Path::new("/proc"))? {
-        compatible_window(&window)?;
+fn hold_off_legacy_windows(runtime: &Path) -> io::Result<Option<OwnedLock>> {
+    match share_application_lock(runtime) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        lock => lock.map(Some),
     }
-    Ok(legacy)
 }
 
 #[cfg(test)]
@@ -1082,79 +1038,65 @@ mod tests {
         ));
     }
 
-    fn replace_capability(lease: &File, capability: &WindowCapability) {
-        let bytes = serde_json::to_vec(capability).unwrap();
-        lease.set_len(0).unwrap();
-        lease.write_all_at(&bytes, 0).unwrap();
-    }
-
     #[test]
-    fn live_capability_requires_current_owner_and_matching_protocol() {
-        let runtime = tempfile::tempdir().unwrap();
-        let mut lease = owned_lock(
-            &runtime.path().join(slot_lock_name(PRIMARY_WINDOW)),
+    fn no_open_window_keeps_a_daemon_from_starting() {
+        const CHILD: &str = "CAGENTS_TEST_DAEMON_BESIDE_WINDOWS";
+        if env::var_os(CHILD).is_none() {
+            // Admission locates its runtime through the environment.
+            let root = tempfile::tempdir().unwrap();
+            let output = process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "instance::daemon_admission::tests::no_open_window_keeps_a_daemon_from_starting",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("XDG_RUNTIME_DIR", root.path())
+                .env_remove(DAEMON_FENCE_ENV)
+                .env_remove(INSTALL_GUARD_ENV)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let runtime = runtime_directory().unwrap();
+        let lease = owned_lock(
+            &runtime.join(slot_lock_name(PRIMARY_WINDOW)),
             libc::LOCK_EX | libc::LOCK_NB,
         )
         .unwrap();
-        publish_capability(lease.file_mut()).unwrap();
-        assert!(admit_windows(runtime.path()).is_ok());
-        let mut capability = WindowCapability {
+        let newer = serde_json::to_vec(&WindowCapability {
             format: 1,
             protocol: crate::terminal_ipc::PROTOCOL_VERSION + 1,
             owner: ProcessIdentity::read(process::id()).unwrap(),
-        };
-        replace_capability(&lease, &capability);
-        assert!(
-            admit_windows(runtime.path())
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("requires background service protocol")
-        );
-        capability.protocol = crate::terminal_ipc::PROTOCOL_VERSION;
-        capability.owner.started_ticks += 1;
-        replace_capability(&lease, &capability);
-        assert!(
-            admit_windows(runtime.path()).is_err(),
-            "stale bytes must not authenticate a reused PID/lease"
-        );
-        capability.owner = ProcessIdentity::read(process::id()).unwrap();
-        capability.owner.executable_inode += 1;
-        replace_capability(&lease, &capability);
-        assert!(
-            admit_windows(runtime.path()).is_err(),
-            "a different executable cannot reuse a capability"
-        );
-        lease.set_len(0).unwrap();
-        assert!(
-            admit_windows(runtime.path()).is_err(),
-            "older live slot owners have unknown capability"
-        );
-        lease
-            .write_all_at(&vec![b' '; MAX_CAPABILITY_BYTES + 1], 0)
-            .unwrap();
-        assert!(
-            admit_windows(runtime.path()).is_err(),
-            "capability reads are bounded"
-        );
-        drop(lease);
-        assert!(
-            admit_windows(runtime.path()).is_ok(),
-            "stale unlocked bytes do not represent a window"
-        );
-    }
-
-    #[test]
-    fn legacy_window_blocks_admission_even_without_slot_metadata() {
-        let runtime = tempfile::tempdir().unwrap();
+        })
+        .unwrap();
+        // One of another version, one that says nothing of its version and one
+        // whose words cannot be read.
+        for said in [newer.as_slice(), b"", b"{"] {
+            lease.set_len(0).unwrap();
+            lease.write_all_at(said, 0).unwrap();
+            let admission = DaemonAdmissionGuard::acquire().unwrap();
+            assert!(admission._legacy.is_some());
+        }
+        // One from before window slots holds the application lock itself.
         let legacy = owned_lock(
-            &runtime.path().join(APPLICATION_LOCK_FILE),
+            &runtime.join(APPLICATION_LOCK_FILE),
             libc::LOCK_EX | libc::LOCK_NB,
         )
         .unwrap();
-        assert!(admit_windows(runtime.path()).is_err());
-        drop(legacy);
-        assert!(admit_windows(runtime.path()).is_ok());
+        assert!(DaemonAdmissionGuard::acquire().unwrap()._legacy.is_none());
+        drop((lease, legacy));
+        let _update = owned_lock(&fence_path_in(&runtime), libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        assert!(
+            DaemonAdmissionGuard::acquire().is_err(),
+            "an update still keeps it from starting"
+        );
     }
 
     #[test]

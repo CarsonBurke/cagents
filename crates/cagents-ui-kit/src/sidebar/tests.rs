@@ -1716,6 +1716,24 @@ fn navigation_cache_tracks_active_worktree_open_panes_editors_and_project_change
     assert_ne!(previous, sidebar_props(&model, &state));
 }
 
+/// A browser pane whose page asks something is marked until the page is
+/// answered or the pane is gone.
+#[test]
+fn a_page_dialog_marks_its_pane_until_either_goes() {
+    let (first, second) = (CardId::new(), CardId::new());
+    let mut state = SidebarState::default();
+    let marks = |state: &SidebarState| [first, second].map(|id| state.card_attention(id).state());
+    let asks = Some(AttentionState::Question);
+    assert!(state.set_page_dialogs(BTreeSet::from([first, second])));
+    assert!(!state.set_page_dialogs(BTreeSet::from([first, second])));
+    assert_eq!(marks(&state), [asks, asks]);
+    assert!(state.set_page_dialogs(BTreeSet::from([second])));
+    assert_eq!(marks(&state), [None, asks]);
+    state.forget_card_attention(second);
+    assert_eq!(marks(&state), [None, None]);
+    assert!(!state.set_page_dialogs(BTreeSet::new()));
+}
+
 /// Verifies `SidebarProjectsProps` invalidation precision:
 /// 1. Unowned card-level attention updates (e.g. `set_approval_requests` on an
 ///    unowned card) do not COW-clone `nav` or rebuild the list, while an owned
@@ -24207,8 +24225,8 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
     let source = SourceControlModel::directory(main_key(), &[previous]);
     let model = panel_model().with_source_control(Some(source));
     let mut state = panel_state(&model);
-    state.files_filter_open = true;
-    state.files_query = "note".into();
+    state.worktree_view.files_filter_open = true;
+    state.worktree_view.files_query = "note".into();
     let id = files_filter_focus_id(&main_key());
     fn wrap<'a>(
         model: &'a SidebarModel,
@@ -24278,7 +24296,7 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
     }
 
     // While a modal is open, Escape must not clear the filter beneath it.
-    state.files_query = "note".into();
+    state.worktree_view.files_query = "note".into();
     {
         let mut ui = UserInterface::build(
             wrap(&model, &state, true),

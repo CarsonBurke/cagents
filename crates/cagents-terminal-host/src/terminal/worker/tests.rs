@@ -1441,7 +1441,7 @@ fn completed_hidden_no_output_pty_uses_fresh_grid_metadata() {
     handle.shutdown().unwrap();
 }
 
-fn shell_session(script: &str) -> TerminalSession {
+pub(super) fn shell_session(script: &str) -> TerminalSession {
     let recipe = LaunchRecipe {
         unset_environment: Default::default(),
         program: "/bin/sh".into(),
@@ -1841,7 +1841,7 @@ fn fail_transcript_after_root_reap(detached_job: bool) {
 }
 
 /// The handle's screen as text, once it shows `needle`.
-fn wait_for_text(handle: &TerminalHandle, needle: &str) -> String {
+pub(super) fn wait_for_text(handle: &TerminalHandle, needle: &str) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let snapshot = handle.snapshot();

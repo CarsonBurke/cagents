@@ -756,8 +756,9 @@ impl Cagents {
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
                 let mut idle_resume_action = None;
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
-                    && let Some(&(attempted, _)) = runtime.idle_resume.as_ref()
+                    && let Some((waits_for, _)) = runtime.idle_resume.as_mut()
                 {
+                    let attempted = *waits_for.get_or_insert(target);
                     if !confirmed || attempted != target {
                         self.end_idle_resume(attempted);
                     } else if runtime.snapshot.ready || runtime.silently_parked() {
@@ -1130,8 +1131,11 @@ impl Cagents {
                     runtime.set_disconnected(!runtime.resume_failed);
                     runtime.connect.fail();
                     runtime.retry_saved_view();
+                    let quiet = runtime.reconnects_quietly();
                     self.end_idle_resume(target);
-                    self.observe_agent_activity_for_card(target.card, None);
+                    if !quiet {
+                        self.observe_agent_activity_for_card(target.card, None);
+                    }
                     if coming_up {
                         self.chat_still_coming_up(target.card, Instant::now())
                     } else {
