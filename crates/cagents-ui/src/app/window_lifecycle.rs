@@ -1957,7 +1957,7 @@ mod exit_state_tests {
         assert!((geom.width - 1600.0).abs() < 0.01);
         assert!((geom.height - 960.0).abs() < 0.01);
 
-        geom.observe_edge_state(WindowFill::default(), true, true);
+        geom.observe_edge_state(super::WindowFill::default(), true, true);
         assert!(geom.state_observed);
         assert!(!geom.fill.any());
         assert!(geom.right_edge_tiled);
