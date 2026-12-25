@@ -660,6 +660,7 @@ fn what_the_old_program_copied_can_be_pasted_when_it_is_gone() {
     stage.proxy.show(new.id).unwrap();
     drop(old);
     stage.turn();
+    stage.heard();
     let source = stage.screen.the(I::WlDataSource);
     let (mut reader, writer) = std::io::pipe().unwrap();
     let send = Message::new(source, ev::wl_data_source::send);
