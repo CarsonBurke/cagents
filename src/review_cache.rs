@@ -116,6 +116,10 @@ pub struct Draft {
     pub range: Option<PullRequestRange>,
     pub destination: Destination,
     pub body: String,
+    /// The text an edited comment had on GitHub when `body` was begun from it.
+    /// Absent for other drafts, and for one a version without this saved.
+    #[serde(default)]
+    pub original: Option<String>,
 }
 /// Which of the [`Drafts`] a write to GitHub carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,10 +220,10 @@ impl Snapshot {
                     .unknown
                     .as_ref()
                     .is_some_and(|receipt| receipt.len() > 65536)
-                || drafts
-                    .composer
-                    .as_ref()
-                    .is_some_and(|draft| draft.body.len() > 65536)
+                || drafts.composer.as_ref().is_some_and(|draft| {
+                    draft.body.len() > 65536
+                        || (draft.original.as_ref()).is_some_and(|original| original.len() > 65536)
+                })
         }) {
             return Err("Cached review draft exceeds its text limit".into());
         }
@@ -639,6 +643,39 @@ mod tests {
         };
         assert!(commented(65536).is_ok());
         assert!(commented(65537).is_err());
+    }
+
+    #[test]
+    fn an_edits_original_text_is_bounded() {
+        let mut snapshot = fixture();
+        let mut edited = |length: usize| {
+            snapshot.drafts = Some(Drafts {
+                composer: Some(Draft {
+                    context: crate::github::ReviewContext {
+                        pull_request_id: "PR_1".into(),
+                        head_oid: "a".repeat(40),
+                        base_oid: "b".repeat(40),
+                        viewer: "me".into(),
+                        viewer_is_author: false,
+                        pending: None,
+                    },
+                    range: None,
+                    destination: Destination::Edit("comment".into()),
+                    body: "Rename this".into(),
+                    original: Some("a".repeat(length)),
+                }),
+                summary: String::new(),
+                event: crate::github::ReviewEvent::Comment,
+                unknown: None,
+                sent: None,
+                comment: String::new(),
+                summary_by: None,
+                comment_by: None,
+            });
+            snapshot.validate()
+        };
+        assert!(edited(65536).is_ok());
+        assert!(edited(65537).is_err());
     }
 }
 
