@@ -331,6 +331,7 @@ fn apply_device_update(copy: &mut RegistryCopy, update: ModelUpdate) -> bool {
         } => copy.install_views(identity, views),
         ModelUpdate::ViewRefused { .. }
         | ModelUpdate::RetitleRefused { .. }
+        | ModelUpdate::DeletionRefused { .. }
         | ModelUpdate::ChannelCreationRefused { .. }
         | ModelUpdate::StripChannelAnswered { .. }
         | ModelUpdate::RestoreCanonicalTitle
