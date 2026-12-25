@@ -30,6 +30,7 @@ impl Service {
         let records = Capabilities::only(Typing::CAPABILITY);
         let mut mock = MockHost::speaking(false, records);
         mock.attach();
+        mock.worker(PROGRAM);
         let mut service = Self {
             mock,
             program: PROGRAM,
@@ -117,12 +118,14 @@ impl Service {
         } else {
             self.mock.drop_connection();
         }
+        self.mock.succeed();
     }
 
     /// The next daemon attaches the terminal.
     fn resume(&mut self) {
         self.mock.resume();
         self.mock.attach();
+        self.mock.worker(self.program);
     }
 
     fn forget(&mut self) {
