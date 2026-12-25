@@ -2805,6 +2805,7 @@ impl Cagents {
                 self.pull_request_dictation_dismiss();
                 Task::none()
             }
+            Message::PullRequestReadAgain => self.read_pull_request_project(),
             Message::SubmitPullRequest => self.submit_pull_request(crate::device::is_remote()),
             Message::PullRequestCreated {
                 mut dialog,

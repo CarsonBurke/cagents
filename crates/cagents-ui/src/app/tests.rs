@@ -6011,6 +6011,118 @@ fn pull_request_local_rejection_preserves_authored_draft() {
     assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
 }
 
+/// GitHub couldn't be read while the form was open. That says nothing against
+/// the repository it was opened for, so its pull request can still be created
+/// there, and only there.
+#[test]
+fn a_failed_github_read_leaves_the_pull_request_form_creating() {
+    for unread in [
+        GitHubAvailability::Failed {
+            detail: "error connecting to api.github.com".into(),
+        },
+        GitHubAvailability::RateLimited {
+            limit: crate::github::polling::RateLimit::secondary(1),
+        },
+    ] {
+        let mut app = context_inspector_test_app(false);
+        let dialog = pull_request_test_dialog();
+        authorize_pull_request_test(&mut app, &dialog);
+        app.repository_load
+            .review_repositories
+            .insert(dialog.project_id, dialog.repository.clone());
+        app.dialogs.pull_request = Some(dialog.clone());
+        app.repository_load
+            .github_availability
+            .insert(dialog.project_id, unread);
+        assert!(app.pull_request_submission_allowed());
+
+        // The project's remotes name another repository since.
+        app.repository_load.review_repositories.insert(
+            dialog.project_id,
+            GitHubRepoKey::new("github.com", None, "owner", "fork").unwrap(),
+        );
+        assert!(!app.pull_request_submission_allowed());
+        drop(app.update(Message::SubmitPullRequest));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+
+        app.repository_load
+            .review_repositories
+            .insert(dialog.project_id, dialog.repository.clone());
+        drop(app.update(Message::SubmitPullRequest));
+        assert!(app.dialogs.pull_request.is_none(), "it is being created");
+    }
+}
+
+/// What still refuses a pull request is said beside Create, and reading
+/// GitHub again, by the button or by coming back to the window, lets it be
+/// created with everything as it was typed.
+#[test]
+fn a_pull_request_form_that_cannot_create_says_why_and_reads_github_again() {
+    fn words(app: &Cagents) -> Vec<String> {
+        chat_ui::tests::texts(app.dialog().unwrap(), iced::Size::new(900.0, 900.0))
+    }
+    let window = window::Id::RESERVED;
+    let ways_back = [
+        Message::PullRequestReadAgain,
+        Message::RefreshUi(refresh_ui::Action::Focused(window, true)),
+    ];
+    for read_again in ways_back {
+        let mut app = context_inspector_test_app(false);
+        app.core.set_main_window_id(Some(window));
+        let dialog = pull_request_test_dialog();
+        let project = dialog.project_id;
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "repo".into(),
+            PathBuf::from("/unaccessed"),
+            Vec::new(),
+            Vec::new(),
+        ));
+        authorize_pull_request_test(&mut app, &dialog);
+        app.dialogs.pull_request = Some(dialog.clone());
+        let retry = |words: &[String]| words.iter().any(|text| text == "Try again");
+        assert!(!retry(&words(&app)));
+
+        let signed_out = GitHubAvailability::Unauthenticated;
+        let why = signed_out.label();
+        app.repository_load
+            .github_availability
+            .insert(project, signed_out);
+        assert!(!app.pull_request_submission_allowed());
+        let shown = words(&app);
+        assert!(shown.iter().any(|text| text == why), "{shown:?}");
+        assert!(retry(&shown), "{shown:?}");
+
+        drop(app.update(read_again));
+        assert!(app.sidebar_model.project(project).unwrap().reloading);
+        assert!(app.repository_load.generations.contains_key(&project));
+        assert!(!retry(&words(&app)), "it is being read");
+
+        authorize_pull_request_test(&mut app, &dialog);
+        assert!(app.pull_request_submission_allowed());
+        assert!(!words(&app).iter().any(|text| text == why));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+
+        // Reading again can't help once the project is another repository.
+        app.repository_load.github_availability.insert(
+            project,
+            GitHubAvailability::Ready {
+                repository_key: GitHubRepoKey::new("github.com", None, "owner", "fork").unwrap(),
+                pull_requests: Vec::new(),
+                read: None,
+            },
+        );
+        assert!(!app.pull_request_submission_allowed());
+        let shown = words(&app);
+        assert!(
+            shown.iter().any(|text| text.contains("owner/fork")),
+            "{shown:?}"
+        );
+        assert!(!retry(&shown), "{shown:?}");
+    }
+}
+
 /// What a person wrote for a pull request is saved as they write it, comes
 /// back when they create one from the same branch, and goes once it exists.
 #[test]

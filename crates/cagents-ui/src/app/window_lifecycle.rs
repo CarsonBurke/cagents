@@ -1418,14 +1418,73 @@ impl Cagents {
 
     pub(super) fn pull_request_submission_allowed(&self) -> bool {
         self.dialogs.pull_request.as_ref().is_some_and(|dialog| {
-            dialog.can_submit()
-                && self
-                    .repository_load
-                    .github_availability
-                    .get(&dialog.project_id)
-                    .and_then(GitHubAvailability::repository_key)
-                    == Some(&dialog.repository)
+            dialog.can_submit() && self.pull_request_refusal(dialog).is_none()
         })
+    }
+
+    /// Why nothing can be created from `dialog` now, however complete it is:
+    /// its project may no longer be the repository it was opened for, or gh
+    /// can't ask GitHub.
+    pub(super) fn pull_request_refusal(&self, dialog: &PullRequestDialog) -> Option<String> {
+        let project = dialog.project_id;
+        let availability = self.repository_load.github_availability.get(&project);
+        let repository = match availability {
+            // A read that failed says nothing against the repository known
+            // before it. The request names that one, and gh answers for
+            // whether it can be created there.
+            Some(GitHubAvailability::Failed { .. } | GitHubAvailability::RateLimited { .. }) => {
+                self.repository_load.read_repository(project)
+            }
+            Some(availability) => availability.repository_key(),
+            None => None,
+        };
+        if repository == Some(&dialog.repository) {
+            return None;
+        }
+        Some(match availability {
+            Some(GitHubAvailability::Ready { repository_key, .. }) => format!(
+                "This project is now {} on GitHub. Cancel, then open Create pull request again. What you wrote is kept.",
+                repository_key.gh_selector()
+            ),
+            Some(availability) => availability.label().to_owned(),
+            None if self.sidebar_model.project(project).is_none() => {
+                device_github::PROJECT_CLOSED.to_owned()
+            }
+            None => self.github_missing(project),
+        })
+    }
+
+    /// The project whose GitHub the open pull request dialog needs read again
+    /// before it can create anything.
+    pub(super) fn pull_request_unread_project(&self) -> Option<&SidebarProject> {
+        let dialog = self.dialogs.pull_request.as_ref()?;
+        self.pull_request_refusal(dialog)?;
+        if let Some(GitHubAvailability::Ready { .. } | GitHubAvailability::Loading { .. }) = self
+            .repository_load
+            .github_availability
+            .get(&dialog.project_id)
+        {
+            return None;
+        }
+        self.sidebar_model.project(dialog.project_id)
+    }
+
+    /// Reads that project again, unless it is being read already.
+    pub(super) fn read_pull_request_project(&mut self) -> Task<Message> {
+        let Some(id) = self.pull_request_unread_project().map(|project| project.id) else {
+            return Task::none();
+        };
+        let Some(project) = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| project.id == id && !project.reloading)
+        else {
+            return Task::none();
+        };
+        project.reloading = true;
+        let repository = project.repository.clone();
+        self.repository_load_task(repository, Some(id), false)
     }
 
     pub(super) fn restore_pull_request_dialog(

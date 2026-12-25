@@ -1048,7 +1048,20 @@ impl Cagents {
                     .into(),
             );
         }
-        let actions = dialog_ui::confirmation_actions(
+        let refusal = self.pull_request_refusal(dialog).map(|why| {
+            let read_again = self.pull_request_unread_project().map(|project| {
+                crate::ui_controls::button::quiet("Try again")
+                    .on_press_maybe((!project.reloading).then_some(Message::PullRequestReadAgain))
+            });
+            widget::row::with_capacity(2)
+                .push(design::caption(why).width(Length::Fill))
+                .push_maybe(read_again)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into()
+        });
+        let actions = dialog_ui::confirmation_actions_beside(
+            refusal,
             crate::ui_controls::button::secondary("Cancel").on_press(Message::CancelDialog),
             crate::ui_controls::button::primary("Create").on_press_maybe(
                 self.pull_request_submission_allowed()

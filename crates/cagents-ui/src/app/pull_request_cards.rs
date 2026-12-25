@@ -675,37 +675,17 @@ impl Cagents {
     /// Creates the open dialog's pull request: with this computer's gh, or,
     /// in a `remote` device window, with the device's gh in its checkout.
     pub(super) fn submit_pull_request(&mut self, remote: bool) -> Task<Message> {
-        if self
-            .dialogs
-            .pull_request
-            .as_ref()
-            .is_some_and(|dialog| !dialog.can_submit())
-        {
+        // The draft is fenced on identity, not on liveness: a refresh that
+        // completes while the dialog is open and confirms the same repository,
+        // or fails, has changed nothing the user authored against. The dialog
+        // says what else refuses it.
+        if !self.pull_request_submission_allowed() {
             return Task::none();
         }
         let Some(dialog) = self.dialogs.pull_request.take() else {
             return Task::none();
         };
         self.pull_request_dictation_forget();
-        // The draft is fenced on identity, not on liveness: a refresh
-        // that completes while the dialog is open and confirms the same
-        // repository has changed nothing the user authored against, so
-        // only a changed key or a completed refresh that revoked
-        // authority may reject the submission.
-        if self
-            .repository_load
-            .github_availability
-            .get(&dialog.project_id)
-            .and_then(GitHubAvailability::repository_key)
-            != Some(&dialog.repository)
-        {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "Your GitHub sign-in may have changed. Refresh, then open Create pull request again.",
-            ));
-            self.dialogs.pull_request = Some(dialog);
-            return Task::none();
-        }
         let request = CreatePullRequestRequest {
             repository: dialog.repository.clone(),
             base: dialog.base.clone(),
