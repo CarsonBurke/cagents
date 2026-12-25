@@ -40,6 +40,21 @@ impl Cagents {
             }
             settled.push(task);
         }
+        if let Some(task) = self.settle_dirty_close() {
+            self.owe_projection(OwedProjection::full());
+            // As above, for the question about an editor's unsaved changes.
+            if matches!(
+                message,
+                Message::CancelRepositoryClose
+                    | Message::SaveAndCloseRepository(_)
+                    | Message::OverwriteAndCloseRepository(_)
+                    | Message::DiscardAndCloseRepository(_)
+            ) {
+                settled.push(task);
+                return ControlFlow::Break(Task::batch(settled));
+            }
+            settled.push(task);
+        }
         if !self.pending_repository_reconciliation.is_empty()
             && !defers_repository_reconciliation(&message)
         {
@@ -2855,7 +2870,11 @@ impl Cagents {
             Message::RestorePullRequestDialog { dialog, generation } => {
                 self.restore_pull_request_dialog(dialog, generation)
             }
-            Message::CancelDialog => self.cancel_form_dialog(),
+            Message::CancelDialog => self.dismiss_top_modal(),
+            Message::EscapeDialog => {
+                self.input_focus.escape_answered = true;
+                self.dismiss_top_modal()
+            }
             Message::KeyEvent { event, captured } => {
                 #[cfg(any(test, feature = "development"))]
                 let check = key_filter::take().map(|label| self.key_filter_check(label));

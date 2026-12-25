@@ -244,7 +244,9 @@ fn overlay_placed<'a>(
     }
     let backdrop = crate::interaction::opaque(backdrop);
     let placed = widget::container(crate::interaction::fade(
-        crate::interaction::dialog(crate::interaction::opaque(surface)),
+        crate::interaction::dialog(crate::interaction::opaque(surface), || {
+            Message::EscapeDialog
+        }),
         progress,
     ));
     let placed = match top {
@@ -288,6 +290,24 @@ pub(super) mod tests {
     ) -> (Vec<Message>, bool) {
         let (messages, captured, _) = key_outcome(element, id, event);
         (messages, captured)
+    }
+
+    /// Presses a key with `id` holding the keyboard in the dialog on top, as
+    /// the window delivers it: the dialog sees it first, and then the
+    /// application.
+    pub(in crate::app) fn press(
+        app: &mut Cagents,
+        id: widget::Id,
+        event: keyboard::Event,
+    ) -> Task<Message> {
+        let dialog = app.modal_view().expect("a dialog is open");
+        let (messages, captured) = key_control(dialog, id, event.clone());
+        let mut tasks: Vec<_> = messages
+            .into_iter()
+            .map(|message| app.update(message))
+            .collect();
+        tasks.push(app.update(Message::KeyEvent { event, captured }));
+        Task::batch(tasks)
     }
 
     /// Where keyboard focus is after `event` reaches the mounted `element`

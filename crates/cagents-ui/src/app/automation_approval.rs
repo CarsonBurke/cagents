@@ -1520,13 +1520,7 @@ impl Cagents {
         if self.window_exit.update_prepared || self.update_ui.confirmation.is_some() {
             return Task::none();
         }
-        iced::widget::operation::focus(
-            self.workspace
-                .focused()
-                .map(|card| self.card_keyboard_focus(card))
-                .unwrap_or_else(|| widget::Id::new(TOOLBAR_FOCUS_ID)),
-        )
-        .map(cosmic::Action::App)
+        self.focus_after_closing(ModalLayer::AutomationApproval)
     }
 
     pub(super) fn update_automation_approval(&mut self, action: Action) -> Task<Message> {
@@ -1882,20 +1876,19 @@ impl Cagents {
                 self.automation_approval.focus,
             ));
         }
-        if *key == Named::Escape
-            || (*key == Named::Enter
-                && !captured
-                && !modifiers.control()
-                && !modifiers.alt()
-                && !modifiers.logo()
-                // Only an Enter pressed on this approval answers it, not
-                // one held from the approval it replaced.
-                && self.input_focus.held_key.admits(
-                    event,
-                    held_key::Surface::AutomationApproval(self.automation_approval.generation),
-                ))
+        if *key == Named::Enter
+            && !captured
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            // Only an Enter pressed on this approval answers it, not one
+            // held from the approval it replaced.
+            && self.input_focus.held_key.admits(
+                event,
+                held_key::Surface::AutomationApproval(self.automation_approval.generation),
+            )
         {
-            let action = if *key == Named::Escape || self.automation_approval.focus == 0 {
+            let action = if self.automation_approval.focus == 0 {
                 Action::Dismiss {
                     id: proposal.id(),
                     revision: proposal.revision(),
@@ -3271,6 +3264,31 @@ mod tests {
                 vec![Proposal::from(proposal)]
             );
         }
+    }
+
+    /// Escape leaves the keyboard on the row the request was opened from,
+    /// which kept it beneath the dialog.
+    #[test]
+    fn a_dismissed_approval_returns_the_keyboard_to_the_row_it_was_opened_from() {
+        let (mut app, _) = reviewing();
+        let focus = app.automation_approval_focus().unwrap();
+        let dismissed = dialog_ui::tests::press(
+            &mut app,
+            focus,
+            dialog_ui::tests::key_press(keyboard::key::Named::Escape),
+        );
+        assert!(!app.automation_approval_open());
+        let row = widget::Id::new("fixture.sidebar.request");
+        let control = |id: widget::Id| widget::text_input("", "").id(id).into();
+        let window = widget::column::with_children(vec![
+            control(widget::Id::new(TOOLBAR_FOCUS_ID)),
+            control(row.clone()),
+        ]);
+        let held = iced::widget::operation::focus(row.clone()).map(cosmic::Action::App);
+        assert_eq!(
+            super::super::tests::focused_element(window.into(), held.chain(dismissed)),
+            Some(row)
+        );
     }
 
     #[test]

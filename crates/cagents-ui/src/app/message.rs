@@ -787,6 +787,8 @@ pub enum Message {
         generation: u64,
     },
     CancelDialog,
+    /// Escape pressed in the dialog on top, which took the key.
+    EscapeDialog,
     KeyEvent {
         event: keyboard::Event,
         /// Whether a widget already consumed this keystroke. The shell's

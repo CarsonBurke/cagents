@@ -263,6 +263,9 @@ impl Cagents {
             .filter(|card| self.workspace.order().any(|id| id == *card))
             .unwrap_or(intent.card);
         let _ = self.workspace.focus(card);
+        if self.modal_is_open() {
+            return self.focus_after_dialog();
+        }
         self.focus_pane_keyboard(card)
     }
 

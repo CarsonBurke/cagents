@@ -750,9 +750,6 @@ impl Cagents {
         self.update_account_ui(Action::Dismiss(opener))
     }
 
-    /// The account popups' share of a key event, like the chrome's popups:
-    /// a dialog opening closes them, and Escape closes them before anything
-    /// behind.
     /// The control the open account popover or menu returns the keyboard
     /// to, when one is open.
     pub(super) fn account_escape_opener(&self) -> Option<widget::Id> {
@@ -769,21 +766,25 @@ impl Cagents {
         state.table.menu.as_ref().map(table::menu_id)
     }
 
+    /// Closes the account popups and withdraws their question, for a dialog
+    /// opened over them.
+    pub(in crate::app) fn close_account_popups(&mut self) {
+        for state in &mut self.account_ui.accounts {
+            state.reset.confirmation = None;
+        }
+        if self.accounts_popup_is_open() || self.account_ui.table.has_popup() {
+            self.close_account_popover();
+            self.account_ui.table.close_popups();
+        }
+    }
+
+    /// The account popups' share of a key event, like the chrome's popups:
+    /// Escape closes them before anything behind.
     pub(in crate::app) fn account_key_event(
         &mut self,
         event: &keyboard::Event,
     ) -> Option<Task<Message>> {
-        if self.modal_is_open() {
-            for state in &mut self.account_ui.accounts {
-                state.reset.confirmation = None;
-            }
-        }
         if !self.accounts_popup_is_open() && !self.account_ui.table.has_popup() {
-            return None;
-        }
-        if self.modal_is_open() {
-            self.close_account_popover();
-            self.account_ui.table.close_popups();
             return None;
         }
         // The popover and menus answer Escape on their own surfaces; this

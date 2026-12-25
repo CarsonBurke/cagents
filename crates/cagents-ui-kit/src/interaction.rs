@@ -1632,12 +1632,26 @@ pub fn focus_scope<'a, Message: 'a>(
 /// again when another dialog takes this one's place, whose controls may be the
 /// ones the keyboard was on. It is kept in the dialog while the keyboard is on
 /// none of its controls.
-pub fn dialog<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+///
+/// Escape is the dialog's whatever in it has the keyboard, ahead of a field
+/// that would only blur itself and of everything beneath the dialog. A menu
+/// or picker open in it takes the key first. `on_escape` answers a press; one
+/// held down, as from the menu it closed, answers nothing more.
+pub fn dialog<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    on_escape: impl Fn() -> Message + 'a,
+) -> Element<'a, Message> {
     Effect {
         content: content.into(),
         kind: Kind::Dialog,
         tip: None,
-        on_focused_key: None,
+        on_focused_key: Some(Box::new(move |event| {
+            matches!(
+                event,
+                cosmic::iced::keyboard::Event::KeyPressed { repeat: false, .. }
+            )
+            .then(&on_escape)
+        })),
     }
     .into()
 }
@@ -4068,6 +4082,22 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     return;
                 }
             }
+        }
+        if matches!(self.kind, Kind::Dialog)
+            && !shell.is_event_captured()
+            && let Event::Keyboard(key) = event
+            && crate::ui_controls::is_escape(key)
+            && let Some(on_escape) = &self.on_focused_key
+            && !any_raised(&mut self.content, &mut tree.children[0], layout, renderer)
+        {
+            // The window doesn't see a key its dialog took, and whoever closed
+            // a dialog with one is on the keyboard.
+            POINTER_PRESSED_LAST.set(false);
+            if let Some(message) = on_escape(key) {
+                shell.publish(message);
+            }
+            shell.capture_event();
+            return;
         }
         if let Kind::KeyOutOfView { controls } = &self.kind
             && !shell.is_event_captured()

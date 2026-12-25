@@ -1053,3 +1053,18 @@ fn an_edited_message_goes_when_its_pull_request_is_seen_merged_elsewhere() {
         );
     }
 }
+
+/// One Escape closes the question from the message being written, whose
+/// fields would take the key to blur themselves.
+#[test]
+fn one_escape_closes_the_question_from_its_message() {
+    for focused in [title_focus_id(), body_focus_id()] {
+        let mut app = asked(question(Vec::new(), None));
+        drop(dialog_ui::tests::press(
+            &mut app,
+            focused.clone(),
+            dialog_ui::tests::key_press(keyboard::key::Named::Escape),
+        ));
+        assert!(!app.merge_pull_request.is_open(), "{focused:?}");
+    }
+}

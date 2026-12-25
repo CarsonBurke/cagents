@@ -415,6 +415,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::PullRequestDictationDismiss
                 | Message::SubmitPullRequest
                 | Message::CancelDialog
+                | Message::EscapeDialog
                 | Message::SelectSettingsCategory(_)
                 | Message::SettingsSearchChanged(_)
                 | Message::SelectConflictLayout(_)
@@ -606,36 +607,6 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
             | Message::WorktreeCreated { .. }
             | Message::OpenCreatedPullRequest(_)
     )
-}
-
-pub(super) fn next_dirty_close_control(
-    current: DirtyCloseControl,
-    backwards: bool,
-    saving: bool,
-    discardable: bool,
-) -> DirtyCloseControl {
-    if saving {
-        return DirtyCloseControl::Cancel;
-    }
-    if !discardable {
-        return match current {
-            DirtyCloseControl::Cancel => DirtyCloseControl::Save,
-            DirtyCloseControl::Save => DirtyCloseControl::Cancel,
-            DirtyCloseControl::Discard if backwards => DirtyCloseControl::Cancel,
-            DirtyCloseControl::Discard => DirtyCloseControl::Save,
-        };
-    }
-    match (current, backwards) {
-        (DirtyCloseControl::Cancel, false) | (DirtyCloseControl::Save, true) => {
-            DirtyCloseControl::Discard
-        }
-        (DirtyCloseControl::Discard, false) | (DirtyCloseControl::Cancel, true) => {
-            DirtyCloseControl::Save
-        }
-        (DirtyCloseControl::Save, false) | (DirtyCloseControl::Discard, true) => {
-            DirtyCloseControl::Cancel
-        }
-    }
 }
 
 pub(super) fn repository_task(task: iced::Task<RepositoryAction>) -> Task<Message> {

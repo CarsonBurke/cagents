@@ -1281,15 +1281,11 @@ impl Cagents {
         if let Some(restore) = self.settings_ui.reset_keyboard_nav.take() {
             self.core.set_keyboard_nav(restore);
         }
-        let target = if self.settings_card_focused() {
-            widget::Id::new("settings.reset")
-        } else {
-            self.workspace.focused().map_or_else(
-                || widget::Id::new(TOOLBAR_FOCUS_ID),
-                |card| self.card_keyboard_focus(card),
-            )
-        };
-        iced::widget::operation::focus(target).map(cosmic::Action::App)
+        if self.settings_card_focused() && !self.modal_is_open() {
+            return iced::widget::operation::focus(widget::Id::new("settings.reset"))
+                .map(cosmic::Action::App);
+        }
+        self.focus_after_dialog()
     }
 
     /// Resets every setting once the file they are in has a copy beside it.

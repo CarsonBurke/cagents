@@ -2223,7 +2223,7 @@ impl Gallery {
     pub(in crate::app) fn dialog_view(&self) -> Element<'_, Message> {
         let host = ViewerHost::Dialog;
         let [toolbar, label, canvas] = self.parts(host);
-        let dialog = dialog_ui::overlay(
+        dialog_ui::overlay(
             dialog_ui::surface(
                 widget::column::with_children(vec![toolbar, label, canvas, self.hint(true, true)])
                     .spacing(step::GAP_S)
@@ -2232,18 +2232,7 @@ impl Gallery {
             ),
             Some(action(Action::CloseImage(host))),
             1.0,
-        );
-        // Escape that an open context menu claims closes only the menu.
-        crate::interaction::unclaimed_key(dialog, move |event| {
-            matches!(
-                event,
-                iced::keyboard::Event::KeyPressed {
-                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                    ..
-                }
-            )
-            .then_some(action(Action::EscapeImageDialog))
-        })
+        )
     }
     /// The toolbar, the image's label and the canvas, each acting on the
     /// viewer `host` shows. Every command is an icon with a tooltip, so a
@@ -2622,10 +2611,6 @@ impl Cagents {
                 }
                 Some(Task::none())
             }
-            Action::EscapeImageDialog => {
-                self.input_focus.escape_answered = true;
-                Some(self.close_device_image())
-            }
             Action::ImageNext(host, forward) => {
                 let read = self
                     .image_viewer_mut(host)
@@ -2770,8 +2755,8 @@ impl Cagents {
     }
     /// What `event` does in the open viewer `host`: Left and Right browse,
     /// Ctrl+C copies the image shown, Ctrl+=, Ctrl+- and Ctrl+0 zoom in, out
-    /// and to fit, and Escape closes a pane's viewer. The
-    /// dialog answers its own Escape (see [`Gallery::dialog_view`]).
+    /// and to fit, and Escape closes a pane's viewer. The dialog is closed
+    /// as every dialog is (see [`Cagents::dismiss_top_modal`]).
     pub(in crate::app) fn image_key(
         &mut self,
         host: ViewerHost,

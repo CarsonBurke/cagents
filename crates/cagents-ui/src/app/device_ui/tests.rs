@@ -4156,7 +4156,7 @@ fn unsaved_file_blocks_navigation_and_close_until_explicit_save_or_discard() {
     }
     let mut app = loaded_file();
     // Escape follows the application's shared modal cancellation path.
-    drop(app.cancel_form_dialog());
+    drop(app.dismiss_top_modal());
     assert!(app.device_ui.open);
     assert_eq!(app.device_ui.content.text(), "unsaved draft");
     drop(app.update_device(Action::DiscardChanges));

@@ -888,10 +888,7 @@ fn a_device_file_opens_as_a_dialog_that_escape_closes() {
     );
     drop(element);
     assert!(
-        matches!(
-            messages.as_slice(),
-            [Message::ChatUi(Action::EscapeImageDialog)]
-        ),
+        matches!(messages.as_slice(), [Message::EscapeDialog]),
         "{messages:?}"
     );
     drop(app.update(messages.remove(0)));

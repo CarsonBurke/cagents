@@ -4767,6 +4767,91 @@ fn option_types_on_macos_and_alt_is_a_chord_elsewhere() {
     }
 }
 
+/// Escape is a dialog's ahead of the field that would blur on it. A menu open
+/// in the dialog takes it first, and one held down answers once.
+#[test]
+fn escape_answers_a_dialog_once_the_menu_open_in_it_has_closed() {
+    use cosmic::iced::keyboard::{Event as Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Point, Size, event::Status, keyboard};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Entry;
+    impl widget::menu::Action for Entry {
+        type Message = u8;
+        fn message(&self) -> u8 {
+            2
+        }
+    }
+
+    let escape = |repeat| {
+        Event::Keyboard(Key::KeyPressed {
+            key: keyboard::Key::Named(Named::Escape),
+            modified_key: keyboard::Key::Named(Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat,
+        })
+    };
+    let field = Id::from("dialog.field");
+    let content = widget::column::with_children(vec![
+        context_menu(
+            widget::button::custom(cosmic::iced::widget::Space::new().width(100).height(40))
+                .on_press(0_u8),
+            widget::menu::items(
+                &std::collections::HashMap::new(),
+                vec![widget::menu::Item::Button("Copy", None, Entry)],
+            ),
+        ),
+        widget::text_input("", "typed")
+            .id(field.clone())
+            .on_input(|_| 0_u8)
+            .into(),
+    ]);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        dialog(content, || 1_u8),
+        Size::new(400.0, 400.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut send = |events: &[Event]| {
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            events,
+            mouse::Cursor::Available(Point::new(20.0, 20.0)),
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        (messages, statuses)
+    };
+    send(&[
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+    ]);
+    assert!(send(&[escape(false)]).0.is_empty(), "the menu's");
+    assert_eq!(
+        send(&[escape(true)]),
+        (Vec::new(), vec![Status::Captured]),
+        "held from the menu"
+    );
+    assert_eq!(send(&[escape(false)]), (vec![1], vec![Status::Captured]));
+
+    ui.operate(&renderer, &mut operation::focusable::focus::<()>(field));
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[escape(false)],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut cosmic::iced::advanced::clipboard::Null,
+        &mut messages,
+    );
+    assert_eq!(messages, [1], "from a field in it");
+}
+
 /// A dialog says what it is by its title, however its header is built. One that
 /// takes its place is the same node, whose new title is said.
 #[test]
@@ -4793,7 +4878,7 @@ fn a_dialog_is_named_by_its_title() {
         ])
         .into();
         let ui = UserInterface::build(
-            dialog(content),
+            dialog(content, || ()),
             Size::new(400.0, 200.0),
             std::mem::take(cache),
             &mut renderer,

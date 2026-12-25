@@ -16,7 +16,7 @@ pub(super) struct State {
     /// The hand-overs of the keyboard to the pane last given it, which end if
     /// another pane is given it; see [`Cagents::hand_over_to_pane`].
     hand_overs: HandOvers,
-    /// Whether a surface, such as an account popover or the image dialog,
+    /// Whether a surface, such as an account popover or a dialog,
     /// has just answered an Escape on its own, so the key reaching the
     /// window after is spent rather than answered a second time.
     pub(super) escape_answered: bool,
@@ -1225,24 +1225,11 @@ impl Cagents {
         if let Some(task) = self.window_overlay_type_ahead(&event) {
             return (task, Projection::Full);
         }
-        if let Some(task) = self.automation_approval_key(&event, captured) {
-            return (task, Projection::Full);
-        }
-        #[cfg(target_os = "linux")]
-        if is_escape_press(&event) && self.browser_import_on_top() {
-            return (
-                self.update_browser_import(self.browser_import.escape_action()),
-                Projection::Full,
-            );
-        }
-        if let Some(task) = self.session_recovery_key_event(&event, captured) {
-            return (task, Projection::Full);
-        }
-        if let Some(task) = self.daemon_health_key_event(&event, captured) {
-            return (task, Projection::Full);
-        }
         if let keyboard::Event::ModifiersChanged(modifiers) = &event {
             self.keyboard_modifiers = *modifiers;
+        }
+        if let Some(answer) = self.dialog_key_event(&event, captured) {
+            return answer;
         }
         if let Some(answer) = self.landing_key_event(&event, captured) {
             return answer;
@@ -1270,13 +1257,6 @@ impl Cagents {
             && self.dictation_key_released(*physical_key)
         {
             return (Task::none(), Projection::Full);
-        }
-        // The viewer dialog, a modal, takes every key. Its own Escape and an
-        // open context menu's are answered in `Gallery::dialog_view`.
-        if self.chat_ui.image_dialog.is_some() {
-            return self
-                .image_key(chat_ui::images::ViewerHost::Dialog, &event)
-                .unwrap_or((Task::none(), Projection::Unchanged));
         }
         if !captured
             && !self.workspace_inputs_blocked()
@@ -1336,8 +1316,14 @@ impl Cagents {
                 Projection::Full,
             );
         }
-        // Modal key capture must not swallow the modifier release
-        // that commits an already active navigation cycle.
+        // A dialog had its say in `dialog_key_event`, and its own controls
+        // have seen the key: nothing it covers acts on one, be that the
+        // palette, a rename or the pane. The releases above go on, as what
+        // they end began before the dialog opened.
+        if self.modal_is_open() {
+            self.close_account_popups();
+            return (Task::none(), Projection::Unchanged);
+        }
         if let Some(answer) =
             self.palette_key_event_captured(&event, captured && !palette_field_entered)
         {
@@ -1380,25 +1366,6 @@ impl Cagents {
             return (self.dispatch(dismiss), Projection::Full);
         }
         if let Some(task) = self.account_key_event(&event) {
-            return (task, Projection::Full);
-        }
-        // A widget that consumed Escape has already answered it - a
-        // focused terminal clearing its selection, for one. Running the
-        // chain anyway would close the inspector behind it in the same
-        // keystroke. Global shortcuts below are deliberately exempt:
-        // `WorkspaceSurface` captures those chords itself, before any
-        // child sees them, and relies on this message to act on them.
-        // Modal dismissal follows `ModalLayer::ALL` mount precedence via
-        // `dismiss_top_modal_on_escape` so what is painted on top is always
-        // what answers Escape.
-        if is_escape_press(&event)
-            && let Some(answer) = self.dismiss_top_modal_on_escape(captured)
-        {
-            return answer;
-        }
-        if self.form_dialog_on_top()
-            && let Some(task) = self.resume_key_event(&event)
-        {
             return (task, Projection::Full);
         }
         // The pickers answer Escape on their own surfaces, back where they
@@ -1510,11 +1477,6 @@ impl Cagents {
             if let Some(task) = self.return_to_file_search() {
                 return (task, Projection::Full);
             }
-        }
-        if let Some(backwards) = is_tab_press(&event)
-            && self.dialogs.dirty_repository_close.is_some()
-        {
-            return (self.cycle_dirty_close_focus(backwards), Projection::Full);
         }
         // A chord typed at a dialog is not the workspace's to act on:
         // the close chord must not close the card behind the dialog.

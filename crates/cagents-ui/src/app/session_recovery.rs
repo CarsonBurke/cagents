@@ -222,8 +222,7 @@ impl Cagents {
                     }
                     Err(error) => self.session_recovery.error = Some(error),
                 }
-                self.session_recovery.focus = 0;
-                recovery_focus(0)
+                self.focus_recovery_cancel()
             }
             Action::Cancel if self.session_recovery.open() && !self.session_recovery.pending => {
                 self.close_session_recovery()
@@ -233,12 +232,11 @@ impl Cagents {
                     return Task::none();
                 };
                 if !self.session_recovery_review_is_current(&review) {
-                    self.session_recovery.focus = 0;
                     self.session_recovery.error = Some(
                         "This pane has changed. Cancel, then check the save notice again."
                             .into(),
                     );
-                    return recovery_focus(0);
+                    return self.focus_recovery_cancel();
                 }
                 let snapshot = self.persistent_workspace();
                 self.record_shared_chat_identities();
@@ -275,8 +273,7 @@ impl Cagents {
                         // An Enter held on Recover does not cancel what failed.
                         self.input_focus.held_key.forget();
                         self.session_recovery.error = Some(error);
-                        self.session_recovery.focus = 0;
-                        recovery_focus(0)
+                        self.focus_recovery_cancel()
                     }
                 }
             }
@@ -297,7 +294,18 @@ impl Cagents {
         if let Some(restore) = self.session_recovery.restore_keyboard_nav.take() {
             self.core.set_keyboard_nav(restore);
         }
-        self.focus_after_dialog()
+        self.focus_after_closing(ModalLayer::SessionRecovery)
+    }
+
+    /// Moves the keyboard to Cancel, or leaves it with a dialog opened over
+    /// this one, which gives it back there as it closes.
+    fn focus_recovery_cancel(&mut self) -> Task<Message> {
+        self.session_recovery.focus = 0;
+        if self.modal_covers(ModalLayer::SessionRecovery) {
+            Task::none()
+        } else {
+            recovery_focus(0)
+        }
     }
 
     pub(super) fn adopt_session_recovery_keyboard_nav(&mut self, restore: bool) -> bool {
@@ -314,9 +322,6 @@ impl Cagents {
         event: &keyboard::Event,
         captured: bool,
     ) -> Option<Task<Message>> {
-        if !self.session_recovery.open() {
-            return None;
-        }
         let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
             return None;
         };
@@ -324,9 +329,6 @@ impl Cagents {
             return Some(Task::none());
         };
         use keyboard::key::Named;
-        if *key == Named::Escape {
-            return Some(self.update_session_recovery(Action::Cancel));
-        }
         if self.session_recovery.pending {
             return Some(Task::none());
         }
@@ -965,7 +967,10 @@ mod tests {
             ),
             Some(widget::Id::new("session-recovery.cancel"))
         );
-        drop(app.session_recovery_key_event(&key(keyboard::key::Named::Escape, false), false));
+        drop(app.update(Message::KeyEvent {
+            event: key(keyboard::key::Named::Escape, false),
+            captured: false,
+        }));
         assert!(!app.modal_is_open());
         assert!(app.core.keyboard_nav());
         assert_eq!(app.durable, before);
@@ -989,6 +994,46 @@ mod tests {
             before.cards[0].kind
         );
         session.shutdown();
+    }
+
+    /// Under another dialog the question can't be seen: no key answers it,
+    /// and what it finds out leaves the keyboard with the dialog above.
+    #[test]
+    fn a_covered_ownership_recovery_takes_no_key_and_no_focus() {
+        let (_directory, mut app, card) = fixture();
+        let preparation = reply(app.update_session_recovery(open(&app, card)));
+        app.device_ui.open = true;
+        let Message::SessionRecovery(prepared) = preparation else {
+            unreachable!("the recovery's own reply")
+        };
+        let task = app.update_session_recovery(prepared);
+        assert!(app.session_recovery.review.is_some());
+        assert!(
+            iced::runtime::task::into_stream(task).is_none(),
+            "the keyboard stays in the dialog above"
+        );
+        for named in [keyboard::key::Named::Tab, keyboard::key::Named::Enter] {
+            drop(app.update(Message::KeyEvent {
+                event: key(named, false),
+                captured: false,
+            }));
+            assert!(app.session_recovery.open(), "{named:?}");
+            assert_eq!(app.session_recovery.focus, 0, "{named:?}");
+        }
+        let field = app.device_dialog_focus();
+        let escaped = dialog_ui::tests::press(
+            &mut app,
+            field,
+            dialog_ui::tests::key_press(keyboard::key::Named::Escape),
+        );
+        assert!(!app.device_ui.open);
+        assert!(app.session_recovery.open(), "one Escape closes one dialog");
+        assert_eq!(
+            super::super::tests::focused_element(app.session_recovery_dialog().unwrap(), escaped),
+            Some(widget::Id::new("session-recovery.cancel"))
+        );
+        drop(app.update_session_recovery(Action::Cancel));
+        app.session.as_mut().unwrap().shutdown();
     }
 
     #[test]

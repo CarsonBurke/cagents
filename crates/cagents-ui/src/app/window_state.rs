@@ -497,8 +497,6 @@ pub(super) struct DirtyRepositoryClose {
     pub(super) card: CardId,
     pub(super) remaining: VecDeque<CardId>,
     pub(super) intent: DirtyCloseIntent,
-    pub(super) focused: DirtyCloseControl,
-    pub(super) restore_card: Option<CardId>,
 }
 
 impl DirtyRepositoryClose {

@@ -713,10 +713,6 @@ impl Cagents {
             return Some((Task::none(), Projection::Unchanged));
         }
         let popup = self.chrome_ui.popup?;
-        if self.modal_is_open() {
-            self.chrome_ui.close();
-            return None;
-        }
         // Its keys are still the reader's, wherever they were.
         if self.chrome_ui.popup_opened_itself {
             return None;

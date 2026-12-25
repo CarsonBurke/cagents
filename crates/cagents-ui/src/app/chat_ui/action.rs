@@ -456,9 +456,6 @@ pub enum Action {
     /// What in the pane's image viewer has the keyboard now, if anything.
     ImageKeyboard(Target, Option<images::ViewerFocus>),
     CloseImage(images::ViewerHost),
-    /// The image dialog closing on its own Escape, which the window then
-    /// leaves alone rather than also closing what it returns to.
-    EscapeImageDialog,
     ImageNext(images::ViewerHost, bool),
     /// The whole picture the viewer the host shows, opened as the given
     /// serial, read for the entry the string names.
@@ -1155,7 +1152,6 @@ impl Action {
             Self::FocusImage(..) => "FocusImage",
             Self::ImageKeyboard(..) => "ImageKeyboard",
             Self::CloseImage(..) => "CloseImage",
-            Self::EscapeImageDialog => "EscapeImageDialog",
             Self::ImageNext(..) => "ImageNext",
             Self::ViewerLoaded(..) => "ViewerLoaded",
             Self::ResumeImageViewer(..) => "ResumeImageViewer",
@@ -1447,7 +1443,6 @@ impl Action {
                 // The dialog's own controls; a pane's viewer sits under a
                 // dialog like the rest of its pane.
                 | Self::CloseImage(images::ViewerHost::Dialog)
-                | Self::EscapeImageDialog
                 | Self::ImageNext(images::ViewerHost::Dialog, _)
                 | Self::ImageFit(images::ViewerHost::Dialog)
                 | Self::ImageZoom(images::ViewerHost::Dialog, _)
