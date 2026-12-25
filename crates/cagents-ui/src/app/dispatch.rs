@@ -3639,15 +3639,16 @@ impl Cagents {
                 paths,
             } => {
                 // The question is asked only where it can be answered: in
-                // the worktree the panel still shows, with no other dialog
-                // over it. Otherwise the refusal is reported like any other,
-                // rather than vanishing with the question nobody saw. A stale
-                // answer, for a mutation the panel has moved on from, is
-                // neither.
+                // the worktree the panel still shows, with no other dialog,
+                // menu or rename open. Otherwise the refusal is reported like
+                // any other, rather than vanishing with the question nobody
+                // saw. A stale answer, for a mutation the panel has moved on
+                // from, is neither.
                 // Nor is it asked long after the click, when a push or fetch
                 // held the stage back: the dialog would take the keyboard
                 // from whatever the person went on to.
                 let askable = !self.modal_is_open()
+                    && !self.chrome_ui.is_open()
                     && self.source_control_is_active(&key)
                     && !self.waited_on_remote(&key);
                 if askable {

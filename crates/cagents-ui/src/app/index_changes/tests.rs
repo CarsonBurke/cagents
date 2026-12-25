@@ -268,6 +268,27 @@ fn conflict_markers_found_after_a_push_are_reported_and_not_asked_about() {
     assert!(app.sidebar_state.pending_git_confirmation().is_some());
 }
 
+/// The question would be refused under a menu opened while the file was read,
+/// so the markers are reported instead.
+#[test]
+fn conflict_markers_found_under_a_menu_are_reported() {
+    let (mut app, key) = panel();
+    click(&mut app, &key, "conflicted", true);
+    let operation = app.source_control_mutations[&key.canonical_path].id;
+    drop(app.update_chrome(chrome_ui::Action::ToggleNewTab));
+    assert!(app.chrome_ui.is_open());
+    drop(app.update(Message::StageNeedsConfirmation {
+        key: key.clone(),
+        operation,
+        selection: selection("conflicted"),
+        paths: vec![RepoPath::parse("conflicted").unwrap()],
+    }));
+    assert!(app.sidebar_state.pending_git_confirmation().is_none());
+    assert!(app.source_control_mutations.is_empty());
+    assert!(source_control(&app).error.is_some(), "it is reported");
+    assert!(app.chrome_ui.is_open());
+}
+
 #[test]
 fn a_push_keeps_stage_clicks_and_a_commit_refuses_them() {
     let (mut app, key) = panel();
