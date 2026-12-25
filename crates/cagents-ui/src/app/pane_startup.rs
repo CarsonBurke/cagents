@@ -1597,6 +1597,17 @@ impl Cagents {
         url: Url,
         destination: LinkOpenDestination,
     ) -> Task<Message> {
+        self.open_pane_link(None, url, destination)
+    }
+
+    /// [`Self::open_link_in`], for a link the person pressed in pane
+    /// `source`.
+    pub(super) fn open_pane_link(
+        &mut self,
+        source: Option<CardId>,
+        url: Url,
+        destination: LinkOpenDestination,
+    ) -> Task<Message> {
         if url.scheme() == "file" {
             return self.open_document_link(self.placement_anchor(), url.as_str());
         }
@@ -1605,6 +1616,9 @@ impl Cagents {
         {
             return Task::none();
         }
+        let Some(login) = self.carry_login(source, &url) else {
+            return Task::none();
+        };
         let Some(Carried { url, task, .. }) =
             self.carry_device_port(url, crate::device::loopback::open)
         else {
@@ -1617,7 +1631,65 @@ impl Cagents {
                 cosmic::task::future(async move { Message::ExternalLinkOpened(opened.await) })
             }
         };
-        Task::batch([task, open])
+        Task::batch([login, task, open])
+    }
+
+    /// Lets the sign-in at `url`, pressed in pane `source`, end where it
+    /// started. A program in a device's terminal or chat waits for the
+    /// browser on its own `localhost`, so that port is carried until then.
+    /// Answers `None` once it has said why that can't be, since signing in
+    /// would come to nothing.
+    ///
+    /// Dropping the task closes the port.
+    fn carry_login(&mut self, source: Option<CardId>, url: &Url) -> Option<Task<Message>> {
+        use crate::device::loopback;
+
+        let started_there = source.is_some_and(|card| {
+            !self.card_elsewhere(card)
+                && self.card_state(card).is_some_and(|state| {
+                    matches!(state.kind, CardKind::Terminal(_) | CardKind::Chat(_))
+                })
+        });
+        let Some(device) = crate::device::selected().filter(|_| started_there) else {
+            return Some(Task::none());
+        };
+        let name = &device.name;
+        match loopback::open_login(device, url) {
+            Ok(None) => Some(Task::none()),
+            Ok(Some(loopback::OpenedLogin { port, carry })) => {
+                // The page's own address doesn't show that this opened.
+                self.status = Some(TransientNotice::success(
+                    Raised::Asked,
+                    format!(
+                        "Signing in returns to {name} through port {port} on this computer, \
+                         open for up to {} minutes.",
+                        loopback::LOGIN_LIMIT.as_secs() / 60
+                    ),
+                ));
+                Some(carry.map_or_else(Task::none, |carry| {
+                    cosmic::iced::Task::future(carry).discard()
+                }))
+            }
+            Err(loopback::LoginRefused { port, error }) => {
+                self.status = Some(if error.kind() == std::io::ErrorKind::AddrInUse {
+                    TransientNotice::error(
+                        Raised::Asked,
+                        format!(
+                            "This sign-in can't return to {name}, because port {port} is in use \
+                             on this computer. Close the program that uses it, then open the \
+                             link again."
+                        ),
+                    )
+                } else {
+                    TransientNotice::failure(
+                        Raised::Asked,
+                        format!("Couldn't open {name}'s port {port} on this computer."),
+                        error,
+                    )
+                });
+                None
+            }
+        }
     }
 
     /// Opens `url`, chosen on a page a browser pane shows.
@@ -1858,7 +1930,7 @@ impl Cagents {
         if url.scheme() == "file" {
             return self.open_document_link(anchor, url.as_str());
         }
-        self.open_link_in(url, self.settings.link_destination(gesture))
+        self.open_pane_link(source, url, self.settings.link_destination(gesture))
     }
 
     /// The link gesture held with a click: Ctrl on Linux, Command on macOS,

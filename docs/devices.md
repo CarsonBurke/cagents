@@ -393,6 +393,16 @@ open already. To see a server on this computer, use a window of this computer.
 The device's SSH server must allow forwarding (`AllowTcpForwarding`), which it
 does by default.
 
+A program on the device that signs you in through a browser, such as a cloud
+provider's CLI, waits for the browser to come back to a `localhost` port of its
+own. Click the sign-in link in that device's terminal or chat, and cagents opens
+that same port here before the page opens, so signing in ends in the program
+that asked. A notice names the port. It closes 10 seconds after the program
+answers the browser, or 5 minutes after you click the link; click it again for
+another 5 minutes. If a program on this computer uses that port already, the
+page doesn't open and a notice says so. This works only when the link itself
+names the port, in its `redirect_uri`.
+
 ## Several computers in one window
 
 With **Settings > Experiments > Show several computers in one window**, which
