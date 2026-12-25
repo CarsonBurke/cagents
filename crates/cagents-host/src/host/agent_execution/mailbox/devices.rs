@@ -481,12 +481,22 @@ impl Relays {
     }
 }
 
+/// Small margin past a shared `.down` expiry so the next retry dials cleanly
+/// after the record expires instead of hitting `.down` a millisecond early.
+const DOWN_MARGIN: Duration = Duration::from_millis(100);
+
 /// Why a connection to a device ended.
 enum Failure {
     /// The device's daemon predates the relay.
     Unsupported,
     /// The device answered with a refusal.
     Refused(ControlError),
+    /// A shared SSH `.down` record held this attempt back without dialling,
+    /// until `until`.
+    HeldDown {
+        reason: String,
+        until: std::time::SystemTime,
+    },
     Failed(String),
 }
 
@@ -509,7 +519,7 @@ impl std::fmt::Display for Failure {
                 "its cagents predates relaying mail; update it there to receive its mail here",
             ),
             Self::Refused(error) => error.fmt(f),
-            Self::Failed(error) => f.write_str(error),
+            Self::HeldDown { reason, .. } | Self::Failed(reason) => f.write_str(reason),
         }
     }
 }
@@ -541,15 +551,25 @@ fn connect(
     deadline: Instant,
     connected: impl FnOnce(Hangup) -> std::io::Result<()>,
 ) -> Result<(ControlClient, Proved), Failure> {
-    let socket = crate::device::registry()
-        .connect_saved(device)?
-        .existing_socket_path()?;
-    prove(
-        ControlClient::connect_with_hangup_before(&socket, deadline, connected)?,
-        device,
-        link,
-        deadline,
-    )
+    let endpoint = crate::device::registry().connect_saved(device)?;
+    let socket = endpoint.existing_socket_path()?;
+    let client = ControlClient::connect_with_hangup_before(&socket, deadline, connected).map_err(
+        |error| {
+            if !matches!(error, ControlError::Connect(_) | ControlError::Configure(_))
+                && let Some(until) = endpoint
+                    .existing_down_until()
+                    .filter(|&until| until > std::time::SystemTime::now())
+            {
+                Failure::HeldDown {
+                    reason: error.to_string(),
+                    until,
+                }
+            } else {
+                error.into()
+            }
+        },
+    )?;
+    prove(client, device, link, deadline)
 }
 
 /// What became of a request to a device: a refusal, which asking again
@@ -615,7 +635,8 @@ impl Pace {
 }
 
 /// Tracks consecutive connection failures to choose the pause before the next
-/// retry, resetting on a successful answer or an explicit wake.
+/// retry, resetting once a connection is proved (unless the watch itself is
+/// refused) or on an explicit wake.
 #[derive(Default)]
 struct Backoff {
     failures: u32,
@@ -630,8 +651,26 @@ impl Backoff {
         pause
     }
 
+    /// Pause until a shared `.down` record expires without counting the
+    /// skipped attempt as another failure in this watcher's own backoff.
+    fn held_down_pause(until: std::time::SystemTime, now: std::time::SystemTime) -> Duration {
+        until
+            .duration_since(now)
+            .unwrap_or_default()
+            .saturating_add(DOWN_MARGIN)
+            .clamp(FIRST_RETRY, LAST_RETRY)
+    }
+
     fn reset(&mut self) {
         self.failures = 0;
+    }
+
+    /// Resets backoff when a proved relay loses its transport before a watch
+    /// finishes, while letting repeated watch refusals keep backing off.
+    fn note_connected_end(&mut self, failure: &Failure) {
+        if !matches!(failure, Failure::Refused(_)) {
+            self.reset();
+        }
     }
 
     /// Updates the failure count after `pause_in_state` returns; returns
@@ -648,6 +687,20 @@ impl Backoff {
     }
 }
 
+fn record_hangup(control: &Control, backoff: &mut Backoff, hangup: Hangup) -> std::io::Result<()> {
+    let mut state = control.state();
+    if state.stopped {
+        return Err(std::io::Error::other("the relay stopped"));
+    }
+    // Connecting answers any kick from before; one from now on ends
+    // this connection to make it again.
+    if std::mem::take(&mut state.kicked) {
+        backoff.reset();
+    }
+    state.hangup = Some(hangup);
+    Ok(())
+}
+
 /// Relays `device`'s mail by `link` until stopped.
 fn watch(
     device: &str,
@@ -656,24 +709,36 @@ fn watch(
     host: &Weak<HostLock>,
     registry: &SharedRegistry,
 ) {
+    watch_over(
+        |deadline, ctrl, backoff| {
+            connect(device, link, deadline, |hangup| {
+                record_hangup(ctrl, backoff, hangup)
+            })
+        },
+        |pause, next_state| control.pause_in_state(pause, next_state),
+        device,
+        control,
+        host,
+        registry,
+    );
+}
+
+fn watch_over(
+    mut open: impl FnMut(Instant, &Control, &mut Backoff) -> Result<(ControlClient, Proved), Failure>,
+    mut wait: impl FnMut(Duration, RelayState) -> Pause,
+    device: &str,
+    control: &Control,
+    host: &Weak<HostLock>,
+    registry: &SharedRegistry,
+) {
     let mut backoff = Backoff::default();
     let mut said = None::<String>;
     let mut strayed = false;
     loop {
-        let connected = connect(device, link, Instant::now() + REQUEST, |hangup| {
-            let mut state = control.state();
-            if state.stopped {
-                return Err(std::io::Error::other("the relay stopped"));
-            }
-            // Connecting answers any kick from before; one from now on ends
-            // this connection to make it again.
-            if std::mem::take(&mut state.kicked) {
-                backoff.reset();
-            }
-            state.hangup = Some(hangup);
-            Ok(())
-        });
+        let connected = open(Instant::now() + REQUEST, control, &mut backoff);
+        let mut entered_connected = false;
         let ended = connected.and_then(|(mut client, proved)| {
+            entered_connected = true;
             control.set_relay_state(RelayState::Connected);
             if said.take().is_some() {
                 tracing::info!(%device, "relaying mail from the device again");
@@ -714,6 +779,13 @@ fn watch(
             control.set_relay_state(RelayState::Connecting);
             continue;
         }
+        // A proved connection that later lost its transport during a watch
+        // (including before the 120s `RELAY_WATCH` returned) starts its next
+        // backoff from `FIRST_RETRY` instead of ratcheting to `LAST_RETRY`,
+        // while repeated watch refusals still back off.
+        if entered_connected {
+            backoff.note_connected_end(&failure);
+        }
         let reason = sanitize_reason(&failure.to_string());
         if said.as_ref() != Some(&reason) {
             tracing::warn!(%device, error = %reason, "cannot relay mail from the device");
@@ -721,13 +793,17 @@ fn watch(
         }
         let (pause, next_state) = match failure {
             Failure::Unsupported => (UNSUPPORTED_RETRY, RelayState::NeedsUpdate),
+            Failure::HeldDown { until, .. } => (
+                Backoff::held_down_pause(until, std::time::SystemTime::now()),
+                RelayState::BackingOff { reason },
+            ),
             Failure::Failed(_) | Failure::Refused(_) => {
                 (backoff.next_pause(), RelayState::BackingOff { reason })
             }
         };
         // Natural retry wakeups keep `BackingOff` / `NeedsUpdate` until `prove`
         // succeeds, preserving error context and avoiding hourly flicker.
-        if !backoff.finish_pause(control.pause_in_state(pause, next_state)) {
+        if !backoff.finish_pause(wait(pause, next_state)) {
             return;
         }
     }
@@ -792,7 +868,7 @@ fn carry(
     // up the socket mid-`Acknowledge`; the next `carry` re-populates `full`
     // under `registry` before blocking in a watch again.
     control.set_full(BTreeSet::new());
-    let (mail, directory) = match answer? {
+    let (mail, directory) = match answer.map_err(answered)? {
         Some((RelayReply::Mail(mail), directory)) => (mail, directory),
         Some(_) => return Err(Failure::Failed("the device answered out of turn".into())),
         None => return Err(Failure::Unsupported),
@@ -871,10 +947,13 @@ fn carry(
         super::wake(&host);
     }
     for (lineage, ids) in taken {
-        match client.relay(
-            Relay::Acknowledge { lineage, ids },
-            Instant::now() + REQUEST,
-        )? {
+        match client
+            .relay(
+                Relay::Acknowledge { lineage, ids },
+                Instant::now() + REQUEST,
+            )
+            .map_err(answered)?
+        {
             Some(RelayReply::Acknowledged) => {}
             _ => return Err(Failure::Failed("the device answered out of turn".into())),
         }
@@ -3011,6 +3090,127 @@ mod tests {
             ),
             Pause::Stop
         );
+    }
+
+    #[test]
+    fn connected_watch_drop_resets_backoff_and_held_down_does_not_amplify_failures() {
+        let now = std::time::SystemTime::now();
+        assert_eq!(Backoff::held_down_pause(now, now), FIRST_RETRY);
+        assert_eq!(
+            Backoff::held_down_pause(now + Duration::from_secs(10), now),
+            Duration::from_secs(10) + DOWN_MARGIN
+        );
+        assert_eq!(
+            Backoff::held_down_pause(now + Duration::from_secs(3600), now),
+            LAST_RETRY
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::host::service::test_host();
+        host.lock()
+            .unwrap()
+            .install_model(Registry::at(&dir.path().join("registry.sqlite3")).unwrap());
+        let registry = super::super::registry(&host).unwrap();
+        let weak_host = Arc::downgrade(&host);
+        let control = Control::default();
+        let mut servers = Vec::new();
+        let mut open_client = |client_id: u64, drop_stream: bool| {
+            let (stream, peer) = UnixStream::pair().unwrap();
+            let server_host = host.clone();
+            servers.push(std::thread::spawn(move || {
+                serve_fixture_user(peer, client_id, server_host);
+            }));
+            let client = ControlClient::from_stream(stream).unwrap();
+            let hangup = client.hangup().unwrap();
+            if drop_stream {
+                hangup.hang_up();
+            }
+            (client, hangup)
+        };
+        let proved = Proved {
+            link: link(1),
+            peer: uuid::Uuid::nil(),
+        };
+
+        let mut attempt = 0u32;
+        let mut pauses = Vec::new();
+
+        watch_over(
+            |_deadline, ctrl, backoff| {
+                attempt += 1;
+                match attempt {
+                    // 1..=3: ordinary connect failures escalate 2s -> 4s -> 8s.
+                    1..=3 => Err(Failure::Failed("unreachable".into())),
+                    // 4..=5: cached shared `.down` rejections wait out `.down`
+                    // without advancing `backoff.failures` past 3.
+                    4..=5 => Err(Failure::HeldDown {
+                        reason: "cached down".into(),
+                        until: std::time::SystemTime::now() + Duration::from_secs(15),
+                    }),
+                    // 6..=11: ordinary connect failures continue from failures=3
+                    // (16s -> 32s -> 64s -> 128s -> 256s -> LAST_RETRY 300s).
+                    6..=11 => Err(Failure::Failed("still unreachable".into())),
+                    // 12..=13: connect + prove succeeds (`Connected`), then the
+                    // watch stream drops before `RELAY_WATCH` returns -> resets
+                    // backoff to `FIRST_RETRY` (2s) every time instead of
+                    // ratcheting to `LAST_RETRY`.
+                    12..=13 => {
+                        let (client, hangup) = open_client(100 + u64::from(attempt), true);
+                        record_hangup(ctrl, backoff, hangup).unwrap();
+                        Ok((client, proved))
+                    }
+                    // 14..=15: connect succeeds, then remote refuses the watch
+                    // itself (`PermissionDenied` -> `Failure::Refused`) -> keeps
+                    // escalating backoff (4s -> 8s).
+                    14..=15 => {
+                        let (client, hangup) = open_client(100 + u64::from(attempt), false);
+                        record_hangup(ctrl, backoff, hangup).unwrap();
+                        Ok((client, proved))
+                    }
+                    _ => unreachable!("test stops after attempt 15"),
+                }
+            },
+            |pause, next_state| {
+                let before_pause = control.state().relay_state.clone();
+                control.set_relay_state(next_state);
+                pauses.push((pause, before_pause));
+                if pauses.len() == 15 {
+                    Pause::Stop
+                } else {
+                    Pause::TimedOut
+                }
+            },
+            "desktop",
+            &control,
+            &weak_host,
+            &registry,
+        );
+
+        for server in servers {
+            server.join().unwrap();
+        }
+
+        assert_eq!(attempt, 15);
+        assert_eq!(pauses.len(), 15);
+        assert_eq!(pauses[0].0, FIRST_RETRY);
+        assert_eq!(pauses[1].0, FIRST_RETRY * 2);
+        assert_eq!(pauses[2].0, FIRST_RETRY * 4);
+        for (pause, _) in &pauses[3..=4] {
+            assert!(
+                (Duration::from_secs(14)..=Duration::from_secs(16)).contains(pause),
+                "unexpected held-down pause: {pause:?}"
+            );
+        }
+        assert_eq!(pauses[5].0, FIRST_RETRY * 8);
+        assert_eq!(pauses[6].0, FIRST_RETRY * 16);
+        assert_eq!(pauses[7].0, FIRST_RETRY * 32);
+        assert_eq!(pauses[8].0, FIRST_RETRY * 64);
+        assert_eq!(pauses[9].0, FIRST_RETRY * 128);
+        assert_eq!(pauses[10].0, LAST_RETRY);
+        assert_eq!(pauses[11], (FIRST_RETRY, RelayState::Connected));
+        assert_eq!(pauses[12], (FIRST_RETRY, RelayState::Connected));
+        assert_eq!(pauses[13], (FIRST_RETRY * 2, RelayState::Connected));
+        assert_eq!(pauses[14], (FIRST_RETRY * 4, RelayState::Connected));
     }
 
     #[test]

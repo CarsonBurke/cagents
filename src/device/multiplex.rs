@@ -1650,7 +1650,7 @@ fn run_noticing(
                             start_after = Some(now + DIAL_POLL);
                             break;
                         }
-                        Admission::Down(reason) => {
+                        Admission::Down(reason, retry_after) => {
                             // Found down by a recent dial, here or in another
                             // process: say so at once rather than dial again.
                             admitting_since = None;
@@ -1658,6 +1658,7 @@ fn run_noticing(
                             replace_after = Some(now + REPLACE_RETRY);
                             let failure = StreamFailure {
                                 unreachable: Some(reason),
+                                down_until: Some(retry_after),
                                 ..StreamFailure::default()
                             };
                             let carrier = transport.carrier.diagnostics();

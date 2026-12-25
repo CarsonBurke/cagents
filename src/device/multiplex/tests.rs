@@ -617,9 +617,11 @@ fn a_dial_that_finds_the_device_down_records_it_and_a_greeting_clears_it() {
         destination().down_reason(SystemTime::now()).as_deref(),
         Some(reason)
     );
+    let now = SystemTime::now();
     assert!(matches!(
-        destination().admission(true, None, || true, SystemTime::now()),
-        Admission::Down(UnreachableReason::Reported(recorded)) if recorded == reason
+        destination().admission(true, None, || true, now),
+        Admission::Down(UnreachableReason::Reported(recorded), retry_after)
+            if recorded == reason && retry_after > now
     ));
 
     // A session the device greets, here or in another process.
@@ -1057,6 +1059,66 @@ fn an_unattended_replacement_on_an_explicit_bridge_honors_down_backoff() {
     held.store(false, Ordering::SeqCst);
 }
 
+/// A stream rejected by a shared `.down` record carries `down_until` on its
+/// `StreamFailure`, and subsequent non-down streams on the same unattended
+/// bridge clear it back to `None`.
+#[test]
+fn admission_down_records_down_until_and_clears_on_subsequent_stream() {
+    let runtime = tempfile::tempdir().unwrap();
+    let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
+    let reason = "connect to host fixture port 22: Connection timed out";
+    let now = SystemTime::now();
+    destination()
+        .record_down(reason, now - Duration::from_secs(15), now)
+        .unwrap();
+
+    let absent = Arc::new(AtomicBool::new(false));
+    let absent_for_device = absent.clone();
+    let unattended = Bridge::admitted_by(
+        CarrierDiagnostics::Ssh,
+        Some(destination()),
+        true,
+        move |_| {
+            let flag = absent_for_device.clone();
+            Ok(device(Arc::new(move || {
+                if flag.load(Ordering::SeqCst) {
+                    Err(Refusal::Absent)
+                } else {
+                    echo_daemon()
+                }
+            })))
+        },
+    );
+
+    let mut blocked = unattended.connect();
+    assert_eq!(blocked.read(&mut [0]).unwrap(), 0);
+    let stream = unattended.transport.newest_stream().unwrap();
+    let failure = stream.failure();
+    assert!(
+        failure.down_until.is_some_and(|until| until > now),
+        "expected future down_until, got {:?}",
+        failure.down_until
+    );
+    assert!(!failure.daemon_missing);
+    assert_eq!(unattended.sessions.load(Ordering::SeqCst), 0, "no dial");
+
+    // Once the shared `.down` record is cleared, a succeeding stream dials
+    // normally and leaves `down_until == None`.
+    destination().clear_down(SystemTime::now());
+    round_trip(&mut unattended.connect(), b"back online");
+    assert_eq!(unattended.sessions.load(Ordering::SeqCst), 1);
+    let recovered = unattended.transport.newest_stream().unwrap();
+    assert_eq!(recovered.failure().down_until, None);
+
+    // A later non-down refusal also reports `down_until == None`.
+    absent.store(true, Ordering::SeqCst);
+    let mut refused = unattended.connect();
+    assert_eq!(refused.read(&mut [0]).unwrap(), 0);
+    let absent_stream = unattended.transport.newest_stream().unwrap();
+    let absent_failure = absent_stream.failure();
+    assert!(absent_failure.daemon_missing);
+    assert_eq!(absent_failure.down_until, None);
+}
 /// A connection made while another process dials the device waits for that
 /// dial rather than making its own.
 #[test]
