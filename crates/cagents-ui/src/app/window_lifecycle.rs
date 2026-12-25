@@ -890,7 +890,14 @@ impl Cagents {
             let result = tokio::task::spawn_blocking(move || {
                 flush
                     .recv_timeout(Duration::from_secs(20))
-                    .map_err(|error| format!("Saving didn't finish: {error}"))?
+                    .map_err(|error| match error {
+                        std::sync::mpsc::RecvTimeoutError::Timeout => {
+                            "The disk didn't answer in time.".to_owned()
+                        }
+                        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                            "Saving stopped before it finished.".to_owned()
+                        }
+                    })?
             })
             .await
             .unwrap_or_else(|error| Err(format!("Saving didn't finish: {error}")));

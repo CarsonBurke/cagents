@@ -1679,12 +1679,22 @@ impl Cagents {
             // question. Persist through the usual exit while it can finish.
             Message::TerminationRequested => self.commit_application_exit(None),
             Message::CloseWithoutSaving => {
-                if self.dialogs.transient_work_close.is_none()
-                    || self.dialogs.close_save_error.take().is_none()
-                {
+                let Some(window) = self
+                    .dialogs
+                    .transient_work_close
+                    .filter(|_| self.dialogs.close_save_error.is_some())
+                else {
                     return Task::none();
+                };
+                // Saving can take a while, and what was begun meanwhile has a
+                // question of its own.
+                if self.window_close_transient_blocker().is_some()
+                    || self.dirty_window_editors().next().is_some()
+                {
+                    return self.request_window_close(window);
                 }
                 self.dialogs.transient_work_close = None;
+                self.dialogs.close_save_error = None;
                 self.close_application(None)
             }
             Message::CancelTransientWorkClose => {

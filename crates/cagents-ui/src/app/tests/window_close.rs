@@ -218,6 +218,22 @@ fn window_close_keeps_the_window_if_the_writer_is_unavailable() {
     // Trying again asks again, and the person can always leave.
     drop(app.update(Message::WindowCloseRequested(window)));
     assert!(app.window_exit.exit.is_none());
+    assert!(app.dialogs.close_save_error.is_some());
+
+    // What was typed since the save began is asked about by itself.
+    app.automation_ui.update(crate::automation_ui::Action::New);
+    app.automation_ui
+        .update(crate::automation_ui::Action::Field(
+            crate::automation_ui::Field::Name,
+            "Typed while saving".into(),
+        ));
+    drop(app.update(Message::CloseWithoutSaving));
+    assert!(app.window_exit.exit.is_none());
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+    assert!(app.dialogs.close_save_error.is_none());
+    assert!(app.automation_ui.discard_draft_before_close());
+
+    drop(app.update(Message::WindowCloseRequested(window)));
     drop(app.update(Message::CloseWithoutSaving));
     assert_eq!(app.window_exit.exit.unwrap().closing, Some(window));
 }
