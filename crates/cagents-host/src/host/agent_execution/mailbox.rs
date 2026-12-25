@@ -645,7 +645,9 @@ pub(super) fn run_stays_unsaid(
 
 /// Whether nothing runs `agent`'s conversation, in `session`, since someone
 /// closed it, so that no other session's message opens it again. One the person
-/// sent does, along with those that wait before it.
+/// sent does, along with those that wait before it. A message doesn't say
+/// whether its sender wrote it to set the agent to work or only to report to
+/// it, so a session that may opens the conversation with `cagents resume`.
 fn stays_closed(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -729,7 +731,10 @@ fn to_agent(
     if !ahead_of_prompt && stays_closed(host, registry, &agent, session, lineage)? {
         return Ok(AgentDelivery::Conversation(Some(Handoff::Held {
             agent: agent.id,
-            reason: "The person closed its conversation; it receives the message once that is open again".into(),
+            reason: format!(
+                "The person closed its conversation; it receives the message once that is open again. The person, whoever started it or an agent with Full approvals opens it with `cagents resume {}`",
+                agent.id
+            ),
         })));
     }
     // What the person wrote for its conversation goes first, and the message

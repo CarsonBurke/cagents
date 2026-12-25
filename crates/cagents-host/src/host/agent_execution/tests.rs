@@ -12939,6 +12939,107 @@ fn a_message_to_a_stopped_agent_that_cannot_reopen_waits_and_says_why() {
     }
 }
 
+/// Ends the provider of `agent`, whose process is `pid`, and closes the
+/// agent's pane as the person does, which leaves its record open.
+fn end_and_close(host: &SharedHost, agent: &crate::agent_execution::Agent, pid: libc::pid_t) {
+    let session = chat_of(host, agent.id);
+    let handle = host.lock().unwrap().chats[&session].handle();
+    // SAFETY: the PID names the agent's own provider, which is still running
+    // until this signal ends it.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    eventually(|| handle.is_completed(), "the provider never exited");
+    registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::SeedView {
+            scope: agent.placement.clone(),
+            panes: Vec::new(),
+            closed: vec![crate::model::CardId::from_uuid(agent.id.as_uuid())],
+        })
+        .unwrap();
+}
+
+/// The process of the provider the fixture started last.
+fn provider_pid(root: &Path) -> libc::pid_t {
+    std::fs::read_to_string(root.join("provider-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// A message says nothing of whether it is to set its recipient to work, so
+/// one from an agent with Full approvals waits too, and names the command
+/// with which that agent opens the conversation. The agent then takes it.
+#[test]
+fn a_full_agent_opens_a_closed_conversation_for_its_message_with_resume() {
+    use crate::agent_execution::mailbox::{Handoff, Outgoing, State as Delivery, To};
+    if isolated("a_full_agent_opens_a_closed_conversation_for_its_message_with_resume").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let closed = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, closed.run.id).state, State::Succeeded);
+    let agent = closed.agent.id;
+    let pid = provider_pid(path.parent().unwrap());
+    let mut full = request;
+    let Destination::New(spec) = &mut full.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("bypassPermissions".into());
+    full.idempotency_key = "full".into();
+    let full = submit(&host, &Authority::default(), full).unwrap();
+    assert_eq!(settled(&host, full.run.id).state, State::Succeeded);
+    let sender = agent_authority(&host, full.agent.id);
+    end_and_close(&host, &closed.agent, pid);
+
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let Reply::Handed(sent) = process(
+        &host,
+        sender.clone(),
+        Operation::Deliver(Outgoing {
+            to: To::Session(agent.to_string()),
+            body: "Carry on".into(),
+            wait_ms: None,
+        }),
+    )
+    .unwrap() else {
+        panic!("expected a handed receipt");
+    };
+    let resume = format!("cagents resume {agent}");
+    assert!(
+        matches!(&sent.agent, Some(Handoff::Held { reason, .. }) if reason.contains(&resume)),
+        "{sent:?}"
+    );
+    courier.wake_and_wait_for_scan();
+    let registry = registry(&host).unwrap();
+    let message = || {
+        registry
+            .lock()
+            .unwrap()
+            .message(sent.delivery.sent.message.id)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(message().state, Delivery::Pending);
+
+    process(&host, sender, Operation::Resume(agent.to_string())).unwrap();
+    courier.wake_and_wait_for_scan();
+    eventually(
+        || message().state != Delivery::Pending,
+        "the agent never took the message once its conversation was open",
+    );
+    // The person's agent took it as its run, and is still theirs.
+    let latest = registry.lock().unwrap().latest_agent_run(agent).unwrap();
+    assert_ne!(latest.id, closed.run.id);
+    assert_eq!(
+        registry.lock().unwrap().agent(agent).unwrap().origin,
+        Origin::User
+    );
+    drop(courier);
+}
+
 /// The parent's provider ended and the person then closed its pane, which leaves
 /// its record open.
 #[test]
@@ -12952,13 +13053,7 @@ fn a_childs_report_does_not_start_a_parent_the_person_closed() {
     let parent = submit(&host, &Authority::default(), request.clone()).unwrap();
     assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
     let agent = parent.agent.id;
-    let session = chat_of(&host, agent);
-    let handle = host.lock().unwrap().chats[&session].handle();
-    let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let pid = provider_pid(root);
     let child = submit(
         &host,
         &agent_authority(&host, agent),
@@ -12969,20 +13064,8 @@ fn a_childs_report_does_not_start_a_parent_the_person_closed() {
     )
     .unwrap();
     assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
-    // SAFETY: the PID names the parent's own provider, which is still running
-    // until this signal ends it.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    eventually(|| handle.is_completed(), "the provider never exited");
+    end_and_close(&host, &parent.agent, pid);
     let registry = registry(&host).unwrap();
-    registry
-        .lock()
-        .unwrap()
-        .apply(&ModelEdit::SeedView {
-            scope: parent.agent.placement.clone(),
-            panes: Vec::new(),
-            closed: vec![crate::model::CardId::from_uuid(agent.as_uuid())],
-        })
-        .unwrap();
     let latest = || registry.lock().unwrap().latest_agent_run(agent).unwrap().id;
 
     let courier = mailbox::Courier::start(&host).unwrap();
