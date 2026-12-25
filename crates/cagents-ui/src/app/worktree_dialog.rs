@@ -123,9 +123,21 @@ impl WorktreeInputError {
                 WorktreeField::Branch,
                 invalid_value(detail, &draft.branch, "branch name"),
             ),
-            ValidationError::BranchCheckedOut { path, missing, .. } => Self {
+            ValidationError::BranchCheckedOut {
+                branch,
+                path,
+                missing,
+            } => Self {
                 existing: (!missing).then(|| path.clone()),
-                ..Self::at(WorktreeField::Branch, punctuated(&error.to_string()))
+                ..Self::at(
+                    WorktreeField::Branch,
+                    punctuated(&ValidationError::branch_checked_out(
+                        branch,
+                        &super::display_path(path),
+                        path,
+                        *missing,
+                    )),
+                )
             },
             ValidationError::InvalidBase(detail) => Self::at(
                 WorktreeField::Base,
@@ -178,10 +190,11 @@ fn invalid_value(detail: &str, typed: &str, noun: &str) -> String {
     }
 }
 
-/// A message ending as a sentence does.
-fn punctuated(message: &str) -> String {
+/// A message ending as a sentence does. The last of several lines is a command
+/// to run, which a full stop would change.
+pub(super) fn punctuated(message: &str) -> String {
     let mut message = message.trim().to_owned();
-    if !message.is_empty() && !message.ends_with(['.', '!', '?']) {
+    if !message.is_empty() && !message.contains('\n') && !message.ends_with(['.', '!', '?']) {
         message.push('.');
     }
     message
@@ -570,15 +583,36 @@ impl Cagents {
         }
     }
 
+    /// The folder whose setup the open dialog shows: the project's main
+    /// checkout where the sidebar found it apart from the Git directory that
+    /// keys the project, since that directory may not say where it is.
+    fn worktree_setup_source(&self, dialog: &WorktreeDialog) -> PathBuf {
+        self.sidebar_model
+            .project(dialog.project_id)
+            .filter(|project| project.repository == dialog.repository && project.is_relocated())
+            .map_or(dialog.repository.as_path(), |project| {
+                project.primary_worktree()
+            })
+            .to_path_buf()
+    }
+
     /// Asks the repository's computer what the open dialog shows about it.
     fn load_worktree_project(&mut self) -> Task<Message> {
         let managed_directory = self.settings.managed_worktree_directory.clone();
+        let Some(repository) = self
+            .dialogs
+            .worktree
+            .as_ref()
+            .map(|dialog| self.worktree_setup_source(dialog))
+        else {
+            return Task::none();
+        };
         let Some(dialog) = &mut self.dialogs.worktree else {
             return Task::none();
         };
         let token = CancellationToken::new();
         dialog.setup_probe = Some(token.clone());
-        let (dialog, repository) = (dialog.id, dialog.repository.clone());
+        let dialog = dialog.id;
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 worktree_creation::load_project(&repository, managed_directory, &token)
@@ -1149,6 +1183,8 @@ impl Cagents {
                     || {
                         design::caption(format!(
                             "Default parent: {}. Relative paths start at the repository root.",
+                            // Whole, as it may be typed into the field above,
+                            // where ~ would be a folder of that name.
                             dialog
                                 .default_parent
                                 .as_deref()
@@ -1494,13 +1530,11 @@ fn worktree_setup_section<'a>(
             widget::container(
                 widget::column::with_children(vec![
                     design::heading("Worktree setup (.cagents/worktree.toml)").into(),
-                    widget::text::caption(format!(
-                        "Config is invalid and will be skipped: {message}"
-                    ))
-                    .size(design::TEXT_CAPTION)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into(),
+                    widget::text::caption(format!("Setup will be skipped: {message}"))
+                        .size(design::TEXT_CAPTION)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .class(cosmic::theme::Text::Custom(design::warning_text))
+                        .into(),
                 ])
                 .spacing(space::XS),
             )
@@ -1914,13 +1948,8 @@ mod tests {
                     app.sidebar_model.project(project).unwrap().worktrees.len(),
                     count
                 );
-                assert!(
-                    app.status
-                        .as_ref()
-                        .unwrap()
-                        .message
-                        .contains("changed while it was being made")
-                );
+                let said = &app.notices.recent().next().unwrap().notice.message;
+                assert!(said.contains("changed while it was being made"), "{said}");
             }
             if matches!(boundary, "submit" | "resolved") {
                 assert!(app.worktree_operations.is_empty());
@@ -2216,6 +2245,106 @@ mod tests {
         assert!(app.worktree_operations.contains_key(&retry));
     }
 
+    /// The messages of the notices the status bar still says.
+    fn answers(app: &Cagents) -> Vec<String> {
+        app.notices
+            .answers()
+            .map(|entry| entry.notice.message.clone())
+            .collect()
+    }
+
+    /// The notices whose key is of a creation.
+    fn creation_notices(app: &Cagents) -> usize {
+        app.notices
+            .recent()
+            .filter(|entry| matches!(entry.notice.key, Some(NoticeKey::WorktreeCreate(_))))
+            .count()
+    }
+
+    /// The row of a failed creation can be out of sight, so a notice names the
+    /// branch and the reason, and leads back to what was typed. It goes once
+    /// that is created again.
+    #[test]
+    fn a_failed_creation_is_told_wherever_the_person_is() {
+        let Fixture {
+            mut app, project, ..
+        } = fixture();
+        let _ = app.update(Message::CancelDialog);
+        let id = OperationId::new();
+        let draft = WorktreeDraft::branch("feature/one");
+        let _ = app.start_worktree_operation(project, request(id), Some(draft.clone()));
+        assert_eq!(creation_notices(&app), 0);
+        not_created(
+            &mut app,
+            id,
+            "Preparing worktree\nfatal: the disk is full\n\nwhile writing",
+        );
+
+        assert_eq!(
+            answers(&app),
+            ["Couldn't create a worktree for feature/one: fatal: the disk is full."]
+        );
+        let entry = app.notices.answers().next().unwrap();
+        assert_eq!(
+            entry.notice.details.as_deref(),
+            Some("Preparing worktree\nwhile writing")
+        );
+        assert_eq!(entry.notice.severity, NoticeSeverity::Error);
+        assert_eq!(app.logged_actions(entry).len(), 1);
+
+        let _ = app.update(Message::Sidebar(SidebarAction::EditWorktreeOperation(id)));
+        assert_eq!(dialog(&app).draft, draft);
+        let _ = app.update(Message::SubmitWorktree);
+        assert_eq!(creation_notices(&app), 1, "nothing was created again yet");
+        let retry = resolution(&app);
+        let _ = app.update(Message::WorktreeInputResolved {
+            project_id: project,
+            operation_id: retry,
+            result: Ok(Box::new(request(retry))),
+        });
+        assert_eq!(creation_notices(&app), 0);
+    }
+
+    /// The Worktrees pane's row says the reason too: once it was read there
+    /// the status bar stops, and Notices keeps it until the row is dismissed.
+    #[test]
+    fn a_failed_creation_read_on_its_row_leaves_the_status_bar() {
+        let Fixture {
+            mut app, project, ..
+        } = fixture();
+        let _ = app.update(Message::CancelDialog);
+        let id = OperationId::new();
+        let _ = app.start_worktree_operation(
+            project,
+            request(id),
+            Some(WorktreeDraft::branch("feature/one")),
+        );
+        not_created(&mut app, id, "network");
+        drop(app.update_worktrees_ui(crate::worktrees_ui::Action::CreationReasonShown(id)));
+        assert_eq!(answers(&app), Vec::<String>::new());
+        assert_eq!(creation_notices(&app), 1);
+
+        let _ = app.dismiss_worktree_operation(id);
+        assert_eq!(creation_notices(&app), 0);
+    }
+
+    #[test]
+    fn a_cancelled_creation_raises_no_notice() {
+        let Fixture {
+            mut app, project, ..
+        } = fixture();
+        let _ = app.update(Message::CancelDialog);
+        let id = OperationId::new();
+        let _ = app.start_worktree_operation(
+            project,
+            request(id),
+            Some(WorktreeDraft::branch("feature/one")),
+        );
+        let _ = app.cancel_worktree_operation(id);
+        not_created(&mut app, id, "termination requested before Git");
+        assert_eq!(creation_notices(&app), 0);
+    }
+
     /// Only a creation the journal settled as not created is offered back:
     /// any other ending may have left something behind.
     #[test]
@@ -2232,6 +2361,12 @@ mod tests {
         );
         let _ = app.finish_worktree_operation(id, 1, Err("worker lost".into()));
         assert!(!app.sidebar_model.projects[0].operations[0].reopenable);
+        let entry = app.notices.answers().next().unwrap();
+        assert_eq!(
+            entry.notice.message,
+            "Couldn't confirm that a worktree for feature/one was created: worker lost."
+        );
+        assert!(app.logged_actions(entry).is_empty());
         let _ = app.update(Message::Sidebar(SidebarAction::RetryWorktreeOperation(id)));
         assert!(app.dialogs.worktree.is_none());
     }
@@ -2284,6 +2419,13 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_ends_a_refusal_is_shown_as_it_is_to_be_run() {
+        let refusal = Refusal::Other("Run this, then try again:\ntouch /mnt/disk".into());
+        let shown = WorktreeInputError::from_resolution(&refusal, &WorktreeDraft::branch("main"));
+        assert_eq!(shown.message.lines().last(), Some("touch /mnt/disk"));
+    }
+
+    #[test]
     fn resolution_failures_name_the_field_that_has_to_change() {
         let typed = WorktreeDraft::branch("main");
         let read = |error: ValidationError, draft: &WorktreeDraft| {
@@ -2300,7 +2442,35 @@ mod tests {
         assert_eq!(checked_out.field, Some(WorktreeField::Branch));
         assert_eq!(
             checked_out.message,
-            "main is already checked out at /repo, but that folder is gone. `git worktree prune` frees the branch."
+            "main is already checked out at /repo, but that folder is gone. `git worktree remove /repo` frees the branch."
+        );
+        let quoted = ValidationError::BranchCheckedOut {
+            branch: "main".into(),
+            path: "/my work/it's".into(),
+            missing: true,
+        };
+        assert!(
+            read(quoted, &typed)
+                .message
+                .ends_with(r"`git worktree remove '/my work/it'\''s'` frees the branch.")
+        );
+        // The place is written as elsewhere in the app, but a command is to be
+        // pasted, where a quoted ~ would mean nothing.
+        let home = crate::ui_controls::home_folder().expect("tests run with a home directory");
+        let path = home.join("my work");
+        let at_home = ValidationError::BranchCheckedOut {
+            branch: "main".into(),
+            path: path.clone(),
+            missing: true,
+        };
+        let message = read(at_home, &typed).message;
+        assert!(
+            message.starts_with("main is already checked out at ~/my work, but"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("remove '{}'`", path.display())),
+            "{message}"
         );
         assert_eq!(checked_out.existing, None);
         let occupied = read(ValidationError::DestinationOccupied, &typed);
@@ -3299,6 +3469,38 @@ mod tests {
             })),
         }));
         assert!(row(&app).detail.contains("Created"));
+    }
+
+    /// The Git directory of a `--separate-git-dir` project doesn't say where
+    /// its checkout, and so its setup file, is. The sidebar found it.
+    #[test]
+    fn setup_is_looked_for_in_the_main_checkout_the_sidebar_found() {
+        let Fixture {
+            mut app,
+            project,
+            _state,
+        } = fixture();
+        let row = app
+            .sidebar_model
+            .projects
+            .iter()
+            .position(|row| row.id == project)
+            .unwrap();
+        assert_eq!(
+            app.worktree_setup_source(dialog(&app)),
+            PathBuf::from("/repo")
+        );
+        app.sidebar_model.projects[row].primary = Some("/work/checkout".into());
+        assert_eq!(
+            app.worktree_setup_source(dialog(&app)),
+            PathBuf::from("/work/checkout")
+        );
+        // A creation opened again keeps the repository it was asked for.
+        app.sidebar_model.projects[row].repository = "/another".into();
+        assert_eq!(
+            app.worktree_setup_source(dialog(&app)),
+            PathBuf::from("/repo")
+        );
     }
 
     #[test]

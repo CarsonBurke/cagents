@@ -375,6 +375,11 @@ mod tests {
 
     /// A chat a new window could not reach, on screen.
     fn unconnected(provider: Provider) -> (Cagents, CardId, Target) {
+        refused(provider, chat::StartFailure::retry(REASON))
+    }
+
+    /// A chat whose restore into a new window ended in `failure`, on screen.
+    fn refused(provider: Provider, failure: chat::StartFailure) -> (Cagents, CardId, Target) {
         let (mut app, card, _) = live_app_for(provider, Some(THREAD));
         // No pane is on screen until the window has a size.
         drop(app.update(Message::Viewport {
@@ -391,7 +396,7 @@ mod tests {
         app.chat_ui.drafts.insert(card, "Kept words".into());
         drop(app.open_chat(card, session, chat::Intent::Restore));
         let attempt = chat_runtime_attempt(&app, card);
-        answer_start(&mut app, attempt, Err(chat::StartFailure::retry(REASON)));
+        answer_start(&mut app, attempt, Err(failure));
         let target = chat_runtime(&app, card).target;
         (app, card, target)
     }
@@ -494,6 +499,44 @@ mod tests {
                 .failure_preview(&key)
                 .expect("the opened reason");
             assert!(preview.contains(REASON), "{preview}");
+        }
+    }
+
+    /// A new window shows what was said and typed in a chat that stopped with
+    /// its service, beside Reopen, which is what starts it again.
+    #[test]
+    fn a_chat_that_stopped_shows_its_saved_conversation_beside_reopen() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let (mut app, card, _) = refused(
+                provider,
+                chat::StartFailure {
+                    message: "fixture: nothing runs it any more".into(),
+                    recovery: chat::Recovery::DaemonLost,
+                },
+            );
+            let view = opening(&app, card);
+            let handle = saved(&app, card, page("The shed is tidy."));
+            answer(&mut app, view, Ok(handle));
+            preparation::drain_fixture(chat_runtime_mut(&mut app, card));
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.disconnected);
+            assert_eq!(runtime.snapshot.items.len(), 2);
+            assert_eq!(runtime.composer.text().trim_end(), "Kept words");
+            assert_eq!(
+                runtime.stopped(false, false).primary,
+                Some((blocked_recovery::REOPEN_LABEL, stopped::Press::Reopen, true))
+            );
+            let session = runtime.session.clone();
+            assert!(app.chat_ui.attempt(card).is_none());
+
+            drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+            let reopened = app.chat_ui.attempt(card).expect("the reader's reopen");
+            assert_eq!(reopened.intent, chat::Intent::RetryStart);
+            assert_eq!(reopened.session, session);
+            assert_eq!(
+                chat_runtime(&app, card).composer.text().trim_end(),
+                "Kept words"
+            );
         }
     }
 

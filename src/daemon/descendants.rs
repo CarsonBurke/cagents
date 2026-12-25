@@ -5,7 +5,10 @@
 //! members of their groups and sessions. It cannot recover a child that
 //! changed session and was orphaned before any observation. A watched root
 //! that never forked is the one case that can prove exact absence.
-use super::holder_registry::Process;
+use super::{
+    holder_registry::Process,
+    hosted_work::{HostedWork, Row, note_left},
+};
 use crate::{pinned_process::PinnedProcess, process::table};
 use std::{
     collections::BTreeMap,
@@ -33,6 +36,12 @@ pub struct Tracker {
     custody_marker: Option<Vec<u8>>,
     reaped_exit_event: bool,
     lost_coverage: bool,
+    /// Whether the last census could tell the daemon and the sessions it
+    /// hosts from this root's work, so that `tracked` holds none of them.
+    hosted_apart: bool,
+    /// What the last census left out of this root's work only because it may
+    /// be hosted, and why.
+    suspected: BTreeMap<i32, &'static str>,
 }
 
 impl Tracker {
@@ -139,6 +148,8 @@ impl Tracker {
             custody_marker,
             reaped_exit_event: false,
             lost_coverage: false,
+            hosted_apart: false,
+            suspected: BTreeMap::new(),
         };
         tracker.watch(pid)?;
         Ok(tracker)
@@ -423,6 +434,7 @@ impl Tracker {
         include_marker: bool,
         settle: bool,
     ) -> (Vec<table::Record>, Option<io::Error>) {
+        self.hosted_apart = false;
         self.tracked
             .retain(|_, previous| match Process::read(previous.pid) {
                 Ok(current) => current == *previous,
@@ -482,6 +494,31 @@ impl Tracker {
                 io::Error::new(io::ErrorKind::WouldBlock, "process changed during census")
             });
         }
+        // A daemon this root's work started, and the sessions that daemon
+        // hosts, are nobody's descendants to stop. Read after the table: a
+        // session is registered before its command starts.
+        let table: Vec<_> = records
+            .iter()
+            .map(|record| Row {
+                pid: record.bsd.pbsi_pid as i32,
+                parent: record.bsd.pbsi_ppid as i32,
+                group: record.bsd.pbsi_pgid as i32,
+                session: record.session,
+                // Only this user's processes can be hosted.
+                start: record.start.filter(|_| record.bsd.pbsi_ruid == owner),
+            })
+            .collect();
+        let apart = HostedWork::read().apart(&table, [self_pid, self.root.pid]);
+        records.retain(|record| !apart.contains_key(&(record.bsd.pbsi_pid as i32)));
+        let suspected: Vec<_> = table
+            .iter()
+            .filter_map(|row| {
+                let reason = (*apart.get(&row.pid)?)?;
+                Some((row, self.tracked.contains_key(&row.pid), reason))
+            })
+            .collect();
+        self.tracked.retain(|pid, _| !apart.contains_key(pid));
+        self.hosted_apart = true;
         let mut boundaries = self.tracked.clone();
         boundaries.insert(self.root.pid, self.root.clone());
         boundaries.retain(|_, process| process.is_current());
@@ -558,6 +595,19 @@ impl Tracker {
                 self.record_descendant(Process { pid, start }, &mut boundaries, &mut failure);
             }
             if boundaries.len() == before {
+                // Every suspect of this user is apart; only those that
+                // would have been this root's work say anything of it.
+                self.suspected = suspected
+                    .into_iter()
+                    .filter(|(row, tracked, _)| {
+                        *tracked
+                            || [Some(row.parent), Some(row.group), row.session]
+                                .into_iter()
+                                .flatten()
+                                .any(|id| boundaries.contains_key(&id))
+                    })
+                    .map(|(row, _, reason)| (row.pid, reason))
+                    .collect();
                 return (records, failure);
             }
         }
@@ -595,10 +645,16 @@ impl Tracker {
         }
     }
 
-    /// Stop all still-observable exact descendants. Darwin's process pin
+    /// Stop all still-observable exact descendants, or none while the daemon
+    /// and the sessions it hosts can't be told from them. Darwin's process pin
     /// documents the residual check-to-signal interval for non-children.
     pub(crate) fn stop(&mut self) -> io::Result<bool> {
         let mut failure = self.census().err();
+        if !self.hosted_apart && !self.tracked.is_empty() {
+            return Err(failure.unwrap_or_else(|| {
+                io::Error::other("cannot tell the daemon from what a provider left")
+            }));
+        }
         let mut live = false;
         for process in self.tracked.values() {
             match PinnedProcess::open_started(process.pid as u32, process.start)
@@ -613,17 +669,30 @@ impl Tracker {
         failure.map_or(Ok(!live), Err)
     }
 
+    /// Stops until nothing known is left, retrying what could not be read or
+    /// signalled until `timeout`.
     pub fn stop_known(&mut self, timeout: Duration) -> io::Result<()> {
         let deadline = Instant::now() + timeout;
-        while !self.stop()? {
+        loop {
+            let stopped = self.stop();
+            if matches!(stopped, Ok(true)) {
+                self.note_suspected();
+                return Ok(());
+            }
             if Instant::now() >= deadline {
-                return Err(io::Error::other(
-                    "known provider descendants are still stopping",
-                ));
+                return Err(stopped.err().unwrap_or_else(|| {
+                    io::Error::other("known provider descendants are still stopping")
+                }));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        Ok(())
+    }
+
+    /// Called once a stop has ended, for what it left.
+    pub(super) fn note_suspected(&self) {
+        for (&pid, &reason) in &self.suspected {
+            note_left(pid, reason);
+        }
     }
 
     pub fn mark_incomplete(&mut self) {

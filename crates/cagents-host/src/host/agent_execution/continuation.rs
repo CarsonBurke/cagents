@@ -43,6 +43,7 @@ use crate::{
     agent::Provider,
     agent_execution::{
         Authority, HostedSession, Lineage, State as RunState, Update, directory::UsageLimit,
+        permission::allows_no_more,
     },
     chat::{self, Command, runtime},
     host::{
@@ -70,7 +71,9 @@ pub(in crate::host) mod network;
 mod waits;
 pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
-pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen, waits_for_usage_until};
+pub(in crate::host) use waits::{
+    choosing_mode, folders_waited_in, plan, saved_limit, settings_chosen, waits_for_usage_until,
+};
 
 /// How old a stop may be and still be carried on where nobody was told that
 /// it will be. After longer, starting work again by itself would surprise the
@@ -1487,7 +1490,7 @@ impl<'a> Attempt<'a> {
                     .wait
                     .on
                     .as_ref()
-                    .and_then(|on| accounts.account(provider, on)),
+                    .and_then(|on| accounts.own(provider, on)),
             };
             if self.has_room_here(&accounts, current.as_ref(), handle, model, effort) {
                 return Ok(Go::Here);
@@ -1513,11 +1516,12 @@ impl<'a> Attempt<'a> {
                 })
                 .or_else(|| accounts.back(current.as_ref()?, model, effort))
                 .filter(|at| *at > accounts.now());
-            let mut left = with_registry(self.host, |registry| {
-                registry.accounts_left(self.wait.lineage, accounts.now())
-            })?;
-            left.extend(current.as_ref().map(Account::id));
-            left.extend(barred.iter().map(Account::id));
+            let apart: BTreeSet<_> = current.iter().chain(&barred).map(Account::id).collect();
+            let again = self.begin.pressed || accounts.now() >= self.begin.not_before;
+            let mut left = self
+                .wait
+                .still_out(self.host, &accounts, again, model, effort)?;
+            left.extend(apart.iter().cloned());
             // The account to go on under, and whether only an old reading says
             // it has room, which counts for work that runs `unattended`.
             let pick = |unattended| {
@@ -1563,7 +1567,7 @@ impl<'a> Attempt<'a> {
             if refreshed.is_none() {
                 let since = since.filter(|_| unread.is_none());
                 let elsewhere = (!own)
-                    .then(|| accounts.prepare_refresh_elsewhere(self.host, provider, &left, since))
+                    .then(|| accounts.prepare_refresh_elsewhere(self.host, provider, &apart, since))
                     .flatten();
                 let here = current
                     .as_ref()
@@ -1944,7 +1948,8 @@ impl<'a> Attempt<'a> {
                 .control_gate,
         );
         let Some(shared) = gate.shared_or_exit() else {
-            return Err(Outcome::after(After::Stays).into());
+            // The next daemon goes on with it.
+            return Err(Outcome::after(After::Look).into());
         };
         if crate::host::client::ensure_control_open(self.host).is_err()
             || mailbox::defers_for_update(self.host)
@@ -2060,6 +2065,10 @@ impl<'a> Attempt<'a> {
         if self.during(|moving| moving.closed) {
             return Err(Outcome::after(After::Over).into());
         }
+        if self.wait.automation.is_some() {
+            // Nobody else would have it go on.
+            return Err(Outcome::after(After::Closed).into());
+        }
         if self.wait.run.is_some() {
             // The queue behind it, or its owner's next prompt, reopens it.
             return Err(Outcome::after(After::Stays).into());
@@ -2152,6 +2161,15 @@ impl<'a> Attempt<'a> {
         }
     }
 
+    /// Whether the account it is about to be asked on is one it left before
+    /// that was due back.
+    fn is_back_early(&self) -> Result<bool, String> {
+        let left = with_registry(self.host, |registry| {
+            registry.accounts_left(self.wait.lineage, now())
+        })?;
+        Ok(self.wait.on.as_ref().is_some_and(|on| left.contains(on)))
+    }
+
     /// Sends `prompt` to the conversation once it has the settings it had,
     /// unless the person has ended it or written first. It is asked `here`,
     /// in the process this attempt found or opened with those settings, or in
@@ -2176,6 +2194,7 @@ impl<'a> Attempt<'a> {
         } else if !self.is_as_read(&handle, kept)? {
             return Ok(After::Look);
         }
+        let refused_before = here || self.is_back_early()?;
         // An update that began meanwhile waits for this move to end.
         mailbox::with_open_control(self.host, || {
             if self.ended() || self.wrote() || handle.turn_generation() != turn {
@@ -2195,7 +2214,8 @@ impl<'a> Attempt<'a> {
                 }
                 // The courier sends it, as it does any run in the queue.
                 self.mode_given(started, kept);
-                self.continuations.asked(self.wait.lineage, here);
+                self.continuations
+                    .asked(self.wait.lineage, refused_before);
                 let sent = with_registry(self.host, |registry| {
                     registry.carry_on_held_run(run, started.id, &prompt)
                 })?;
@@ -2209,7 +2229,8 @@ impl<'a> Attempt<'a> {
                 return Ok(After::Look);
             }
             self.mode_given(started, kept);
-            self.continuations.asked(self.wait.lineage, here);
+            self.continuations
+                .asked(self.wait.lineage, refused_before);
             let sent = super::submit_work(Some(self.host), started.id, &handle, || {
                 handle.try_courier_prompt(prompt, runtime::CourierEntry::Prompt)
             });
@@ -2883,9 +2904,10 @@ pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
 
 /// `chat` was closed for good, rather than parked, replaced or ended with the
 /// daemon. That counts as the person's Stop, so opening it again just to read
-/// it doesn't set it to work. The caller holds neither the host nor the
-/// registry.
+/// it doesn't set it to work: what it had scheduled goes too. The caller holds
+/// neither the host nor the registry.
 pub(in crate::host) fn closed_for_good(host: &SharedHost, chat: TerminalId) {
+    super::super::schedules::closed(host, chat);
     unfinished::closed(host, chat);
     unfinished::interrupted(host, chat, Who::Person);
     mailbox::interrupted(host, chat);
@@ -3140,7 +3162,6 @@ fn close_there(host: &SharedHost, session: &chat::Session) -> Result<(), Protoco
         super::super::chat::CloseTarget::for_execution(&state, record, session)
     }?;
     super::super::chat::close_captured(host, target)?;
-    super::super::schedules::closed(host, session.id);
     closed_for_good(host, session.id);
     Ok(())
 }
@@ -3459,6 +3480,75 @@ pub(super) fn owe_chosen_mode(
         .hold(&conversation, CONFIRM)
         .ok_or(SETTINGS_ON_THE_WAY)?;
     owed_modes::owe(host, &conversation, Some(&mode))
+}
+
+/// The permission mode a conversation goes on in after its provider ended, of
+/// the one it last had `shown` and one `chosen` since that it never answered.
+/// The choice counts where it allows no more; a wider one was to count only
+/// once it was shown. None where the two can't be compared.
+fn mode_to_keep(
+    provider: Provider,
+    shown: Option<String>,
+    chosen: Option<String>,
+) -> Option<String> {
+    let Some(chosen) = chosen else { return shown };
+    let shown = shown?;
+    if allows_no_more(provider, &shown, &chosen) {
+        Some(chosen)
+    } else {
+        allows_no_more(provider, &chosen, &shown).then_some(shown)
+    }
+}
+
+/// Whether `handle` stopped by itself with a permission mode chosen that it
+/// never answered, and [neither that nor the one it had](mode_to_keep) can be
+/// said to allow less.
+pub(in crate::host) fn ended_mode_unknown(
+    session: &chat::Session,
+    handle: &runtime::Handle,
+) -> bool {
+    if session.launch.provider != crate::agent::Provider::Codex
+        || !session.owns_codex_listener()
+        || !handle.ended_by_itself()
+    {
+        return false;
+    }
+    let chosen = handle.unanswered_permission_mode();
+    chosen.is_some()
+        && mode_to_keep(session.launch.provider, handle.permission_mode(), chosen).is_none()
+}
+
+/// Owes each Codex conversation whose server ended by itself the permission
+/// mode [it goes on in](mode_to_keep). The next daemon opens it again without naming one.
+pub(in crate::host) fn owe_ended_modes(
+    host: &SharedHost,
+    chats: &[(chat::Session, runtime::Handle, uuid::Uuid)],
+) {
+    let modes = host.services().owed_modes();
+    let mut noted = false;
+    for (session, handle, _) in chats {
+        if session.launch.provider != crate::agent::Provider::Codex
+            || !session.owns_codex_listener()
+            || !handle.ended_by_itself()
+        {
+            continue;
+        }
+        if let Some(conversation) = handle.confirmed_session_id()
+            && let Some(mode) = mode_to_keep(
+                session.launch.provider,
+                handle.permission_mode(),
+                handle.unanswered_permission_mode(),
+            )
+            // One it is still owed came first, and it never had that.
+            && modes.get(&conversation).is_none()
+        {
+            modes.note(&conversation, Some(&mode));
+            noted = true;
+        }
+    }
+    if noted && let Err(error) = owed_modes::save(host) {
+        tracing::warn!(%error, "cannot save the permission modes of chats whose provider ended");
+    }
 }
 
 /// The computer ends this daemon and the agents with it, as when it shuts

@@ -1498,6 +1498,11 @@ impl Cagents {
         self.automation_approval.proposal.is_some()
     }
 
+    /// The request the open review is about.
+    pub(super) fn automation_approval_asking(&self) -> Option<uuid::Uuid> {
+        self.automation_approval.proposal.as_ref().map(Proposal::id)
+    }
+
     fn approval_action_is_current(&self, id: uuid::Uuid, revision: u64, generation: u64) -> bool {
         !self.window_exit.update_prepared
             && self.update_ui.confirmation.is_none()

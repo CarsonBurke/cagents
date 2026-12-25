@@ -150,7 +150,7 @@ work_stale_after_days = 7
 candidates_enabled = true
 terminal_keeps_shell_keys = true
 shortcut_defaults_revision = 11
-preference_defaults_revision = 4
+preference_defaults_revision = 5
 
 [keyboard_shortcuts]
 new_terminal = ["Ctrl+Shift+T"]
@@ -235,7 +235,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `sidebar_width` | float | `260.0` | `180.0` through `420.0` |
 | `inspector_width` | float | `380.0` | `200.0` through `480.0`. The widest an inspector gets, in a pane with room for it; see [Inspector width](#inspector-width) |
 | `inspector_fit` | table | empty | Widths chosen by dragging an inspector in a narrower pane; see [Inspector width](#inspector-width) |
-| `inspector_open_by_default` | boolean | `true` | Opens each new pane's inspector with it |
+| `inspector_open_by_default` | boolean | `true` | Opens each new pane's inspector with it, except beside a pane whose open inspector shows the same worktree |
 | `inspector_show_work` | boolean | `true` | Lists the pull requests and worktrees a chat worked on in its inspector |
 | `inspector_show_activity` | boolean | `true` | No longer used; kept for older versions sharing the file |
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New panes take**) |
@@ -282,9 +282,9 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `usage_preview_rows.<provider>` | array of strings | absent | Which of a provider's usage rows the status bar previews. Set from the bar's own menu |
 | `usage_history.<provider>` | boolean | absent | Shows or hides a provider's usage history in Accounts; absent, it shows once there is some |
 | `usage_history_days` | integer | `3` | How many days back and ahead the usage charts in Accounts reach: `3` or `7`. Picked on the chart |
-| `providers.<provider>` | boolean | absent (on) | `false` turns a provider off, by its command, such as `muse`: cagents neither offers nor checks it |
+| `providers.<provider>` | boolean | absent (on) | `false` turns a provider off, by its command, such as `muse`: the app no longer offers it for new chats. Its open chats keep running |
 | `relaunch_agents_on_upgrade` | boolean | `true` | When a daemon upgrade finds an agent whose chat cannot be resumed exactly, relaunches it into its provider's resume picker (or a fresh chat, when it had none yet) instead of refusing the upgrade. Other running jobs still block the upgrade. `cagents daemon prepare-upgrade` and `install.sh --restart-daemon` follow this unless told otherwise; see [Daemon and upgrades](daemon.md#full-daemon-upgrades) |
-| `resume_sessions_after_reboot` | boolean | `false` | After this computer restarts, the first daemon to run, at boot or the first time the app or a `cagents` command starts it, reopens every stopped chat and agent that an earlier boot ran, as `cagents resume --all` would, without waiting for a window; that includes ones already stopped before the restart. Each waits idle for its next message, except agents cut off while they worked, which go on by themselves whether this is on or off ([Results and retries](agent-execution.md#results-and-retries)). One that cannot resume, such as one whose provider's sign-in needs attention, gets a **Did not resume when this computer started** notification naming `cagents resume ID`; the ones it leaves untried, such as chats paired with their provider's terminal, share one. Both follow the **An agent fails or is stopped** notification setting. `cagents resume` lists the ones still stopped, and counts those only the app can resume, which is how to see them on a computer with no window; the app resumes each. Once it has run, a daemon restarted within the same boot, as by an update, resumes nothing by itself; one held back for recovery, or interrupted, leaves it to the next daemon of that boot. Turn on **Reopen chats and agents** under **Settings → Closing & restarting → When this computer restarts** for the computer the window runs on, or with `cagents daemon boot enable --resume-sessions` (`--no-resume-sessions` turns it off) on the computer it applies to, for example over SSH; the daemon reads it from this file. See [Resume a saved chat](user-guide.md#resume-a-saved-chat) |
+| `resume_sessions_after_reboot` | boolean | `false` | After this computer restarts, the first daemon to run, at boot or the first time the app or a `cagents` command starts it, reopens every stopped chat and agent that an earlier boot ran, as `cagents resume --all` would, without waiting for a window; that includes ones already stopped before the restart. Each waits idle for its next message, except agents cut off while they worked, which go on by themselves whether this is on or off ([Results and retries](agent-execution.md#results-and-retries)). One that cannot resume, such as one whose provider's sign-in needs attention, gets a **Did not resume when this computer started** notification naming `cagents resume ID`; the ones it leaves untried, such as chats paired with their provider's terminal, share one. Both follow the **An agent fails or is stopped** notification setting. `cagents resume` lists the ones still stopped, and counts those only the app can resume, which is how to see them on a computer with no window; the app resumes each. Once it has run, a daemon restarted within the same boot, as by an update, reopens no other chats by itself; one held back for recovery, or interrupted, leaves it to the next daemon of that boot. Agent apps in terminals, such as Claude Code, aren't reopened. Turn on **Reopen chats and agents** under **Settings → Closing & restarting → When this computer restarts** for the computer the window runs on, or with `cagents daemon boot enable --resume-sessions` (`--no-resume-sessions` turns it off) on the computer it applies to, for example over SSH; the daemon reads it from this file. See [Resume a saved chat](user-guide.md#resume-a-saved-chat) |
 | `send_problems_back` | boolean | `true` | When a pull request of work you handed over conflicts with its base branch, fails a check or is refused by a reviewer, tells its agent, which carries on and counts against your usage limit; see [Problems go back to the agent](user-guide.md#problems-go-back-to-the-agent). Set it under **Settings → Projects → Pull requests** for the computer the window runs on; the daemon reads it from this file |
 | `credit_cagents_in_commits` | boolean | `false` | Has agents credit cagents as co-author of the commits they make |
 | `trust_projects_in_chats` | boolean | `true` | Trusts the projects you added to cagents, and their worktrees, in chats, so Claude Code, Codex and Muse use the permission rules, tools and settings the project brings. When `false`, a chat asks before it starts in a project that brings any. Terminals always show the provider's own question. Set it under **Settings → Projects → Trust** for the computer the window runs on; the daemon reads it from this file. See [Trust a project in chats](user-guide.md#trust-a-project-in-chats) |
@@ -293,7 +293,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `delete_finished_worktrees` | boolean | `false` | On Linux, deletes a worktree a day after its pull request merged if it holds no unsaved work and nothing in cagents uses it, and keeps its branch; see [Delete finished worktrees by themselves](user-guide.md#delete-finished-worktrees-by-themselves). Set it under **Settings → Projects → Work** for the computer the window runs on; the daemon reads it from this file |
 | `candidates_enabled` | boolean | `true` | Offers [candidates](user-guide.md#candidates), your open pull requests and branches in progress as one list to go through. When `false`, the window removes the Candidates view, its header button, its links on worktrees and pull request chats, the **Open candidates** palette entry and shortcut, and stops reading candidates from the daemon. The `open_candidates` chords then go to any other action you bind them to, and come back when candidates are turned on if they are still free. The `cagents candidates` commands still work. Set it under **Settings → Projects → Work** |
 | `work_pull_request_filter` | string | `"any"` | Which work the Worktrees view lists by its pull request: `"any"`, `"with"` or `"without"` |
-| `candidates_pull_request_filter` | string | `"with"` | The same for the Candidates view |
+| `candidates_pull_request_filter` | string | `"with"` | The tab the Candidates view opens on: `"with"` for **Pull requests**, as `"any"` also does, or `"without"` for **Branches** |
 | `terminal_keeps_shell_keys` | boolean | `true` | While a terminal has focus, gives the program in it the default shortcuts that shells and terminal programs use too. When `false`, those shortcuts act in cagents. Set it under **Settings → Keyboard**; see [Keys a terminal keeps](#keys-a-terminal-keeps) |
 | `check_for_updates` | boolean | `true` | Looks for a new release at startup, every six hours, and on opening **Settings → About** when the last check is over 15 minutes old. A check that cannot reach the release server is retried with backoff, and About offers **Try again**. With this off, About's **Check for updates** checks on request |
 | `update_providers_automatically` | boolean | `true` | Lets the daemon check enrolled provider CLIs at startup and every four hours. Run `cagents provider status` for the last result |
@@ -303,9 +303,9 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `language_servers` | array of tables | built-in list | See [Language servers](#language-servers). An empty list turns off language servers |
 | `shortcut_defaults_revision` | integer | `11` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `palette_recents` | array of strings | `[]` | What was last run from the command palette. Written by cagents |
-| `preference_defaults_revision` | integer | `4` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
+| `preference_defaults_revision` | integer | `5` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
-| `experiments.*` | boolean | absent (off) | Features still being worked out, turned on under **Settings → Experimental**. Each key names one experiment, such as `multi_device_window`, `workspace_view` or `sidebar_checkouts`; turning one off removes its key. A key this version does not offer, from a newer version or a retired experiment, is kept and ignored. See [Experiments](experiments.md) |
+| `experiments.*` | boolean | absent (off) | Features still being worked out, turned on under **Settings → Experimental**. Each key names one experiment, such as `workspace_view` or `sidebar_checkouts`; turning one off removes its key. A key this version does not offer, from a newer version or a retired experiment, is kept and ignored. See [Experiments](experiments.md) |
 | `new_agents.start_with` | string | `"last_used"` | `"fixed"` while a default is set for new chats, by **Make default** in a chat's model or permission menu. See [New chats](#new-chats) |
 | `new_agents.made.models`, `new_agents.made.permission_modes` | arrays of strings | absent | The harnesses, by command, whose model and permission mode are defaults. When absent with `"fixed"`, as an older version leaves it, all of them are |
 | `new_agents.harness` | string | absent | The agent new chats start on, by its command, such as `"claude"`: the default, or the one last used. A name this version doesn't know is ignored and kept |
@@ -610,8 +610,11 @@ them back as version 3 the next time it saves.
   before revision 2, becomes `true`. `sidebar_worktrees = "grouped"`, the
   default before revision 3, becomes `"hidden"`; `"expanded"` is kept.
   `context_usage_display = "left"`, the default before revision 4, becomes
-  `"used"`. The next save records `preference_defaults_revision = 4`, after
-  which an old default chosen again is kept.
+  `"used"`. Before revision 5 the Candidates view shared
+  `work_pull_request_filter`, so `"without"` there is copied to
+  `candidates_pull_request_filter`. The next save records
+  `preference_defaults_revision = 5`, after which an old default chosen again
+  is kept.
 - **Newer shortcuts:** a `[keyboard_shortcuts]` table that lacks a newer action
   gets its default chord. These actions are `new_channel` (Ctrl+Shift+G),
   `clone_pane` (Ctrl+Shift+D), `cycle_pane_width` (Alt+W),
@@ -720,6 +723,13 @@ clone-local Git configuration, which its linked worktrees share:
 ```sh
 git config --local cagents.cleanupDisposableDirectories '["node_modules","target"]'
 ```
+
+While a clone has no list of its own, the automatic
+[deletion of finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves)
+also wants to see that a tool made each `build`, `coverage`, `dist` and `target`
+folder. Once you set the list, the names in it are enough. It replaces the whole
+default list: with only `dist` in it, `node_modules` counts as your own files and
+keeps the worktree.
 
 An empty array treats every ignored directory as user data. Values must be
 simple directory names, with no slashes, traversal components or control

@@ -1,3 +1,117 @@
+/// A press of `key`, or a repeat of it held down.
+fn press(key: cosmic::iced::keyboard::Key, repeat: bool) -> cosmic::iced::keyboard::Event {
+    use cosmic::iced::keyboard;
+    keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat,
+    }
+}
+
+/// An Enter or Escape that rests does nothing pressed again or held down. Any
+/// other press ends that, and a Space, which types, never rests.
+#[test]
+fn a_resting_key_does_nothing_until_another_is_pressed() {
+    use super::{
+        AnswerKey, answer_key_pressed_last, answer_key_rests, note_answer_key, rest_answer_key,
+    };
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::{Event, mouse};
+    use std::time::Duration;
+
+    let second_press = Duration::from_secs(60);
+    let named = |key: Named| press(Key::Named(key), false);
+    let note = |event: keyboard::Event| note_answer_key(&Event::Keyboard(event));
+
+    for (key, other) in [(Named::Enter, Named::Escape), (Named::Escape, Named::Enter)] {
+        note(named(key));
+        assert!(!answer_key_rests(&named(key)), "nothing rested it");
+        rest_answer_key(second_press);
+        note(named(Named::Shift));
+        note(named(key));
+        assert!(answer_key_rests(&named(key)));
+        assert!(!answer_key_rests(&named(other)));
+        note(press(Key::Character("x".into()), false));
+        assert!(!answer_key_rests(&named(key)), "typing ended it");
+        assert_eq!(answer_key_pressed_last(), None);
+    }
+
+    // Once it is over, only the key still held down rests.
+    note(named(Named::Enter));
+    rest_answer_key(Duration::ZERO);
+    assert!(!answer_key_rests(&named(Named::Enter)));
+    assert!(answer_key_rests(&press(Key::Named(Named::Enter), true)));
+
+    let space = press(Key::Character(" ".into()), false);
+    note(space.clone());
+    assert_eq!(answer_key_pressed_last(), Some(AnswerKey::Space));
+    rest_answer_key(second_press);
+    assert!(!answer_key_rests(&space));
+
+    note(named(Named::Enter));
+    note_answer_key(&Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    )));
+    super::note_pointer_press();
+    rest_answer_key(second_press);
+    assert_eq!(answer_key_pressed_last(), None);
+    assert!(!answer_key_rests(&named(Named::Enter)));
+}
+
+/// A key that closed something is spent for as long as it is held down.
+#[test]
+fn a_key_that_closed_something_is_spent_until_the_next_press() {
+    use super::{answer_key_spent, note_answer_key, spend_answer_key};
+    use cosmic::iced::Event;
+    use cosmic::iced::keyboard::{Key, key::Named};
+
+    let note = |key: Named, repeat| {
+        note_answer_key(&Event::Keyboard(press(Key::Named(key), repeat)));
+    };
+    note(Named::Escape, false);
+    assert!(!answer_key_spent());
+    spend_answer_key();
+    note(Named::Escape, true);
+    assert!(answer_key_spent());
+    for next in [Named::Escape, Named::Enter] {
+        spend_answer_key();
+        note(next, false);
+        assert!(!answer_key_spent(), "{next:?}");
+    }
+
+    note(Named::ArrowDown, false);
+    spend_answer_key();
+    assert!(!answer_key_spent(), "it closes nothing");
+}
+
+/// A key pressed a while ago is still the last press, and no longer what just
+/// did something.
+#[test]
+fn an_answer_key_did_only_what_happened_right_after_it() {
+    use super::{
+        AnswerKey, age_answer_key_for_test, answer_key_pressed_last, answer_key_pressed_within,
+        note_answer_key,
+    };
+    use cosmic::iced::Event;
+    use cosmic::iced::keyboard::{Key, key::Named};
+    use std::time::Duration;
+
+    let second_press = Duration::from_secs(60);
+    let escape = Some(AnswerKey::Escape);
+    note_answer_key(&Event::Keyboard(press(Key::Named(Named::Escape), false)));
+    assert_eq!(answer_key_pressed_within(second_press), escape);
+
+    age_answer_key_for_test(second_press);
+    assert_eq!(answer_key_pressed_within(second_press), None);
+    assert_eq!(answer_key_pressed_last(), escape);
+}
+
 /// Whichever press came last, a key's or the pointer's or a finger's or
 /// an assistive technology's action, and wherever it landed, is the one
 /// noted; releases, motion and modifiers change nothing.
@@ -1481,6 +1595,85 @@ fn an_arrow_in_a_keyboard_list_shows_the_reached_rows_tip() {
     assert_eq!(tips.shown(), [true, false], "back up the list");
 }
 
+/// Page Down in a keyboard list goes as far as still shows the row it left,
+/// and stops at the last.
+#[test]
+fn page_keys_step_a_keyboard_list_by_its_view() {
+    use cosmic::iced::keyboard::key::Named;
+    const NAMES: [&str; 8] = [
+        "page.0", "page.1", "page.2", "page.3", "page.4", "page.5", "page.6", "page.7",
+    ];
+    let mut tips = Tips::new(
+        widget::scrollable(keyboard_list(
+            widget::column::with_children(
+                NAMES
+                    .iter()
+                    .map(|name| {
+                        keyboard_list_row(
+                            widget::button::text(*name)
+                                .id(Id::new(*name))
+                                .on_press(1u8)
+                                .height(Length::Fixed(50.0)),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            true,
+        ))
+        .height(Length::Fixed(200.0)),
+    );
+    tips.focus(NAMES[0]);
+    for (key, reached) in [
+        (Named::PageDown, 3),
+        (Named::PageDown, 6),
+        (Named::PageDown, 7),
+        (Named::PageDown, 7),
+        (Named::PageUp, 4),
+        (Named::PageUp, 1),
+        (Named::PageUp, 0),
+    ] {
+        tips.key(key);
+        assert_eq!(focused_controls(&mut tips), [Id::new(NAMES[reached])]);
+    }
+}
+
+/// The Menu key and Shift+F10 ask for a row's menu while the row has the
+/// keyboard, and for none while it offers none.
+#[test]
+fn a_rows_menu_opens_by_key_while_the_row_has_the_keyboard() {
+    use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key::Named};
+    let press = |named, modifiers| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+    let row = |menu| {
+        row_menu(
+            widget::button::text("Row")
+                .id(Id::new("menu.row"))
+                .on_press(1u8),
+            menu,
+        )
+    };
+    let mut tips = Tips::new(row(Some(2)));
+    let menu_key = press(Named::ContextMenu, Modifiers::empty());
+    assert!(tips.send(menu_key.clone()).is_empty(), "it has no keyboard");
+    tips.focus("menu.row");
+    assert_eq!(tips.send(menu_key.clone()), [2]);
+    assert_eq!(tips.send(press(Named::F10, Modifiers::SHIFT)), [2]);
+    assert!(tips.send(press(Named::F10, Modifiers::empty())).is_empty());
+    tips.rebuild(row(None));
+    assert!(tips.send(menu_key).is_empty());
+}
+
 /// With the pointer resting on one control and its tip open, Tab to
 /// another opens that one's tip in its place; the pointer moving on
 /// takes over again (#5845).
@@ -1637,6 +1830,32 @@ fn a_control_inside_without_a_tip_to_show_leaves_the_rows_open() {
         tips.frame(2 * TOOLTIP_DELAY);
         assert_eq!(tips.shown(), [true, false]);
     }
+}
+
+/// A menu's control with the pointer resting on it puts its tip away when a
+/// shortcut opens the menu, and shows it again once the menu has closed.
+#[test]
+fn a_menus_control_shows_no_tip_over_its_open_menu() {
+    let control = |open: bool| {
+        menu_tooltip_above(
+            cosmic::widget::button::text("Default").on_press(1u8),
+            "Choose permissions",
+            open,
+        )
+    };
+    let mut tips = Tips::new(control(false));
+    tips.point(tips.node.bounds().center());
+    tips.frame(2 * TOOLTIP_DELAY);
+    assert_eq!(tips.shown(), [true], "while the menu is closed");
+
+    tips.rebuild(control(true));
+    tips.frame(4 * TOOLTIP_DELAY);
+    assert_eq!(tips.shown(), [false], "while it is open");
+
+    tips.rebuild(control(false));
+    tips.frame(5 * TOOLTIP_DELAY);
+    tips.frame(8 * TOOLTIP_DELAY);
+    assert_eq!(tips.shown(), [true], "once it has closed");
 }
 
 /// A focused control that a rebuilt view disables keeps focus, and puts

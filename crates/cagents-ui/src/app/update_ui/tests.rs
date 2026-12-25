@@ -1280,6 +1280,23 @@ fn a_wait_for_background_tasks_says_nothing_is_interrupted_yet() {
     );
 }
 
+/// The list and the copied details say a crashed chat already stopped, not
+/// that the update restarts it.
+#[test]
+fn a_chat_whose_provider_already_stopped_says_so_in_the_details() {
+    use crate::update::impact::{Disposition, SessionCause};
+
+    let mut chat = session("Code review", Disposition::Resumes);
+    chat.reason = SessionCause::ProviderEnded;
+    let details = preview_details(&daemon_preview(vec![chat]).preview);
+    assert!(
+        details.contains(
+            "Code review — Already stopped\nIts provider already stopped. The saved chat is kept.\n"
+        ),
+        "{details}"
+    );
+}
+
 #[test]
 fn paired_terminal_input_offers_no_interruption_choice() {
     use crate::update::impact::Disposition;

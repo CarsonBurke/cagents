@@ -1,6 +1,7 @@
 //! Confirm one explicit group action, then reuse each row's existing lifecycle.
 use super::*;
 use crate::{
+    interaction::{Ends, ListStep},
     model::{ChannelId, WorktreeId},
     sidebar::{SelectionIntent, SelectionRow},
 };
@@ -210,6 +211,47 @@ pub(in crate::app) mod tests {
             app.sidebar_keyboard_neighbor(header, Named::ArrowDown),
             Some(SelectionRow::Project(next))
         );
+    }
+
+    /// Page Down goes as far as still shows the row it left, whatever the rows'
+    /// heights.
+    #[test]
+    fn a_page_goes_by_the_rows_as_they_are_drawn() {
+        use keyboard::key::Named;
+        let (mut app, ..) = fixture();
+        let rows = app.visible_sidebar_rows();
+        let [first, .., last] = rows[..] else {
+            panic!("the fixture lists rows: {rows:?}");
+        };
+        assert!(rows.len() > 3);
+        let mut land = |from, key| {
+            let holds = iced::widget::operation::focus(sidebar::selection_row_focus_id(from))
+                .map(cosmic::Action::App);
+            let page = app.update(Message::Sidebar(SidebarAction::NavigateRow {
+                row: from,
+                key,
+            }));
+            // The first row is twice as tall as the others, and the view holds
+            // it and one more.
+            let drawn = rows.iter().enumerate().map(|(index, row)| {
+                widget::button::custom(iced::widget::Space::new())
+                    .id(sidebar::selection_row_focus_id(*row))
+                    .on_press(Message::Sidebar(SidebarAction::MarkAllRead))
+                    .height(if index == 0 { 80.0 } else { 40.0 })
+                    .into()
+            });
+            super::super::tests::focused_element(
+                widget::scrollable(widget::column::with_children(drawn.collect::<Vec<_>>()))
+                    .height(120.0)
+                    .into(),
+                holds.chain(page),
+            )
+        };
+        let id = |row| Some(sidebar::selection_row_focus_id(row));
+        assert_eq!(land(first, Named::PageDown), id(rows[1]));
+        assert_eq!(land(rows[1], Named::PageDown), id(rows[3]));
+        assert_eq!(land(rows[1], Named::PageUp), id(first));
+        assert_eq!(land(last, Named::PageDown), id(last));
     }
 
     #[test]
@@ -996,6 +1038,8 @@ struct Target {
 pub(super) struct Dialog {
     targets: Vec<Target>,
     error: Option<String>,
+    /// Ends the checks of its worktrees with the dialog.
+    _checks: Vec<iced::task::Handle>,
 }
 
 impl Dialog {
@@ -1047,24 +1091,19 @@ impl Cagents {
         )
     }
 
-    /// Arrow navigation follows rendered rows, including the compact rail's
-    /// omission of idle destinations. A stale focus is no longer a source.
+    /// The row an arrow, Home or End leads to from `row`, among the rendered
+    /// rows, which in the compact rail are not all. A stale focus is no longer
+    /// a source.
     pub(super) fn sidebar_keyboard_neighbor(
         &self,
         row: SelectionRow,
         key: keyboard::key::Named,
     ) -> Option<SelectionRow> {
-        use keyboard::key::Named;
+        let step = ListStep::named(key)?;
         let rows = self.visible_sidebar_rows();
         let index = rows.iter().position(|candidate| *candidate == row)?;
-        let target = match key {
-            Named::Home => 0,
-            Named::End => rows.len().saturating_sub(1),
-            Named::ArrowUp => index.saturating_sub(1),
-            Named::ArrowDown => (index + 1).min(rows.len().saturating_sub(1)),
-            _ => return None,
-        };
-        rows.get(target).copied()
+        step.target(Some(index), rows.len(), Ends::Stop, |_| true, |_, _| false)
+            .map(|target| rows[target])
     }
 
     /// The control of the heading `row` is listed under: its project's, or that
@@ -1186,7 +1225,7 @@ impl Cagents {
                     row,
                     directory: project.repository.clone(),
                     label: project.name.clone(),
-                    detail: project.folder().display().to_string(),
+                    detail: super::display_path(project.folder()).into_owned(),
                     blocker: self.selected_project_removal_blocker(id),
                     consent: None,
                 })
@@ -1201,7 +1240,7 @@ impl Cagents {
                     row,
                     directory: worktree.path.clone(),
                     label: worktree.label().to_owned(),
-                    detail: worktree.path.display().to_string(),
+                    detail: super::display_path(&worktree.path).into_owned(),
                     blocker: self.group_deletion_blocker(project, id),
                     consent: None,
                 })
@@ -1294,10 +1333,11 @@ impl Cagents {
             ));
             return Task::none();
         }
-        let check = self.check_worktree_deletions(selected.iter().filter_map(|row| match row {
-            SelectionRow::Worktree(project, worktree) => Some((*project, *worktree)),
-            _ => None,
-        }));
+        let (check, checks) =
+            self.check_worktree_deletions(selected.iter().filter_map(|row| match row {
+                SelectionRow::Worktree(project, worktree) => Some((*project, *worktree)),
+                _ => None,
+            }));
         match selected
             .into_iter()
             .map(|row| self.selected_row_target(row))
@@ -1307,6 +1347,7 @@ impl Cagents {
                 let dialog = Dialog {
                     targets,
                     error: None,
+                    _checks: checks,
                 };
                 let confirmation = dialog.question().skippable();
                 self.sidebar_selection_ui.resolving = None;
@@ -1355,11 +1396,12 @@ impl Cagents {
             };
         }
         if matches!(action, Action::CheckAgain) {
-            let check = self.check_worktree_deletions(
+            let (check, checks) = self.check_worktree_deletions(
                 dialog
                     .worktrees()
                     .map(|(project, worktree, _)| (project, worktree)),
             );
+            dialog._checks = checks;
             self.sidebar_selection_ui.dialog = Some(dialog);
             let focus = iced::widget::operation::focus(close_focus_id());
             return Task::batch([focus.map(cosmic::Action::App), check]);

@@ -49,6 +49,8 @@ pub use list_navigation::{
     selection_offset, track_child_y_bounds, track_scroll_y, track_scroll_y_changes,
     track_scroll_y_changes_with_user_scroll,
 };
+mod list_step;
+pub use list_step::{Ends, ListStep};
 mod reveal_focus;
 pub(crate) use reveal_focus::revealing_focused;
 pub use reveal_focus::{focus_group, focus_if_free, holds_place, reveal_focus, reveal_focused};
@@ -65,6 +67,10 @@ mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
 pub use reveal_start::reveal_start;
+mod second_press;
+pub use second_press::closes_whole;
+#[cfg(any(test, feature = "test-support"))]
+pub use second_press::outwait_double_click;
 mod keycap;
 pub use keycap::{CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height};
 mod rich_tip;
@@ -483,7 +489,8 @@ impl Operation for KeyboardMenu {
     }
 }
 
-/// Arrow navigation stays inside the list that owns native keyboard focus.
+/// The keys that step through a list ([`ListStep::pressed`]) stay inside the
+/// list that owns native keyboard focus.
 pub fn keyboard_list<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     enabled: bool,
@@ -558,11 +565,26 @@ struct ListFocus {
     active: Option<usize>,
     active_entry: bool,
     focused_entry: bool,
+    views: list_step::Views,
+    /// How tall the view the focused row scrolls in is.
+    view: Option<f32>,
 }
 
 impl Operation for ListFocus {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let before = self.views.enter();
         operate(self);
+        self.views = before;
+    }
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        _content_bounds: Rectangle,
+        _translation: Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        self.views.scrollable(bounds);
     }
     fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
         if let Some(marker) = state.downcast_ref::<ListRowMarker>() {
@@ -582,6 +604,7 @@ impl Operation for ListFocus {
         {
             self.focused = Some(index);
             self.focused_entry = self.active_entry;
+            self.view = self.views.around;
         }
     }
 }
@@ -1097,6 +1120,21 @@ pub fn tooltip_above<'a, Message: 'a>(
     tooltip_positioned(content, label, TipPlacement::Above)
 }
 
+/// [`tooltip_above`] for the control of a menu that opens above it too, such
+/// as a composer footer's picker. While the menu is `open` there is no tip,
+/// which would be drawn over the menu's choices.
+pub fn menu_tooltip_above<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<TipBody<'a>>,
+    open: bool,
+) -> Element<'a, Message> {
+    if open {
+        tipless_tooltip(content)
+    } else {
+        tooltip_above(content, label)
+    }
+}
+
 /// Like [`tooltip_above`], but builds its body on demand while open and
 /// refreshes it only when `generation` advances. Used by live status
 /// indicators that redraw without rebuilding the window's view.
@@ -1270,10 +1308,53 @@ pub fn context_menu_lazy<'a, Message: Clone + 'static>(
     .into()
 }
 
+/// `row`, which opens its own menu with `menu`: on a right click, and on the
+/// Menu key or Shift+F10 while the row or a control in it has the keyboard.
+/// For a menu the application draws beside the row itself, such as a
+/// [`crate::ui_controls::popover`]; [`context_menu`] draws one at the press.
+///
+/// `None` while the row offers no menu keeps the row's state as it is.
+pub fn row_menu<'a, Message: Clone + 'a>(
+    row: impl Into<Element<'a, Message>>,
+    menu: Option<Message>,
+) -> Element<'a, Message> {
+    let row = widget::mouse_area(row);
+    Effect {
+        content: match menu {
+            Some(menu) => row.on_right_press(menu),
+            None => row,
+        }
+        .into(),
+        kind: Kind::ContextMenu,
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Whether a press of `key` asks for the menu of what has the keyboard: the
+/// Menu key, or Shift+F10.
+pub fn is_menu_key(
+    key: &cosmic::iced::keyboard::Key,
+    modifiers: cosmic::iced::keyboard::Modifiers,
+) -> bool {
+    use cosmic::iced::keyboard::{Key, key::Named};
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return false;
+    }
+    match key {
+        Key::Named(Named::ContextMenu) => true,
+        Key::Named(Named::F10) => modifiers.shift(),
+        _ => false,
+    }
+}
+
 thread_local! {
     /// Whether the last press a [`notes_input`] surface saw was the
     /// pointer's or a finger's rather than a key's.
     static POINTER_PRESSED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`pointer_presses`].
+    static POINTER_PRESSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the pointer pressed or moved since the last key: see
     /// [`pointer_used_last`].
     static POINTER_USED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1291,9 +1372,159 @@ thread_local! {
     /// Whether the Space held down pressed a control, whose repeats then
     /// type nothing where the press took the keyboard.
     static SPACE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last press, if it was of such a key, and when: see
+    /// [`answer_key_pressed_last`].
+    static ANSWER_KEY_LAST: std::cell::Cell<Option<(AnswerKey, Instant)>> =
+        const { std::cell::Cell::new(None) };
+    /// Whether the last key pressed has closed or answered something: see
+    /// [`spend_answer_key`].
+    static ANSWER_KEY_SPENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What does nothing for now: see [`rest_answer_key`].
+    static ANSWER_KEY_RESTS: std::cell::Cell<Option<AnswerKeyRest>> =
+        const { std::cell::Cell::new(None) };
     /// The keys held down whose presses a menu took: see [`follows_menu_key`].
     static MENU_KEYS: RefCell<Vec<cosmic::iced::keyboard::key::Physical>> =
         const { RefCell::new(Vec::new()) };
+}
+
+/// Which presses do nothing, and until when.
+#[derive(Clone, Copy)]
+struct AnswerKeyRest {
+    /// The key pressed again, or else Enter and Escape both.
+    key: Option<AnswerKey>,
+    until: Instant,
+}
+
+/// A key that answers or closes what has the keyboard. Pressed twice, it
+/// reaches whatever has the keyboard next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerKey {
+    Enter,
+    Escape,
+    Space,
+}
+
+impl AnswerKey {
+    fn pressed(event: &cosmic::iced::keyboard::Event) -> Option<Self> {
+        use cosmic::iced::keyboard::{Event, Key, key::Named};
+        let Event::KeyPressed { key, .. } = event else {
+            return None;
+        };
+        match key {
+            Key::Named(Named::Enter) => Some(Self::Enter),
+            Key::Named(Named::Escape) => Some(Self::Escape),
+            Key::Character(character) if character.as_str() == " " => Some(Self::Space),
+            _ => None,
+        }
+    }
+}
+
+/// Notes a press for [`answer_key_pressed_last`], and ends a rest that it
+/// isn't part of. A dialog notes the keys pressed in it, which the window
+/// beneath may never see.
+fn note_answer_key(event: &Event) {
+    use cosmic::iced::keyboard;
+    match event {
+        Event::Mouse(mouse::Event::ButtonPressed(_))
+        | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+        | Event::A11y(..) => {
+            ANSWER_KEY_LAST.set(None);
+            ANSWER_KEY_SPENT.set(false);
+            ANSWER_KEY_RESTS.set(None);
+        }
+        Event::Keyboard(key @ keyboard::Event::KeyPressed { .. }) if !is_modifier_press(event) => {
+            ANSWER_KEY_LAST.set(AnswerKey::pressed(key).map(|key| (key, Instant::now())));
+            if !matches!(key, keyboard::Event::KeyPressed { repeat: true, .. }) {
+                ANSWER_KEY_SPENT.set(false);
+            }
+            if !answer_key_rests(key) {
+                ANSWER_KEY_RESTS.set(None);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The last press, if it was of Enter, Escape or Space, which answer or close
+/// what has the keyboard, rather than of the pointer or of another key, such
+/// as one that steps between panes. While a press is being answered, it is
+/// that one.
+pub fn answer_key_pressed_last() -> Option<AnswerKey> {
+    ANSWER_KEY_LAST.get().map(|(key, _)| key)
+}
+
+/// [`answer_key_pressed_last`], unless that press, or the last repeat of a key
+/// held down, is `age` old. What happens then may not be its doing: a dialog
+/// can close by itself long after.
+pub fn answer_key_pressed_within(age: Duration) -> Option<AnswerKey> {
+    ANSWER_KEY_LAST
+        .get()
+        .filter(|(_, at)| at.elapsed() < age)
+        .map(|(key, _)| key)
+}
+
+/// Notes that the key pressed last has closed or answered something. Held down,
+/// it is to do nothing more: see [`answer_key_spent`].
+pub fn spend_answer_key() {
+    ANSWER_KEY_SPENT.set(ANSWER_KEY_LAST.get().is_some());
+}
+
+/// Whether the key being pressed is held down since it closed or answered
+/// something. Any other press ends that, and so does a new one of that key.
+pub fn answer_key_spent() -> bool {
+    ANSWER_KEY_SPENT.get()
+}
+
+/// Makes the last press `age` older, as time does or a window that hangs.
+#[cfg(any(test, feature = "test-support"))]
+pub fn age_answer_key_for_test(age: Duration) {
+    ANSWER_KEY_LAST.set(ANSWER_KEY_LAST.get().map(|(key, at)| {
+        (
+            key,
+            at.checked_sub(age).expect("a clock that ran for longer"),
+        )
+    }));
+}
+
+/// Has the Enter or Escape just pressed do nothing if it comes again within
+/// `second_press`, or for as long as it is held, where [`answer_key_rests`] is
+/// asked. Where no key was pressed for that long, something closed by itself,
+/// and either of them may have been on its way there: both do nothing. Any
+/// other press ends that, so what is typed there loses nothing. A Space is
+/// typing. After the pointer the next key is one of its own.
+pub fn rest_answer_key(second_press: Duration) {
+    if ANSWER_KEY_LAST.get().is_none() && pointer_pressed_last() {
+        ANSWER_KEY_RESTS.set(None);
+        return;
+    }
+    ANSWER_KEY_RESTS.set(Some(AnswerKeyRest {
+        key: answer_key_pressed_within(second_press),
+        until: Instant::now() + second_press,
+    }));
+}
+
+/// Whether `event` is a press that [`rest_answer_key`] has do nothing.
+pub fn answer_key_rests(event: &cosmic::iced::keyboard::Event) -> bool {
+    use cosmic::iced::keyboard::Event;
+    let Some(key) = AnswerKey::pressed(event).filter(|key| *key != AnswerKey::Space) else {
+        return false;
+    };
+    ANSWER_KEY_RESTS.get().is_some_and(|rest| {
+        rest.key.is_none_or(|resting| resting == key)
+            && (matches!(event, Event::KeyPressed { repeat: true, .. })
+                || Instant::now() < rest.until)
+    })
+}
+
+/// Forgets which press came last and what it has rest, as for someone new at
+/// the keyboard. A test that opens one chat after another needs it: a key
+/// pressed in the last one would count as the key that opened the next.
+#[cfg(any(test, feature = "test-support"))]
+pub fn forget_presses_for_test() {
+    POINTER_PRESSED_LAST.set(false);
+    ANSWER_KEY_LAST.set(None);
+    ANSWER_KEY_SPENT.set(false);
+    ANSWER_KEY_RESTS.set(None);
 }
 
 /// Whether a Space pressed a control since [`take_space_press`] last asked.
@@ -1498,6 +1729,12 @@ pub fn pointer_pressed_last() -> bool {
     POINTER_PRESSED_LAST.get()
 }
 
+/// A count that every press of the pointer's or a finger's moves on, so that
+/// one kept from earlier tells whether there has been a press since.
+pub fn pointer_presses() -> u64 {
+    POINTER_PRESSES.get()
+}
+
 /// Whether the pointer has pressed or moved since the last key a
 /// [`notes_input`] surface saw, so that focus arriving now is the pointer's
 /// doing: a press, or its motion into a pane that focus follows it to.
@@ -1509,6 +1746,7 @@ pub fn pointer_used_last() -> bool {
 /// outside still means the reader has the pointer in hand.
 fn note_pointer_press() {
     POINTER_PRESSED_LAST.set(true);
+    POINTER_PRESSES.set(POINTER_PRESSES.get().wrapping_add(1));
     POINTER_USED_LAST.set(true);
     KEY_PRESSED_CONTROL.set(None);
     FOCUS_STEPPED_LAST.set(false);
@@ -2024,6 +2262,19 @@ pub fn is_plain_down(event: &cosmic::iced::keyboard::Event) -> bool {
         event,
         keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            modifiers,
+            ..
+        } if modifiers.is_empty()
+    )
+}
+
+/// Whether `event` is Escape pressed alone.
+pub fn is_plain_escape(event: &cosmic::iced::keyboard::Event) -> bool {
+    use cosmic::iced::keyboard;
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
             modifiers,
             ..
         } if modifiers.is_empty()
@@ -4067,6 +4318,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
     ) {
         if matches!(
             self.kind,
+            Kind::NotesInput { .. } | Kind::WindowInput { .. } | Kind::Dialog
+        ) {
+            note_answer_key(event);
+        }
+        if matches!(
+            self.kind,
             Kind::NotesInput { .. } | Kind::WindowInput { .. }
         ) {
             match event {
@@ -4119,6 +4376,31 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 return;
             }
         }
+        // Held until the press has been passed on.
+        let _press_under_way = if matches!(
+            self.kind,
+            Kind::NotesInput { .. } | Kind::WindowInput { .. }
+        ) && !shell.is_event_captured()
+        {
+            let verdict = second_press::judge(event, cursor, layout.bounds(), |question| {
+                second_press::asks(
+                    &mut self.content,
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    question,
+                )
+            });
+            match verdict {
+                second_press::Verdict::Stray => {
+                    shell.capture_event();
+                    return;
+                }
+                second_press::Verdict::Pass(under_way) => under_way,
+            }
+        } else {
+            None
+        };
         if matches!(self.kind, Kind::A11yTarget)
             && let Event::A11y(id, request) = event
         {
@@ -4206,19 +4488,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             return;
         }
         if let Kind::KeyboardList(true) = self.kind
-            && let Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
-                key: cosmic::iced::keyboard::Key::Named(key),
-                modifiers,
-                ..
-            }) = event
-            && modifiers.is_empty()
-            && matches!(
-                key,
-                cosmic::iced::keyboard::key::Named::ArrowUp
-                    | cosmic::iced::keyboard::key::Named::ArrowDown
-                    | cosmic::iced::keyboard::key::Named::Home
-                    | cosmic::iced::keyboard::key::Named::End
-            )
+            && let Event::Keyboard(key) = event
+            && let Some(step) = ListStep::pressed(key)
         {
             let mut focus = ListFocus::default();
             self.content.as_widget_mut().operate(
@@ -4228,15 +4499,20 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 &mut focus,
             );
             if let Some(current) = focus.focused
-                && (!focus.focused_entry || *key == cosmic::iced::keyboard::key::Named::ArrowDown)
+                && (!focus.focused_entry || step == ListStep::Next)
             {
-                use cosmic::iced::keyboard::key::Named;
-                let target = match key {
-                    Named::ArrowUp => current.saturating_sub(1),
-                    Named::ArrowDown => (current + 1).min(focus.rows.len().saturating_sub(1)),
-                    Named::Home => 0,
-                    _ => focus.rows.len().saturating_sub(1),
-                };
+                // A list that scrolls within the wrapper says how tall its
+                // view is; around it, the scrollable's view is the viewport.
+                let view = focus.view.unwrap_or(viewport.height);
+                let target = step
+                    .target(
+                        Some(current),
+                        focus.rows.len(),
+                        Ends::Stop,
+                        |_| true,
+                        |from, to| list_step::show_at_once(focus.rows[from], focus.rows[to], view),
+                    )
+                    .unwrap_or(current);
                 let mut movement = MoveListFocus {
                     target,
                     index: 0,
@@ -4294,17 +4570,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if matches!(self.kind, Kind::ContextMenu)
             && !shell.is_event_captured()
             && let Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
-                key: cosmic::iced::keyboard::Key::Named(key),
-                modifiers,
-                ..
+                key, modifiers, ..
             }) = event
-            && match key {
-                cosmic::iced::keyboard::key::Named::ContextMenu => modifiers.is_empty(),
-                cosmic::iced::keyboard::key::Named::F10 => {
-                    *modifiers == cosmic::iced::keyboard::Modifiers::SHIFT
-                }
-                _ => false,
-            }
+            && is_menu_key(key, *modifiers)
         {
             let mut menu = KeyboardMenu::default();
             self.content.as_widget_mut().operate(
