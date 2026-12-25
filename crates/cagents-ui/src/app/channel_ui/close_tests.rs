@@ -630,6 +630,17 @@ fn pane_close_without_a_daemon_only_settles_an_unretained_chat() {
     }
 }
 
+/// A stop an earlier release saved as unconfirmed is still one to send.
+#[test]
+fn an_unconfirmed_stop_is_known_in_the_words_of_an_earlier_release() {
+    assert!(awaits_service_to_stop(STOP_UNCONFIRMED));
+    assert!(awaits_service_to_stop(
+        "Its agent may still be running, and only Cagents' background service can tell. \
+         Try again once it answers"
+    ));
+    assert!(!awaits_service_to_stop("The agent refused to stop"));
+}
+
 /// What a stop sent some time after it was asked for ends, `asked_at` as
 /// [`chat_to_stop`] takes it, with a daemon that answers `steps`.
 fn stops_now(

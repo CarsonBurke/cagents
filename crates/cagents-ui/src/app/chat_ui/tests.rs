@@ -10801,21 +10801,19 @@ fn a_refusal_after_a_known_exit_leaves_the_exit_as_the_reason() {
 
 /// A switch that never reached a daemon able to answer it asked nothing,
 /// so the conversation stays as it was, as with a busy refusal, but the
-/// notice doesn't claim another operation held it: one that took the
-/// connection and never answered may be hung, and one that couldn't be
-/// reached may be gone.
+/// notice doesn't claim another operation held it. It says the same of one
+/// that took the connection and never answered as of one out of reach.
 #[test]
 fn an_unadmitted_switch_keeps_the_conversation_without_claiming_busy() {
-    for (recovery, message, notice) in [
+    let notice = chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED;
+    for (recovery, message) in [
         (
             chat::Recovery::Unresponsive,
             "could not verify the running cagents daemon: the daemon did not answer within 30 s",
-            chat::failure::delivery::ACCOUNT_SWITCH_UNANSWERED,
         ),
         (
             chat::Recovery::Unreached,
             "could not verify the running cagents daemon: connection closed",
-            chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED,
         ),
     ] {
         let mut app = crate::app::tests::context_inspector_test_app(false);

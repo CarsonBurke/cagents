@@ -92,12 +92,13 @@ pub(super) fn connect_for_chat_close(
 
 /// Why nothing closes while no daemon can say whether a provider that
 /// outlives it stopped.
-pub(super) const STOP_UNCONFIRMED: &str = "Its agent may still be running, and only Cagents' background service can tell. Try again once it answers";
+pub(super) const STOP_UNCONFIRMED: &str = "Its agent may still be running, and only the background service can tell. Try again once it answers";
 
 /// Whether `reason`, why a stop failed, is that no daemon was there to ask:
 /// nothing refused it, and once one answers it says nothing true any more.
 pub(super) fn awaits_service_to_stop(reason: &str) -> bool {
-    reason.ends_with(STOP_UNCONFIRMED)
+    // A release before this one saved it with the name of the app in it.
+    reason.ends_with("background service can tell. Try again once it answers")
 }
 
 /// Why a stop couldn't be asked for, or its outcome read.

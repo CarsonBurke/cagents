@@ -1818,7 +1818,8 @@ impl QueueTiming {
             Self::Leaving => (None, "On its way to the agent"),
             Self::Overdue => (
                 Some(Icon::Pending),
-                "Asked to go now, but the agent hasn't taken it",
+                // The row's own reason, which names the provider, says more.
+                "Not gone yet",
             ),
             Self::Returning => (None, "On its way back to the composer"),
             Self::Unconfirmed(standing) => (

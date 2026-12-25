@@ -1474,16 +1474,11 @@ delivery_outcomes! {
     refused send ACCOUNT_SWITCH_BUSY: "cagents was busy and couldn't switch accounts, so your message wasn't sent.",
         "Send it again in a moment.";
     /// A send that needed an automatic account switch, when the daemon took
-    /// the connection but never answered it, and as far as is known the
-    /// conversation stayed on its account; the daemon may be hung, which the
-    /// daemon health banner reports with its own restart.
-    refused send ACCOUNT_SWITCH_UNANSWERED: "Couldn't switch accounts in time, so your message wasn't sent.",
-        "Send it again.";
-    /// A send that needed an automatic account switch, when no daemon could
-    /// be reached to ask: its socket was missing or refused the connection,
-    /// the connection closed before its handshake, or it speaks another
-    /// protocol. Nothing was asked, so the conversation stayed on its
-    /// account; a daemon that is gone or mismatched has its own banner.
+    /// the connection but never answered it, or none could be reached to ask:
+    /// its socket was missing or refused the connection, the connection closed
+    /// before its handshake, or it speaks another protocol. As far as is known
+    /// the conversation stayed on its account. A daemon that is hung, gone or
+    /// mismatched has its own banner.
     refused send ACCOUNT_SWITCH_UNREACHED: "Couldn't switch accounts, so your message wasn't sent.",
         "Send it again.";
 }
@@ -1675,7 +1670,6 @@ mod tests {
             DETACHED_REQUEST,
             UNFOLLOWED_RESTART,
             ACCOUNT_SWITCH_BUSY,
-            ACCOUNT_SWITCH_UNANSWERED,
             ACCOUNT_SWITCH_UNREACHED,
         ];
         let conversation = [
