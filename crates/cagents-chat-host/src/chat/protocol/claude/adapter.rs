@@ -740,13 +740,18 @@ impl Adapter for Claude {
                 // A read or change already asked for reports the settings as
                 // they are once it is answered, so asking again adds nothing.
                 let mut step = Step::default();
-                if !self.asking_permissions(&mut step) {
+                if self.restoring_settings() {
+                    self.permissions_wanted = true;
+                } else if !self.asking_permissions(&mut step) {
                     let read = self.ask_permissions(json!({"subtype":"get_settings"}))?;
                     step.writes.extend(read.writes);
                 }
                 Ok(step)
             }
             Command::UpdatePermissionSettings { update } => {
+                if self.restoring_settings() {
+                    return Err("Claude is still starting, so the permission settings weren't changed. Make the change again once it's ready.".into());
+                }
                 if let chat::PermissionSettingsUpdate::RemoveRule { behavior, rule } = &update
                     && self.limits_with(*behavior, rule)
                 {
@@ -776,13 +781,19 @@ impl Adapter for Claude {
                         "Wait for Claude to confirm the previous permission settings change".into(),
                     ),
                     _ => {
-                        let settings = self
-                            .permissions
-                            .as_ref()
-                            .ok_or("Claude hasn't reported its permission settings yet")?
-                            .update(&update)?;
-                        let change = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
-                        step.writes.extend(change.writes);
+                        let request = match &self.permissions {
+                            Some(settings) => {
+                                json!({"subtype":"apply_flag_settings", "settings":settings.update(&update)?, "_cagents_permissions":true, "_cagents_permission_update":update})
+                            }
+                            // A chat that just came back has no settings yet,
+                            // nor has one whose last change is unconfirmed.
+                            // The change is made to what this read reports.
+                            None => {
+                                json!({"subtype":"get_settings", "_cagents_deferred_update":update})
+                            }
+                        };
+                        let asked = self.ask_permissions(request)?;
+                        step.writes.extend(asked.writes);
                         Ok(step)
                     }
                 }
@@ -965,6 +976,19 @@ impl Adapter for Claude {
 
     fn courier_steer_unrun_at_close(&self) -> bool {
         self.courier_steer_pending()
+    }
+
+    fn unkept_change_at_exit(&self) -> Option<Item> {
+        let unkept = !self.unconfirmed_permissions.is_empty()
+            || self.controls.values().any(changes_permissions);
+        unkept.then(|| {
+            notice_item(
+                format!("permission-settings:{}", uuid::Uuid::new_v4()),
+                "The permission settings change wasn't kept",
+                "Claude closed before it confirmed the change. Make it again if you still want it."
+                    .into(),
+            )
+        })
     }
 
     fn busy_only_for_courier(&self) -> bool {

@@ -72,7 +72,9 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
                 command: "device.link",
                 data: json!({ "device": name, "host": device.host, "agents_allowed": allow_agents }),
                 human: if allow_agents {
-                    format!("Linked {name}. Agents on this computer may use it.")
+                    format!(
+                        "Linked {name}. Agents on this computer may use it and list the chats and terminals running there, whose titles can quote a first prompt."
+                    )
                 } else {
                     format!(
                         "Linked {name}. No agent here may use it yet; allow it with `cagents device allow-agents {name}`."
@@ -418,7 +420,9 @@ fn set_allowed(
         },
         data: json!({ "device": name, "agents_allowed": allowed }),
         human: if allowed {
-            format!("Agents on this computer may now use {name}.")
+            format!(
+                "Agents on this computer may now use {name} and list the chats and terminals running there, whose titles can quote a first prompt."
+            )
         } else {
             format!(
                 "Agents on this computer may no longer use {name}. Agents they started there keep running."

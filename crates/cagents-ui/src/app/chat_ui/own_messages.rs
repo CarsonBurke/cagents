@@ -30,8 +30,9 @@ pub(super) struct Going {
     /// The reader's [`find_navigation::State::trip`] to it.
     trip: u64,
     /// The item the loaded window ended with then, on that side. It is looked
-    /// for from there: what is loaded meanwhile may hold it.
-    known: String,
+    /// for from there: what is loaded meanwhile may hold it. Asked for from
+    /// rows kept over a reconnect, it is looked for from the reader's place.
+    pub(super) known: String,
     /// The item it was found as.
     item: Option<String>,
     at: At,
@@ -219,6 +220,20 @@ impl Runtime {
             && (self.own_message.as_ref()).is_some_and(|going| going.at == At::Loading)
     }
 
+    /// The side the message they are on the way to is on.
+    pub(super) fn own_message_side(&self) -> Option<Side> {
+        let going = self.own_message.as_ref()?;
+        self.goes_to_own_message().then_some(going.side)
+    }
+
+    /// Looks for the message they are on the way to from row `id`, which the
+    /// window holds.
+    pub(super) fn look_for_own_message_from(&mut self, id: &str) {
+        if let Some(going) = &mut self.own_message {
+            going.known = stored_id(id).to_owned();
+        }
+    }
+
     /// The reader stays where they are, whatever is still being looked for.
     pub(super) fn stay_from_own_message(&mut self) {
         self.own_message = None;
@@ -357,8 +372,15 @@ impl Cagents {
         if placed && !beyond {
             return Task::batch([kept, self.past_own_messages(target, side)]);
         }
+        // Beyond rows kept over a reconnect nothing is loaded yet, so this
+        // waits for the window that holds the reader's place.
+        let goes_on = if runtime.kept_place.is_some() {
+            runtime.reaches_history()
+        } else {
+            runtime.can_page()
+        };
         let known = runtime.window_edge(side);
-        let Some(known) = known.filter(|_| !placed || runtime.can_page()) else {
+        let Some(known) = known.filter(|_| !placed || goes_on) else {
             runtime.own_message_not_found(side);
             return kept;
         };

@@ -6,6 +6,7 @@ thread_local! {
 
 mod lifecycle;
 mod snapshot_install;
+pub(super) use snapshot_install::GoingBack;
 
 /// Whether taking in a publication passed over the transcript's prepared
 /// messages ([`Runtime::prepare_transcript_cache`]).
@@ -2037,6 +2038,8 @@ impl Runtime {
             self.reopening_queue_source = None;
             self.deferred_hold = false;
             self.own_message = None;
+            // The steps toward it are addressed to the old target.
+            self.drop_kept_place();
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
@@ -2221,6 +2224,8 @@ impl Runtime {
             prose_layout: Arc::default(),
             fork_requested: false,
             fork_seen: None,
+            going_back: None,
+            revealed_draft: None,
             file_suggestions: Default::default(),
             find: None,
             find_matches: Revised::default(),
@@ -2325,6 +2330,7 @@ impl Runtime {
             warm: None,
             error: None,
             composer_notes: composer_note::Notes::default(),
+            placed_offer: None,
             declined_started: false,
             side_question: None,
             dictation: None,
@@ -2359,6 +2365,7 @@ impl Runtime {
             scroll: view::Scroll::default(),
             history_estimate: Default::default(),
             sought: None,
+            kept_place: None,
             own_message: None,
             window_held: false,
             deferred_hold: false,
@@ -2410,6 +2417,7 @@ impl Runtime {
         self.scroll = view::Scroll::default();
         self.history_estimate.take();
         self.sought = None;
+        self.kept_place = None;
         self.own_message = None;
         self.window_held = false;
         self.deferred_hold = false;

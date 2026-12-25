@@ -9,7 +9,8 @@ pub(super) fn remove(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    use device_service::worktree_removal::{Reply, Request};
+    use crate::host::work::removal::discards;
+    use device_service::worktree_removal::{CheckOutcome, Reply, Request};
     let request = payload::<Request>(frame)?;
     let baseline = match &request {
         Request::Check { root, name } => ClientRequest::DeviceOperation {
@@ -50,6 +51,15 @@ pub(super) fn remove(
             let outcome = device_service::check_worktree_removal(root, &name).map_err(|error| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
             })?;
+            let outcome = match outcome {
+                CheckOutcome::Removable(checkout) => {
+                    match discards::ensure_none_for_older_window(&checkout.checkout_path) {
+                        Ok(()) => CheckOutcome::Removable(checkout),
+                        Err(refusal) => CheckOutcome::Refused(refusal),
+                    }
+                }
+                refused => refused,
+            };
             reply::<Request>(frame, proof, Reply::Checked(outcome), Vec::new())
         }
         Request::Remove {

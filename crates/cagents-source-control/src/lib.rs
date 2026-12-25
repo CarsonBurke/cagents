@@ -31,7 +31,7 @@ pub use device_review::{
     DeviceReview, device_polling_scope, review_outdated, window_picture, window_review,
 };
 pub use history_mutations::HistoryMutations;
-pub use index::Index;
+pub use index::{DiscardedFile, Index};
 
 use cagents::github::{
     BranchHead, BranchPullRequest, GitHubAvailability, GitHubRepoKey, GitHubService, PullRequest,

@@ -1805,10 +1805,14 @@ impl Cagents {
             if let Some(dismiss) = self.pane_escape() {
                 return (self.dispatch(dismiss), Projection::Full);
             }
-            if let Some(task) = self.return_to_review_row() {
-                return (task, Projection::Full);
-            }
-            if let Some(task) = self.return_to_file_search() {
+            // Only from the pane itself: on a control of the toolbar or the
+            // sidebar the key isn't about what the pane shows.
+            if !self.input_focus.input_trace.escaped_outside_panes()
+                && let Some(task) = self
+                    .return_to_review_row()
+                    .or_else(|| self.return_to_file_row())
+                    .or_else(|| self.return_to_file_search())
+            {
                 return (task, Projection::Full);
             }
         }
@@ -1818,21 +1822,6 @@ impl Cagents {
         // keystroke by the time this runs, and what it does with one
         // is its own affair.
         if self.workspace_inputs_blocked() {
-            // The description of a pull request is dictated by the shortcut
-            // its microphone names, whichever pane is behind the dialog.
-            if self.top_modal() == Some(overlay_stack::ModalLayer::PullRequest)
-                && workspace_widget::global_shortcut(
-                    &event,
-                    &self.settings.keyboard_shortcuts,
-                    workspace_widget::FocusedPane::Chat,
-                ) == Some(workspace_widget::GlobalShortcut::Dictate)
-                && let keyboard::Event::KeyPressed { physical_key, .. } = event
-            {
-                return (
-                    self.pull_request_dictation_toggle(Some(physical_key)),
-                    Projection::Full,
-                );
-            }
             // The dialog's own fields answer what is typed at it, as their own
             // messages: this changed nothing.
             return (Task::none(), Projection::Unchanged);
@@ -1996,6 +1985,9 @@ impl Cagents {
                 }) =>
             {
                 (Task::none(), Projection::Unchanged)
+            }
+            Some(workspace_widget::GlobalShortcut::ToggleInspector) => {
+                (self.toggle_inspector_by_key(keyboard), Projection::Full)
             }
             Some(command) => {
                 let modifiers = match event {
@@ -2162,6 +2154,10 @@ impl Cagents {
             {
                 repository_widget::find_focus_id(card)
             }
+            Some(CardRuntime::PullRequests(pane)) if pane.review.selected().is_some() => pane
+                .runtime
+                .diff_focus_target(card)
+                .unwrap_or_else(|| self.card_header_widget_id(card)),
             // A page that waits on a dialog takes no typing, and its dialog
             // the keys that answer it. A PDF shown in its place scrolls.
             #[cfg(target_os = "linux")]

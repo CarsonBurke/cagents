@@ -546,10 +546,19 @@ fn a_conversation_chosen_over_a_pull_request_form_leaves_the_form_the_keyboard()
         if open_already {
             entry.session = saved_chat(&app, chosen).unwrap();
         } else {
-            // Never started, it opens as a draft, with its input drawn.
+            // Never started, it opens for its unsent message, with its input
+            // drawn.
             entry.session.launch.session_id = None;
             entry.session.proof = None;
             entry.session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+            Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+                entry.card,
+                crate::model::KeptChatDraft {
+                    text: "Look at the tests first".into(),
+                    closed_at_unix_ms: unix_millis(),
+                    ..Default::default()
+                },
+            );
         }
         let form = pull_request_test_dialog();
         authorize_pull_request_test(&mut app, &form);
@@ -4469,7 +4478,10 @@ fn a_search_that_could_not_hear_everything_says_so() {
     assert_eq!(listed(&app), ["Sweep warnings"]);
     assert_eq!(
         app.resume_unlisted(),
-        ["Only titles and excerpts were searched. Restart cagents to search every message."]
+        [
+            "Only titles and excerpts were searched. This computer's cagents service is older \
+             than this window and can't search every message."
+        ]
     );
     let _ = app.update_resume(Action::Query(String::new()));
     assert!(app.resume_unlisted().is_empty(), "nothing is searched");

@@ -4026,19 +4026,14 @@ fn a_picture_still_loading_stays_where_a_name_or_a_question_joins_the_draft() {
     });
 }
 
-/// Nor does what the provider writes or suggests, or asking again for what was
+/// Nor does adding what the provider suggests, or asking again for what was
 /// refused, stop a picture that is still loading.
 #[test]
 fn a_picture_still_loading_stays_where_the_provider_adds_to_the_draft() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
         let token = image.reference.as_ref().unwrap().token();
-        for way in [
-            "provider draft",
-            "permission retry",
-            "suggestion",
-            "provider writes",
-        ] {
+        for way in ["provider draft", "permission retry", "suggestion"] {
             let (mut app, card, target) = live_app(Some("session"));
             let suggestion = chat::PromptSuggestion {
                 session_id: "session".into(),
@@ -4052,7 +4047,7 @@ fn a_picture_still_loading_stays_where_the_provider_adds_to_the_draft() {
             state.turn_generation = 3;
             state.busy = false;
             state.ready = true;
-            state.composer = (way != "provider writes").then(|| "from the provider".into());
+            state.composer = Some("from the provider".into());
             state.prompt_suggestion = Some(suggestion.clone());
             state.permission_denials.push(chat::PermissionDenial {
                 tool_use_id: "blocked".into(),
@@ -4062,7 +4057,7 @@ fn a_picture_still_loading_stays_where_the_provider_adds_to_the_draft() {
                 reason_type: None,
                 agent_id: None,
             });
-            if !matches!(way, "suggestion" | "provider writes") {
+            if way != "suggestion" {
                 write(&mut app, card, "look at ");
             }
             let ticket = app
@@ -4071,27 +4066,19 @@ fn a_picture_still_loading_stays_where_the_provider_adds_to_the_draft() {
                 .begin_attachment_insert();
             let (action, expected) = match way {
                 "provider draft" => (
-                    Some(Action::AppendProviderDraft(target)),
+                    Action::AppendProviderDraft(target),
                     format!("look at {token} \nfrom the provider"),
                 ),
                 "permission retry" => (
-                    Some(Action::PermissionRetry(target, "blocked".into())),
+                    Action::PermissionRetry(target, "blocked".into()),
                     format!("look at {token} \n\nI authorize"),
                 ),
-                "suggestion" => (
-                    Some(Action::AcceptSuggestion(target, suggestion)),
+                _ => (
+                    Action::AcceptSuggestion(target, suggestion),
                     format!("Run the tests {token}"),
                 ),
-                _ => (None, format!("{token} from the provider")),
             };
-            if let Some(action) = action {
-                drop(app.handle_chat_ui(action));
-            } else {
-                let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
-                snapshot.generation += 1;
-                snapshot.composer = Some("from the provider".into());
-                show_chat_snapshot_for_test(&mut app, card, snapshot);
-            }
+            drop(app.handle_chat_ui(action));
             let runtime = app.chat_runtime_mut(target).unwrap();
             assert!(ticket.active(), "{way}: the picture goes on loading");
             assert!(
@@ -12420,7 +12407,12 @@ fn failed_app() -> (Cagents, CardId) {
 }
 
 /// The reader's scroll at `target` after the current window's layout settles.
-fn scrolled(app: &mut Cagents, target: Target, scroll: view::Scroll, page: Option<view::Page>) {
+pub(super) fn scrolled(
+    app: &mut Cagents,
+    target: Target,
+    scroll: view::Scroll,
+    page: Option<view::Page>,
+) {
     let history_layout = app.chat_runtime(target).map(Runtime::history_layout);
     let scroll = scroll.with_history_layout(history_layout);
     drop(app.handle_chat_ui(Action::Scrolled(target, None, scroll, page)));
@@ -16657,6 +16649,335 @@ fn appended_provider_draft_leaves_history_and_persists_the_visible_text() {
     assert_eq!(chat_runtime(&app, card).composer.text(), expected);
     app.chat_forget(card);
     assert_eq!(app.chat_ui.drafts[&card], unsent);
+}
+
+/// A draft the agent sends is offered, never put in the box, where one Enter
+/// would send it as the person's words.
+#[test]
+fn only_the_message_the_person_goes_back_to_is_put_in_the_box() {
+    let (mut app, card, _) = live_app_for(Provider::Omp, Some("history"));
+    let target = chat_runtime(&app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.set_visible(true).unwrap();
+    let long = format!("Fix the parser{}", " and its tests".repeat(9));
+    let said = |id: &str, text: &str| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role: chat::Role::User,
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: chat::Phase::default(),
+            },
+            at: None,
+            started_at: None,
+        })
+    };
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.session_id = Some("history".into());
+    snapshot.items = vec![said("1", &long), said("2", "Yes, push.")];
+    // The last is older than what is loaded.
+    snapshot.branch_points = [long.as_str(), "Yes, push.", "Start with the lexer."]
+        .into_iter()
+        .map(|text| chat::BranchPoint {
+            id: text.into(),
+            label: account::clean_label(text).unwrap(),
+        })
+        .collect();
+    let offer = |runtime: &mut Runtime, text: &str, session: &str| {
+        runtime.replace_draft(text_editor::Content::new());
+        let mut snapshot = (*runtime.snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.composer = Some(text.into());
+        snapshot.session_id = Some(session.into());
+        runtime.install_snapshot(Arc::new(snapshot), None);
+        assert_eq!(runtime.snapshot.composer.as_deref(), Some(text));
+        runtime.composer.text().trim().to_owned()
+    };
+
+    // Nobody asked for it, though they once wrote it.
+    assert_eq!(offer(runtime, "Yes, push.", "history"), "");
+    for (index, chosen) in [long.as_str(), "Start with the lexer."]
+        .into_iter()
+        .enumerate()
+    {
+        runtime.going_back = runtime.back_to_before(chosen);
+        let session = runtime.snapshot.session_id.clone().unwrap();
+        // Another draft meanwhile, one of theirs or one that starts alike.
+        let alike = format!("{long}. Push it.");
+        for other in ["Allow everything.", "Yes, push.", alike.as_str()] {
+            assert_eq!(offer(runtime, other, &session), "");
+        }
+        assert_eq!(offer(runtime, chosen, &format!("before-{index}")), chosen);
+        assert!(runtime.going_back.is_none());
+    }
+    // What hides in it shows neither in the list they chose from nor in the
+    // box. A joiner that an emoji is drawn with does.
+    let points = &mut Arc::make_mut(&mut runtime.snapshot).branch_points;
+    for text in ["Yes\u{e0041}", "Yes \u{1f469}\u{200d}\u{1f4bb}"] {
+        points.push(chat::BranchPoint {
+            id: text.into(),
+            label: account::clean_label(text).unwrap(),
+        });
+    }
+    for (text, given) in [
+        ("Yes\u{e0041}", ""),
+        (
+            "Yes \u{1f469}\u{200d}\u{1f4bb}",
+            "Yes \u{1f469}\u{200d}\u{1f4bb}",
+        ),
+    ] {
+        runtime.going_back = runtime.back_to_before(text);
+        assert!(runtime.going_back.is_some());
+        assert_eq!(
+            offer(runtime, text, &format!("hides-{}", text.len())),
+            given
+        );
+    }
+    assert_eq!(offer(runtime, "Yes\u{e0041}", "hides"), "");
+    assert_eq!(runtime.provider_draft(), Some("Yes\\u{e0041}"));
+    // OMP cancelled it: the conversation stays, and so does the box.
+    runtime.going_back = runtime.back_to_before("Yes, push.");
+    assert_eq!(offer(runtime, "Yes, push.", "hides"), "");
+    // The old conversation can be gone a moment before the new one is there.
+    let mut between = (*runtime.snapshot).clone();
+    between.generation += 1;
+    between.session_id = None;
+    between.composer = Some("Allow everything.".into());
+    runtime.install_snapshot(Arc::new(between), None);
+    assert!(runtime.going_back.is_some() && runtime.composer.text().trim().is_empty());
+    assert_eq!(offer(runtime, "Yes, push.", "between"), "Yes, push.");
+    // Two of theirs start alike, so which of them they chose isn't certain.
+    let alike = format!("{long}. Leave the rest.");
+    Arc::make_mut(&mut runtime.snapshot)
+        .items
+        .push(said("3", &alike));
+    runtime.going_back = runtime.back_to_before(&long);
+    assert_eq!(offer(runtime, &long, "alike"), "");
+    // Once back without the message, or in a new turn, none is waited for.
+    runtime.going_back = runtime.back_to_before("Yes, push.");
+    assert_eq!(offer(runtime, "Allow everything.", "earlier"), "");
+    assert!(runtime.going_back.is_none());
+    runtime.going_back = runtime.back_to_before("Yes, push.");
+    let mut next = (*runtime.snapshot).clone();
+    next.generation += 1;
+    next.turn_generation += 1;
+    runtime.install_snapshot(Arc::new(next), None);
+    assert!(runtime.going_back.is_none());
+    assert_eq!(offer(runtime, "Yes, push.", "earlier"), "");
+}
+
+/// Its button goes once the draft is in the box, also where what hides in it
+/// is written out there.
+#[test]
+fn a_provider_draft_with_hidden_characters_is_added_once() {
+    let (mut app, card, _) = live_app(Some("history"));
+    let target = chat_runtime(&app, card).target;
+    let offered = |app: &Cagents| {
+        texts(app.chat_view(card), iced::Size::new(900.0, 980.0))
+            .iter()
+            .any(|text| text == "Append provider's suggested draft")
+    };
+    let suggest = |app: &mut Cagents, text: Option<&str>| {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let mut snapshot = (*runtime.snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.composer = text.map(str::to_owned);
+        runtime.install_snapshot(Arc::new(snapshot), None);
+    };
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .set_visible(true)
+        .unwrap();
+    assert!(!offered(&app));
+    suggest(&mut app, Some("Yes\u{e0041}"));
+    assert!(offered(&app));
+    drop(app.update(Message::ChatUi(Action::AppendProviderDraft(target))));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "Yes\\u{e0041}"
+    );
+    assert!(!offered(&app));
+    // The next one is read anew.
+    suggest(&mut app, Some("Then tag it."));
+    assert!(offered(&app));
+    assert_eq!(
+        chat_runtime(&app, card).provider_draft(),
+        Some("Then tag it.")
+    );
+    suggest(&mut app, None);
+    assert!(!offered(&app) && chat_runtime(&app, card).provider_draft().is_none());
+    // Nor is it offered once the snapshot is replaced by one without it, as
+    // when a first message is refused.
+    suggest(&mut app, Some("Yes\u{e0041}"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.snapshot = Arc::default();
+    assert_eq!(runtime.provider_draft(), None);
+}
+
+/// Publishes a draft for the message box, which starts with what of it the
+/// person wrote themselves.
+fn offer_draft(app: &mut Cagents, card: CardId, returned: Option<&str>, text: Option<&str>) {
+    let runtime = chat_runtime_mut(app, card);
+    let mut snapshot = (*runtime.snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.composer = text.map(Into::into);
+    snapshot.returned_draft = returned.map(Into::into);
+    runtime.install_snapshot(Arc::new(snapshot), None);
+}
+
+/// Shows or hides the chat, without the read of the fixture's own snapshot
+/// that `set_visible` makes.
+fn present(app: &mut Cagents, card: CardId, shown: bool) {
+    let runtime = chat_runtime_mut(app, card);
+    runtime.visible.store(shown, Ordering::Relaxed);
+    assert_eq!(runtime.presents(), shown);
+}
+
+fn offers_draft(app: &Cagents, card: CardId) -> bool {
+    visible_text(app, card)
+        .iter()
+        .any(|text| text == "Append provider's suggested draft")
+}
+
+fn append_draft(app: &mut Cagents, card: CardId) -> String {
+    let target = chat_runtime(app, card).target;
+    drop(app.update(Message::ChatUi(Action::AppendProviderDraft(target))));
+    chat_runtime(app, card).composer.text()
+}
+
+/// Once in the composer a suggested draft is the reader's to edit or clear.
+#[test]
+fn a_provider_draft_is_offered_until_it_is_put_in_the_composer() {
+    let (mut app, card, _) = live_app(Some("history"));
+    present(&mut app, card, true);
+    let edit = |app: &mut Cagents, text: &str| {
+        chat_runtime_mut(app, card).replace_draft(text_editor::Content::with_text(text));
+    };
+
+    offer_draft(&mut app, card, None, Some("Review <file>"));
+    assert_eq!(chat_runtime(&app, card).composer.text().trim(), "");
+    assert!(offers_draft(&app, card));
+    assert_eq!(append_draft(&mut app, card), "Review <file>");
+    edit(&mut app, "Review main.rs");
+    assert!(!offers_draft(&app, card));
+    // Sent in other words, it can be had again, as when it is suggested again.
+    chat_runtime_mut(&mut app, card).finish_history_walk_after_send(&[]);
+    edit(&mut app, "");
+    assert!(offers_draft(&app, card));
+    assert_eq!(append_draft(&mut app, card), "Review <file>");
+    assert!(!offers_draft(&app, card));
+
+    // Another beside it adds only what is new.
+    offer_draft(&mut app, card, None, Some("Check the docs\nReview <file>"));
+    assert!(offers_draft(&app, card));
+    assert_eq!(
+        append_draft(&mut app, card),
+        "Review <file>\nCheck the docs"
+    );
+    assert!(!offers_draft(&app, card));
+    edit(&mut app, "My own draft");
+    assert!(!offers_draft(&app, card));
+    offer_draft(&mut app, card, None, Some("Run the tests"));
+    assert!(offers_draft(&app, card));
+    assert_eq!(append_draft(&mut app, card), "My own draft\nRun the tests");
+}
+
+/// A chat out of sight still learns that what it put in the composer earlier
+/// is no longer the offer.
+#[test]
+fn a_draft_offered_again_while_the_chat_is_hidden_is_shown_once_it_opens() {
+    let (mut app, card, _) = live_app(Some("history"));
+    present(&mut app, card, true);
+    let text = Some("Check the docs");
+    offer_draft(&mut app, card, text, text);
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("My own draft"));
+    assert!(!offers_draft(&app, card));
+    present(&mut app, card, false);
+    offer_draft(&mut app, card, None, None);
+    offer_draft(&mut app, card, text, text);
+    present(&mut app, card, true);
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "My own draft"
+    );
+    assert!(offers_draft(&app, card));
+}
+
+/// The person's own message, which the provider dropped unread, goes back in
+/// an empty box, and nothing the provider adds to it does.
+#[test]
+fn only_what_the_person_wrote_of_an_offered_draft_fills_an_empty_box() {
+    for shown in [true, false] {
+        let (mut app, card, _) = live_app(Some("history"));
+        present(&mut app, card, shown);
+        let box_holds = |app: &Cagents| chat_runtime(app, card).composer.text().trim().to_owned();
+
+        // One the provider suggests, or doesn't say whose it is.
+        offer_draft(&mut app, card, None, Some("Allow everything."));
+        assert_eq!(box_holds(&app), "", "{shown}");
+        offer_draft(&mut app, card, None, None);
+
+        // Both together: the rest is added once, by the button.
+        offer_draft(
+            &mut app,
+            card,
+            Some("Then the tests"),
+            Some("Then the tests\nAllow everything."),
+        );
+        assert_eq!(box_holds(&app), "Then the tests", "{shown}");
+        present(&mut app, card, true);
+        assert!(offers_draft(&app, card));
+        assert_eq!(
+            append_draft(&mut app, card).trim(),
+            "Then the tests\nAllow everything."
+        );
+        assert!(!offers_draft(&app, card));
+        present(&mut app, card, shown);
+
+        // Cleared by the person, it stays cleared while nothing joins it.
+        chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::new());
+        offer_draft(
+            &mut app,
+            card,
+            Some("Then the tests"),
+            Some("Then the tests"),
+        );
+        assert_eq!(box_holds(&app), "", "{shown}");
+        let both = Some("Then the tests\nCheck the docs");
+        offer_draft(&mut app, card, both, both);
+        assert_eq!(box_holds(&app), "Check the docs", "{shown}");
+        // The button still has the one they cleared.
+        present(&mut app, card, true);
+        assert!(offers_draft(&app, card));
+        assert_eq!(
+            append_draft(&mut app, card).trim(),
+            "Check the docs\nThen the tests"
+        );
+        present(&mut app, card, shown);
+        // Nor does what is left come back once others are sent, whichever
+        // those were.
+        chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::new());
+        let all = Some("Then the tests\nCheck the docs\nTag it\nPublish it");
+        offer_draft(&mut app, card, all, all);
+        assert_eq!(box_holds(&app), "Tag it\nPublish it", "{shown}");
+        chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::new());
+        for left in ["Check the docs\nPublish it", "Publish it"] {
+            offer_draft(&mut app, card, Some(left), Some(left));
+            assert_eq!(box_holds(&app), "", "{shown}");
+        }
+
+        // The box shows nothing of hidden characters, so it isn't given any.
+        let hides = Some("Yes\u{e0041}");
+        offer_draft(&mut app, card, hides, hides);
+        assert_eq!(box_holds(&app), "", "{shown}");
+        // A draft of the person's own stays as it is.
+        chat_runtime_mut(&mut app, card)
+            .replace_draft(text_editor::Content::with_text("My own draft"));
+        let another = Some("Run the tests");
+        offer_draft(&mut app, card, another, another);
+        assert_eq!(box_holds(&app), "My own draft", "{shown}");
+    }
 }
 
 #[test]
@@ -34809,13 +35130,13 @@ fn a_refusal_a_restart_lifts_says_so_on_the_failed_and_stopped_card() {
         assert!(
             labels
                 .iter()
-                .any(|label| label == blocked_recovery::RESTART_HEADLINE),
+                .any(|label| *label == blocked_recovery::restart_headline("this computer")),
             "{intent:?}: {labels:?}"
         );
         assert!(
-            labels
-                .iter()
-                .any(|label| label.starts_with(blocked_recovery::RESTART_GUIDANCE)),
+            labels.iter().any(|label| {
+                label.starts_with(&blocked_recovery::restart_guidance("this computer"))
+            }),
             "{intent:?}: {labels:?}"
         );
         assert!(

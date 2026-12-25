@@ -1140,7 +1140,7 @@ impl Session {
             .ok_or_else(|| {
                 AppError::new(
                     "daemon_incompatible",
-                    "The running cagents background service is older than this command and can't change an agent's model, effort or fast mode. Restart cagents so the background service updates, then run the command again",
+                    older_service("The running cagents background service is older than this command and can't change an agent's model, effort or fast mode."),
                 )
             })
     }
@@ -1708,6 +1708,12 @@ pub(super) fn execute_with_context(
             let acknowledge_interrupted = acknowledge_interrupted
                 .map(|run| session.interrupted_run(agent, &run))
                 .transpose()?;
+            // Before the settings, which would outlast a refused prompt.
+            let authority = session.context.authority.clone();
+            session
+                .client()?
+                .check_follow_up(&authority)
+                .map_err(protocol_error)?;
             // Before the prompt, so it runs under them; a refusal sends
             // nothing.
             let applied = match settings.settings() {

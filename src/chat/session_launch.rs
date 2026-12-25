@@ -346,20 +346,15 @@ pub(super) fn claude_settings_sandbox_in(
     };
 
     // Fail closed if `--bare` carries an inline value such as `--bare=false`.
-    let mut bare = false;
-    for (flag, value) in &options {
-        if *flag == "--bare" {
-            if value.is_some() {
-                return ClaudeSandbox::Unreadable;
-            }
-            bare = true;
-        }
+    // The switch itself changes nothing here: Claude Code still reads every
+    // settings layer under it, as under `--safe-mode`.
+    if options
+        .iter()
+        .any(|(flag, value)| *flag == "--bare" && value.is_some())
+    {
+        return ClaudeSandbox::Unreadable;
     }
-    let (mut use_user, mut use_project, mut use_local) = if bare {
-        (false, false, false)
-    } else {
-        (true, true, true)
-    };
+    let (mut use_user, mut use_project, mut use_local) = (true, true, true);
 
     if let Some((_, raw_sources)) = options
         .iter()
@@ -369,18 +364,16 @@ pub(super) fn claude_settings_sandbox_in(
         let Some(raw_sources) = raw_sources else {
             return ClaudeSandbox::Unreadable;
         };
-        if !bare {
-            use_user = false;
-            use_project = false;
-            use_local = false;
-            if !raw_sources.trim().is_empty() {
-                for token in raw_sources.split(',') {
-                    match token.trim() {
-                        "user" => use_user = true,
-                        "project" => use_project = true,
-                        "local" => use_local = true,
-                        _ => return ClaudeSandbox::Unreadable,
-                    }
+        use_user = false;
+        use_project = false;
+        use_local = false;
+        if !raw_sources.trim().is_empty() {
+            for token in raw_sources.split(',') {
+                match token.trim() {
+                    "user" => use_user = true,
+                    "project" => use_project = true,
+                    "local" => use_local = true,
+                    _ => return ClaudeSandbox::Unreadable,
                 }
             }
         }
@@ -503,7 +496,7 @@ pub(super) fn claude_settings_sandbox_in(
     }
 
     // Layer 4: explicit CLI `--settings` values (inline JSON or file paths),
-    // applied in command-line order even under `--bare`.
+    // applied in command-line order whatever `--setting-sources` names.
     for (flag, value) in &options {
         if *flag != "--settings" {
             continue;
@@ -543,7 +536,7 @@ pub(super) fn claude_settings_sandbox_in(
 
     // Layer 5: managed policy (`managed-settings.json`,
     // `managed-settings.d/*.json`, and any `CLAUDE_CODE_MANAGED_SETTINGS_PATH`
-    // override), always read even under `--bare` or `--setting-sources ""`.
+    // override), always read even under `--setting-sources ""`.
     apply(
         &mut enabled,
         &mut unreadable,
@@ -753,22 +746,20 @@ pub(crate) fn claude_launch_homes(
 pub(crate) fn claude_permission_settings_files(
     recipe: &LaunchRecipe,
     session_root: &std::path::Path,
-    bare: bool,
 ) -> Result<Vec<std::path::PathBuf>, ()> {
     use std::io::ErrorKind;
 
-    let mut files = Vec::new();
-    if !bare {
-        files.push(session_root.join("settings.json"));
-        files.push(session_root.join("settings.local.json"));
-        let canonical_cwd = std::fs::canonicalize(&recipe.working_directory).map_err(|_| ())?;
-        if let Some(primary) = claude_local_checkout(&canonical_cwd) {
-            files.push(primary.join(".claude/settings.local.json"));
-        }
-        for directory in canonical_cwd.ancestors() {
-            files.push(directory.join(".claude/settings.json"));
-            files.push(directory.join(".claude/settings.local.json"));
-        }
+    let mut files = vec![
+        session_root.join("settings.json"),
+        session_root.join("settings.local.json"),
+    ];
+    let canonical_cwd = std::fs::canonicalize(&recipe.working_directory).map_err(|_| ())?;
+    if let Some(primary) = claude_local_checkout(&canonical_cwd) {
+        files.push(primary.join(".claude/settings.local.json"));
+    }
+    for directory in canonical_cwd.ancestors() {
+        files.push(directory.join(".claude/settings.json"));
+        files.push(directory.join(".claude/settings.local.json"));
     }
     let managed = super::managed_permission::claude_managed_directory();
     files.push(managed.join("managed-settings.json"));

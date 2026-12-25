@@ -262,6 +262,59 @@ fn notes_input_keeps_the_last_press_wherever_it_lands() {
     );
 }
 
+/// A press where the keyboard was handed on may be meant for the control that
+/// went. Once the reader moves or takes the pointer, they are where they chose.
+#[test]
+fn the_keyboard_is_handed_on_until_the_reader_moves() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, mouse};
+
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        super::notes_input(cosmic::iced::widget::Space::new().width(40).height(40)),
+        Size::new(200.0, 200.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let key = |key: Key| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    for (event, handed_on) in [
+        (key(Key::Named(Named::Enter)), true),
+        (key(Key::Character(" ".into())), true),
+        (key(Key::Named(Named::Escape)), true),
+        (key(Key::Named(Named::Shift)), true),
+        (key(Key::Named(Named::Tab)), false),
+        (key(Key::Named(Named::ArrowDown)), false),
+        (
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            false,
+        ),
+    ] {
+        super::note_keyboard_handed_on();
+        let _ = ui.update(
+            std::slice::from_ref(&event),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut Vec::<()>::new(),
+        );
+        assert_eq!(super::keyboard_handed_on(), handed_on, "{event:?}");
+    }
+}
+
 /// After a popover closed with the pointer, Tab moves on from its opener
 /// as from focus there, without the opener being focused and ringed.
 /// Shift+Tab goes back from it, either end wraps, and only the next
@@ -417,7 +470,30 @@ fn tab_continues_from_a_pointer_closed_popovers_opener() {
         keyboard::Key::Named(keyboard::key::Named::Escape),
         keyboard::Modifiers::empty(),
     );
-    assert_eq!(after(None, &[escape, tab.clone()]), None, "so does a key");
+    assert_eq!(
+        after(None, &[escape.clone(), tab.clone()]),
+        None,
+        "so does a key"
+    );
+
+    super::lead_tab_to(last.clone());
+    assert_eq!(
+        after(Some(first), &[tab.clone()]),
+        Some(last.clone()),
+        "Tab leads to what a shortcut showed, from whatever has focus"
+    );
+    super::lead_tab_to(last.clone());
+    assert_eq!(
+        after(Some(first), &[shift_tab.clone()]),
+        Some(first.clone()),
+        "Shift+Tab is the window's own"
+    );
+    super::lead_tab_to(last.clone());
+    assert_eq!(
+        after(Some(first), &[escape, tab.clone()]),
+        Some(first.clone()),
+        "and another key forgets it"
+    );
 
     super::continue_tab_from(opener.clone());
     assert_eq!(
@@ -658,6 +734,113 @@ fn a_menu_a_key_opened_belongs_to_the_control_it_is_of() {
         }
         assert_eq!(published, chosen);
         assert_eq!(super::key_pressed_control(), known);
+    }
+}
+
+/// Space or Enter held on a menu's item chooses it once: its repeats neither
+/// choose from the submenu it opened nor go on into what the item opened. The
+/// window hears that a Space was a press, and that it ended in the menu.
+#[test]
+fn a_key_held_on_a_menu_item_chooses_once() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Id, operation::focusable},
+    };
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Size, event::Status, mouse, window};
+    use cosmic::widget::menu::Item;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Rename;
+    impl cosmic::widget::menu::Action for Rename {
+        type Message = u8;
+        fn message(&self) -> u8 {
+            2
+        }
+    }
+
+    let physical_key =
+        keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+    let press = |key: &Key, repeat| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key.clone(),
+            physical_key,
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat,
+        })
+    };
+    let release = |key: &Key| {
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            key: key.clone(),
+            modified_key: key.clone(),
+            physical_key,
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        })
+    };
+    let row = Id::new("channel");
+    let space = Key::Character(" ".into());
+    for key in [space.clone(), Key::Named(Named::Enter)] {
+        for folder in [false, true] {
+            let rename = || Item::Button("Rename", None, Rename);
+            let items = if folder {
+                vec![Item::Folder("More", vec![rename()])]
+            } else {
+                vec![rename()]
+            };
+            let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut ui = UserInterface::build(
+                super::window_input(
+                    super::context_menu(
+                        cosmic::widget::button::custom(
+                            cosmic::iced::widget::Space::new().width(100).height(40),
+                        )
+                        .id(row.clone())
+                        .on_press(1_u8),
+                        cosmic::widget::menu::items(&std::collections::HashMap::new(), items),
+                    ),
+                    true,
+                ),
+                Size::new(800.0, 400.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            ui.operate(&renderer, &mut focusable::focus::<()>(row.clone()));
+            let mut published = Vec::new();
+            let mut send = |event| {
+                let (_, statuses) = ui.update(
+                    &[event],
+                    mouse::Cursor::Available(Point::new(790.0, 390.0)),
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut published,
+                );
+                (statuses == [Status::Captured], published.len())
+            };
+            let case = format!("{key:?}, in a submenu: {folder}");
+            send(press(&Key::Named(Named::ContextMenu), false));
+            send(Event::Window(window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )));
+            send(press(&Key::Named(Named::ArrowDown), false));
+            let chosen = usize::from(!folder);
+            assert_eq!(send(press(&key, false)), (true, chosen), "{case}");
+            assert_eq!(super::space_press_held(), key == space, "{case}");
+            for _ in 0..2 {
+                assert_eq!(send(press(&key, true)), (true, chosen), "{case}, held");
+            }
+            send(release(&key));
+            assert!(!super::space_press_held(), "{case}, let go");
+            if folder {
+                assert_eq!(send(press(&key, false)), (true, 1), "{case}, again");
+                send(release(&key));
+            }
+            assert_eq!(published, [2], "{case}");
+        }
     }
 }
 
@@ -2835,6 +3018,131 @@ fn focused_escape_answers_before_the_native_field_blurs() {
         [1],
         "Escape closes find before COSMIC publishes blur"
     );
+}
+
+/// The first Escape in a panel's field leaves the panel, though a native field
+/// lets go of the keyboard on that key. What has a use for Escape inside, such
+/// as a search it closes, answers first, and so does an open menu. So it is when
+/// Escape is the first thing after the keyboard moved, before any frame.
+#[test]
+fn escape_in_a_panels_field_reaches_the_panel_at_once() {
+    use cosmic::iced::keyboard::{Event as Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Point, Size, keyboard};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Entry;
+    impl widget::menu::Action for Entry {
+        type Message = u8;
+        fn message(&self) -> u8 {
+            2
+        }
+    }
+
+    let is_escape = |key: &Key| {
+        matches!(
+            key,
+            Key::KeyPressed {
+                key: keyboard::Key::Named(Named::Escape),
+                ..
+            }
+        )
+    };
+    let escape = Event::Keyboard(Key::KeyPressed {
+        key: keyboard::Key::Named(Named::Escape),
+        modified_key: keyboard::Key::Named(Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let subject = cosmic::iced::widget::text_editor::Content::new();
+    let ids = ["subject", "branch", "search", "menu"].map(|name| Id::from(name.to_owned()));
+    let [subject_id, branch, search, menu] = &ids;
+    for ((focused, right_click, first), drawn) in [
+        (Some(subject_id), false, vec![1_u8]),
+        (Some(branch), false, vec![1]),
+        (Some(search), false, vec![3]),
+        (Some(menu), true, vec![]),
+        (None, false, vec![]),
+    ]
+    .into_iter()
+    .flat_map(|case| [(case.clone(), false), (case, true)])
+    {
+        let panel = focused_unclaimed_key(
+            widget::column::with_children(vec![
+                context_menu(
+                    widget::button::custom(
+                        cosmic::iced::widget::Space::new().width(100).height(40),
+                    )
+                    .id(menu.clone())
+                    .on_press(0_u8),
+                    widget::menu::items(
+                        &std::collections::HashMap::new(),
+                        vec![widget::menu::Item::Button("Copy", None, Entry)],
+                    ),
+                ),
+                crate::ui_controls::field::editor("Subject", &subject)
+                    .id(subject_id.clone())
+                    .on_action(|_| 0_u8)
+                    .into(),
+                crate::ui_controls::field::text("Remote branch", "topic")
+                    .id(branch.clone())
+                    .on_input(|_| 0_u8)
+                    .into(),
+                focused_escape(
+                    crate::ui_controls::field::search("Find", "needle")
+                        .id(search.clone())
+                        .on_input(|_| 0_u8),
+                    || 3_u8,
+                ),
+            ]),
+            |key| is_escape(key).then_some(1_u8),
+        );
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui =
+            UserInterface::build(panel, Size::new(400.0, 400.0), Cache::new(), &mut renderer);
+        if let Some(id) = focused {
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus::<()>(id.clone()),
+            );
+        }
+        let mut send = |events: &[Event]| {
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                events,
+                mouse::Cursor::Available(Point::new(20.0, 20.0)),
+                &mut renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+            (messages, statuses)
+        };
+        if drawn {
+            send(&[Event::Window(window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            ))]);
+        }
+        if right_click {
+            send(&[
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            ]);
+        }
+        let (mut messages, statuses) = send(std::slice::from_ref(&escape));
+        // The editor that the keyboard moved past reports its dropped
+        // selection on the next event: the frame, or else the key.
+        if !drawn && (focused == Some(branch) || focused == Some(search)) {
+            assert_eq!(messages.remove(0), 0, "{focused:?}");
+        }
+        assert_eq!(messages, first, "{focused:?}, drawn: {drawn}");
+        // The window, which has its own use for an Escape nobody took, sees
+        // only the one pressed outside the panel.
+        let taken = statuses[0] == cosmic::iced::event::Status::Captured;
+        assert_eq!(taken, focused.is_some(), "{focused:?}, drawn: {drawn}");
+    }
 }
 
 /// A menu open on what a panel holds takes the first Escape, and the panel

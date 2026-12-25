@@ -13,6 +13,7 @@
 //! bridge (#5654).
 use super::shared_ssh::{Admission, DIAL_POLL, Plan};
 use super::*;
+use crate::descriptor::transient_accept_error;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
@@ -1894,5 +1895,5 @@ fn session_backoff(failures: u32) -> Duration {
         .min(Duration::from_secs(1))
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 mod tests;

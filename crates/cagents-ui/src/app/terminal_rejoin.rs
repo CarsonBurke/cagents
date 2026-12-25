@@ -39,6 +39,9 @@ pub(super) struct RecoveryState {
     pub(super) recovery_attempts: HashSet<TerminalId>,
     /// Restored ended terminals whose final screen the daemon was asked for.
     pub(super) retained_outputs: HashMap<TerminalId, terminal_end_ui::RetainedOutput>,
+    /// When this window saw terminals end, for the latest of them (see
+    /// `terminal_end_ui`).
+    pub(super) ends_seen: HashMap<TerminalId, Instant>,
     /// Terminals whose handoff the daemon has yet to be told is saved, each
     /// with the daemon that hosted it, or none once it ended.
     pub(super) pending_handoffs: HashMap<TerminalId, Option<HostSessionProof>>,
@@ -70,6 +73,7 @@ mod recovery_state_tests {
     fn default_recovery_state_starts_empty() {
         let state = RecoveryState::default();
         assert!(state.recovery_attempts.is_empty());
+        assert!(state.ends_seen.is_empty());
         assert!(state.retained_outputs.is_empty());
         assert!(state.pending_handoffs.is_empty());
         assert!(state.handoffs_since_commit.is_empty());

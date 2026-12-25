@@ -418,6 +418,16 @@ pub fn nearest_stricter<'a>(
         .map(|(mode, _)| mode)
 }
 
+/// Whether the agents a session starts, and those they start, keep to its
+/// sandbox (#7872).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KeepsSandbox {
+    No,
+    /// Its settings, or what runs in it, can't be read.
+    Unknown,
+    Yes,
+}
+
 /// The most a spawning agent session may give the agents it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ceiling {
@@ -447,6 +457,11 @@ pub struct Ceiling {
     /// child terminal contributed to this ceiling, disabling Linux unconfined
     /// sandbox bypass even when `provider` is `Some(...)`.
     unproven_origin: bool,
+    /// Whether the agents it starts keep to its sandbox, whatever their own
+    /// provider. Muse enables its sandbox by default unless
+    /// `--disable-sandbox` is passed; an Antigravity agent takes `--sandbox`
+    /// for it.
+    keeps_sandbox: KeepsSandbox,
 }
 
 /// What restricts a session beyond what its provider reports of its mode,
@@ -528,6 +543,7 @@ impl Ceiling {
                 .flatten(),
             provider_sandbox: provider == Provider::Muse,
             unproven_origin: false,
+            keeps_sandbox: KeepsSandbox::No,
         }
     }
 
@@ -541,6 +557,7 @@ impl Ceiling {
             sandbox: None,
             provider_sandbox: false,
             unproven_origin: false,
+            keeps_sandbox: KeepsSandbox::Unknown,
         }
     }
 
@@ -624,6 +641,7 @@ impl Ceiling {
             sandbox: muse_sandboxed.and_then(|restriction| restriction.sandbox(Some(provider))),
             provider_sandbox: muse_sandboxed.is_some(),
             unproven_origin: false,
+            keeps_sandbox: KeepsSandbox::No,
         };
         if let Some(restriction) = claude_sandbox(provider, recipe, arguments, observed) {
             ceiling = ceiling.restricted(restriction);
@@ -676,6 +694,7 @@ impl Ceiling {
                 sandbox: confirmed.sandbox.clone(),
                 provider_sandbox: confirmed.provider_sandbox,
                 unproven_origin: false,
+                keeps_sandbox: KeepsSandbox::No,
             };
             if launched.mode.is_some() && launched.tier() <= Tier::Ask {
                 launched
@@ -690,6 +709,24 @@ impl Ceiling {
             ceiling = ceiling.restricted(restriction);
         }
         ceiling
+    }
+
+    /// [`Self::conversation`] for one whose process has ended, by the `mode`
+    /// it last had.
+    #[cfg(feature = "host")]
+    pub fn ended_conversation(
+        provider: Provider,
+        mode: &str,
+        recipe: &crate::model::LaunchRecipe,
+    ) -> Self {
+        let ceiling = Self::conversation(provider, Some(mode), recipe);
+        if provider != Provider::Antigravity {
+            return ceiling;
+        }
+        // A running one's process says how its settings restrict it.
+        antigravity_terminal_restrictions(recipe, &recipe.arguments)
+            .into_iter()
+            .fold(ceiling, Self::restricted)
     }
 
     /// The Claude Code sandbox restriction present when a native conversation
@@ -717,6 +754,13 @@ impl Ceiling {
     /// stopped. A sandbox also keeps the session from starting its own
     /// terminals; see [`Ceiling::sandbox`].
     pub fn restricted(mut self, restriction: Restriction) -> Self {
+        if self.provider == Some(Provider::Antigravity) {
+            self.keeps_sandbox = self.keeps_sandbox.max(match restriction {
+                Restriction::Sandbox => KeepsSandbox::Yes,
+                Restriction::UnreadableSettings => KeepsSandbox::Unknown,
+                _ => KeepsSandbox::No,
+            });
+        }
         if restriction == Restriction::Sandbox
             && matches!(
                 self.provider,
@@ -749,14 +793,10 @@ impl Ceiling {
         }
     }
 
-    /// Whether a child of `provider` started under this ceiling must run with
-    /// `--sandbox` to stay inside this session's sandbox (#7872). Muse enables
-    /// its sandbox by default unless `--disable-sandbox` is passed; Antigravity
-    /// requires `--sandbox` explicitly.
-    pub fn requires_sandbox(&self, provider: Provider) -> bool {
-        self.provider_sandbox
-            && self.provider == Some(Provider::Antigravity)
-            && provider == Provider::Antigravity
+    /// Whether the agents started under this ceiling, and those they start,
+    /// keep to its sandbox.
+    pub fn keeps_sandbox(&self) -> KeepsSandbox {
+        self.keeps_sandbox
     }
 
     /// The stricter of two ceilings on one caller, as on an agent CLI running
@@ -798,6 +838,7 @@ impl Ceiling {
         if looser.unproven_origin || looser.provider.is_none() || stricter.provider.is_none() {
             stricter.unproven_origin = true;
         }
+        stricter.keeps_sandbox = stricter.keeps_sandbox.max(looser.keeps_sandbox);
         stricter
     }
 
@@ -924,6 +965,34 @@ impl Ceiling {
     /// pinned mode's no looser than accepting edits: a policy named alone asks
     /// for that policy, not for leaving the sandbox.
     pub fn child(&self, provider: Provider, requested: Option<&str>) -> Result<String, String> {
+        self.child_of("This agent", provider, requested)
+    }
+
+    /// Whether this is held to a mode a session was seen in, rather than only
+    /// to asking because none could be confirmed.
+    #[cfg(feature = "host")]
+    pub fn names_mode(&self) -> bool {
+        self.mode.is_some() || self.reported.is_some() || self.capped.is_some()
+    }
+
+    /// [`Self::child`] for one that this session asked for earlier. A person
+    /// can read its refusal too.
+    #[cfg(feature = "host")]
+    pub fn waiting_child(
+        &self,
+        provider: Provider,
+        requested: Option<&str>,
+    ) -> Result<String, String> {
+        self.child_of("The agent that asked for it", provider, requested)
+    }
+
+    /// [`Self::child`], whose refusal calls this session `agent`.
+    fn child_of(
+        &self,
+        agent: &str,
+        provider: Provider,
+        requested: Option<&str>,
+    ) -> Result<String, String> {
         let Some(requested) = requested else {
             return self.omitted(provider).map(Mode::name);
         };
@@ -967,7 +1036,7 @@ impl Ceiling {
             };
             return Err(format!(
                 "{}, {} it can't start {article} {child}child in {}.{instead} Only a person can start it in that mode.",
-                self.describe("This agent"),
+                self.describe(agent),
                 if self.mode.is_some() { "so" } else { "and" },
                 if provider == Provider::Codex {
                     mode.name()
@@ -1182,7 +1251,7 @@ impl Ceiling {
 
     /// Whether a same-provider child is guaranteed to remain inside this
     /// session's sandbox (Muse enables its sandbox by default; Antigravity
-    /// inherits `--sandbox` via [`Self::requires_sandbox`]). Claude Code's
+    /// inherits `--sandbox` via [`Self::keeps_sandbox`]). Claude Code's
     /// sandbox is controlled by per-directory settings rather than inherited,
     /// so same-provider delegation is capped at [`Self::tier`] too (#8594).
     fn same_provider_keeps_sandbox(&self) -> bool {
@@ -1360,6 +1429,24 @@ fn antigravity_terminal_restrictions(
     active
 }
 
+/// Whether an Antigravity session started from `recipe` with `arguments` runs
+/// in its sandbox, by its command line or its account's settings. `None` when
+/// those can't be read.
+#[cfg(feature = "host")]
+pub fn antigravity_launch_sandboxed(
+    recipe: &crate::model::LaunchRecipe,
+    arguments: &[String],
+) -> Option<bool> {
+    let active = antigravity_terminal_restrictions(recipe, arguments);
+    if active.contains(&Restriction::Sandbox) {
+        Some(true)
+    } else if active.contains(&Restriction::UnreadableSettings) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
 /// Whether a Muse command line withholds writes or the shell, whatever the
 /// rest of it is: a value that reads as either only makes the ceiling
 /// stricter.
@@ -1468,8 +1555,9 @@ fn launched_mode(
                 .map(str::to_owned)
                 .or_else(|| environment("CLAUDE_CODE_PERMISSION_MODE"));
             // Settings the command line names or leaves out decide the rest,
-            // which the account's own settings then do not show.
-            if named.is_none() && switch(&["--bare", "--settings", "--setting-sources"]) {
+            // which the account's own settings then do not show. `--bare` and
+            // `--safe-mode` leave none out.
+            if named.is_none() && switch(&["--settings", "--setting-sources"]) {
                 return None;
             }
             let (named, from_settings) = match named {
@@ -1911,6 +1999,11 @@ impl Ceiling {
             sandbox: None,
             provider_sandbox: false,
             unproven_origin: false,
+            keeps_sandbox: if stated.provider.is_some() {
+                KeepsSandbox::No
+            } else {
+                KeepsSandbox::Unknown
+            },
         })
     }
 }
