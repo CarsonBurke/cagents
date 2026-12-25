@@ -257,10 +257,10 @@ impl Adapter for Codex {
             &mut step,
             "turn/steer",
             json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}),
-            Pending::CourierSteer { turn },
+            Pending::CourierSteer { turn: turn.clone() },
         )?;
         self.submissions
-            .steered(client, sent_request(&step, "turn/steer")?, None);
+            .steered(turn, client, sent_request(&step, "turn/steer")?, None);
         Ok(step)
     }
 
@@ -648,11 +648,12 @@ impl Codex {
             PromptMode::Steer => {
                 let turn = self
                     .turn()
-                    .ok_or("There is no known active Codex turn to steer")?;
+                    .ok_or("There is no known active Codex turn to steer")?
+                    .to_owned();
                 self.call(step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}), Pending::Steer)?;
                 let request = sent_request(step, "turn/steer")?;
                 self.submissions
-                    .steered(client, request.clone(), Some(input));
+                    .steered(turn, client, request.clone(), Some(input));
                 step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
             }
             PromptMode::Queue => {

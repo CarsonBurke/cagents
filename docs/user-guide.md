@@ -2604,8 +2604,8 @@ starts work by itself: the messages return to the composer in the order you
 wrote them, above anything typed since, with their attachments. A message that
 reads **Sent** is already with the agent and can't be taken back. If Codex
 hadn't read it when you pressed **Stop**, the chat shows it again and says so,
-and it's yours to send again. What you write after pressing it goes once the turn has stopped: the composer then says **Send
-once it has stopped**. When the turn is stopped from another window, your phone
+and it's yours to send again. What you write after pressing it goes once the
+turn has stopped: the composer then says **Send once it has stopped**. When the turn is stopped from another window, your phone
 or the command line, the messages stay in the queue. They read **Waits for you
 after the stop** while it stops and **Waiting for you** once it has. **Send
 now** sends them then, and so does the next message you send, also one written

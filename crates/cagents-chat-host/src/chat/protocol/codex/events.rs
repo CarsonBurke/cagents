@@ -907,6 +907,7 @@ impl Codex {
                 } => {
                     self.materialized = true;
                     let id = string(&result["turn"], "id")?;
+                    self.message_taken(string(&frame, "id")?, Some(id), &mut step)?;
                     let owns_current = notification_revision == self.notification_revision
                         || self.turn_boundary.current() == Some(id);
                     let early_completion = early.remove(id);
@@ -1311,7 +1312,7 @@ impl Codex {
                     }
                 }
                 Pending::CourierSteer { .. } | Pending::Steer => {
-                    self.steer_answered(string(&frame, "id")?, &mut step)?;
+                    self.message_taken(string(&frame, "id")?, None, &mut step)?;
                 }
                 Pending::TurnModel {
                     turn,
@@ -1684,13 +1685,15 @@ impl Codex {
                 if method == "turn/completed" {
                     self.complete_compaction_turn(turn_id, turn, &mut step);
                 }
+                for item in turn["items"].as_array().into_iter().flatten() {
+                    self.message_recorded(item);
+                }
+                if method == "turn/completed" {
+                    let stopped = turn["status"] == "interrupted";
+                    self.messages_turn_ended(turn_id, stopped, current, &mut step)?;
+                }
                 if method == "turn/completed" && current {
                     use crate::notifications::Kind;
-                    for item in turn["items"].as_array().into_iter().flatten() {
-                        self.message_recorded(item);
-                    }
-                    let stopped = (turn["status"] == "interrupted").then_some(turn_id);
-                    self.messages_turn_ended(stopped, &mut step)?;
                     let outcome = match turn["status"].as_str() {
                         Some("completed") => Some(Kind::Succeeded),
                         Some("failed") => Some(Kind::Failed),
