@@ -1519,9 +1519,10 @@ impl From<Loaded> for Viewed {
 const FULL_SIZE_WAIT: Duration = Duration::from_secs(10);
 
 /// What `read` finds, tried again each time the memory it was short of is
-/// free, for up to `wait`.
+/// free, for up to `wait` from when it first was. A device can take its time to
+/// answer the read itself.
 async fn read_within(wait: Duration, read: impl Fn() -> Viewed + Clone + Send + 'static) -> Viewed {
-    let give_up = tokio::time::Instant::now() + wait;
+    let mut give_up = None;
     loop {
         let loaded = run_worker(read.clone())
             .await
@@ -1529,6 +1530,7 @@ async fn read_within(wait: Duration, read: impl Fn() -> Viewed + Clone + Send + 
         let Viewed::Loaded(Loaded::Deferred(pressure)) = &loaded else {
             return loaded;
         };
+        let give_up = *give_up.get_or_insert_with(|| tokio::time::Instant::now() + wait);
         if tokio::time::timeout_at(give_up, pressure.available())
             .await
             .is_err()
