@@ -1075,12 +1075,27 @@ mod tests {
         );
         assert_eq!(content.text().trim_end(), "one lineone line");
 
+        // What a drag selected is shared by a middle click that comes before
+        // the next frame.
+        together(&mut content, vec![(390.0, pressed(mouse::Button::Left))]);
+        together(&mut content, vec![(1.0, moved(1.0))]);
+        together(&mut content, vec![(1.0, released())]);
+        let middle = vec![(390.0, pressed(mouse::Button::Middle))];
+        assert_eq!(together(&mut content, middle).1, "one lineone line");
+        let (actions, _) = together(&mut content, vec![(390.0, redraw())]);
+        assert!(
+            matches!(&actions[..], [Action::Edit(Edit::Paste(text))]
+                if text.trim_end() == "one lineone line"),
+            "{actions:?}"
+        );
+
         // A double click where there is no text to select publishes nothing.
         let mut empty = text_editor::Content::with_text("");
         for _ in 0..2 {
             let click = vec![(1.0, pressed(mouse::Button::Left)), (1.0, released())];
             together(&mut empty, click);
-            assert_eq!(together(&mut empty, vec![(1.0, redraw())]).1, "one line");
+            let (_, shared) = together(&mut empty, vec![(1.0, redraw())]);
+            assert_eq!(shared, "one lineone line");
         }
     }
 
