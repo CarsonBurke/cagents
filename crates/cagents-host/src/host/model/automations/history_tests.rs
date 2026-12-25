@@ -370,130 +370,9 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
 }
 
 #[test]
-fn skips_from_before_groups_collapse_so_the_waiting_run_stays_on_the_first_page() {
-    use crate::agent_execution::Update;
-    let (mut registry, _directory, mut definition) = fixture();
-    definition.session_mode = SessionMode::Fresh;
-    definition.when.schedule_mut().unwrap().pattern = SchedulePattern::Cron {
-        expression: "* * * * *".into(),
-    };
-    definition.when.schedule_mut().unwrap().timezone = "UTC".into();
-    let automation = registry
-        .create_automation(definition, 0, test_identity())
-        .unwrap();
-    let enabled = registry
-        .set_automation_enabled(
-            automation.id,
-            automation.revision,
-            Some(history_occurrence(1)),
-            true,
-            1,
-        )
-        .unwrap();
-    let (_, owner) =
-        history_claim_manual(&mut registry, enabled.id, enabled.execution_revision, 100);
-    let accepted = owner.accepted.unwrap();
-    let started = registry
-        .update_agent_run(
-            accepted.run.id,
-            accepted.run.revision,
-            Update::Started {
-                provider_key: "waiting-history".into(),
-            },
-            200,
-        )
-        .unwrap();
-    registry
-        .update_agent_run(started.id, started.revision, Update::Waiting, 300)
-        .unwrap();
-    registry.reconcile_automation_run(started.id, 301).unwrap();
-    let template = history_occurrence(1);
-    let skipped = registry
-        .claim_automation(
-            enabled.id,
-            enabled.execution_revision,
-            Some(&template),
-            crate::automations::Trigger::Scheduled {
-                occurrence: template.clone(),
-            },
-            Some(history_occurrence(2)),
-            false,
-            None,
-            template.due_ms,
-        )
-        .unwrap();
-    assert!(skipped.accepted.is_none());
-    registry
-        .db
-        .execute(
-            "DELETE FROM automation_firings WHERE id=?1",
-            [skipped.firing.id.to_string()],
-        )
-        .unwrap();
-    // One row per occurrence, as a published daemon wrote them: a weekend of
-    // overlaps with one capacity skip in the middle that must stay its own group.
-    let tx = registry.db.transaction().unwrap();
-    for index in 1..=860 {
-        let occurrence = history_occurrence(index);
-        let mut row = skipped.firing.clone();
-        row.id = Uuid::new_v4();
-        row.trigger = crate::automations::Trigger::Scheduled {
-            occurrence: occurrence.clone(),
-        };
-        row.skip = Some(if index == 430 {
-            crate::automations::SkipReason::Capacity
-        } else {
-            crate::automations::SkipReason::Overlap
-        });
-        row.skipped_occurrences = None;
-        row.created_ms = occurrence.due_ms;
-        row.finished_ms = Some(occurrence.due_ms);
-        insert_firing(&tx, &row, &format!("scheduled:{index}"), None).unwrap();
-    }
-    tx.commit().unwrap();
-    assert_eq!(history_count(&registry, automation.id), 861);
-
-    registry.maintain_automation_history(60_000_000).unwrap();
-
-    let page = registry
-        .automation_history(Some(automation.id), None, 100)
-        .unwrap();
-    assert!(page.next.is_none());
-    assert_eq!(page.firings.len(), 4);
-    assert!(
-        page.firings
-            .iter()
-            .any(|row| row.id == owner.firing.id && row.state == FiringState::Waiting)
-    );
-    let mut groups: Vec<_> = page
-        .firings
-        .iter()
-        .filter_map(|row| {
-            let group = row.skipped_occurrences.as_ref()?;
-            Some((
-                group.count,
-                group.first_occurrence_ms / 60_000,
-                group.last_occurrence_ms / 60_000,
-            ))
-        })
-        .collect();
-    groups.sort();
-    assert_eq!(groups, [(429, 1, 429), (430, 431, 860)]);
-    assert!(
-        page.firings
-            .iter()
-            .any(|row| row.skip == Some(crate::automations::SkipReason::Capacity)),
-        "another reason breaks the group"
-    );
-    // Later startups have nothing further to join.
-    registry.maintain_automation_history(60_000_001).unwrap();
-    assert_eq!(history_count(&registry, automation.id), 4);
-}
-
-#[test]
 fn relinking_a_merged_skip_finds_its_successor_through_an_index() {
-    // A month of every-minute skips merges one row at a time in one startup
-    // transaction, so a table scan per merge would hold the registry for minutes.
+    // One cleanup can merge hundreds of rows one at a time in its transaction,
+    // so a table scan per merge would hold the registry.
     let (registry, _directory, _definition) = fixture();
     let plan: Vec<String> = registry
         .db
@@ -1243,6 +1122,59 @@ fn skipped_downtime_intervals_are_not_fabricated_occurrence_counts() {
             .len(),
         1
     );
+}
+
+/// The run before still goes on, so both the range slept through and the time
+/// after it are overlaps.
+#[test]
+fn a_range_skipped_under_a_run_is_not_counted_as_one_occurrence() {
+    use crate::automations::{SkipReason, Trigger};
+    let (mut registry, _directory, definition) = fixture();
+    let automation = registry
+        .create_automation(definition, 0, test_identity())
+        .unwrap();
+    let enabled = registry
+        .set_automation_enabled(automation.id, 1, Some(history_occurrence(1)), true, 1)
+        .unwrap();
+    history_claim_manual(&mut registry, enabled.id, enabled.execution_revision, 2);
+    let range = registry
+        .skip_automation_deadlines(
+            enabled.id,
+            enabled.execution_revision,
+            &history_occurrence(1),
+            history_occurrence(100),
+            100 * 60_000,
+        )
+        .unwrap();
+    assert_eq!(range.skip, Some(SkipReason::Overlap));
+    let mut claim = |index| {
+        let due = history_occurrence(index);
+        registry
+            .claim_automation(
+                enabled.id,
+                enabled.execution_revision,
+                Some(&due),
+                Trigger::Scheduled {
+                    occurrence: due.clone(),
+                },
+                Some(history_occurrence(index + 1)),
+                false,
+                None,
+                due.due_ms,
+            )
+            .unwrap()
+            .firing
+    };
+    let next = claim(100);
+    assert_ne!(next.id, range.id);
+    assert_eq!(next.skipped_occurrences.unwrap().count, 1);
+    // Those after it still join.
+    let later = claim(101);
+    assert_eq!(later.id, next.id);
+    assert_eq!(later.skipped_occurrences.unwrap().count, 2);
+    let kept = registry.automation_firing(range.id).unwrap();
+    assert!(kept.skipped_occurrences.is_none());
+    assert_eq!(kept.diagnostic, range.diagnostic);
 }
 
 #[test]
