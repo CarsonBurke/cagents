@@ -119,6 +119,7 @@ def releases():
     # An asset uploaded again gets a new id; ids.json holds those.
     ids = json.loads((state / "ids.json").read_text()) if (state / "ids.json").exists() else {}
     for release in found:
+        release.setdefault("prerelease", False)
         release["assets"] = [{
             "name": asset.name, "size": asset.stat().st_size,
             "id": ids.get(f"{release['tag_name']}/{asset.name}", zlib.crc32(f"{release['tag_name']}/{asset.name}".encode())),
@@ -134,6 +135,21 @@ def save(item):
     (directory / "assets").mkdir(parents=True, exist_ok=True)
     item = {key: value for key, value in item.items() if key != "assets"}
     (directory / "release.json").write_text(json.dumps(item))
+
+# As GitHub's documentation has it: only a full release can be the latest, and
+# becomes it unless make_latest says otherwise.
+def patch(item, fields):
+    for name in ("draft", "prerelease"):
+        if name in fields:
+            item[name] = {"true": True, "false": False}[fields[name]]
+    latest = fields.get("make_latest", "true")
+    if item["draft"] or item["prerelease"]:
+        if fields.get("make_latest") == "true":
+            raise SystemExit("HTTP 422: drafts and prereleases cannot be set as latest")
+    elif latest == "true":
+        (state / "latest").write_text(item["tag_name"])
+    if "body" in fields:
+        item["body"] = Path(fields["body"].removeprefix("@")).read_text()
 
 def reply(value):
     text = json.dumps(value)
@@ -201,9 +217,7 @@ elif arguments[0] == "api":
         item = next(item for item in releases() if item["id"] == number)
         if method == "PATCH":
             fields = dict(value.split("=", 1) for value in arguments if "=" in value and not value.startswith("repos/"))
-            item["draft"] = False
-            if "body" in fields:
-                item["body"] = Path(fields["body"].removeprefix("@")).read_text()
+            patch(item, fields)
             item["html_url"] = f"https://github.com/CarsonBurke/cagents/releases/tag/{item['tag_name']}"
             save(item)
         reply(item)
@@ -396,6 +410,7 @@ class PublisherSignatures(unittest.TestCase):
         assets.mkdir(parents=True)
         (assets.parent / "release.json").write_text(
             f'{{"id": {len(list(github.glob("releases/*")))}, "tag_name": "v{version}", "draft": false, "body": ""}}')
+        (github / "latest").write_text(f"v{version}")
         for published, name in names.items():
             shutil.copyfile(bundle / name, assets / published)
         if self.git("tag", "--list", f"v{version}"):
@@ -415,13 +430,50 @@ class PublisherSignatures(unittest.TestCase):
                                "--dist", str(dist), *extra], cwd=self.checkout, text=True, capture_output=True,
                               env=environment, timeout=HANG_GUARD)
 
-    def promote(self, version: str, digest: str) -> subprocess.CompletedProcess:
-        """Publishes VERSION's draft as rehearsed with metadata of DIGEST."""
+    def on_github(self, version: str, *arguments: str) -> subprocess.CompletedProcess:
+        """Runs a step on VERSION's release as GitHub has it."""
         environment = dict(self.environment, PATH=f"{self.directory / 'tools'}:{os.environ['PATH']}",
                            FAKE_GITHUB=str(self.directory / "github"), FAKE_ORIGIN=str(self.origin))
-        return subprocess.run([str(self.checkout / "scripts/publish-release"), "--version", version,
-                               "--promote", digest], cwd=self.checkout, text=True, capture_output=True,
-                              env=environment, timeout=HANG_GUARD)
+        return subprocess.run([str(self.checkout / "scripts/publish-release"), "--version", version, *arguments],
+                              cwd=self.checkout, text=True, capture_output=True, env=environment, timeout=HANG_GUARD)
+
+    def promote(self, version: str, digest: str) -> subprocess.CompletedProcess:
+        """Publishes VERSION's draft as rehearsed with metadata of DIGEST."""
+        return self.on_github(version, "--promote", digest)
+
+    def offer(self, version: str, digest: str, canaries=None) -> subprocess.CompletedProcess:
+        """Offers VERSION's prerelease to everybody, with CANARIES, by default passing ones."""
+        path = self.directory / "canaries.json"
+        path.write_text(json.dumps(canaries or self.canaries(version, digest)))
+        return self.on_github(version, "--offer", digest, "--canaries", str(path))
+
+    def canaries(self, version: str, digest: str) -> dict:
+        return {"version": version, "metadata_sha256": digest,
+                "canaries": [{"platform": platform, "to_this": "passed", "from_this": "passed"}
+                             for platform in (TARGET, "aarch64-apple-darwin")]}
+
+    def state(self, version: str) -> str:
+        """What VERSION's release on GitHub is now."""
+        release = json.loads((self.directory / f"github/releases/v{version}/release.json").read_text())
+        if release["draft"]:
+            return "draft"
+        if release.get("prerelease"):
+            return "prerelease"
+        return "latest" if self.latest() == f"v{version}" else "published"
+
+    def latest(self) -> str:
+        return (self.directory / "github/latest").read_text()
+
+    def in_trial(self, version="0.2.20"):
+        """VERSION published as a prerelease, and the digest of its metadata."""
+        self.publish_draft_predecessors()
+        self.release(version, ["old", "new"])
+        release = self.leave_draft(version, self.desktop_bundle(version))
+        digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
+        result = self.promote(version, digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.state(version), self.latest()), ("prerelease", "v0.2.4"))
+        return release, digest
 
     def historical_draft(self, *, android=False, appimage=False, disk_image=False):
         self.published("0.2.3", self.bundle("0.2.3", ["old"]), {})
@@ -644,6 +696,10 @@ class PublisherSignatures(unittest.TestCase):
             "release-metadata.json": "release-metadata.json",
             "release-metadata.json.sig": "release-metadata.json.sig",
         })
+        # One that never got beyond its canaries runs somewhere all the same.
+        shipped = self.directory / "github/releases/v0.2.6/release.json"
+        shipped.write_text(json.dumps(json.loads(shipped.read_text()) | {"prerelease": True}))
+        (self.directory / "github/latest").write_text("v0.2.5")
         self.release("0.2.7", ["new"], generation=1, protocol=265, retired=(253,))
         self.release("0.2.8", ["new"], generation=1, protocol=266)
         self.release("0.2.9", ["new"], generation=1, protocol=267, qualified=(253,), retired=(265, 266))
@@ -689,11 +745,107 @@ class PublisherSignatures(unittest.TestCase):
         result = self.promote("0.2.5", digest)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Published v0.2.5 from its verified, rehearsed draft", result.stdout)
-        self.assertIn('"draft": false', (state / "release.json").read_text())
+        # Whoever names its version gets it; what everybody is offered stays.
+        self.assertEqual((self.state("0.2.5"), self.latest()), ("prerelease", "v0.2.4"))
         # It publishes the draft as it was, uploading nothing.
         self.assertEqual(sum(line.startswith("release upload") for line in
                              (self.directory / "github/requests.log").read_text().splitlines()), uploads)
-        self.assertRefused(self.promote("0.2.5", digest), "is published already")
+        self.assertRefused(self.promote("0.2.5", digest), "is published already, as a prerelease")
+
+    def test_a_prerelease_is_offered_to_everybody_once_its_canaries_passed(self):
+        release, digest = self.in_trial()
+        before = json.loads((self.directory / "github/releases/v0.2.20/release.json").read_text())
+        requests = self.directory / "github/requests.log"
+        requests.write_text("")
+        result = self.offer("0.2.20", digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.state("0.2.20"), self.latest()), ("latest", "v0.2.20"))
+        # It reads every asset again and changes nothing else, in one request.
+        log = requests.read_text().splitlines()
+        self.assertTrue(any(line.startswith("release download v0.2.20 ") and "--pattern" not in line for line in log))
+        self.assertFalse(any(line.startswith("release upload") for line in log))
+        self.assertEqual(sum("--method" in line for line in log), 1)
+        after = json.loads((self.directory / "github/releases/v0.2.20/release.json").read_text())
+        self.assertEqual(after, before | {"prerelease": False})
+        # A withdrawn release is a full one that isn't the latest, and isn't made it again.
+        (self.directory / "github/latest").write_text("v0.2.4")
+        self.assertRefused(self.offer("0.2.20", digest), "published already, and not as a prerelease")
+        self.assertEqual(self.latest(), "v0.2.4")
+
+    def test_a_release_is_offered_only_with_passing_canaries_of_that_build_on_both_platforms(self):
+        _, digest = self.in_trial()
+        passed = self.canaries("0.2.20", digest)
+        linux, mac = passed["canaries"]
+        for name, canaries in {
+            "another version": passed | {"version": "0.2.19"},
+            "another build": passed | {"metadata_sha256": "0" * 64},
+            "no Mac": passed | {"canaries": [linux]},
+            "one platform twice": passed | {"canaries": [linux, linux]},
+            "another platform too": passed | {"canaries": [linux, mac, linux | {"platform": "x86_64-apple-darwin"}]},
+            "did not update to it": passed | {"canaries": [linux | {"to_this": "failed"}, mac]},
+            "nobody updated on from it": passed | {"canaries": [linux, mac | {"from_this": "failed"}]},
+            "a step left out": passed | {"canaries": [linux, {"platform": mac["platform"], "to_this": "passed"}]},
+            "a field nobody knows": passed | {"note": "the rest failed"},
+            "no canaries": {"version": "0.2.20", "metadata_sha256": digest},
+            "a list": [passed],
+        }.items():
+            with self.subTest(name):
+                self.assertRefused(self.offer("0.2.20", digest, canaries), "so it is not offered to everybody")
+        self.assertRefused(self.on_github("0.2.20", "--offer", digest), "needs the results of the canaries")
+        self.assertRefused(self.on_github("0.2.20", "--offer", digest, "--canaries", "/nowhere"), "are not at /nowhere")
+        self.assertRefused(self.on_github("0.2.20", "--promote", digest, "--canaries", "/nowhere"), "is for --offer")
+        self.assertRefused(self.on_github("0.2.20", "--promote", digest, "--offer", digest), "two steps")
+        self.assertRefused(self.offer("0.2.5", digest), "has no file lists")
+        self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.4"))
+
+    def test_a_prerelease_that_changed_is_not_offered(self):
+        release, digest = self.in_trial()
+        assets = self.directory / "github/releases/v0.2.20/assets"
+        self.assertRefused(self.offer("0.2.20", "0" * 64), "is not what was rehearsed")
+        for target in (TARGET, "aarch64-apple-darwin"):
+            for kind in ("files.json", "pieces"):
+                name = f"cagents-0.2.20-{target}.{kind}"
+                (assets / name).unlink()
+                self.assertRefused(self.offer("0.2.20", digest), f"v0.2.20 has no {name}")
+                shutil.copyfile(release / name, assets / name)
+        name = f"cagents-0.2.20-{TARGET}.pieces"
+        (assets / name).write_bytes(b"something else")
+        self.assertRefused(self.offer("0.2.20", digest), "release metadata does not match")
+        shutil.copyfile(release / name, assets / name)
+        # The same bytes uploaded again are still not what was verified.
+        swap = self.directory / "github/swap-after-download/v0.2.20"
+        swap.parent.mkdir(parents=True)
+        swap.write_text(name)
+        self.assertRefused(self.offer("0.2.20", digest), "the prerelease of v0.2.20 changed while it was verified")
+        self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.4"))
+        result = self.offer("0.2.20", digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_release_that_failed_its_canaries_uses_up_its_number_and_still_updates(self):
+        release, digest = self.in_trial()
+        # Its number is above every release before the next one, and never below.
+        self.release("0.2.21", ["old", "new"])
+        following = self.desktop_bundle("0.2.21")
+        self.leave_draft("0.2.21", following)
+        following_digest = hashlib.sha256((following / "release-metadata.json").read_bytes()).hexdigest()
+        self.assertRefused(self.offer("0.2.21", following_digest), "v0.2.21 is still a draft")
+        result = self.promote("0.2.21", following_digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRefused(self.offer("0.2.20", digest), "0.2.21 is published already")
+        result = self.offer("0.2.21", following_digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.21"))
+
+    def test_the_tagged_source_checks_the_file_lists_it_made(self):
+        self.publish_draft_predecessors()
+        self.release("0.2.20", ["old", "new"])
+        release = self.leave_draft("0.2.20", self.desktop_bundle("0.2.20"))
+        # Main writes them differently since.
+        (self.checkout / "scripts/release-files").write_text("#!/bin/sh\necho 'not as I write it' >&2\nexit 1\n")
+        digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
+        for step in (self.promote, self.offer):
+            result = step("0.2.20", digest)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def summaries(self, *entries) -> Path:
         path = self.checkout / "website/releases.json"
@@ -706,11 +858,7 @@ class PublisherSignatures(unittest.TestCase):
 
     def promote_with(self, release: Path, *arguments: str) -> subprocess.CompletedProcess:
         digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
-        environment = dict(self.environment, PATH=f"{self.directory / 'tools'}:{os.environ['PATH']}",
-                           FAKE_GITHUB=str(self.directory / "github"), FAKE_ORIGIN=str(self.origin))
-        return subprocess.run([str(self.checkout / "scripts/publish-release"), "--version", "0.2.5",
-                               "--promote", digest, *arguments], cwd=self.checkout,
-                              text=True, capture_output=True, env=environment, timeout=HANG_GUARD)
+        return self.on_github("0.2.5", "--promote", digest, *arguments)
 
     def main_summaries(self, *entries) -> Path:
         path = self.directory / "main-releases.json"
@@ -869,7 +1017,7 @@ class PublisherSignatures(unittest.TestCase):
         self.assertIn('"draft": true', state.read_text())
         result = self.publish("0.2.5", release)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('"draft": false', state.read_text())
+        self.assertEqual((self.state("0.2.5"), self.latest()), ("prerelease", "v0.2.4"))
 
     def test_publication_never_puts_a_release_above_a_newer_one(self):
         self.published("0.2.3", self.bundle("0.2.3", ["old"]), {})

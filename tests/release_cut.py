@@ -94,7 +94,15 @@ case "$1 $2" in
     "release view")
         if [[ " $* " == *" tagName "* ]]; then cat "$FIXTURE/published" 2>/dev/null || echo v0.2.3
         elif [[ -e $FIXTURE/view-fails ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1
-        else cat "$FIXTURE/release-draft" 2>/dev/null; fi ;;
+        elif [[ ! -e $FIXTURE/release-state ]]; then echo "release not found" >&2; exit 1
+        else
+            case $(<"$FIXTURE/release-state") in
+                draft) json='{"isDraft": true, "isPrerelease": true}' ;;
+                prerelease) json='{"isDraft": false, "isPrerelease": true}' ;;
+                published) json='{"isDraft": false, "isPrerelease": false}' ;;
+            esac
+            jq -r "${@: -1}" <<< "$json"
+        fi ;;
     "run list") cat "$FIXTURE/runs" 2>/dev/null \
         || echo '[{"databaseId": 1, "status": "completed", "conclusion": "success", "url": "https://github.com/CarsonBurke/cagents/actions/runs/1"}]' ;;
     "release download")
@@ -176,7 +184,8 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
 sed -i "s/^version = \".*/version = \"$version\"/" Cargo.lock
 """
 
-# Checks nothing; pushes the tag as --push-tag does, unless told to refuse.
+# Checks nothing; pushes the tag as --push-tag does, unless told to refuse, and
+# leaves the release a prerelease, or with --offer the latest release.
 PUBLISH = r"""#!/bin/bash
 # The summaries it is given are kept, and their path logged apart.
 args=()
@@ -194,6 +203,12 @@ echo "publish-release $*" >> "$FIXTURE/calls.log"
 status=$(cat "$FIXTURE/publish-status" 2>/dev/null || echo 0)
 ((status == 0)) || exit "$status"
 [[ " $* " == *" --push-tag "* ]] && git -C "$(dirname "$0")/.." push -q origin "refs/tags/v$2"
+if [[ " $* " == *" --offer "* ]]; then
+    echo published > "$FIXTURE/release-state"
+    echo "v$2" > "$FIXTURE/published"
+else
+    echo prerelease > "$FIXTURE/release-state"
+fi
 exit 0
 """
 
@@ -456,6 +471,13 @@ class ReleaseCut(unittest.TestCase):
         return subprocess.run([str(self.repo / "scripts/release"), *args], cwd=self.repo, env=self.env,
                               input=stdin, capture_output=True, text=True, timeout=HANG_GUARD)
 
+    def state(self, state):
+        """v0.2.4's release on GitHub: a draft, a prerelease, or published and
+        then the one everybody is offered."""
+        (self.root / "release-state").write_text(state + "\n")
+        if state == "published":
+            (self.root / "published").write_text("v0.2.4\n")
+
     def log(self, name):
         path = self.root / name
         return path.read_text().splitlines() if path.exists() else []
@@ -705,7 +727,7 @@ class ReleaseCut(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no bundle of main", result.stderr)
         # ...and the tip, which declares it too, needs main's bump.
-        (self.root / "release-draft").write_text("false\n")
+        self.state("prerelease")
         result = self.release("cut", "--wait")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("version bump first", result.stderr)
@@ -1102,8 +1124,9 @@ exec /usr/bin/git "$@"
 
     def test_a_failed_bump_opens_nothing(self):
         self.cut_signed()
+        self.state("published")
         (self.root / "cargo-status").write_text("101")
-        result = self.release("publish", "0.2.4", stdin="0.2.4\n")
+        result = self.release("offer", "0.2.4")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("version bump to 0.2.5 failed", result.stderr)
         self.assertFalse(any(line.startswith("pr create") for line in self.log("gh.log")))
@@ -1146,20 +1169,20 @@ exec /usr/bin/git "$@"
         self.assertEqual((self.root / "summaries.json").read_text(), "[]\n")
         self.assertFalse(Path(path).exists())
 
-    def test_publish_resumes_past_a_publication_and_a_pull_request_already_open(self):
-        self.cut_signed()
+    def test_offer_resumes_past_the_offer_and_a_pull_request_already_open(self):
+        digest = self.prereleased()
         (self.root / "land-statuses").write_text("1\n")
-        result = self.release("publish", "0.2.4", stdin="0.2.4\n")
+        result = self.release("offer", "0.2.4", "--canaries", "passed.json", stdin="0.2.4\n")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("#77, which starts 0.2.5, did not land", result.stderr)
-        # Run again: published already, and the bump's pull request is open.
-        (self.root / "release-draft").write_text("false\n")
+        self.assertIn("#77, which starts 0.2.5, did not land; run scripts/release offer 0.2.4 again", result.stderr)
+        # Run again: offered already, and the bump's pull request is open.
         (self.root / "open-pr").write_text("77\n")
-        result = self.release("publish", "0.2.4")
+        result = self.release("offer", "0.2.4")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("published already", result.stdout)
+        self.assertIn("v0.2.4 is no prerelease any more", result.stdout)
         self.assertEqual([line for line in self.log("calls.log") if line.startswith("publish-release")],
-                         [f"publish-release --version 0.2.4 --dist {self.root / 'bundles/0.2.4'} --push-tag"])
+                         [f"publish-release --version 0.2.4 --dist {self.root / 'bundles/0.2.4'} --push-tag",
+                          f"publish-release --version 0.2.4 --offer {digest} --canaries passed.json"])
         self.assertEqual(sum(line.startswith("pr create") for line in self.log("gh.log")), 1)
         self.assertEqual([line for line in self.log("calls.log") if line.startswith("land-pr")],
                          ["land-pr 77 -R CarsonBurke/cagents"] * 2)
@@ -1168,14 +1191,14 @@ exec /usr/bin/git "$@"
     def test_a_bump_that_conflicts_with_main_is_made_again(self):
         self.cut_signed()
         self.git("push", "-q", "origin", "main")
-        (self.root / "release-draft").write_text("false\n")
+        self.state("published")
         (self.root / "open-pr").write_text("77\n")
         (self.root / "land-statuses").write_text("3\n")
         # The open pull request's branch, from before main moved on.
         self.git("push", "-q", "origin", f"{self.feature}:refs/heads/release/bump-0.2.5")
         later = self.commit("fix(deps): a change beside the version lines")
         self.git("push", "-q", "origin", "main")
-        result = self.release("publish", "0.2.4")
+        result = self.release("offer", "0.2.4")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("conflicts with main; making the bump again", result.stdout)
         self.assertEqual([line for line in self.log("calls.log") if line.startswith("land-pr")],
@@ -1220,13 +1243,13 @@ exec /usr/bin/git "$@"
     def test_a_bump_drops_only_its_own_record_of_a_missing_worktree(self):
         self.cut_signed()
         self.git("push", "-q", "origin", "main")
-        (self.root / "release-draft").write_text("false\n")
+        self.state("published")
         # An attempt that opened no pull request, whose worktree was then deleted by hand.
         leftover = self.repo / ".worktrees/release-bump-0.2.5"
         self.git("worktree", "add", "-q", "-b", "release/bump-0.2.5", str(leftover))
         shutil.rmtree(leftover)
         theirs = self.missing_worktree(self.repo)
-        result = self.release("publish", "0.2.4")
+        result = self.release("offer", "0.2.4")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('version = "0.2.5"',
                       self.git("show", "release/bump-0.2.5:Cargo.lock", cwd=self.origin))
@@ -1235,28 +1258,79 @@ exec /usr/bin/git "$@"
     def test_a_bump_attempt_that_opened_nothing_is_rebuilt(self):
         self.cut_signed()
         self.git("push", "-q", "origin", "main")
-        (self.root / "release-draft").write_text("false\n")
+        self.state("published")
         # A leftover worktree and pushed branch from an attempt that opened no pull request.
         self.git("worktree", "add", "-q", "-b", "release/bump-0.2.5", str(self.repo / ".worktrees/release-bump-0.2.5"))
         self.git("push", "-q", "origin", "release/bump-0.2.5")
-        result = self.release("publish", "0.2.4")
+        result = self.release("offer", "0.2.4")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('version = "0.2.5"',
                       self.git("show", "release/bump-0.2.5:Cargo.lock", cwd=self.origin))
 
-    def test_publish_pushes_the_tag_then_lands_the_next_versions_bump(self):
+    def prereleased(self):
+        """Publishes a signed cut of 0.2.4 as a prerelease; returns its metadata's digest."""
         self.bundle(self.fix)
         self.assertEqual(self.release("cut", "--key", str(self.root / "key")).returncode, 0)
         self.git("push", "-q", "origin", "main")
         result = self.release("publish", "0.2.4", stdin="0.2.4\n")
         self.assertEqual(result.returncode, 0, result.stderr)
+        metadata = (self.root / "bundles/0.2.4/release-metadata.json").read_bytes()
+        digest = hashlib.sha256(metadata).hexdigest()
+        self.assertIn("scripts/release offer 0.2.4 --canaries FILE", result.stdout)
+        self.assertEqual(json.loads(result.stdout[result.stdout.index("{\n"):result.stdout.index("\n}\n") + 2]), {
+            "version": "0.2.4", "metadata_sha256": digest,
+            "canaries": [{"platform": platform, "to_this": "not run", "from_this": "not run"}
+                         for platform in (TARGET, "aarch64-apple-darwin")]})
+        return digest
+
+    def test_publish_leaves_main_at_the_version_until_its_canaries_passed(self):
+        digest = self.prereleased()
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}", cwd=self.origin), self.fix)
         self.assertIn(f"publish-release --version 0.2.4 --dist {self.root / 'bundles/0.2.4'} --push-tag",
                       self.log("calls.log"))
+        # Again it says what is left to do, and publishes nothing twice.
+        again = self.release("publish", "0.2.4")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("published already", again.stdout)
+        self.assertIn(digest, again.stdout)
+        self.assertEqual(sum(line.startswith("publish-release") for line in self.log("calls.log")), 1)
+        self.assertIn("published already; there is no draft to rehearse",
+                      self.release("rehearse", "0.2.4", "--from-draft").stderr)
+        self.assertFalse(any(line.startswith("pr ") for line in self.log("gh.log")))
+        self.assertFalse(any(line.startswith("land-pr") for line in self.log("calls.log")))
+
+    def test_only_a_prerelease_with_canary_results_is_offered(self):
+        for state in (None, "draft"):
+            if state:
+                self.state(state)
+            self.assertIn("v0.2.4 is not published yet",
+                          self.release("offer", "0.2.4", "--canaries", "passed.json", "--yes").stderr)
+        (self.root / "release-state").unlink()
+        self.prereleased()
+        self.assertIn("needs what the canaries of 0.2.4 showed", self.release("offer", "0.2.4", "--yes").stderr)
+        self.assertIn("not offered",
+                      self.release("offer", "0.2.4", "--canaries", "passed.json", stdin="0.2.3\n").stderr)
+        (self.root / "publish-status").write_text("1")
+        refused = self.release("offer", "0.2.4", "--canaries", "passed.json", "--yes")
+        self.assertIn("v0.2.4 is not offered to everybody", refused.stderr)
+        # Offered once and then withdrawn: the release before it is the latest.
+        (self.root / "publish-status").unlink()
+        self.state("published")
+        (self.root / "published").write_text("v0.2.3\n")
+        self.assertIn("the latest release is v0.2.3, not v0.2.4", self.release("offer", "0.2.4").stderr)
+        self.assertFalse(any(line.startswith("pr ") for line in self.log("gh.log")))
+        self.assertEqual(sum("--offer" in line for line in self.log("calls.log")), 1)
+
+    def test_offer_makes_it_the_latest_then_lands_the_next_versions_bump(self):
+        digest = self.prereleased()
+        result = self.release("offer", "0.2.4", "--canaries", "passed.json", stdin="0.2.4\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.log("calls.log")
+        self.assertLess(calls.index(f"publish-release --version 0.2.4 --offer {digest} --canaries passed.json"),
+                        calls.index("land-pr 77 -R CarsonBurke/cagents"))
         create = next(line for line in self.log("gh.log") if line.startswith("pr create"))
         self.assertIn("--head release/bump-0.2.5", create)
         self.assertIn("--title chore(release): start 0.2.5 after v0.2.4", create)
-        self.assertIn("land-pr 77 -R CarsonBurke/cagents", self.log("calls.log"))
         branch = self.git("show", "release/bump-0.2.5:crates/ceditor/Cargo.toml", cwd=self.origin)
         self.assertIn('version = "0.2.5"', branch)
         lock = self.git("show", "release/bump-0.2.5:Cargo.lock", cwd=self.origin)
@@ -1266,7 +1340,7 @@ exec /usr/bin/git "$@"
                          "chore(release): start 0.2.5 after v0.2.4")
         self.assertFalse((self.repo / ".worktrees/release-bump-0.2.5").exists())
 
-    def test_publish_needs_no_bump_once_main_has_moved_on(self):
+    def test_offer_needs_no_bump_once_main_has_moved_on(self):
         self.bundle(self.fix)
         self.assertEqual(self.release("cut", "--key", str(self.root / "key")).returncode, 0)
         self.set_version("0.2.4")
@@ -1274,7 +1348,8 @@ exec /usr/bin/git "$@"
             path.write_text(path.read_text().replace('version = "0.2.4"', 'version = "0.3.0"'))
         self.commit("chore(release): start 0.3.0")
         self.git("push", "-q", "origin", "main")
-        result = self.release("publish", "0.2.4", stdin="0.2.4\n")
+        self.state("published")
+        result = self.release("offer", "0.2.4")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("needs no version bump", result.stdout)
         self.assertFalse(any(line.startswith("pr ") for line in self.log("gh.log")))
@@ -1616,7 +1691,7 @@ printf '%s\n' '{pinned / "zig"}'
                  ("cut", "--dry-run", "--commit", self.fix), ("cut", "--wait"), ("build", "0.2.4"),
                  ("prepare-macos", "--commit", self.fix, "--macos-host", "mac"), ("rehearse", "0.2.4"),
                  ("rehearse", "0.2.4", "--from-draft"), ("publish", "0.2.4"),
-                 ("publish", "0.2.4", "--actions", "--yes"))
+                 ("publish", "0.2.4", "--actions", "--yes"), ("offer", "0.2.4", "--canaries", "passed.json"))
         for args in stale:
             with self.subTest(args=args):
                 result = self.release(*args, stdin="0.2.4\n")
@@ -1705,7 +1780,7 @@ exec /usr/bin/git "$@"
                 self.assertIn(f"no passing fw16 sentinel verdict for {self.feature}", result.stderr)
                 self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
 
-    def test_publish_in_actions_pushes_the_tag_and_starts_the_next_version_once_published(self):
+    def test_publish_in_actions_pushes_the_tag_and_waits_for_the_draft(self):
         self.bundle(self.fix)
         self.assertEqual(self.release("cut", "--actions").returncode, 0)
         self.git("push", "-q", "origin", "main")
@@ -1725,12 +1800,13 @@ exec /usr/bin/git "$@"
         result = self.release("publish", "0.2.4", "--actions", "--yes")
         self.assertEqual(result.returncode, 1)
         self.assertIn("is pushed and has no draft yet", result.stderr)
-        self.assertFalse(any(line.startswith("land-pr") for line in self.log("calls.log")))
-        (self.root / "release-draft").write_text("false\n")
+        # Already offered to everybody, only main's next version can be left.
+        self.state("published")
         result = self.release("publish", "0.2.4", "--actions", "--yes")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("published already", result.stdout)
-        self.assertIn("land-pr 77 -R CarsonBurke/cagents", self.log("calls.log"))
+        self.assertIn("scripts/release offer 0.2.4 starts the next version", result.stdout)
+        self.assertFalse(any(line.startswith("land-pr") for line in self.log("calls.log")))
 
     def test_actions_release_refuses_a_new_version_from_before_the_combined_workflow(self):
         self.set_version("0.2.5")
@@ -1741,13 +1817,12 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.git("tag", "--list", "v0.2.5"), "")
 
         self.git("tag", "-a", "v0.2.5", "-m", "old source", before)
-        (self.root / "release-draft").write_text("null\n")
         refused = self.release("publish", "0.2.5", "--actions", "--yes")
         self.assertIn("predates the combined desktop Release workflow", refused.stderr)
         self.assertEqual(self.git("tag", "--list", "v0.2.5", cwd=self.origin), "")
 
         self.git("push", "-q", "origin", "v0.2.5")
-        (self.root / "release-draft").write_text("true\n")
+        self.state("draft")
         refused = self.release("publish", "0.2.5", "--actions", "--yes")
         self.assertIn("predates the combined desktop Release workflow", refused.stderr)
         self.assertFalse(any(line.startswith("publish-release") for line in self.log("calls.log")))
@@ -1791,7 +1866,7 @@ exec /usr/bin/git "$@"
         # What generation 1 builds read: the release that began generation 2.
         (draft / "release-metadata.json").write_text('{"version": "0.2.4"}\n')
         (draft / "release-metadata.json.sig").write_text("bridge signature\n")
-        (self.root / "release-draft").write_text("true\n")
+        self.state("draft")
         return draft
 
     def test_a_draft_is_rehearsed_as_github_serves_it_and_its_pass_names_its_metadata(self):
@@ -1921,7 +1996,7 @@ exec /usr/bin/git "$@"
         for command in (("rehearse", "0.2.4", "--from-draft"), ("publish", "0.2.4", "--actions", "--yes")):
             self.assertIn("cannot read the release v0.2.4 on GitHub: HTTP 502: Bad Gateway", self.release(*command).stderr)
         (self.root / "view-fails").unlink()
-        (self.root / "release-draft").write_text("false\n")
+        self.state("published")
         self.assertIn("v0.2.4 is published already; there is no draft to rehearse",
                       self.release("rehearse", "0.2.4", "--from-draft").stderr)
 
@@ -1948,6 +2023,13 @@ exec /usr/bin/git "$@"
         self.assertIn(f"Rehearsal used harness {self.git('rev-parse', 'v0.2.4^{commit}')}.", result.stdout)
         digest = hashlib.sha256((draft / "release-metadata-2.json").read_bytes()).hexdigest()
         self.assertIn(f"publish-release --version 0.2.4 --promote {digest}", self.log("calls.log"))
+        # A prerelease now: the rehearsed metadata is what the canaries are to run.
+        self.assertIn(f'"metadata_sha256": "{digest}"', result.stdout)
+        self.assertFalse(any(line.startswith("land-pr") for line in self.log("calls.log")))
+        result = self.release("offer", "0.2.4", "--canaries", "passed.json", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"publish-release --version 0.2.4 --offer {digest} --canaries passed.json",
+                      self.log("calls.log"))
         self.assertIn("land-pr 77 -R CarsonBurke/cagents", self.log("calls.log"))
 
     def test_a_failed_rehearsal_withdraws_an_earlier_pass(self):
