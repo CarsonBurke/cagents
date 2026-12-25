@@ -187,17 +187,76 @@ impl ControlClient {
         &mut self,
         authority: crate::agent_execution::Authority,
     ) -> Result<std::collections::BTreeMap<uuid::Uuid, Vec<String>>, ControlError> {
+        let mut commands = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for row in self.automations_with_commands(authority)? {
+            if let Some(command) = row.command {
+                commands.entry(command).or_default().push(row.name);
+            }
+        }
+        Ok(commands)
+    }
+
+    /// Has the automations that run `command` go on with what it says at
+    /// `revision`, which whoever changed it knows and was told they follow:
+    /// those `told` names, or, told only that there may be some, all of them.
+    /// One that isn't enabled stays so. Returns what those that didn't take it
+    /// up are called: they won't start by themselves until someone reads the
+    /// command and enables them again.
+    pub fn follow_command(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        command: uuid::Uuid,
+        revision: u64,
+        told: Option<&[String]>,
+    ) -> Result<Vec<String>, ControlError> {
+        let mut left = Vec::new();
+        for row in self.automations_with_commands(authority.clone())? {
+            if row.command != Some(command) || !row.enabled {
+                continue;
+            }
+            if told.is_none_or(|told| told.contains(&row.name)) {
+                let followed = self.automation_with_visibility(
+                    authority.clone(),
+                    Request::SetEnabled {
+                        id: row.id,
+                        revision: row.revision,
+                        enabled: true,
+                        confirmed: true,
+                        shown_command: Some(revision),
+                    },
+                );
+                match followed {
+                    Ok(_) => continue,
+                    Err(error @ ControlError::Remote { .. }) => {
+                        tracing::warn!(automation = %row.id, %error, "an automation doesn't follow its changed command");
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            left.push(row.name);
+        }
+        Ok(left)
+    }
+
+    /// Every automation that runs a saved command.
+    fn automations_with_commands(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<Vec<crate::automations::Summary>, ControlError> {
         use crate::automations::MAX_HISTORY_PAGE;
         use crate::terminal_ipc::{ProtocolErrorCode, capabilities::Capability};
 
-        if authority.token().is_some() || !self.supports(Capability::AutomationJson) {
+        // A session is told only of its own project's, but for the person's
+        // own shell.
+        let scoped = authority.token().is_some() && !self.supports(Capability::PersonStanding);
+        if scoped || !self.supports(Capability::AutomationJson) {
             return Err(ControlError::Remote {
                 code: ProtocolErrorCode::InvalidRequest,
                 message: "Not every automation that runs a saved command can be listed here".into(),
                 retryable: false,
             });
         }
-        let mut commands = std::collections::BTreeMap::<_, Vec<_>>::new();
+        let mut running = Vec::new();
         let mut after = None;
         loop {
             let response = self.automation_with_visibility(
@@ -217,13 +276,9 @@ impl ControlClient {
                 .last()
                 .filter(|_| rows.len() >= MAX_HISTORY_PAGE)
                 .map(|row| row.id);
-            for row in rows {
-                if let Some(command) = row.command {
-                    commands.entry(command).or_default().push(row.name);
-                }
-            }
+            running.extend(rows.into_iter().filter(|row| row.command.is_some()));
             if after.is_none() {
-                return Ok(commands);
+                return Ok(running);
             }
         }
     }

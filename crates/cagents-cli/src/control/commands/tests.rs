@@ -6,7 +6,8 @@ use cagents::{
     model::{AgentId, RunId},
 };
 
-struct Stub<F>(F);
+/// Answers requests, and keeps what the automations were last told to follow.
+struct Stub<F>(F, Option<(Uuid, u64)>);
 
 impl<F> Transport for Stub<F>
 where
@@ -21,7 +22,13 @@ where
     }
 
     fn automations_running(&mut self, _command: Uuid) -> Option<Vec<String>> {
-        Some(vec!["Nightly".into()])
+        Some(vec!["Nightly".into(), "Weekly".into()])
+    }
+
+    /// "Weekly" is held up by something else.
+    fn follow(&mut self, command: Uuid, revision: u64) -> Option<Vec<String>> {
+        self.1 = Some((command, revision));
+        Some(vec!["Weekly".into()])
     }
 }
 
@@ -30,7 +37,7 @@ fn execute_with(
     project_path: impl FnOnce(Option<PathBuf>) -> Result<PathBuf, AppError>,
     send: impl FnMut(Request, Option<Instant>) -> Result<Response, AppError>,
 ) -> Result<CommandOutput, AppError> {
-    super::execute_with(command, project_path, &mut Stub(send))
+    super::execute_with(command, project_path, &mut Stub(send, None))
 }
 
 fn arguments(args: &[&str]) -> CommandCommand {
@@ -756,6 +763,80 @@ fn a_changed_command_names_the_automations_that_follow_it() {
         .unwrap();
         assert_eq!(output.human.contains("“Nightly”"), names, "{words:?}");
         assert_eq!(output.data.get("automations").is_some(), names);
+    }
+}
+
+/// Changing a command, or approving a change to it, has the automations that
+/// run it follow what it says from then on, and names the ones that don't.
+#[test]
+fn the_automations_of_a_command_follow_the_change_a_person_makes() {
+    use cagents::{agent_execution::Lineage, commands::Proposal, model::TerminalId};
+
+    let command = saved(Uuid::from_u128(1));
+    let id = command.id.to_string();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    serde_json::to_writer(&file, &command.definition).unwrap();
+    let path = file.path().to_str().unwrap();
+    let decided = |state| {
+        Response::Proposal(Box::new(Proposal {
+            id: command.id,
+            revision: 1,
+            owner: Lineage(TerminalId::new()),
+            change: Change::Edit {
+                command: command.id,
+                revision: 3,
+            },
+            definition: command.definition.clone(),
+            state,
+            requested: command.definition.clone(),
+            created_ms: 123,
+        }))
+    };
+    let approved = decided(ProposalState::Approved {
+        target: command.id,
+        revision: 4,
+    });
+    for (words, reply, changed) in [
+        (
+            vec!["edit", &id, "--revision", "3", "--definition", path],
+            Response::Command(Box::new(command.clone())),
+            true,
+        ),
+        (
+            vec!["approve", &id, "--revision", "1"],
+            approved.clone(),
+            true,
+        ),
+        // An agent's edit only asks, and reading a decision makes none.
+        (
+            vec!["edit", &id, "--revision", "3", "--definition", path],
+            decided(ProposalState::Pending),
+            false,
+        ),
+        (vec!["proposals", &id], approved, false),
+        (
+            vec!["reject", &id, "--revision", "1"],
+            decided(ProposalState::Declined),
+            false,
+        ),
+    ] {
+        let mut stub = Stub(
+            |_: Request, _: Option<Instant>| Ok::<_, AppError>(reply.clone()),
+            None,
+        );
+        let output = super::execute_with(arguments(&words), |_| unreachable!(), &mut stub).unwrap();
+        assert_eq!(stub.1, changed.then_some((command.id, 4)), "{words:?}");
+        if changed {
+            assert!(
+                output
+                    .human
+                    .contains("The automation “Nightly” will follow")
+            );
+            assert!(output.human.contains("The automation “Weekly” won't start"));
+            assert_eq!(output.data["automations_waiting"], json!(["Weekly"]));
+        } else {
+            assert!(output.data.get("automations_waiting").is_none());
+        }
     }
 }
 

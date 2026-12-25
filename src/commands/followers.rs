@@ -59,6 +59,15 @@ impl Followers {
         })
     }
 
+    /// What becomes of those that didn't take a change up.
+    pub fn wait(&self) -> Option<String> {
+        self.subject().map(|subject| {
+            format!(
+                "{subject} won't start by itself until you have read these instructions and enabled it again."
+            )
+        })
+    }
+
     /// What removing the command does to them.
     pub fn stop(&self) -> Option<String> {
         self.subject()
@@ -81,6 +90,7 @@ mod tests {
         assert_eq!(of(&[]).stop(), None);
         assert_eq!(of(&[]).follow(), None);
         assert_eq!(of(&[]).unattended(), None);
+        assert_eq!(of(&[]).wait(), None);
         assert_eq!(
             of(&["Nightly"]).stop().as_deref(),
             Some("The automation “Nightly” can't run without it.")
@@ -96,6 +106,7 @@ mod tests {
             Followers::of(None).stop(),
             Followers::of(None).follow(),
             Followers::of(None).unattended(),
+            Followers::of(None).wait(),
         ] {
             assert!(text.unwrap().starts_with("Any automation"));
         }

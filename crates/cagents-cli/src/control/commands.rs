@@ -17,6 +17,11 @@ trait Transport {
     /// What the automations that run `command` are called, or `None` when
     /// that can't be told here.
     fn automations_running(&mut self, command: Uuid) -> Option<Vec<String>>;
+
+    /// Has those automations go on with `command` as it is at `revision`.
+    /// Returns what those that don't are called, or `None` when that can't be
+    /// told.
+    fn follow(&mut self, command: Uuid, revision: u64) -> Option<Vec<String>>;
 }
 
 struct Connection<'a> {
@@ -73,6 +78,14 @@ impl Transport for Connection<'_> {
         let authority = self.context.authority.clone();
         let mut commands = self.client().ok()?.automations_by_command(authority).ok()?;
         Some(commands.remove(&command).unwrap_or_default())
+    }
+
+    fn follow(&mut self, command: Uuid, revision: u64) -> Option<Vec<String>> {
+        let authority = self.context.authority.clone();
+        self.client()
+            .ok()?
+            .follow_command(authority, command, revision, None)
+            .ok()
     }
 }
 
@@ -325,26 +338,54 @@ fn execute_with(
         };
         retry_error(error, &hint, details)
     })?;
-    // Whoever weighs an agent's change is told where it goes on by itself.
+    // Whoever changes a command, or weighs an agent's change to it, is told
+    // where it goes on by itself. Their change is also what those automations
+    // are agreed to follow from now on.
+    let own = name == "command.edit";
     let changes = match &response {
+        Response::Command(command) if own => Some((command.id, Some(command.revision))),
         Response::Proposal(proposal) => match (proposal.change, proposal.state) {
-            (
-                Change::Edit { command, .. },
-                ProposalState::Pending | ProposalState::Approved { .. },
-            ) => Some(command),
+            (Change::Edit { command, .. }, ProposalState::Pending) => Some((command, None)),
+            (Change::Edit { command, .. }, ProposalState::Approved { revision, .. }) => {
+                // Reading a request decided earlier changes nothing.
+                Some((command, (name == "command.approve").then_some(revision)))
+            }
             _ => None,
         },
         _ => None,
     };
     let mut output = output(name, response, page.as_ref())?;
-    if let Some(command) = changes {
+    if let Some((command, changed)) = changes {
         let automations = transport.automations_running(command);
-        if let Some(warning) = Followers::of(automations.as_deref()).unattended() {
+        // Those that go on, and those that don't.
+        let (following, waiting) = match (&automations, changed) {
+            (Some(names), Some(revision)) if !names.is_empty() => {
+                let waiting = transport
+                    .follow(command, revision)
+                    .unwrap_or_else(|| names.clone());
+                let mut following = names.clone();
+                following.retain(|name| !waiting.contains(name));
+                (Some(following), Some(waiting))
+            }
+            (None, Some(_)) => (Some(Vec::new()), None),
+            _ => (automations.clone(), Some(Vec::new())),
+        };
+        let following = Followers::of(following.as_deref());
+        let following = if own {
+            following.follow()
+        } else {
+            following.unattended()
+        };
+        let waits = Followers::of(waiting.as_deref()).wait();
+        for line in following.into_iter().chain(waits) {
             output.human.push('\n');
-            output.human.push_str(&warning);
+            output.human.push_str(&line);
         }
         // Null where it can't be told.
         output.data["automations"] = json!(automations);
+        if changed.is_some() {
+            output.data["automations_waiting"] = json!(waiting);
+        }
     }
     Ok(output)
 }
