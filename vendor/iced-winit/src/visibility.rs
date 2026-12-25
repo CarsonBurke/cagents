@@ -108,9 +108,14 @@ impl Visibility {
         self.occluded || self.hidden
     }
 
+    /// Whether the application hasn't let the window appear yet.
+    pub fn is_withheld(&self) -> bool {
+        self.appearance == Appearance::Withheld
+    }
+
     /// Whether the window's next frame should be skipped.
     pub fn skips_frames(&self) -> bool {
-        self.appearance == Appearance::Withheld || (self.is_obscured() && self.presented)
+        self.is_withheld() || (self.is_obscured() && self.presented)
     }
 
     /// Whether an application update leaves rebuilding the window's interface
