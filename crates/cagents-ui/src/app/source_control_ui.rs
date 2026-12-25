@@ -183,7 +183,7 @@ impl Cagents {
                 };
                 // The rows stand as built. The worktree row and the branch
                 // comparison are kept current exactly as a rebuild would.
-                self.apply_worktree_status(&key, &snapshot.status);
+                self.apply_worktree_snapshot(&key, &snapshot);
                 let branch = self.refresh_branch_changes(&snapshot);
                 self.leave_empty_branch();
                 let amended = self.load_amended_message(&key);
@@ -208,7 +208,7 @@ impl Cagents {
         let Some(snapshot) = model.source_snapshot().cloned() else {
             return ControlFlow::Break(Task::none());
         };
-        self.apply_worktree_status(&key, &snapshot.status);
+        self.apply_worktree_snapshot(&key, &snapshot);
         self.replace_source_control(model);
         crate::ui_trace::arrived("changes shown");
         // A worktree's first read decides which Git view it opens on.
@@ -368,6 +368,25 @@ impl Cagents {
                 .delay(self.refresh_ui.watching())
         };
         self.refresh_ui.source_reload.expedite(now + delay);
+    }
+
+    /// Shows a snapshot's status and preferred remote on the sidebar rows it
+    /// read.
+    fn apply_worktree_snapshot(&mut self, key: &ActiveWorktreeKey, snapshot: &RepositorySnapshot) {
+        self.apply_worktree_status(key, &snapshot.status);
+        let default_remote =
+            crate::repository::preferred_remote(&snapshot.remotes).map(str::to_owned);
+        if let Some(project) = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| project.id == key.project_id)
+        {
+            project.default_remote.clone_from(&default_remote);
+        }
+        self.refresh_ui
+            .git
+            .note_default_remote(key.project_id, default_remote);
     }
 
     /// Shows a read's status on the sidebar row of the worktree it read.
@@ -789,18 +808,18 @@ impl Cagents {
         }
         entry.cancel = None;
         let dirty_during_read = entry.dirty;
-        let status = match result {
+        let snapshot = match result {
             Ok(SourceControlRead::Changed(model)) => {
                 let mut next = *model;
                 entry.model.carry_mutation_into(&mut next);
-                let status = next.source_snapshot().map(|s| s.status.clone());
+                let snapshot = next.source_snapshot().cloned();
                 entry.model = next;
-                status
+                snapshot
             }
             Ok(SourceControlRead::Unchanged { digest }) => {
                 entry.model.set_reloading(false);
                 entry.model.set_source_digest(digest);
-                entry.model.source_snapshot().map(|s| s.status.clone())
+                entry.model.source_snapshot().cloned()
             }
             Err(error) => {
                 let mut next = SourceControlModel::failed(key.clone(), error);
@@ -811,8 +830,8 @@ impl Cagents {
         };
         self.sidebar_state.retain_picked_changes(&entry.model);
         self.sidebar_state.adopt_operation_message(&entry.model);
-        if let Some(status) = status {
-            self.apply_worktree_status(&key, &status);
+        if let Some(snapshot) = snapshot {
+            self.apply_worktree_snapshot(&key, &snapshot);
         }
         let amended = self.load_amended_message(&key);
         let follow_up = if dirty_during_read {
@@ -2079,6 +2098,7 @@ mod tests {
             github: GitHubAvailability::NotAssociated,
             review_binding: None,
             head_repositories: HashMap::new(),
+            default_remote: None,
         };
         app.observe_git_repository(&loaded, generation);
         let Message::GitUi(initial_read) = task_message(app.start_git_reads()).await else {

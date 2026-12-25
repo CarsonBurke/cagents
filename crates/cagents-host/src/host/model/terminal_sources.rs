@@ -48,7 +48,7 @@ impl Registry {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        schema::require_current(&tx)?;
+        schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         Ok(SourceAdmission { tx, _turn: turn })
     }
 }
