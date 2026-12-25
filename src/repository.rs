@@ -3039,6 +3039,11 @@ impl WorktreeHeadLock {
         self.0.check()
     }
 
+    #[cfg(feature = "host")]
+    pub(crate) fn file(&self) -> &GitFileLock {
+        &self.0
+    }
+
     /// Successful removal already took the containing directory.
     pub fn retired_with_directory(&mut self) {
         self.0.retired_with_directory();

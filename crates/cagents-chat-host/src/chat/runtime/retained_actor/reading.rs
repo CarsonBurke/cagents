@@ -11,6 +11,7 @@
 //! what it owns, is never left out; a reply that words that differently is
 //! refused whole. So is a request to a helper, which must do what it was
 //! asked or say that it can't.
+use super::final_snapshot::Newest;
 use super::journal::OutboxEntry;
 use super::transport::Resident;
 use crate::{
@@ -118,6 +119,13 @@ impl Told for Snapshot {
             subagents.iter_mut().for_each(read_items);
         }
         leave_out(&mut told, SNAPSHOT_ESSENTIAL)
+    }
+}
+
+impl Told for Newest {
+    fn read_known(mut told: Value) -> Result<Self, String> {
+        read_items(&mut told);
+        leave_out(&mut told, &[])
     }
 }
 
@@ -402,6 +410,18 @@ fn read_change(told: &RawValue) -> Option<Presentation> {
     read_requests(metadata);
     leave_out::<Snapshot>(metadata, SNAPSHOT_ESSENTIAL).ok()?;
     Presentation::deserialize(told).ok()
+}
+
+/// For `#[serde(deserialize_with)]` on a conversation's newest messages, which
+/// a helper leaves beside its final window. Where they don't read, that window
+/// is shown, as when an older helper left none.
+pub(super) fn newest<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Newest>, D::Error> {
+    let told = Option::<Box<RawValue>>::deserialize(deserializer)?;
+    Ok(told
+        .and_then(|told| serde_json::from_str::<Reading<Newest>>(told.get()).ok())
+        .map(|Reading(newest)| newest))
 }
 
 /// What `part` says when it says nothing, for one that every reply has and

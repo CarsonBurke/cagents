@@ -125,13 +125,22 @@ impl Runtime {
     }
 
     pub(in crate::app::chat_ui) fn failed_history_seek(&self) -> Option<Sought> {
-        if !self.earlier_page_failed
+        if self.earlier_page_failed.is_none()
             || self.selected_subagent.is_some()
             || !self.snapshot.has_earlier
         {
             return None;
         }
         self.parent_scroll().unfetched_target(self.snapshot.history)
+    }
+
+    /// Why history that did not come can't be asked for again: the chat ended
+    /// or was paused without it. Once a message resumes the chat, it can.
+    pub(in crate::app::chat_ui) fn history_kept_back(&self) -> Option<&str> {
+        self.earlier_page_failed.as_deref().filter(|reason| {
+            chat::failure::history_not_kept(reason)
+                && (self.snapshot.exited || self.snapshot.provider_parked)
+        })
     }
 
     pub(in crate::app::chat_ui) fn can_retry_history_seek(&self) -> bool {
@@ -2912,8 +2921,10 @@ impl Runtime {
                     });
                     let history_landing = self.landing_item().map(str::to_owned);
                     let history_answer = self.newest_answer().map(str::to_owned);
-                    let history_earlier_failure =
-                        self.earlier_page_failed.then_some(snapshot.history);
+                    let history_earlier_failure = self
+                        .earlier_page_failed
+                        .is_some()
+                        .then_some(snapshot.history);
                     let history_window_layout = Some(self.history_layout());
                     let history_awaiting_navigation = self.awaits_history_viewport();
                     let find_intent_epoch = self.find_navigation.intent_epoch();

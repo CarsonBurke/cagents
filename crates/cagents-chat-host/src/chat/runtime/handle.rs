@@ -137,6 +137,22 @@ impl Handle {
     pub fn fixture_ended_remote() -> Self {
         Self(Owner::Remote(RemoteActor::completed_waiting_fixture()))
     }
+    /// A retained attachment whose helper ended with its readers' window at
+    /// `last`, having published `newest` beside it unless it predates that.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_ended_showing(last: Snapshot, newest: Option<Snapshot>) -> Self {
+        Self(Owner::Remote(RemoteActor::ended_showing_fixture(
+            last, newest,
+        )))
+    }
+    /// The chat a retained fixture holds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_chat(&self) -> crate::model::TerminalId {
+        match &self.0 {
+            Owner::Remote(remote) => remote.chat_fixture(),
+            Owner::Local(_) => panic!("the chat fixture requires a retained actor"),
+        }
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_waiting_remote() -> Self {
         Self(Owner::Remote(RemoteActor::open_waiting_fixture()))
@@ -1063,6 +1079,35 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => Ok(local.newest()?),
             Owner::Remote(remote) => remote.newest(),
+        }
+    }
+    /// Moves the window [`Self::snapshot`] gives to the newest messages of a
+    /// closed retained conversation, for one who opens it. It stays the same
+    /// publication, so a reader who has it keeps the page they are on. A
+    /// conversation that is not closed is left as it is.
+    pub fn show_end(&self) {
+        if let Owner::Remote(remote) = &self.0 {
+            remote.show_end();
+        }
+    }
+    /// What one reader wants to be shown of the conversation, wherever the
+    /// window [`Self::presentation_wire`] gives was moved to.
+    pub fn own_window(
+        &self,
+        ask: &chat::own_window::Ask,
+    ) -> Result<
+        (
+            chat::own_window::Scope,
+            crate::terminal_ipc::PreparedResponse,
+        ),
+        ReadFailure,
+    > {
+        match &self.0 {
+            Owner::Local(local) => {
+                let (scope, response) = local.own_window(ask)?;
+                Ok((scope, response.into()))
+            }
+            Owner::Remote(remote) => remote.own_window(ask),
         }
     }
     pub fn presentation_wire(
