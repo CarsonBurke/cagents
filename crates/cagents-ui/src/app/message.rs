@@ -766,6 +766,8 @@ pub enum Message {
     PullRequestBodyCursor(iced::widget::text_editor::Cursor),
     PullRequestDraftChanged(bool),
     PullRequestRetryConfirmed(bool),
+    /// Reads GitHub again for the open dialog, which can't create without it.
+    PullRequestReadAgain,
     PullRequestDictate,
     PullRequestDictationStop,
     PullRequestDictationDiscard,
