@@ -279,7 +279,7 @@ impl State {
         }
         self.content_dirty = !content_matches_str(&self.content, &self.original);
         if !self.content_dirty {
-            self.edited_older = None;
+            self.edited_other = None;
         }
         self.content_revision += 1;
     }
@@ -289,7 +289,7 @@ impl State {
     pub(super) fn recover_unsaved(&mut self, left: unsaved::Recovered) {
         let now = blake3::hash(self.original.as_bytes());
         let base = left.base(Some(now));
-        self.edited_older = (base != now).then_some(base);
+        self.edited_other = (base != now).then_some(base);
         self.content = text_editor::Content::with_text(&left.text);
         self.sync_content_dirty();
         self.unsaved_copy = UnsavedCopy::recovered(left);
@@ -335,7 +335,7 @@ impl State {
         self.copied_revision = self.content_revision;
         self.unsaved_copy.take(
             device_place(self.directory.join(file)),
-            self.edited_older
+            self.edited_other
                 .unwrap_or_else(|| blake3::hash(self.original.as_bytes())),
             self.content_revision,
             || unsaved::Edits {
@@ -360,27 +360,27 @@ impl State {
         self.content = text_editor::Content::with_text(&text);
         self.original = text;
         self.content_dirty = false;
-        self.edited_older = None;
+        self.edited_other = None;
     }
 
     pub(super) fn clear_file_content(&mut self) {
         self.original.clear();
         self.content = text_editor::Content::new();
         self.content_dirty = false;
-        self.edited_older = None;
+        self.edited_other = None;
     }
 
     pub(super) fn discard_content_changes(&mut self) {
         self.content = text_editor::Content::with_text(&self.original);
         self.content_dirty = false;
-        self.edited_older = None;
+        self.edited_other = None;
     }
 
     /// The device holds `original` now, saved from here: what is in the
     /// editor is an edit of that.
     pub(super) fn set_original(&mut self, original: String) {
         self.original = original;
-        self.edited_older = None;
+        self.edited_other = None;
         self.sync_content_dirty();
     }
 

@@ -2134,8 +2134,8 @@ the moment an alert is sent can lose or repeat it.
   there again when you open the file, still unsaved. If the file has changed in the
   meantime, you choose under **Recovered unsaved edits**: **Keep mine** keeps them,
   **Reload** takes the file on disk, and **Compare** shows how they differ. The
-  dialog that browses another device's files warns that the file is newer instead.
-  Copies are deleted after 30 days.
+  dialog that browses another device's files says instead that the file isn't the
+  version you edited. Copies are deleted after 30 days.
 - A read-only file is never written over by autosave. Saving it asks first.
 - **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14

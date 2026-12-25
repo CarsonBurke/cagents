@@ -20,8 +20,9 @@ const FILE_LIST_SCROLL: &str = "device.files.scroll";
 /// Shown until the open file is edited again.
 const SAVED_ON_DEVICE: &str = "Saved on device";
 /// Over unsaved edits a window that is gone left, for as long as the file is
-/// newer than what they were made to.
-const CHANGED_SINCE_EDITED: &str = "The file changed on the device after these unsaved edits were made. Saving replaces the newer version; discarding them shows it.";
+/// another version than what they were made to. It can be the older one: a
+/// power cut takes back a save the device's disk didn't confirm.
+const OTHER_ON_DEVICE: &str = "The file on the device isn't the version these unsaved edits were made to. Saving replaces it; discarding the edits shows it.";
 /// How long the open file is typed in before its text is read out to keep a
 /// copy of it, so a long file isn't read out on every key.
 const COPY_DELAY: Duration = Duration::from_millis(100);
@@ -163,8 +164,8 @@ pub(super) struct State {
     /// edits and baseline changes so `dirty()` stays O(1) on every frame.
     content_dirty: bool,
     /// The version of the file `content` is an edit of, where the device holds
-    /// a newer one.
-    edited_older: Option<blake3::Hash>,
+    /// another one.
+    edited_other: Option<blake3::Hash>,
     /// Counts what `content` and `original` have been.
     content_revision: u64,
     /// The copy of the open file's unsaved text on this computer.
@@ -781,7 +782,7 @@ impl Default for State {
             unconfirmed_save: None,
             content: text_editor::Content::new(),
             content_dirty: false,
-            edited_older: None,
+            edited_other: None,
             content_revision: 0,
             unsaved_copy: UnsavedCopy::default(),
             copied_revision: 0,
@@ -5341,8 +5342,8 @@ impl Cagents {
             ),
             file_action(
                 Icon::Save,
-                if state.edited_older.is_some() {
-                    "Replace the newer version on the device"
+                if state.edited_other.is_some() {
+                    "Replace the version on the device"
                 } else {
                     "Save on device"
                 },
@@ -5407,8 +5408,8 @@ impl Cagents {
                 .align_y(Alignment::Center)
                 .into(),
         ];
-        if state.edited_older.is_some() {
-            above.push(error_note(CHANGED_SINCE_EDITED));
+        if state.edited_other.is_some() {
+            above.push(error_note(OTHER_ON_DEVICE));
         }
         widget::column::with_children(vec![
             widget::column::with_children(above)

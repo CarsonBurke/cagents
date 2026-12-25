@@ -7978,7 +7978,7 @@ fn unsaved_edits_in_files_survive_a_kill() {
     read_in_files(&mut app, &project.main, "notes.txt", "alpha");
     assert_eq!(app.device_ui.content.text(), "!alpha");
     assert!(app.device_ui.dirty());
-    assert_eq!(app.device_ui.edited_older, None);
+    assert_eq!(app.device_ui.edited_other, None);
     // A save that fails leaves them to the next window.
     drop(app.update_device(Action::Save));
     drop(app.update_device(Action::SaveFailed {
@@ -8048,7 +8048,7 @@ fn text_typed_in_files_during_a_save_goes_over_what_was_saved() {
     read_in_files(&mut app, directory, "notes.txt", "!alpha");
     assert_eq!(app.device_ui.content.text(), "!?alpha");
     assert!(app.device_ui.dirty());
-    assert_eq!(app.device_ui.edited_older, None);
+    assert_eq!(app.device_ui.edited_other, None);
 }
 
 /// An update has the text of an open file on disk before the window goes, also
@@ -8105,13 +8105,13 @@ fn an_update_keeps_the_unsaved_text_of_open_files() {
     assert_eq!(left(&device_place(path)).as_deref(), Some("unsaved\n"));
 }
 
-/// Edits of an older version of the file say so until they are saved or
+/// Edits of another version of the file say so until they are saved or
 /// discarded, also once the window that brought them back was killed too.
 #[test]
-fn files_says_that_the_file_is_newer_than_the_edits_left_of_it() {
+fn files_says_that_the_file_is_not_the_version_that_was_edited() {
     let directory = std::path::Path::new("/remote/project");
     let Some(copies) = after_a_killed_window(
-        "app::device_ui::tests::files_says_that_the_file_is_newer_than_the_edits_left_of_it",
+        "app::device_ui::tests::files_says_that_the_file_is_not_the_version_that_was_edited",
         || {
             // It found edits of "older" and was killed before they were
             // dealt with.
@@ -8131,16 +8131,16 @@ fn files_says_that_the_file_is_newer_than_the_edits_left_of_it() {
     read_in_files(&mut app, directory, "notes.md", "newer");
     assert_eq!(app.device_ui.content.text(), "!# Mine");
     assert!(app.device_ui.dirty() && app.device_ui.preview.is_some());
-    assert_eq!(app.device_ui.edited_older, Some(older));
-    // Neither being refused to leave nor editing on makes them newer.
+    assert_eq!(app.device_ui.edited_other, Some(older));
+    // Neither being refused to leave nor editing on changes that.
     drop(app.update_device(Action::Close));
     type_in_files(&mut app, '?');
     assert!(app.device_ui.open);
-    assert_eq!(app.device_ui.edited_older, Some(older));
+    assert_eq!(app.device_ui.edited_other, Some(older));
 
     drop(app.update_device(Action::DiscardChanges));
     assert_eq!(app.device_ui.content.text(), "newer");
-    assert_eq!(app.device_ui.edited_older, None);
+    assert_eq!(app.device_ui.edited_other, None);
     read_in_files(&mut app, directory, "notes.md", "newer");
     assert_eq!(app.device_ui.content.text(), "newer");
     assert!(!app.device_ui.dirty());
@@ -8149,11 +8149,11 @@ fn files_says_that_the_file_is_newer_than_the_edits_left_of_it() {
     let place = device_place(directory.join("kept.txt"));
     unsaved::leave_for_test(copies.path(), &place, "older", "mine");
     read_in_files(&mut app, directory, "kept.txt", "newer");
-    assert_eq!(app.device_ui.edited_older, Some(older));
+    assert_eq!(app.device_ui.edited_other, Some(older));
     drop(app.update_device(Action::Save));
     acknowledge_editor_save(&mut app, None);
     assert!(!app.device_ui.dirty());
-    assert_eq!(app.device_ui.edited_older, None);
+    assert_eq!(app.device_ui.edited_other, None);
 }
 
 /// A name that can't be used is said once typing pauses, and not at each key
