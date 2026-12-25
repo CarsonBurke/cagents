@@ -993,14 +993,36 @@ pub(super) fn conflict_strip<'a>(
             ),
         ]);
     }
-    let mark_resolved_action = (!runtime.deleted_on_disk()
+    // Staging reads the file on disk, so unsaved edits must be saved first, and
+    // staging a file that is gone from disk would delete it.
+    let mark_resolved_action = (!runtime.is_dirty()
+        && !runtime.deleted_on_disk()
         && runtime.selected_staging_selection(true).is_some())
     .then_some(RepositoryAction::StageSelected { card, stage: true });
-    let mark_resolved_description = if runtime.is_dirty() {
-        "Save your edits before marking resolved"
+    let mark_resolved_disabled_reason = if runtime.is_dirty() {
+        Some("Save your edits before marking resolved")
+    } else if runtime.is_saving() {
+        Some("Waiting for the save to finish")
+    } else if runtime.deleted_on_disk() {
+        Some("Save the file before marking resolved")
     } else {
-        "Stage the file as it is now"
+        None
     };
+    let mark_resolved =
+        |primary: bool, action: Option<RepositoryAction>| -> Element<'a, RepositoryAction> {
+            let button = if primary {
+                button::primary("Mark resolved")
+            } else {
+                button::secondary("Mark resolved")
+            }
+            .compact()
+            .description("Stage the file as it is now")
+            .on_press_maybe(action);
+            match mark_resolved_disabled_reason {
+                Some(reason) => button.disabled_reason(reason).into(),
+                None => button.into(),
+            }
+        };
     if conflicts.is_empty() {
         row.push(if runtime.is_dirty() {
             button::primary("Save")
@@ -1011,11 +1033,7 @@ pub(super) fn conflict_strip<'a>(
                 }))
                 .into()
         } else {
-            button::primary("Mark resolved")
-                .compact()
-                .description(mark_resolved_description)
-                .on_press_maybe(mark_resolved_action)
-                .into()
+            mark_resolved(true, mark_resolved_action)
         });
     } else {
         row.push(toolbar_group(vec![
@@ -1026,24 +1044,7 @@ pub(super) fn conflict_strip<'a>(
                 .on_press(RepositoryAction::NextChange { card })
                 .into(),
         ]));
-        if runtime.is_dirty() {
-            row.push(
-                button::secondary("Save")
-                    .compact()
-                    .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
-                        card,
-                        overwrite: false,
-                    }))
-                    .into(),
-            );
-        }
-        row.push(
-            button::secondary("Mark resolved")
-                .compact()
-                .description(mark_resolved_description)
-                .on_press_maybe(mark_resolved_action)
-                .into(),
-        );
+        row.push(mark_resolved(false, mark_resolved_action));
     }
     Some(
         widget::container(
