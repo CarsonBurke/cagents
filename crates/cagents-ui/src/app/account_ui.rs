@@ -147,6 +147,9 @@ pub(super) struct State {
     discovery_running: bool,
     /// Whether that read's last answer was that it couldn't be done.
     discovery_failed: bool,
+    /// What that read asked a device for.
+    #[cfg(test)]
+    device_read: Option<crate::device_service::Operation>,
     /// The installs whose tab is open in this window.
     installs: Vec<installs::Install>,
     /// Ordinary probes wait for the refocused window to read shared usage.
@@ -493,6 +496,8 @@ impl State {
             discovery_generation: 0,
             discovery_running: false,
             discovery_failed: false,
+            #[cfg(test)]
+            device_read: None,
             installs: Vec::new(),
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),

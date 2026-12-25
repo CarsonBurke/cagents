@@ -149,6 +149,9 @@ pub(super) enum NoticeKey {
     /// Sending a pasted image or dropped files to a terminal's device: one
     /// key per transfer, so the first to finish withdraws only its own.
     TerminalTransfer(uuid::Uuid),
+    /// Creating a pull request: one key per submission, so the first to be
+    /// answered withdraws only its own.
+    PullRequestCreation(uuid::Uuid),
     /// An incoming shared change held behind this editor's unsaved work.
     SharedEditorChange(CardId),
     /// A locally closed worktree pane whose shared close can be retried.
@@ -213,6 +216,9 @@ pub(super) enum NoticeKey {
     GitStatus(ProjectId),
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
+    /// Finding the session that a link names by this ID or start of one.
+    /// Opening the link again replaces what became of it.
+    SessionLink(String),
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,

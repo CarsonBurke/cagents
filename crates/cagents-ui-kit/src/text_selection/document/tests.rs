@@ -350,3 +350,68 @@ fn each_platforms_own_keys_move_the_caret() {
         assert_eq!(read(false), linux, "{key:?} {held:?} on Linux");
     }
 }
+
+/// The first Escape only takes the selection away, so what is around the
+/// document doesn't have that key yet.
+#[test]
+fn a_document_says_while_some_of_it_is_selected() {
+    use cosmic::iced::advanced::clipboard::Null;
+    use cosmic::iced::event::Status;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::widget;
+
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let page = Rc::new(Page::new(&[Some("a line")]));
+    let id = Id::from("page");
+    let content = document(
+        widget::Space::new().width(100).height(10),
+        page.clone(),
+        id.clone(),
+        "Page".into(),
+        Vec::new(),
+    );
+    let mut ui = UserInterface::build(
+        crate::interaction::focus_reported(content, |found| {
+            found.map(|found| found.has_selection())
+        }),
+        Size::new(100.0, 10.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    ui.operate(&renderer, &mut operation::focusable::focus::<()>(id));
+    let mut send = |event: Event| {
+        let mut told = Vec::new();
+        let (_, statuses) = ui.update(
+            &[event],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut Null,
+            &mut told,
+        );
+        (statuses[0], told)
+    };
+    let frame = || Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+    let escape = || {
+        let key = keyboard::Key::Named(Named::Escape);
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    page.select(Some(Selection {
+        side: 0,
+        anchor: at(0, 0),
+        head: at(0, 3),
+    }));
+    assert_eq!(send(frame()).1, [true]);
+    assert_eq!(send(escape()), (Status::Captured, vec![false]));
+    assert_eq!(send(frame()).1, [false]);
+    assert_eq!(send(escape()).0, Status::Ignored);
+}

@@ -7,16 +7,25 @@
 //! do a page in a browser. A read-only document, such as a rendered Markdown
 //! preview, has no caret for those keys to move otherwise.
 //!
+//! A control inside, such as a link that Tab came to, leaves it the keys it
+//! has no use for itself, besides Space, which presses the control. A text
+//! field keeps them all.
+//!
 //! It is not a Tab stop: nothing draws its focus, so Tab moving onto it
 //! would look like Tab doing nothing. Applications focus it by its id where
-//! the reader arrives at the document.
+//! the reader arrives at the document. A page the reader arrives beside,
+//! with the keyboard left elsewhere, is a [`keyboard_page`]: Tab stops on it
+//! where nothing in it could scroll it instead, and it outlines itself then.
 
 use cosmic::iced::advanced::{
-    Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
+    Clipboard, Layout, Renderer as _, Shell, Widget, layout, overlay, renderer,
     widget::{Id, Operation, Tree, operation, tree},
 };
-use cosmic::iced::{Event, Length, Rectangle, Size, Vector, keyboard, mouse};
+use cosmic::iced::{Border, Color, Event, Length, Rectangle, Size, Vector, keyboard, mouse};
 use cosmic::{Element, Renderer, Theme};
+
+use crate::design;
+use crate::input_trace::EditorMarker;
 
 /// How far an arrow key scrolls, in logical pixels: about two lines of body
 /// text, as a browser steps.
@@ -33,17 +42,37 @@ pub fn keyboard_scroll<'a, Message: 'a>(
     Element::new(KeyboardScroll {
         content: scrollable.into(),
         id,
+        page: None,
+    })
+}
+
+/// [`keyboard_scroll`], where Tab stops on the page itself while there is more
+/// of it than shows and nothing in it takes the keyboard. `label` names it to
+/// a screen reader.
+pub fn keyboard_page<'a, Message: 'a>(
+    scrollable: impl Into<Element<'a, Message>>,
+    id: Id,
+    label: &'static str,
+) -> Element<'a, Message> {
+    Element::new(KeyboardScroll {
+        content: scrollable.into(),
+        id,
+        page: Some(label),
     })
 }
 
 struct KeyboardScroll<'a, Message> {
     content: Element<'a, Message>,
     id: Id,
+    /// The name of one that Tab can stop on.
+    page: Option<&'static str>,
 }
 
 #[derive(Default)]
 struct State {
     focused: bool,
+    /// Whether Tab stops here, as last laid out.
+    tab_stop: bool,
 }
 
 impl operation::Focusable for State {
@@ -60,7 +89,46 @@ impl operation::Focusable for State {
     }
 
     fn is_focus_stop(&self) -> bool {
-        false
+        self.tab_stop
+    }
+}
+
+/// Finds whether the first scrollable has more than it shows and nothing in
+/// it for Tab to stop on.
+#[derive(Default)]
+struct FindReach {
+    overflows: Option<bool>,
+    control: bool,
+}
+
+impl Operation for FindReach {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        if self.overflows != Some(false) && !self.control {
+            operate(self);
+        }
+    }
+
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        content: Rectangle,
+        _translation: Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        // Give or take a rounded pixel.
+        self.overflows
+            .get_or_insert(content.height > bounds.height + 0.5);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        // A selection in chat text registers without an id.
+        self.control |= id.is_some() && state.is_focus_stop();
     }
 }
 
@@ -105,6 +173,68 @@ impl Motion {
             Named::End => Self::End,
             _ => return None,
         })
+    }
+}
+
+/// What inside the document has the keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Inside {
+    #[default]
+    Nothing,
+    Control,
+    /// Its keys move a caret, even one that has nowhere left to go.
+    Field,
+}
+
+/// Finds what inside the document has the keyboard.
+#[derive(Default)]
+struct FindInside {
+    inside: Inside,
+    /// Whether the control walked last has it. A field reports itself as a
+    /// control first.
+    last: bool,
+}
+
+impl FindInside {
+    fn field(&mut self) {
+        if self.last {
+            self.inside = Inside::Field;
+        }
+    }
+}
+
+impl Operation for FindInside {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        // Text pressed to select it is no control. The document has the
+        // keyboard with it.
+        self.last = id.is_some() && state.is_control() && state.is_focused();
+        if self.last {
+            self.inside = Inside::Control;
+        }
+    }
+
+    fn text_input(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        _state: &mut dyn operation::TextInput,
+    ) {
+        self.field();
+    }
+
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if state.is::<EditorMarker>() {
+            self.field();
+        }
     }
 }
 
@@ -198,9 +328,22 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content
+        let node = self
+            .content
             .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+            .layout(&mut tree.children[0], renderer, limits);
+        if self.page.is_some() {
+            let mut reach = FindReach::default();
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                Layout::new(&node),
+                renderer,
+                &mut reach,
+            );
+            tree.state.downcast_mut::<State>().tab_stop =
+                reach.overflows == Some(true) && !reach.control;
+        }
+        node
     }
 
     fn operate(
@@ -237,7 +380,12 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
             let inside = cursor
                 .position()
                 .is_some_and(|at| layout.bounds().contains(at) && viewport.contains(at));
-            tree.state.downcast_mut::<State>().focused = inside;
+            let state = tree.state.downcast_mut::<State>();
+            if state.focused != inside && state.tab_stop {
+                // For its outline.
+                shell.request_redraw();
+            }
+            state.focused = inside;
         }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -252,12 +400,25 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
         let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
             return;
         };
-        if !tree.state.downcast_ref::<State>().focused || shell.is_event_captured() {
+        if shell.is_event_captured() {
             return;
         }
         let Some(motion) = Motion::of(key, *modifiers) else {
             return;
         };
+        let mut find = FindInside::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut find);
+        let scrolls = match find.inside {
+            Inside::Nothing => tree.state.downcast_ref::<State>().focused,
+            // Of the keys that scroll only Space is a character.
+            Inside::Control => matches!(key, keyboard::Key::Named(_)),
+            Inside::Field => false,
+        };
+        if !scrolls {
+            return;
+        }
         let mut scroll = Scroll {
             motion,
             met: false,
@@ -308,6 +469,24 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
             cursor,
             viewport,
         );
+        let state = tree.state.downcast_ref::<State>();
+        if state.focused && state.tab_stop && !crate::interaction::pointer_pressed_last() {
+            // Over the page, whose own backgrounds would cover it.
+            renderer.with_layer(*viewport, |renderer| {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: layout.bounds(),
+                        border: Border {
+                            color: design::accent_color(theme),
+                            width: design::BORDER_WIDTH,
+                            radius: design::RADIUS_XS.into(),
+                        },
+                        ..Default::default()
+                    },
+                    Color::TRANSPARENT,
+                );
+            });
+        }
     }
 
     fn overlay<'b>(
@@ -333,9 +512,30 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
         tree: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        self.content
+        use iced_accessibility::accesskit::{Action, Node, Rect, Role};
+        use iced_accessibility::{A11yNode, A11yTree};
+
+        let content = self
+            .content
             .as_widget()
-            .a11y_nodes(layout, &tree.children[0], cursor)
+            .a11y_nodes(layout, &tree.children[0], cursor);
+        let Some(label) = self.page else {
+            return content;
+        };
+        let bounds = layout.bounds() - layout.virtual_offset();
+        let mut node = Node::new(Role::Document);
+        node.set_label(label);
+        node.set_read_only();
+        if tree.state.downcast_ref::<State>().tab_stop {
+            node.add_action(Action::Focus);
+        }
+        node.set_bounds(Rect::new(
+            f64::from(bounds.x),
+            f64::from(bounds.y),
+            f64::from(bounds.x + bounds.width),
+            f64::from(bounds.y + bounds.height),
+        ));
+        A11yTree::node_with_child_tree(A11yNode::new(node, self.id.clone()), content)
     }
 
     fn drag_destinations(
@@ -477,5 +677,87 @@ mod tests {
 
         send(click, Point::new(50.0, 150.0));
         assert_eq!(send(press(Named::PageDown), inside), (false, 0.0));
+    }
+
+    /// Tab takes the keyboard from the document to what is in it. A link or a
+    /// button there has no use for the keys that scroll, besides Space, and a
+    /// field has for all of them.
+    #[test]
+    fn the_keys_a_control_inside_leaves_scroll_and_a_fields_do_not() {
+        use cosmic::iced::advanced::{clipboard, widget::operation::focusable};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use std::cell::Cell;
+
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let seen = Cell::new(None);
+        let content: Element<'_, ()> = cosmic::widget::column::with_children(vec![
+            cosmic::widget::button::text("Open")
+                .id(Id::new("control"))
+                .on_press(())
+                .into(),
+            crate::ui_controls::field::text("Name", "a name")
+                .id(Id::new("field"))
+                .on_input(|_| ())
+                .into(),
+        ])
+        .into();
+        let mut ui = UserInterface::build(
+            crate::interaction::track_scroll_y(
+                keyboard_scroll(
+                    cosmic::widget::scrollable(cosmic::widget::container(content).height(1000))
+                        .height(100),
+                    Id::new("document"),
+                ),
+                &seen,
+            ),
+            Size::new(200.0, 100.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        // Where the document is scrolled to once `key` is pressed with the
+        // keyboard on `focused`.
+        let mut scrolled = |focused: &'static str, key: Key| {
+            ui.operate(&renderer, &mut focusable::focus::<()>(Id::new(focused)));
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Keyboard(keyboard::Event::KeyPressed {
+                    modified_key: key.clone(),
+                    key,
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                })],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(messages.is_empty(), "scrolling presses nothing");
+            seen.get().unwrap_or(0.0)
+        };
+        let page = 100.0 - LINE_STEP;
+        let mut at = 0.0;
+        for (key, offset) in [
+            (Named::ArrowDown, LINE_STEP),
+            (Named::ArrowUp, 0.0),
+            (Named::PageDown, page),
+            (Named::PageUp, 0.0),
+            (Named::End, 900.0),
+            (Named::Home, 0.0),
+        ] {
+            let key = Key::Named(key);
+            for elsewhere in ["another pane's", "field"] {
+                assert_eq!(scrolled(elsewhere, key.clone()), at, "{elsewhere}: {key:?}");
+            }
+            assert_eq!(scrolled("control", key.clone()), offset, "{key:?}");
+            at = offset;
+        }
+        let space = Key::Character(" ".into());
+        assert_eq!(scrolled("control", space.clone()), 0.0);
+        assert_eq!(scrolled("document", space), page);
     }
 }
