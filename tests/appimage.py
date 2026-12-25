@@ -37,6 +37,7 @@ class AppImageLaunch(unittest.TestCase):
             '''#!/bin/sh
 set -eu
 printf 'stage %s from %s\n' "$2" "$7" >>"$CALLS"
+printf '%s %s\n' install "${CAGENTS_FROM_MENU-unmarked}" >>"$CALLS.menu"
 [ "$1" = --version ] && [ "$3" = --prefix ] && [ "$5" = --stage-only ] && [ "$6" = --appimage-current ]
 [ -f "$CAGENTS_ARCHIVE" ] && [ -f "$CAGENTS_CHECKSUMS" ]
 mkdir -p "$4/versions/$2/bin"
@@ -47,6 +48,7 @@ cat > "$4/current/bin/cagents" <<'EOF'
 set -eu
 [ -z "${APPDIR+x}" ] && [ -z "${APPIMAGE+x}" ] && [ -z "${CAGENTS_ARCHIVE+x}" ]
 printf 'open installed %s\n' "$1" >>"$CALLS"
+printf '%s %s\n' window "${CAGENTS_FROM_MENU-unmarked}" >>"$CALLS.menu"
 EOF
 chmod 0755 "$4/current/bin/cagents"
 ''',
@@ -69,6 +71,7 @@ if [ "$*" = 'record-deferred-install --help' ]; then
     exit {stage_exit}
 fi
 printf 'open existing %s\\n' "$1" >>"$CALLS"
+printf '%s %s\\n' window "${{CAGENTS_FROM_MENU-unmarked}}" >>"$CALLS.menu"
 ''')
 
     def prepare(self, version):
@@ -76,11 +79,19 @@ printf 'open existing %s\\n' "$1" >>"$CALLS"
         (self.appdir / f"cagents-{version}-x86_64-unknown-linux-gnu.tar.gz").touch()
         (self.appdir / "SHA256SUMS").touch()
 
-    def launch(self, version):
+    def launch(self, version, **streams):
         self.prepare(version)
+        streams = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE} | streams
         return subprocess.run(
-            [self.appdir / "AppRun"], env=self.environment, capture_output=True, text=True, timeout=10,
+            [self.appdir / "AppRun"], env=self.environment, text=True, timeout=10, **streams,
         )
+
+    def marks(self):
+        """What the installer and each window learned of the menu, then forgets it."""
+        record = Path(f"{self.log}.menu")
+        lines = record.read_text().splitlines()
+        record.unlink()
+        return lines
 
     def launch_twice(self, version):
         self.prepare(version)
@@ -102,6 +113,33 @@ printf 'open existing %s\\n' "$1" >>"$CALLS"
         self.assertEqual(self.log.read_text().splitlines(), [
             "stage 9.10.0 from -", "open installed ui", "open installed ui",
         ])
+
+    def test_only_windows_opened_without_a_terminal_take_the_shells_path(self):
+        # A first install, the same version again, then a newer one.
+        for version, desktop, terminal in (
+            ("9.9.10", ["install unmarked", "window 1"], None),
+            ("9.9.10", ["window 1"], ["window unmarked"]),
+            ("9.10.0", ["window 1", "install unmarked"], None),
+        ):
+            with self.subTest(version=version, expected=desktop):
+                result = self.launch(version, stdin=subprocess.DEVNULL)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.marks(), desktop)
+            binary = self.prefix / "current/bin/cagents"
+            text = binary.read_text()
+            if "--stage-only" not in text:
+                binary.write_text(text.replace(
+                    "set -eu\n", "set -eu\n[ \"${2:-}\" != --help ] || { echo ' --stage-only '; exit; }\n", 1))
+            if terminal is None:
+                continue
+            for stream in ("stdin", "stdout", "stderr"):
+                with self.subTest(terminal=stream):
+                    controller, device = os.openpty()
+                    self.addCleanup(os.close, controller)
+                    self.addCleanup(os.close, device)
+                    streams = {"stdin": subprocess.DEVNULL} | {stream: device}
+                    self.assertEqual(self.launch(version, **streams).returncode, 0)
+                    self.assertEqual(self.marks(), terminal)
 
     def desktop(self, *tools):
         """A session without a terminal whose dialog tools record their words."""

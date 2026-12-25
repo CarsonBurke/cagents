@@ -383,9 +383,9 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
             if variant == "full":
                 self.assertEqual(debian.getmember("./usr/bin/ceditor").linkname,
                                  "../libexec/cagents/ceditor")
-                self.assertIn(menu + b"ceditor %F\n", portable.extractfile(
+                self.assertIn(menu + b"ceditor %F\nTryExec=ceditor\n", portable.extractfile(
                     f"{name}-{version}/{editor_entry}").read())
-                self.assertIn(menu + b"/usr/bin/ceditor %F\n", debian.extractfile(
+                self.assertIn(menu + b"/usr/bin/ceditor %F\nTryExec=/usr/bin/ceditor\n", debian.extractfile(
                     f"./usr/{editor_entry}").read())
                 expected_icon = (ROOT / f"packaging/{EDITOR_ID}.svg").read_bytes()
                 self.assertEqual(portable.extractfile(f"{name}-{version}/{editor_icon}").read(), expected_icon)

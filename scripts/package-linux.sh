@@ -735,7 +735,9 @@ chmod 0644 "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/.cagents-daemon-protocol"
 ln -s "../libexec/$PACKAGE_NAME/cagents" "$DEB_ROOT/usr/bin/$COMMAND_NAME"
 if [ "$VARIANT" = full ]; then
     ln -s "../libexec/$PACKAGE_NAME/ceditor" "$DEB_ROOT/usr/bin/ceditor"
-    sed 's|^Exec=env CAGENTS_FROM_MENU=1 ceditor |Exec=env CAGENTS_FROM_MENU=1 /usr/bin/ceditor |' \
+    sed \
+        -e 's|^Exec=env CAGENTS_FROM_MENU=1 ceditor |Exec=env CAGENTS_FROM_MENU=1 /usr/bin/ceditor |' \
+        -e 's|^TryExec=ceditor$|TryExec=/usr/bin/ceditor|' \
         "$SHARE_DIR/applications/$EDITOR_DESKTOP_ID.desktop" \
         > "$DEB_ROOT/usr/share/applications/$EDITOR_DESKTOP_ID.desktop"
     chmod 0644 "$DEB_ROOT/usr/share/applications/$EDITOR_DESKTOP_ID.desktop"

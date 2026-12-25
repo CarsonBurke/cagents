@@ -289,6 +289,7 @@ check_editor_desktop() {
     local share=$1 command=$2 entry=$1/applications/$editor_desktop.desktop
     desktop-file-validate "$entry"
     grep -Fqx "Exec=env CAGENTS_FROM_MENU=1 $command %F" "$entry"
+    grep -Fqx "TryExec=$command" "$entry"
     grep -Fqx "Icon=$editor_desktop" "$entry"
     grep -Fqx "StartupWMClass=$editor_desktop" "$entry"
     [[ -s $share/icons/hicolor/scalable/apps/$editor_desktop.svg ]]

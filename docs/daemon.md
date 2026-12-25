@@ -26,9 +26,9 @@ The daemon starts with the `PATH` from your login shell, so terminals can
 find tools such as those in `~/.local/bin`, and Homebrew's `gh` on macOS, even
 after a desktop or SSH launch with a shorter `PATH`. A window opened from the
 application menu, or from the Dock or Finder on macOS, does the same, starting
-from what the shell told the window before it. On Linux the menu entry sets
-`CAGENTS_FROM_MENU=1` to ask for this; a window opened any other way keeps the
-`PATH` it was given. [Devices](devices.md) describes how
+from what the shell told the window before it. On Linux the menu entry, and an
+AppImage opened without a terminal, set `CAGENTS_FROM_MENU=1` to ask for this;
+a window opened any other way keeps the `PATH` it was given. [Devices](devices.md) describes how
 startup combines the two paths.
 
 Accounts and new native provider processes read login and interactive shell

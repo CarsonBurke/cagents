@@ -4,6 +4,7 @@ Name=ceditor
 GenericName=Text Editor
 Comment=Native file editing and Git diff review
 Exec=env CAGENTS_FROM_MENU=1 ceditor %F
+TryExec=ceditor
 Icon=io.github.cagents.ceditor
 Terminal=false
 Categories=Development;TextEditor;
