@@ -23550,3 +23550,397 @@ fn paths_told_apart_by_their_ends_compare_as_paths_do() {
         }
     }
 }
+
+/// Hovering a change, branch, commit or compact folder row opens a tooltip
+/// naming its full path (or rename), without repeating that path in the
+/// control's accessible description (#1118).
+#[test]
+fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descriptions() {
+    use cosmic::iced::{
+        Event, Point, Rectangle,
+        advanced::{Shell, clipboard},
+        mouse, window,
+    };
+    use iced_accessibility::accesskit::Role;
+    use std::time::{Duration, Instant};
+
+    let deep_dir = "some/deeply/nested/dir";
+    let deep_file = "some/deeply/nested/dir/very_long_distinguishing_name.rs";
+    let sibling_file = "some/sibling.rs";
+    let rename_old = "old/deep/before.rs";
+    let rename_new = "new/deep/after.rs";
+    let rename_label = format!("{rename_old} → {rename_new}");
+    let untracked_file = "untracked/chain/extra.txt";
+    let conflict_file = "conflict/chain/clash.rs";
+
+    let mut snap = snapshot();
+    let mut staged_rename = changed(
+        repo_path(rename_new),
+        ChangeArea::Staged,
+        ChangeKind::Renamed,
+        None,
+    );
+    staged_rename.old_path = Some(repo_path(rename_old));
+    let mut conflicted = changed(
+        repo_path(conflict_file),
+        ChangeArea::Conflict,
+        ChangeKind::Unmerged,
+        None,
+    );
+    conflicted.conflict = Some(ConflictKind::BothModified);
+    snap.status.entries = vec![
+        conflicted,
+        staged_rename,
+        changed(
+            repo_path(deep_file),
+            ChangeArea::Unstaged,
+            ChangeKind::Modified,
+            None,
+        ),
+        changed(
+            repo_path(sibling_file),
+            ChangeArea::Unstaged,
+            ChangeKind::Modified,
+            None,
+        ),
+        changed(
+            repo_path(untracked_file),
+            ChangeArea::Untracked,
+            ChangeKind::Untracked,
+            None,
+        ),
+    ];
+    let diff_entries = || {
+        vec![
+            crate::repository::DiffEntry {
+                path: repo_path(deep_file),
+                old_path: None,
+                kind: ChangeKind::Modified,
+                added_lines: Some(4),
+                removed_lines: Some(1),
+            },
+            crate::repository::DiffEntry {
+                path: repo_path(sibling_file),
+                old_path: None,
+                kind: ChangeKind::Modified,
+                added_lines: Some(1),
+                removed_lines: Some(0),
+            },
+            crate::repository::DiffEntry {
+                path: repo_path(rename_new),
+                old_path: Some(repo_path(rename_old)),
+                kind: ChangeKind::Renamed,
+                added_lines: Some(0),
+                removed_lines: Some(0),
+            },
+        ]
+    };
+    let author = CommitIdentity {
+        name: "Author".into(),
+        email: "author@example.com".into(),
+        timestamp: 0,
+        offset_minutes: 0,
+    };
+    let mut source = SourceControlModel::ready(main_key(), &snap);
+    source.branch_changes =
+        BranchChanges::Ready(Arc::new(BranchChangesModel::new(BranchComparison {
+            base_ref: ref_name("refs/heads/trunk"),
+            base_oid: oid_of(0x22),
+            head: oid_of(0x11),
+            merge_base: oid_of(0x22),
+            entries: diff_entries(),
+        })));
+    source.commit_changes = Some(CommitChanges {
+        commit: CommitRow::new(
+            &CommitSummary {
+                oid: oid_of(1),
+                parents: vec![],
+                author: author.clone(),
+                committer: author,
+                subject: "Deep paths".into(),
+                body: String::new(),
+            },
+            &crate::ui_controls::Calendar::now(),
+        ),
+        visible_files: 200,
+        result: Some(Ok(diff_entries())),
+    });
+
+    let mut model = panel_model();
+    model.source_control = Some(source);
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::SetChangeListMode {
+        key: main_key(),
+        mode: FileListMode::Tree,
+    });
+    let renderer = headless_renderer();
+
+    let hover_row =
+        |element: Element<'_, SidebarAction>, button_name: &str| -> (Option<String>, usize) {
+            let mut host: Element<'_, Option<crate::interaction::SurfaceTip>> =
+                crate::interaction::tip_host(element.map(|_| None), true, |tip| tip);
+            let mut tree = Tree::new(host.as_widget());
+            let viewport = Rectangle::with_size(Size::new(380.0, 1200.0));
+            let node = host.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            let a11y =
+                host.as_widget()
+                    .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+            let bounds = a11y
+                .root()
+                .iter()
+                .chain(a11y.children())
+                .find_map(|node| {
+                    let node = node.node();
+                    (node.role() == Role::Button && node.label() == Some(button_name))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("missing button {button_name:?}"));
+            let point = Point::new(
+                bounds.x0 as f32 + 24.0,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            let mut shown: Option<crate::interaction::SurfaceTip> = None;
+            let now = Instant::now() + Duration::from_secs(2);
+            for event in [
+                Event::Window(window::Event::Focused),
+                Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                Event::Window(window::Event::RedrawRequested(now)),
+            ] {
+                let mut messages = Vec::new();
+                host.as_widget_mut().update(
+                    &mut tree,
+                    &event,
+                    Layout::new(&node),
+                    mouse::Cursor::Available(point),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &viewport,
+                );
+                for tip in messages {
+                    shown = tip;
+                }
+            }
+            (
+                shown.map(|tip| tip.body.plain()),
+                crate::interaction::open_tooltips(&tree),
+            )
+        };
+
+    // Changes tab — tree mode (nested compact folder + all four groups + rename).
+    for (button_name, expected) in [
+        ("Folder deeply/nested/dir".to_owned(), deep_dir.to_owned()),
+        (format!("M {deep_file}"), deep_file.to_owned()),
+        (format!("R {rename_label}"), rename_label.clone()),
+        (
+            format!("Untracked file {untracked_file}"),
+            untracked_file.to_owned(),
+        ),
+        (
+            format!("both modified {conflict_file}"),
+            conflict_file.to_owned(),
+        ),
+    ] {
+        let (tip, open) = hover_row(git_panel(&model, &state, 380.0, false), &button_name);
+        assert_eq!(open, 1, "tree changes row {button_name}");
+        assert_eq!(tip.as_deref(), Some(expected.as_str()), "{button_name}");
+    }
+
+    // Modal open suppresses the disabled row's tooltip.
+    let (tip, open) = hover_row(
+        git_panel(&model, &state, 380.0, true),
+        &format!("M {deep_file}"),
+    );
+    assert_eq!((tip, open), (None, 0));
+
+    // Accessible descriptions do not repeat the path already in the row's name.
+    let descriptions = accessible_descriptions(&renderer, git_panel(&model, &state, 380.0, false));
+    let description_of = |name: &str| {
+        descriptions
+            .iter()
+            .find(|(label, _)| label == name)
+            .map(|(_, description)| description.as_str())
+            .unwrap_or_else(|| panic!("missing a11y node {name:?}"))
+    };
+    assert_eq!(description_of("Folder deeply/nested/dir"), "");
+    assert_eq!(
+        description_of(&format!("M {deep_file}")),
+        "Space stages it, Delete discards its changes"
+    );
+
+    // Changes tab — flat mode still shows the full path tooltip.
+    state.apply(&SidebarAction::SetChangeListMode {
+        key: main_key(),
+        mode: FileListMode::Flat,
+    });
+    let (tip, open) = hover_row(
+        git_panel(&model, &state, 380.0, false),
+        &format!("M {deep_file}"),
+    );
+    assert_eq!(open, 1);
+    assert_eq!(tip.as_deref(), Some(deep_file));
+
+    // Branch tab — tree mode (nested compact folder + file row + rename).
+    state.apply(&SidebarAction::SetChangeListMode {
+        key: main_key(),
+        mode: FileListMode::Tree,
+    });
+    state.changes_tab = ChangesTab::Branch;
+    for (button_name, expected) in [
+        ("Folder deeply/nested/dir".to_owned(), deep_dir.to_owned()),
+        (deep_file.to_owned(), deep_file.to_owned()),
+        (rename_label.clone(), rename_label.clone()),
+    ] {
+        let (tip, open) = hover_row(git_panel(&model, &state, 380.0, false), &button_name);
+        assert_eq!(open, 1, "branch row {button_name}");
+        assert_eq!(tip.as_deref(), Some(expected.as_str()), "{button_name}");
+    }
+    let branch_descriptions =
+        accessible_descriptions(&renderer, git_panel(&model, &state, 380.0, false));
+    for name in ["Folder deeply/nested/dir".to_owned(), deep_file.to_owned()] {
+        let (_, desc) = branch_descriptions
+            .iter()
+            .find(|(label, _)| label == &name)
+            .unwrap_or_else(|| panic!("missing branch a11y node {name:?}"));
+        assert_eq!(desc, "", "branch row {name}");
+    }
+
+    // History tab — commit file rows (normal + rename).
+    state.changes_tab = ChangesTab::History;
+    for expected in [deep_file, rename_label.as_str()] {
+        let (tip, open) = hover_row(git_panel(&model, &state, 380.0, false), expected);
+        assert_eq!(open, 1, "commit row {expected}");
+        assert_eq!(tip.as_deref(), Some(expected));
+    }
+    let commit_descriptions =
+        accessible_descriptions(&renderer, git_panel(&model, &state, 380.0, false));
+    let (_, desc) = commit_descriptions
+        .iter()
+        .find(|(label, _)| label == deep_file)
+        .expect("commit file a11y node");
+    assert_eq!(desc, "");
+}
+
+/// Moving between a change row and its hover actions (Stage / Discard) never
+/// opens two tooltips at once.
+#[test]
+fn a_change_row_shows_only_one_tooltip_between_its_path_and_hover_actions() {
+    use cosmic::iced::{
+        Event, Point, Rectangle,
+        advanced::{Shell, clipboard},
+        mouse, window,
+    };
+    use iced_accessibility::accesskit::Role;
+    use std::time::{Duration, Instant};
+
+    let path = "some/deeply/nested/dir/file.rs";
+    let mut model = panel_model();
+    model.source_control = Some(changed_files(&[], &[path]));
+    let state = panel_state(&model);
+    let renderer = headless_renderer();
+
+    let mut host: Element<'_, Option<crate::interaction::SurfaceTip>> =
+        crate::interaction::tip_host(
+            git_panel(&model, &state, 380.0, false).map(|_| None),
+            true,
+            |tip| tip,
+        );
+    let mut tree = Tree::new(host.as_widget());
+    let viewport = Rectangle::with_size(Size::new(380.0, 600.0));
+    let node = host.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let a11y = host
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let bounds_of = |name: &str| {
+        a11y.root()
+            .iter()
+            .chain(a11y.children())
+            .find_map(|node| {
+                let node = node.node();
+                (node.role() == Role::Button && node.label() == Some(name))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .unwrap_or_else(|| panic!("missing button {name:?}"))
+    };
+    let row_bounds = bounds_of(&format!("M {path}"));
+    let stage_bounds = bounds_of(&format!("Stage {path}"));
+    let discard_bounds = bounds_of(&format!("Discard {path}"));
+
+    let on_row = Point::new(
+        row_bounds.x0 as f32 + 24.0,
+        ((row_bounds.y0 + row_bounds.y1) / 2.0) as f32,
+    );
+    let center = |rect: iced_accessibility::accesskit::Rect| {
+        Point::new(
+            ((rect.x0 + rect.x1) / 2.0) as f32,
+            ((rect.y0 + rect.y1) / 2.0) as f32,
+        )
+    };
+    let on_stage = center(stage_bounds);
+    let on_discard = center(discard_bounds);
+
+    let mut shown: Option<crate::interaction::SurfaceTip> = None;
+    let mut now = Instant::now();
+    {
+        let mut messages = Vec::new();
+        host.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(window::Event::Focused),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+    }
+    let mut rest = |at: Point| -> (Option<String>, usize) {
+        now = now.max(Instant::now()) + Duration::from_secs(2);
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Event::Window(window::Event::RedrawRequested(now)),
+        ] {
+            let mut messages = Vec::new();
+            host.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            for tip in messages {
+                shown = tip;
+            }
+        }
+        (
+            shown.as_ref().map(|tip| tip.body.title().to_owned()),
+            crate::interaction::open_tooltips(&tree),
+        )
+    };
+
+    assert_eq!(rest(on_row), (Some(path.to_owned()), 1), "on the row");
+    assert_eq!(
+        rest(on_stage),
+        (Some(format!("Stage {path}")), 1),
+        "on Stage action"
+    );
+    assert_eq!(
+        rest(on_discard),
+        (Some(format!("Discard {path}")), 1),
+        "on Discard action"
+    );
+    assert_eq!(rest(on_row), (Some(path.to_owned()), 1), "back on the row");
+}

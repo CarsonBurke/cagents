@@ -676,7 +676,7 @@ impl<'a> Failure<'a> {
                 "Check the selected account and sign in again.",
             ),
             (FailureKind::NoAllowance, _) => (
-                format!("{name} has no usage allowance on this login"),
+                format!("{name} has no usage available on this login"),
                 "Add a subscription to this login, or sign in with one that has it, then send your message again.",
             ),
             (FailureKind::Capacity, _) => (
@@ -1504,7 +1504,7 @@ mod tests {
         let message = format!("{}{reason}", crate::chat::ACP_NO_ALLOWANCE_PREFIX);
         let failure = Failure::parse(Provider::Muse, &message).unwrap();
         assert_eq!(failure.kind, FailureKind::NoAllowance);
-        assert_eq!(failure.summary, "Muse has no usage allowance on this login");
+        assert_eq!(failure.summary, "Muse has no usage available on this login");
         assert_eq!(failure.reason, Some(reason));
         assert_eq!(failure.reset, None);
         // Only an ACP adapter's own words are one; a quotation is not.

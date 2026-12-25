@@ -3147,6 +3147,20 @@ struct SourceLineAnchor {
     horizontal: f32,
 }
 
+/// The gutter Shift-click anchor for an open line review comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewLineAnchor {
+    identity: AsyncIdentity,
+    basis: DiffBasis,
+    /// Non-extending anchor the comment started from: a single line for a
+    /// gutter click, or the full span for "Comment on selected lines" or a
+    /// restored multi-line draft.
+    origin: crate::pull_request_review::discussion::Anchor,
+    /// Latest range requested for the open composer, matched against the live
+    /// composer on sync so a closed or refused draft cannot stay anchored.
+    active: crate::pull_request_review::discussion::Anchor,
+}
+
 /// Scroll coordinates only: the selected document remains the sole live buffer.
 #[derive(Debug, Clone, Default)]
 struct FileViewportAnchors {
@@ -3642,11 +3656,7 @@ pub struct RepositoryRuntime {
     /// Where the comparison on screen starts, until its rows exist.
     pending_start: Option<DiffStart>,
     diff_layout_revision: u64,
-    review_line_anchor: Option<(
-        AsyncIdentity,
-        DiffBasis,
-        crate::pull_request_review::discussion::Anchor,
-    )>,
+    review_line_anchor: Option<ReviewLineAnchor>,
     diff_horizontal: f32,
     /// Where the diff scrollable was last seen scrolled, written directly by
     /// `DiffScrollObserver` without emitting per-frame `DiffViewport` messages.

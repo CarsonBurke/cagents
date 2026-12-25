@@ -180,7 +180,11 @@ pub(super) fn execute_with_context(
 ) -> Result<CommandOutput, AppError> {
     match command {
         WorkCommand::List(arguments) => list(arguments, context),
-        WorkCommand::Show { subject, project } => show::show(&subject, project, context),
+        WorkCommand::Show {
+            subject,
+            project,
+            limit,
+        } => show::show(&subject, project, limit, context),
         WorkCommand::Pin {
             item,
             column,
@@ -1068,6 +1072,7 @@ fn list(
     let listing = Listing {
         column: arguments.column,
         limit: arguments.limit.unwrap_or(DEFAULT_LIMIT),
+        width: super::budget::line_width(),
         program: &program,
         project: named.as_deref(),
         all: arguments.all,
@@ -1134,6 +1139,7 @@ fn pin(
 struct Listing<'a> {
     column: Option<Column>,
     limit: usize,
+    width: usize,
     program: &'a str,
     /// `--project`'s value, as given to the command.
     project: Option<&'a str>,
@@ -1516,7 +1522,17 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
         sections.push(format!(
             "{} ({count})\n{}",
             column.label().to_uppercase(),
-            super::format::table_of(HEADERS, rows, kept, ""),
+            super::budget::fitted_table_of(
+                HEADERS,
+                rows,
+                kept,
+                super::budget::Fit {
+                    flex: 0,
+                    paths: &[9],
+                },
+                listing.width,
+                "",
+            ),
         ));
     }
     if sections.is_empty() {
@@ -1779,12 +1795,18 @@ fn row(
     let pull_request = item.pull_request.as_ref().map_or_else(
         || "-".to_owned(),
         |pull_request| {
-            let standing = pull_request_standing(
+            let mut standing = pull_request_standing(
                 pull_request.state,
                 pull_request.draft,
                 pull_request.checks.and_then(|checks| checks.outcome()),
                 pull_request.review,
             );
+            if unpushed(pull_request, item.head_comparison) == Some(true) {
+                standing.push_str(", unpushed");
+            }
+            if item.head_comparison.and_then(|compared| compared.unpulled) == Some(true) {
+                standing.push_str(", unpulled");
+            }
             let problems = sent_back
                 .and_then(SendBack::label)
                 .map(|label| format!(". {}", super::format::plain(&label)))
