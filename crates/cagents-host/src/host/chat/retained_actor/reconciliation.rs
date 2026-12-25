@@ -739,7 +739,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 }
                 continue;
             }
-            let retirement = match Handle::inspect_retained_retirement(ownership.owner(), &proof) {
+            let retirement = match inspect_or_retire_dead_discovery(ownership.owner(), &proof) {
                 Ok(retirement) => retirement,
                 Err(error) => {
                     require_daemon_lease(

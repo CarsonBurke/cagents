@@ -28,6 +28,9 @@ pub(super) fn chat_attachment_extras(
     super::super::chat::agent_addresses(host, session.id)
         .into_iter()
         .chain(super::super::chat::active_model(host, session.id))
+        .chain(super::super::chat::retained_attachment_reports(
+            host, session.id,
+        ))
         .collect()
 }
 
