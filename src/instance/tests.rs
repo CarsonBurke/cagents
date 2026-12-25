@@ -410,7 +410,7 @@ fn automatic_cleanup_preserves_older_and_unregistered_independent_editors() {
     assert!(verified_editors_in(runtime.path(), processes.path()).is_err());
 }
 
-fn guard_in(runtime: &Path) -> UiUpdateGuard {
+pub(crate) fn guard_in(runtime: &Path) -> UiUpdateGuard {
     UiUpdateGuard {
         lock: Some(
             owned_lock(
@@ -1937,6 +1937,36 @@ fn update_launch_fence_blocks_new_windows_and_retains_old_version_fence() {
     assert!(WindowLease::acquire_in(runtime.path(), true, None).is_ok());
 }
 
+/// Two running windows, of which the second refuses to be prepared for an
+/// update. Each ends with the two requests it was sent.
+pub(crate) fn two_windows_one_refusing(
+    runtime: &Path,
+    reason: &'static str,
+) -> Vec<std::thread::JoinHandle<Vec<String>>> {
+    [(PRIMARY_WINDOW, false), ("window-2", true)]
+        .into_iter()
+        .map(|(slot, veto)| {
+            let lease = owned_lock(&runtime.join(slot_lock_name(slot)), libc::LOCK_EX).unwrap();
+            let listener = crate::descriptor::bind(runtime.join(slot_socket_name(slot))).unwrap();
+            std::thread::spawn(move || {
+                let _lease = lease;
+                let mut actions = Vec::new();
+                for _ in 0..2 {
+                    let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+                    let action = read_capped_line(&stream).unwrap();
+                    if veto && action == "update-prepare" {
+                        writeln!(&stream, "error: {reason}").unwrap();
+                    } else {
+                        writeln!(&stream, "ok").unwrap();
+                    }
+                    actions.push(action);
+                }
+                actions
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn one_window_veto_cancels_every_prepared_window_before_any_close() {
     let runtime = tempdir().unwrap();
@@ -1948,28 +1978,7 @@ fn one_window_veto_cancels_every_prepared_window_before_any_close() {
     )
     .unwrap();
     let legacy = owned_lock(&runtime.path().join(APPLICATION_LOCK_FILE), libc::LOCK_SH).unwrap();
-    let mut workers = Vec::new();
-    for (slot, veto) in [(PRIMARY_WINDOW, false), ("window-2", true)] {
-        let lease = owned_lock(&runtime.path().join(slot_lock_name(slot)), libc::LOCK_EX).unwrap();
-        let listener =
-            crate::descriptor::bind(runtime.path().join(slot_socket_name(slot))).unwrap();
-        workers.push(std::thread::spawn(move || {
-            let _lease = lease;
-            let mut actions = Vec::new();
-            for _ in 0..2 {
-                let (stream, _) = crate::descriptor::accept(&listener).unwrap();
-                let action = read_capped_line(&stream).unwrap();
-                let response = if veto && action == "update-prepare" {
-                    "error: unsaved editor"
-                } else {
-                    "ok"
-                };
-                writeln!(&stream, "{response}").unwrap();
-                actions.push(action);
-            }
-            actions
-        }));
-    }
+    let workers = two_windows_one_refusing(runtime.path(), "unsaved editor");
     let mut guard = UiUpdateGuard {
         lock: Some(lock),
         _legacy_fence: legacy,

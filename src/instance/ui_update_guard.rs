@@ -116,6 +116,16 @@ pub fn update_in_progress() -> bool {
         .is_err()
 }
 
+/// A window's own answer that it can't take part in an update now, as
+/// something open in it would be lost. Unlike a window that can't be reached
+/// or doesn't answer, it is ready once the person deals with `reason`.
+#[derive(Debug, thiserror::Error)]
+#[error("window {slot} isn't ready: {reason}")]
+pub(crate) struct WindowRefusal {
+    slot: String,
+    pub(crate) reason: String,
+}
+
 pub(super) fn update_window(
     runtime: &Path,
     slot: &str,
@@ -129,6 +139,11 @@ pub(super) fn update_window(
     let response = read_capped_line(&stream)?;
     if response == "ok" {
         Ok(())
+    } else if let Some(reason) = response.strip_prefix("error: ") {
+        Err(io::Error::other(WindowRefusal {
+            slot: slot.to_owned(),
+            reason: reason.to_owned(),
+        }))
     } else {
         Err(io::Error::other(format!("window {slot}: {response}")))
     }

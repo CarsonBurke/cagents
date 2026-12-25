@@ -712,6 +712,9 @@ pub(super) fn check_window_checkpoint(
     Ok(())
 }
 
+/// A review's message, unless it is asked again and the message says why.
+pub const REVIEW_READY: &str = "Verified update is ready for review";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Approval {
     Required,
@@ -729,10 +732,7 @@ impl Approval {
 
     fn publication(self) -> (UpdatePhase, &'static str) {
         match self {
-            Self::Required => (
-                UpdatePhase::AwaitingConfirmation,
-                "Verified update is ready for review",
-            ),
+            Self::Required => (UpdatePhase::AwaitingConfirmation, REVIEW_READY),
             Self::Granted => (
                 UpdatePhase::WaitingForIdle,
                 "Waiting for the confirmed chats to finish",

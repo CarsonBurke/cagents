@@ -168,6 +168,29 @@ fn cancelled_update_unfreezes_the_existing_window() {
     assert!(app.workspace.focused().is_some());
 }
 
+/// A window let go by an update that another window refused has nothing left
+/// to say about it.
+#[test]
+fn a_window_an_update_lets_go_keeps_no_notice_of_it() {
+    let mut app = context_inspector_test_app(false);
+    for (action, stands) in [
+        (instance::UiUpdateAction::Prepare, true),
+        (instance::UiUpdateAction::Cancel, false),
+    ] {
+        let (response, _answer) = std::sync::mpsc::sync_channel(1);
+        drop(app.update(Message::UiUpdate(instance::UiUpdateRequest {
+            action,
+            response,
+        })));
+        assert_eq!(app.notice_stands(NoticeKey::UpdatePreparation), stands);
+    }
+    assert!(
+        !app.notices
+            .recent()
+            .any(|entry| entry.notice.message.contains("pdate"))
+    );
+}
+
 #[test]
 fn update_freeze_drains_diff_basis_resolution_without_accepting_new_choices() {
     let mut app = context_inspector_test_app(true);

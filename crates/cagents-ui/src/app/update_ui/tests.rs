@@ -778,7 +778,7 @@ pub(in crate::app) fn awaiting_confirmation() -> UpdateJob {
         id: uuid::Uuid::new_v4().to_string(),
         version: "new".into(),
         phase: UpdatePhase::AwaitingConfirmation,
-        message: "Ready".into(),
+        message: crate::update::REVIEW_READY.into(),
         log_path: "/fixture/update.log".into(),
         confirmation: Some(crate::update::UpdateConfirmation {
             terminal_command: None,
@@ -878,6 +878,57 @@ fn closing_the_dialog_that_deferred_an_update_review_reads_the_latest_job() {
         Some(job.id.clone()),
         Ok(Some(Box::new(job))),
     ))));
+    assert!(app.update_ui.confirmation.is_some());
+}
+
+/// An update that a window refused asks its review again. A window with
+/// something open that the update would lose says so and stays usable, and
+/// shows the review once that is dealt with; any other shows it with the
+/// reason.
+#[test]
+fn a_refused_updates_review_says_why_and_leaves_the_refusing_window_usable() {
+    use crate::automation_ui;
+    const REASON: &str = "A window isn't ready to update. Save or discard open editor changes.";
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let first = awaiting_confirmation();
+    let mut renewed = awaiting_confirmation();
+    renewed.id.clone_from(&first.id);
+    renewed.message = REASON.into();
+    let poll = review_ready(&mut app, first);
+    drop(app.update(poll));
+    let review = |app: &Cagents| {
+        crate::app::chat_ui::tests::texts(
+            app.update_dialog().expect("the review is up"),
+            iced::Size::new(1200.0, 900.0),
+        )
+    };
+    assert!(!review(&app).iter().any(|text| text.contains("isn't ready")));
+
+    let polled = || {
+        Message::UpdateUi(Action::Polled(
+            Some(renewed.id.clone()),
+            Ok(Some(Box::new(renewed.clone()))),
+        ))
+    };
+    drop(app.update(polled()));
+    assert!(review(&app).iter().any(|text| text == REASON));
+
+    app.automation_ui.update(automation_ui::Action::New);
+    app.automation_ui.update(automation_ui::Action::Field(
+        automation_ui::Field::Name,
+        "Unsaved automation".into(),
+    ));
+    drop(app.update(polled()));
+    assert!(!app.modal_is_open(), "the draft stays in reach");
+    assert!(app.notice_stands(NoticeKey::UpdateAwaitsWindow));
+
+    assert!(app.automation_ui.discard_draft_before_close());
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
+        window::Id::RESERVED,
+        true,
+    ))));
+    assert!(!app.notice_stands(NoticeKey::UpdateAwaitsWindow));
+    drop(app.update(polled()));
     assert!(app.update_ui.confirmation.is_some());
 }
 

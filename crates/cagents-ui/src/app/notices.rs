@@ -154,6 +154,12 @@ pub(super) enum NoticeKey {
     TerminalRelease,
     /// Putting the conversations that lost their connection back on it.
     ChatReattach,
+    /// Saving this window for an update that is about to install. The update
+    /// letting it go again withdraws this.
+    UpdatePreparation,
+    /// An update that can't go on until something in this window is dealt
+    /// with, which withdraws it.
+    UpdateAwaitsWindow,
     /// A window whose first startup could not verify its recovered workspace.
     StartupRecovery,
     /// Saved panes that still need attention after the window opens.

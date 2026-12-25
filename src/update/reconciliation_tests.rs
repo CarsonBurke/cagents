@@ -843,6 +843,27 @@ fn preview_uncovered_names_top_level_and_session_gaps() {
     assert!(gap.contains("Release triage"), "gap: {gap}");
 }
 
+/// The job once it asks for a review other than `seen_nonce`, and that
+/// review's nonce.
+fn next_review(state: &Path, seen_nonce: Option<&str>) -> (UpdateJob, String) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(current)) = read_job(state)
+            && current.phase == UpdatePhase::AwaitingConfirmation
+            && let Some(confirmation) = current.active_confirmation()
+            && seen_nonce != Some(confirmation.nonce.as_str())
+        {
+            let nonce = confirmation.nonce.clone();
+            return (current, nonce);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for review"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn widening_session_during_pane_inspection_returns_to_review_naming_the_session() {
     let state = tempfile::tempdir().unwrap();
@@ -995,24 +1016,7 @@ fn widening_session_during_pane_inspection_returns_to_review_naming_the_session(
         (result.map(|(confirmed, _, _)| confirmed), attempt)
     });
 
-    let wait_for_review = |seen_nonce: Option<&str>| -> (UpdateJob, String) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(Some(current)) = read_job(state.path())
-                && current.phase == UpdatePhase::AwaitingConfirmation
-                && let Some(confirmation) = current.active_confirmation()
-                && seen_nonce != Some(confirmation.nonce.as_str())
-            {
-                let nonce = confirmation.nonce.clone();
-                return (current, nonce);
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for review"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    };
+    let wait_for_review = |seen_nonce| next_review(state.path(), seen_nonce);
 
     let (_first_job, first_nonce) = wait_for_review(None);
     confirmation::decide_at(
@@ -1053,4 +1057,97 @@ fn widening_session_during_pane_inspection_returns_to_review_naming_the_session(
     let confirmed = result.expect("renewed review should succeed even when Beta retires");
     assert_eq!(attempts, 2);
     assert_eq!(confirmed.daemon.unwrap().sessions.len(), 2);
+}
+
+/// Something open in another window sends a confirmed update back to its
+/// review, saying what it is, rather than ending it. Started from a terminal,
+/// which has no window's review to return to, it ends and names the window.
+#[test]
+fn a_window_that_refuses_an_update_returns_it_to_review_with_the_reason() {
+    const REASON: &str = "Save or discard open editor changes before updating.";
+    let preview = impact::Preview {
+        from_version: "0.2.15".into(),
+        windows: 2,
+        stopped: vec![],
+        stopped_windows: vec![],
+        labels: Default::default(),
+        editors: vec![],
+        candidate: impact::Candidate {
+            version: "0.2.16".into(),
+            protocol: 210,
+            digest: "digest".into(),
+        },
+        replaces_daemon: false,
+        daemon: None,
+    };
+    for terminal in [false, true] {
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let windows = crate::instance::tests::two_windows_one_refusing(runtime.path(), REASON);
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let log_path = state.path().join(format!("{job_id}.log"));
+        fs::write(&log_path, b"").unwrap();
+        confirmation::initialize(state.path(), &job_id).unwrap();
+        let mut job = UpdateJob {
+            id: job_id.clone(),
+            version: "0.2.16".into(),
+            phase: UpdatePhase::Verifying,
+            message: "Verifying".into(),
+            log_path,
+            confirmation: None,
+            refusal: None,
+            in_flight: Vec::new(),
+            recorded_by: None,
+        };
+        write_job(state.path(), &job).unwrap();
+
+        let state_dir = state.path().to_path_buf();
+        let runtime_dir = runtime.path().to_path_buf();
+        let reviewed = preview.clone();
+        let worker = std::thread::spawn(move || {
+            let mut attempts = 0usize;
+            let result = confirm_and_inspect_panes(
+                &state_dir,
+                &mut job,
+                terminal,
+                &mut (),
+                (),
+                |_, _, _| Ok(reviewed.clone()),
+                |_, _, _, _| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        crate::instance::tests::guard_in(&runtime_dir)
+                            .prepare_windows(Duration::from_secs(5))?;
+                    }
+                    Ok((reviewed.clone(), (), ()))
+                },
+            );
+            (result.map(drop), attempts)
+        });
+        let confirm = |nonce: &str| {
+            confirmation::decide_at(state.path(), &job_id, nonce, confirmation::Choice::Confirm)
+                .unwrap();
+        };
+
+        let (_, first_nonce) = next_review(state.path(), None);
+        confirm(&first_nonce);
+        if terminal {
+            let (result, _) = worker.join().unwrap();
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("window-2") && error.contains(REASON),
+                "{error}"
+            );
+        } else {
+            let (renewed, second_nonce) = next_review(state.path(), Some(&first_nonce));
+            assert!(renewed.message.contains(REASON), "{}", renewed.message);
+            confirm(&second_nonce);
+            let (result, attempts) = worker.join().unwrap();
+            result.expect("the update goes on once every window is ready");
+            assert_eq!(attempts, 2);
+        }
+        for window in windows {
+            assert_eq!(window.join().unwrap(), ["update-prepare", "update-cancel"]);
+        }
+    }
 }

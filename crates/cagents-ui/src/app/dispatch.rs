@@ -1518,7 +1518,13 @@ impl Cagents {
                     self.persist();
                     let save = self.capture_workspace_save();
                     let generation = self.window_exit.begin_update_prepare();
-                    self.status = Some(TransientNotice::warning(Raised::Background, "Saving windows for update…"));
+                    self.status = Some(
+                        TransientNotice::warning(
+                            Raised::Background,
+                            "Saving windows for update…",
+                        )
+                        .with_key(NoticeKey::UpdatePreparation),
+                    );
                     Task::batch([
                         drafts,
                         cosmic::task::future(async move {
@@ -1544,11 +1550,12 @@ impl Cagents {
                             .try_send("error: window is already closing".into());
                         return Task::none();
                     }
+                    // A window that had already given up its part keeps saying
+                    // why.
+                    if self.window_exit.update_prepared {
+                        self.resolve_notice(NoticeKey::UpdatePreparation);
+                    }
                     self.window_exit.cancel_update_prepare();
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Background,
-                        "Update cancelled; window is ready.",
-                    ));
                     let _ = request.response.send("ok".into());
                     Task::none()
                 }
@@ -1602,10 +1609,13 @@ impl Cagents {
                     Ok(()) => {
                         if response.try_send("ok".into()).is_err() {
                             self.window_exit.update_prepared = false;
-                            self.status = Some(TransientNotice::warning(
-                                Raised::Background,
-                                "The update stopped waiting for this window, so nothing was updated. You can keep working.",
-                            ));
+                            self.status = Some(
+                                TransientNotice::warning(
+                                    Raised::Background,
+                                    "The update stopped waiting for this window, so nothing was updated. You can keep working.",
+                                )
+                                .with_key(NoticeKey::UpdatePreparation),
+                            );
                             return Task::none();
                         }
                         if committing {
@@ -1615,11 +1625,14 @@ impl Cagents {
                     }
                     Err(error) => {
                         self.window_exit.update_prepared = false;
-                        self.status = Some(TransientNotice::failure(
-                            Raised::Background,
-                            "This window wasn't ready for the update, so nothing was updated.",
-                            &error,
-                        ));
+                        self.status = Some(
+                            TransientNotice::failure(
+                                Raised::Background,
+                                "This window wasn't ready for the update, so nothing was updated.",
+                                &error,
+                            )
+                            .with_key(NoticeKey::UpdatePreparation),
+                        );
                         let _ = response.try_send(format!("error: {error}").replace('\n', " "));
                     }
                 }
@@ -1629,8 +1642,7 @@ impl Cagents {
                 if self.window_exit.should_watchdog_update(generation) {
                     if !instance::update_in_progress() {
                         self.window_exit.cancel_update_prepare();
-                        self.status =
-                            Some(TransientNotice::warning(Raised::Background, "Update ended; window is ready."));
+                        self.resolve_notice(NoticeKey::UpdatePreparation);
                     } else {
                         return cosmic::task::future(async move {
                             tokio::time::sleep(Duration::from_secs(1)).await;

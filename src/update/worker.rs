@@ -863,7 +863,8 @@ pub(super) fn write_job_log(job: &UpdateJob, line: &str) {
 /// Shrinking or settling churn proceeds without interruption; widening impact
 /// records the exact uncovered delta in the job log, releases prepared windows,
 /// and returns to `AwaitingConfirmation` with the delta shown instead of
-/// failing the job.
+/// failing the job. So does a window that refuses to be prepared, with its
+/// reason, unless the update was started from a terminal.
 pub(super) fn confirm_and_inspect_panes<O, I, T>(
     state: &Path,
     job: &mut UpdateJob,
@@ -888,7 +889,21 @@ pub(super) fn confirm_and_inspect_panes<O, I, T>(
             |policy| observe_review(observer, policy, &inspection),
         )?;
         let (latest, next_inspection, prepared) =
-            prepare_and_inspect(observer, job, &confirmed, drain)?;
+            match prepare_and_inspect(observer, job, &confirmed, drain) {
+                Ok(prepared) => prepared,
+                // Nothing has closed yet, and the windows already prepared
+                // were let go with the guard. A terminal shows no window's
+                // review, so there the update ends and names the window.
+                Err(error) => {
+                    let Some(reason) = error.window_refusal().filter(|_| !terminal) else {
+                        return Err(error);
+                    };
+                    write_job_log(job, &format!("{error}; returning to review"));
+                    windows::forget_slots(state, job);
+                    review_notice = Some(format!("A window isn't ready to update. {reason}"));
+                    continue;
+                }
+            };
         if let Some(gap) = pane_inspection_gap(&confirmed, &latest) {
             write_job_log(
                 job,

@@ -47,7 +47,9 @@ pub use ui_update_guard::{
 };
 #[cfg(feature = "host")]
 pub use ui_update_guard::{UpdateFenceRelease, update_fence_held_in};
-pub(crate) use ui_update_guard::{update_recovery_fences, verified_window_restore_notes};
+pub(crate) use ui_update_guard::{
+    WindowRefusal, update_recovery_fences, verified_window_restore_notes,
+};
 #[cfg(target_os = "linux")]
 mod window_display;
 #[cfg(target_os = "linux")]
@@ -3304,7 +3306,7 @@ pub const APPLICATION_ID: &str = if IS_DEVELOPMENT {
 };
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(all(test, feature = "ui"))]
 mod startup_update_tests {
