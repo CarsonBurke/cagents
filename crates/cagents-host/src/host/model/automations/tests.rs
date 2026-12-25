@@ -2063,6 +2063,133 @@ fn a_saved_workspace_transcript_survives_firing_release() {
 }
 
 #[test]
+fn save_latest_automation_transcript_updates_latest_firing_and_handles_pruned_or_failed_writes() {
+    use crate::agent_execution::HostedSession;
+
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Reuse;
+    definition.visibility = Some(Visibility::Headless);
+    let (automation, first_firing, agent) = completed_run(&mut registry, definition);
+    let first_run = first_firing.run.unwrap();
+    let HostedSession::Chat(source) = agent.session.clone().unwrap() else {
+        panic!("expected a hosted chat");
+    };
+    registry
+        .finish_automation_release(first_firing.id, &agent, 210)
+        .unwrap();
+
+    // Start and complete a second firing reusing the same agent.
+    let second_claim = registry
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            220,
+        )
+        .unwrap()
+        .accepted
+        .unwrap();
+    assert_eq!(second_claim.agent.id, agent.id);
+    let second_firing = finish_run(&mut registry, &second_claim.run, 225);
+    let second_run = second_firing.run.unwrap();
+
+    assert!(registry.has_automation_firing_for_agent(agent.id).unwrap());
+
+    let first_transcript = crate::upgrade::floor::StoppedSnapshot {
+        source: source.clone(),
+        snapshot: crate::chat::Snapshot {
+            title: Some("First firing transcript".into()),
+            exited: true,
+            ..Default::default()
+        },
+        limitation: None,
+    };
+    registry
+        .save_automation_transcript(first_run, agent.id, &first_transcript)
+        .unwrap();
+
+    let latest_transcript = crate::upgrade::floor::StoppedSnapshot {
+        source: source.clone(),
+        snapshot: crate::chat::Snapshot {
+            title: Some("Latest firing transcript".into()),
+            exited: true,
+            ..Default::default()
+        },
+        limitation: None,
+    };
+    assert!(
+        registry
+            .save_latest_automation_transcript(agent.id, &latest_transcript)
+            .unwrap()
+    );
+    assert_eq!(
+        registry.automation_transcript(&source).unwrap(),
+        Some(latest_transcript.clone())
+    );
+
+    // SQLite write failure must fail closed with Err.
+    registry
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_transcript_update
+             BEFORE UPDATE ON main.automation_firings
+             BEGIN
+                 SELECT RAISE(ABORT, 'fixture transcript write failure');
+             END;",
+        )
+        .unwrap();
+    let latest_err = registry
+        .save_latest_automation_transcript(agent.id, &latest_transcript)
+        .unwrap_err();
+    assert!(
+        latest_err.contains("fixture transcript write failure"),
+        "{latest_err}"
+    );
+    let exact_err = registry
+        .save_automation_transcript(second_run, agent.id, &latest_transcript)
+        .unwrap_err();
+    assert!(
+        exact_err.contains("fixture transcript write failure"),
+        "{exact_err}"
+    );
+    registry
+        .db
+        .execute_batch("DROP TRIGGER temp.refuse_transcript_update;")
+        .unwrap();
+
+    // Once history retention has pruned all firing rows for the agent,
+    // has_automation_firing_for_agent and save_latest_automation_transcript
+    // both return Ok(false) without wedging close.
+    registry
+        .finish_automation_release(second_firing.id, &agent, 230)
+        .unwrap();
+    registry
+        .db
+        .execute(
+            "DELETE FROM automation_firings WHERE json_extract(record, '$.agent')=?1",
+            [agent.id.to_string()],
+        )
+        .unwrap();
+    assert!(!registry.has_automation_firing_for_agent(agent.id).unwrap());
+    assert!(
+        !registry
+            .save_latest_automation_transcript(agent.id, &latest_transcript)
+            .unwrap()
+    );
+    assert!(
+        registry
+            .save_automation_transcript(second_run, agent.id, &latest_transcript)
+            .is_err()
+    );
+}
+
+#[test]
 fn a_fresh_automation_replaces_its_previous_pane_every_run() {
     use crate::{
         agent_execution::HostedSession,

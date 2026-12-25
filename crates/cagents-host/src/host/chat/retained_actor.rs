@@ -4082,7 +4082,7 @@ fn close_with_target_inner(
     if !unadopted_pending {
         ending.end(host, &source)?;
     }
-    if ending == Ending::Closed
+    if matches!(ending, Ending::Closed | Ending::Stopped)
         && !unadopted_pending
         && !registry
             .lock()
@@ -4531,7 +4531,18 @@ pub(in crate::host) fn finish_close(
     handle: &Handle,
     requested: &Session,
 ) -> Result<(), String> {
-    finish_close_inner(host, handle, requested, false)
+    finish_close_inner(host, handle, requested, false, None)
+}
+
+/// As [`finish_close`], committing the stopped workspace transcript against the
+/// exact automation `run` strictly before helper retirement.
+pub(super) fn finish_close_for_automation(
+    host: &SharedHost,
+    handle: &Handle,
+    requested: &Session,
+    run: crate::model::RunId,
+) -> Result<(), String> {
+    finish_close_inner(host, handle, requested, false, Some(run))
 }
 
 /// Ordinary shutdown may stop an already authenticated provider before the
@@ -4585,7 +4596,7 @@ pub(super) fn finish_failed_upgrade_restart(
     handle: &Handle,
     source: &Session,
 ) -> Result<(), String> {
-    finish_close_inner(host, handle, source, true)
+    finish_close_inner(host, handle, source, true, None)
 }
 
 fn finish_close_inner(
@@ -4593,6 +4604,7 @@ fn finish_close_inner(
     handle: &Handle,
     requested: &Session,
     failed_upgrade_restart: bool,
+    expected_run: Option<crate::model::RunId>,
 ) -> Result<(), String> {
     let Some(identity) = handle.actor_identity() else {
         return Ok(());
@@ -4815,7 +4827,179 @@ fn finish_close_inner(
     // A confirmed turn can be interrupted without ever adding an attention
     // outcome. Its marker must survive retirement even with an empty outbox.
     acknowledge_retained_turn(host, &target, None, deadline)?;
-    publish_retirement(host, handle, &source)
+    if !failed_upgrade_restart {
+        persist_automation_transcript(&registry, handle, &source, expected_run)?;
+    }
+    #[cfg(test)]
+    if let Some(action) = BEFORE_RETIREMENT.with(|slot| slot.borrow_mut().take()) {
+        action(&source)?;
+    }
+    #[cfg(test)]
+    {
+        publish_retirement(host, handle, &source)?;
+        if let Some(action) = AFTER_RETIREMENT.with(|slot| slot.borrow_mut().take()) {
+            action(&source)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        publish_retirement(host, handle, &source)
+    }
+}
+
+/// Persist the bounded stopped transcript for an automation whose provider does
+/// not keep reopenable history by session ID. Runs strictly after
+/// `persist_confirmed_identity` (so `saved.source.launch` matches the
+/// registry's bound session) and strictly before `publish_retirement` (so a
+/// crash or compaction after helper retirement never loses the transcript).
+fn persist_automation_transcript(
+    registry: &super::super::agent_execution::SharedRegistry,
+    handle: &Handle,
+    source: &Session,
+    expected_run: Option<crate::model::RunId>,
+) -> Result<(), String> {
+    use crate::agent_execution::{HostedSession, Origin, Surface, same_chat_process};
+
+    if source.launch.provider.keeps_history_by_session_id() {
+        return Ok(());
+    }
+    let target = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        match registry.agent_for_session(source.id)? {
+            None => {
+                if expected_run.is_some() {
+                    return Err(
+                        "The automation agent is unavailable before its transcript was saved"
+                            .into(),
+                    );
+                }
+                None
+            }
+            Some(agent)
+                if !matches!(agent.origin, Origin::Automation { .. })
+                    || agent.spec.surface != Surface::Chat =>
+            {
+                None
+            }
+            Some(agent) => match agent.session {
+                Some(HostedSession::Chat(bound)) if same_chat_process(&bound, source) => {
+                    if expected_run.is_none()
+                        && !registry.has_automation_firing_for_agent(agent.id)?
+                    {
+                        None
+                    } else {
+                        Some((agent.id, bound))
+                    }
+                }
+                _ => {
+                    if expected_run.is_some() {
+                        return Err("The automation changed before its transcript was saved".into());
+                    }
+                    None
+                }
+            },
+        }
+    };
+    let Some((agent_id, bound)) = target else {
+        return Ok(());
+    };
+    let snapshot = super::ended_page(handle)
+        .ok_or_else(|| "The automation's stopped transcript is unavailable".to_string())?;
+    let saved = super::floor_history::bounded_automation_transcript(&bound, snapshot)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let current = registry.agent_for_session(source.id)?;
+    match current.and_then(|agent| {
+        if agent.id == agent_id
+            && matches!(agent.origin, Origin::Automation { .. })
+            && agent.spec.surface == Surface::Chat
+        {
+            agent.session
+        } else {
+            None
+        }
+    }) {
+        Some(HostedSession::Chat(current_bound)) if current_bound == bound => {}
+        Some(HostedSession::Chat(current_bound)) if same_chat_process(&current_bound, source) => {
+            return Err("The automation changed before its transcript was saved".into());
+        }
+        _ => {
+            return if expected_run.is_some() {
+                Err("The automation changed before its transcript was saved".into())
+            } else {
+                Ok(())
+            };
+        }
+    }
+    if let Some(run) = expected_run {
+        registry.save_automation_transcript(run, agent_id, &saved)?;
+    } else {
+        registry.save_latest_automation_transcript(agent_id, &saved)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+type RetirementHookAction = Box<dyn FnOnce(&Session) -> Result<(), String>>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_RETIREMENT: std::cell::RefCell<Option<RetirementHookAction>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_RETIREMENT: std::cell::RefCell<Option<RetirementHookAction>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(in crate::host) struct BeforeRetirementHook(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(test)]
+impl Drop for BeforeRetirementHook {
+    fn drop(&mut self) {
+        BEFORE_RETIREMENT.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(test)]
+pub(in crate::host) fn before_retirement_for_test(
+    action: impl FnOnce(&Session) -> Result<(), String> + 'static,
+) -> BeforeRetirementHook {
+    BEFORE_RETIREMENT.with(|slot| {
+        assert!(
+            slot.borrow().is_none(),
+            "before-retirement hook already owned"
+        );
+        *slot.borrow_mut() = Some(Box::new(action));
+    });
+    BeforeRetirementHook(std::marker::PhantomData)
+}
+
+#[cfg(test)]
+pub(in crate::host) struct AfterRetirementHook(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(test)]
+impl Drop for AfterRetirementHook {
+    fn drop(&mut self) {
+        AFTER_RETIREMENT.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(test)]
+pub(in crate::host) fn after_retirement_for_test(
+    action: impl FnOnce(&Session) -> Result<(), String> + 'static,
+) -> AfterRetirementHook {
+    AFTER_RETIREMENT.with(|slot| {
+        assert!(
+            slot.borrow().is_none(),
+            "after-retirement hook already owned"
+        );
+        *slot.borrow_mut() = Some(Box::new(action));
+    });
+    AfterRetirementHook(std::marker::PhantomData)
 }
 
 /// Transfer the exact final proof before native cleanup consumes its temporary
