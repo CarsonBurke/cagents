@@ -2210,7 +2210,7 @@ impl Handle {
                     handle,
                     || {
                         let account = accounts
-                            .get_or_insert_with(|| super::account_info::Accounts::load(now))
+                            .get_or_insert_with(|| super::account_info::Accounts::load(host, now))
                             .as_ref()
                             .and_then(|accounts| accounts.of(*provider, handle));
                         on = account.as_ref().map(|account| account.id.clone());
