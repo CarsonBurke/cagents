@@ -2218,6 +2218,24 @@ impl cosmic::iced::advanced::widget::Operation for FocusableBounds {
     }
 }
 
+/// Finds where the container with this ID is.
+struct RegionBounds(widget::Id, Option<iced::Rectangle>);
+
+impl cosmic::iced::advanced::widget::Operation for RegionBounds {
+    fn traverse(
+        &mut self,
+        visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        visit(self);
+    }
+
+    fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
+        if id == Some(&self.0) {
+            self.1 = Some(bounds);
+        }
+    }
+}
+
 /// The focused pane and a second pane copied from it, in a viewport wide
 /// enough for both tabs.
 fn two_tab_app() -> (Cagents, CardId, CardId) {
@@ -16120,7 +16138,12 @@ impl<'a> Keyboard<'a> {
 
     /// As [`Self::press`], for any key press.
     pub(super) fn press_key(&mut self, key: KeyPress) {
-        let (messages, heard) = self.deliver_event(key.event());
+        self.press_event(key.event());
+    }
+
+    /// As [`Self::press`], for a press as the window has it.
+    pub(super) fn press_event(&mut self, event: keyboard::Event) {
+        let (messages, heard) = self.deliver_event(event);
         for message in messages.into_iter().chain([heard]) {
             self.update(message);
         }
@@ -16195,8 +16218,35 @@ impl<'a> Keyboard<'a> {
 
     /// Clicks `control`.
     pub(super) fn click(&mut self, control: &widget::Id) {
-        use cosmic::iced::mouse;
         let at = self.center_of(control);
+        self.click_at(at);
+    }
+
+    /// Opens the menu of the region `id` with a right click at its start, and
+    /// draws the menu's first frame.
+    pub(super) fn right_click_in(&mut self, id: &widget::Id) {
+        use cosmic::iced::mouse;
+        let mut region = RegionBounds(id.clone(), None);
+        self.window(|ui, renderer| ui.operate(renderer, &mut region));
+        let bounds = region.1.unwrap_or_else(|| panic!("{id} is in the window"));
+        let at = iced::Point::new(bounds.x + 2.0, bounds.center_y());
+        for event in [
+            mouse::Event::CursorMoved { position: at },
+            mouse::Event::ButtonPressed(mouse::Button::Right),
+            mouse::Event::ButtonReleased(mouse::Button::Right),
+        ] {
+            self.point(event, at);
+        }
+        let drawn = iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
+        let (messages, _) = self.events(&[drawn], mouse::Cursor::Available(at));
+        for message in messages {
+            self.update(message);
+        }
+    }
+
+    /// Clicks whatever is at `at`.
+    pub(super) fn click_at(&mut self, at: iced::Point) {
+        use cosmic::iced::mouse;
         let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[

@@ -1,3 +1,159 @@
+/// A press of `key`, or a repeat of it held down.
+fn press(key: cosmic::iced::keyboard::Key, repeat: bool) -> cosmic::iced::keyboard::Event {
+    use cosmic::iced::keyboard;
+    keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat,
+    }
+}
+
+/// An Enter or Escape that rests does nothing pressed again or held down. Any
+/// other press ends that, and a Space, which types, never rests.
+#[test]
+fn a_resting_key_does_nothing_until_another_is_pressed() {
+    use super::{
+        AnswerKey, answer_key_pressed_last, answer_key_rests, note_answer_key, rest_answer_key,
+    };
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::{Event, mouse};
+    use std::time::Duration;
+
+    let second_press = Duration::from_secs(60);
+    let named = |key: Named| press(Key::Named(key), false);
+    let note = |event: keyboard::Event| note_answer_key(&Event::Keyboard(event));
+
+    for (key, other) in [(Named::Enter, Named::Escape), (Named::Escape, Named::Enter)] {
+        note(named(key));
+        assert!(!answer_key_rests(&named(key)), "nothing rested it");
+        rest_answer_key(second_press);
+        note(named(Named::Shift));
+        note(named(key));
+        assert!(answer_key_rests(&named(key)));
+        assert!(!answer_key_rests(&named(other)));
+        note(press(Key::Character("x".into()), false));
+        assert!(!answer_key_rests(&named(key)), "typing ended it");
+        assert_eq!(answer_key_pressed_last(), None);
+    }
+
+    // Once it is over, only the key still held down rests.
+    note(named(Named::Enter));
+    rest_answer_key(Duration::ZERO);
+    assert!(!answer_key_rests(&named(Named::Enter)));
+    assert!(answer_key_rests(&press(Key::Named(Named::Enter), true)));
+
+    let space = press(Key::Character(" ".into()), false);
+    note(space.clone());
+    assert_eq!(answer_key_pressed_last(), Some(AnswerKey::Space));
+    rest_answer_key(second_press);
+    assert!(!answer_key_rests(&space));
+
+    note(named(Named::Enter));
+    note_answer_key(&Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    )));
+    super::note_pointer_press();
+    rest_answer_key(second_press);
+    assert_eq!(answer_key_pressed_last(), None);
+    assert!(!answer_key_rests(&named(Named::Enter)));
+}
+
+/// The window never sees the key an open menu takes. Pressed again right after
+/// it, that key does nothing behind the menu, and in the menu it goes on
+/// working.
+#[test]
+fn a_key_a_menu_took_does_nothing_behind_it_pressed_again() {
+    use super::{answer_key_pressed_again, note_answer_key, rest_menu_key};
+    use cosmic::iced::keyboard::{Key, key::Named};
+    use cosmic::iced::{Event, mouse};
+    use std::time::Duration;
+
+    super::set_second_press_for_test(Duration::from_secs(60));
+    let enter = Key::Named(Named::Enter);
+    let escape = Key::Named(Named::Escape);
+    let space = Key::Character(" ".into());
+    let pressed = |key: &Key, repeat| Event::Keyboard(press(key.clone(), repeat));
+    for (key, other) in [(&enter, &escape), (&escape, &enter), (&space, &enter)] {
+        rest_menu_key(&pressed(key, false));
+        rest_menu_key(&pressed(key, false));
+        assert!(!answer_key_pressed_again(), "{key:?} in the menu");
+        for repeat in [false, true] {
+            note_answer_key(&pressed(key, repeat));
+            assert!(answer_key_pressed_again(), "{key:?}, held {repeat}");
+        }
+        note_answer_key(&pressed(other, false));
+        assert!(!answer_key_pressed_again(), "{other:?} after {key:?}");
+        note_answer_key(&pressed(key, false));
+        assert!(!answer_key_pressed_again(), "{key:?} after {other:?}");
+    }
+
+    rest_menu_key(&pressed(&enter, false));
+    note_answer_key(&Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    )));
+    note_answer_key(&pressed(&enter, false));
+    assert!(!answer_key_pressed_again(), "after a click");
+
+    // An arrow the menu took rests nothing.
+    rest_menu_key(&pressed(&Key::Named(Named::ArrowDown), false));
+    note_answer_key(&pressed(&enter, false));
+    assert!(!answer_key_pressed_again(), "after an arrow");
+}
+
+/// A key that closed something is spent for as long as it is held down.
+#[test]
+fn a_key_that_closed_something_is_spent_until_the_next_press() {
+    use super::{answer_key_spent, note_answer_key, spend_answer_key};
+    use cosmic::iced::Event;
+    use cosmic::iced::keyboard::{Key, key::Named};
+
+    let note = |key: Named, repeat| {
+        note_answer_key(&Event::Keyboard(press(Key::Named(key), repeat)));
+    };
+    note(Named::Escape, false);
+    assert!(!answer_key_spent());
+    spend_answer_key();
+    note(Named::Escape, true);
+    assert!(answer_key_spent());
+    for next in [Named::Escape, Named::Enter] {
+        spend_answer_key();
+        note(next, false);
+        assert!(!answer_key_spent(), "{next:?}");
+    }
+
+    note(Named::ArrowDown, false);
+    spend_answer_key();
+    assert!(!answer_key_spent(), "it closes nothing");
+}
+
+/// A key pressed a while ago is still the last press, and no longer what just
+/// did something.
+#[test]
+fn an_answer_key_did_only_what_happened_right_after_it() {
+    use super::{
+        AnswerKey, age_answer_key_for_test, answer_key_pressed_last, answer_key_pressed_within,
+        note_answer_key,
+    };
+    use cosmic::iced::Event;
+    use cosmic::iced::keyboard::{Key, key::Named};
+    use std::time::Duration;
+
+    let second_press = Duration::from_secs(60);
+    let escape = Some(AnswerKey::Escape);
+    note_answer_key(&Event::Keyboard(press(Key::Named(Named::Escape), false)));
+    assert_eq!(answer_key_pressed_within(second_press), escape);
+
+    age_answer_key_for_test(second_press);
+    assert_eq!(answer_key_pressed_within(second_press), None);
+    assert_eq!(answer_key_pressed_last(), escape);
+}
+
 /// Whichever press came last, a key's or the pointer's or a finger's or
 /// an assistive technology's action, and wherever it landed, is the one
 /// noted; releases, motion and modifiers change nothing.
