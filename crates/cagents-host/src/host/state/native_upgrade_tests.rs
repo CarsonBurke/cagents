@@ -239,15 +239,25 @@ fn codex_server_fixture(mode: &str) {
         pin(server.pid() as i32),
     ]);
     let send = |text: &str, mode| {
-        handle
-            .command(crate::chat::Command::Prompt {
-                text: text.into(),
-                attachments: Vec::new(),
-                mode,
-            })
-            .unwrap();
+        handle.command(crate::chat::Command::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            mode,
+        })
     };
-    let prompt = |text: &str| send(text, crate::chat::PromptMode::Send);
+    let prompt = |text: &str| send(text, crate::chat::PromptMode::Send).unwrap();
+    // The server goes on, without saying whether it took the message.
+    let disconnect = || {
+        let unanswered = send(
+            "Disconnect the fixture socket",
+            crate::chat::PromptMode::Send,
+        )
+        .unwrap_err();
+        assert!(
+            crate::chat::failure::unacknowledged(&unanswered),
+            "{unanswered}"
+        );
+    };
     let shows = |what: &dyn Fn(&crate::chat::Snapshot) -> bool, failure: &str| {
         wait_until(
             || {
@@ -303,14 +313,14 @@ fn codex_server_fixture(mode: &str) {
         "server-ends-with-a-queue" => {
             prompt(HELD_PROMPT);
             wait_until(|| handle.update_activity().0, "the turn did not start");
-            send(QUEUED_PROMPT, crate::chat::PromptMode::Queue);
+            send(QUEUED_PROMPT, crate::chat::PromptMode::Queue).unwrap();
             shows(
                 &|snapshot| !snapshot.queued_messages.is_empty(),
                 "the message was not queued",
             );
         }
         "server-ends-after-its-connection" => {
-            prompt("Disconnect the fixture socket");
+            disconnect();
             shows(&|snapshot| snapshot.exited, "the chat worker did not stop");
             stays();
             assert!(!server.exited().unwrap(), "the server was ended");
@@ -350,7 +360,7 @@ fn codex_server_fixture(mode: &str) {
             // SAFETY: as above.
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
             let checkable = fs::File::open("/proc/self/stat").is_ok();
-            prompt("Disconnect the fixture socket");
+            disconnect();
             shows(&|snapshot| snapshot.exited, "the chat worker did not stop");
             settle();
             // SAFETY: as above.
@@ -364,9 +374,12 @@ fn codex_server_fixture(mode: &str) {
         }
         "server-is-slow" => {
             assert!(server.signal(libc::SIGSTOP).unwrap());
-            prompt(FIRST_MESSAGE);
-            runs_on();
-            assert!(server.signal(libc::SIGCONT).unwrap());
+            // It answers for the message only once it goes on.
+            thread::scope(|scope| {
+                scope.spawn(|| prompt(FIRST_MESSAGE));
+                runs_on();
+                assert!(server.signal(libc::SIGCONT).unwrap());
+            });
             let answered = fixture_input_log(&root, THREAD);
             wait_until(|| answered.exists(), "the slow server did not go on");
             runs_on();
@@ -425,7 +438,10 @@ fn codex_server_fixture(mode: &str) {
         );
     } else {
         wait_until(
-            || update_review(&host, chat_id) == (Disposition::Resumes, SessionCause::ProviderEnded),
+            || {
+                update_review(&host, chat_id) == (Disposition::Resumes, SessionCause::ProviderEnded)
+                    && !handle.native_exit_pending()
+            },
             "the update still counts on a server that ended",
         );
     }
