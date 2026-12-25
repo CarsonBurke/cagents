@@ -182,6 +182,9 @@ pub(super) enum NoticeKey {
     ClipboardWrite,
     /// A slot the workspace has no room for, past Panes side by side.
     SlotLimit,
+    /// Saving the window as it closed, which failed. Retrying the close, or
+    /// leaving the application, withdraws it so a repeated failure is
+    /// announced again.
     WindowCloseSave,
     /// An update waiting for this window to be ready, or for its review to be
     /// answered here once it is. The window getting ready, or the update

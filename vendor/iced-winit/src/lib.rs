@@ -748,6 +748,11 @@ where
                                 self.host_focus.routes(id);
                                 self.tell_host_focus();
                             }
+                            #[cfg(all(feature = "a11y", wayland_platform))]
+                            Control::KeyboardFocus(id, focused) => {
+                                self.host_focus.keyboard(id, focused);
+                                self.tell_host_focus();
+                            }
                             #[cfg(feature = "a11y")]
                             Control::Cleanup(id) => {
                                 // A popup that held the reader's focus gives
@@ -1006,6 +1011,10 @@ enum Control {
     /// A popup gets its window's keys from now on: see
     /// [`crate::a11y::HostFocus`].
     RoutesKeyboard(window::Id),
+    #[cfg(all(feature = "a11y", wayland_platform))]
+    /// The platform gave an SCTK surface the keyboard or took it: see
+    /// [`crate::a11y::HostFocus`].
+    KeyboardFocus(window::Id, bool),
     #[cfg(feature = "a11y")]
     UpdateAccessibility(window::Id, iced_accessibility::accesskit::TreeUpdate),
     PlatformSpecific(crate::platform_specific::Event),
