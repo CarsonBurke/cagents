@@ -664,6 +664,22 @@ esac
         self.assertEqual([frame["uuid"] for frame in output if frame.get("isReplay")],
                          ["queued-a", "queued-b"])
 
+    def test_a_held_turn_ends_once_its_file_is_removed(self):
+        (self.config / "fixture-first-turn-seconds").write_text("0\n")
+        hold = self.config / "fixture-hold-turn"
+        hold.touch()
+        peer = self.start_peer()
+        peer.send(prompt(1))
+        peer.until(lambda frame: frame.get("subtype") == "init")
+        # Its time is up, and it still answers what comes during it.
+        for request in ("first", "second"):
+            peer.send(control("get_context_usage", request))
+            peer.response(request)
+        self.assertFalse(any(frame.get("type") == "result" for frame in peer.frames))
+        hold.unlink()
+        self.assertFalse(peer.result()["is_error"])
+        peer.finish()
+
     def test_every_turn_takes_its_set_time_and_the_turn_log_names_its_process_and_prompts(self):
         (self.config / "fixture-turn-seconds").write_text("1\n")
         (self.config / "fixture-turns.jsonl").touch()

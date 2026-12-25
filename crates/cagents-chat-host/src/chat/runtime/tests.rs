@@ -12744,7 +12744,7 @@ fn idle_resume_retains_cleanup_only_after_the_actor_grants_close() {
 /// the one the person chose last.
 #[test]
 fn an_account_switch_waits_for_the_permission_mode_just_chosen() {
-    struct Choosing;
+    struct Choosing(Option<&'static str>);
     impl Adapter for Choosing {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step {
@@ -12764,43 +12764,54 @@ fn an_account_switch_waits_for_the_permission_mode_just_chosen() {
         fn mode_pending(&self) -> bool {
             true
         }
+
+        fn mode_wait(&self) -> Option<String> {
+            self.0.map(str::to_owned)
+        }
     }
 
     let directory = crate::test_fixture::tempdir().unwrap();
-    let spec = ProcessSpec {
-        stdout_noise: None,
-        followed: false,
-        execution: None,
-        messages: None,
-        unset_environment: Default::default(),
-        transport: TransportSpec::JsonLines,
-        program: "/bin/cat".into(),
-        arguments: Vec::new(),
-        working_directory: directory.path().into(),
-        environment: BTreeMap::new(),
-    };
-    let mut initial = Choosing.initialize().unwrap();
-    let store = preflight(&spec, &mut initial).unwrap();
-    let handle =
-        LocalHandle::start(spec, Box::new(Choosing), initial, store, None, |_| {}).unwrap();
-    assert_eq!(
-        handle.check_update_readiness().unwrap(),
-        UpdateReadiness::Idle
-    );
-    let generation = handle.0.state.lock().unwrap().generation;
-    assert_eq!(
-        handle
-            .try_close_if_idle_for_resume(generation, DetachedWork::Spare)
-            .unwrap(),
-        IdleCloseOutcome::Changed
-    );
-    // What a retained chat's helper runs when the switch spares nothing.
-    assert_eq!(
-        handle.try_close_if_idle(generation).unwrap(),
-        IdleCloseOutcome::Changed
-    );
-    assert!(!handle.is_completed());
-    handle.close().unwrap();
+    for wait in [None, Some("Claude waits. Choose another mode")] {
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            program: "/bin/cat".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+        };
+        let mut initial = Choosing(wait).initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle =
+            LocalHandle::start(spec, Box::new(Choosing(wait)), initial, store, None, |_| {})
+                .unwrap();
+        assert_eq!(
+            handle.check_update_readiness().unwrap(),
+            UpdateReadiness::Idle
+        );
+        let generation = handle.0.state.lock().unwrap().generation;
+        for answer in [
+            handle.try_close_if_idle_for_resume(generation, DetachedWork::Spare),
+            // What a retained chat's helper runs when the switch spares nothing.
+            handle.try_close_if_idle(generation),
+        ] {
+            match wait {
+                None => assert_eq!(answer.unwrap(), IdleCloseOutcome::Changed),
+                // That can last, so the person hears what it waits for.
+                Some(wait) => {
+                    let refusal = answer.unwrap_err();
+                    assert_eq!(refusal, format!("{wait} to let it close."));
+                    assert!(idle_close_left_open(&refusal));
+                }
+            }
+        }
+        assert!(!handle.is_completed());
+        handle.close().unwrap();
+    }
 }
 
 #[test]

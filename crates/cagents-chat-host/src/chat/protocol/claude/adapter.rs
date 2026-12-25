@@ -103,6 +103,12 @@ impl Adapter for Claude {
                 .values()
                 .any(|request| request["subtype"] == "set_permission_mode")
     }
+    fn mode_wait(&self) -> Option<String> {
+        (!self.activity.is_busy() && self.restart_holders() > 0)
+            .then(|| self.restart_wait())
+            .flatten()
+            .map(|wait| format!("{wait}. Ask Claude to stop that work or choose another mode"))
+    }
     fn take_restart(&mut self) -> Option<Result<super::super::ProviderRestart, String>> {
         if !self.bypass_awaited || !self.ready_to_restart(Instant::now()) {
             return None;
@@ -128,7 +134,7 @@ impl Adapter for Claude {
         if let Some(step) = self.expire_stranded_agent(now) {
             return Some(step);
         }
-        if self.restart_deadline().is_some_and(|at| at <= now) {
+        if self.background_reported.is_some_and(|at| at <= now) {
             // The restart goes ahead from here.
             self.background_reported = None;
         }
@@ -735,8 +741,7 @@ impl Adapter for Claude {
                 }
                 let mut step =
                     self.control(json!({"subtype":"set_permission_mode", "mode":mode}))?;
-                self.withdraw_restart(&mut step);
-                self.settle_restart_wait(&mut step);
+                self.mode_chosen(&mode, &mut step);
                 Ok(step)
             }
             Command::DismissPermissionDenial { tool_use_id } => {
@@ -968,6 +973,7 @@ impl Adapter for Claude {
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let held = self.holds_for_reader();
+        let at_work = self.restart_holders() > 0;
         let mut step = self.receive_frame(frame)?;
         self.publish_hold_change(held, &mut step);
         step.events.retain_mut(|event| {
@@ -1021,8 +1027,11 @@ impl Adapter for Claude {
         if live != self.published_background_tasks {
             self.published_background_tasks = live;
             step.events.push(Event::BackgroundTasks(live));
-            self.background_reported =
-                (live == 0).then(|| Instant::now() + BACKGROUND_REPORT_GRACE);
+        }
+        if self.restart_holders() > 0 {
+            self.background_reported = None;
+        } else if at_work {
+            self.background_reported = Some(Instant::now() + BACKGROUND_REPORT_GRACE);
             // What was queued behind work that kept the process goes to the
             // next one after all.
             self.queue_for_restart(&mut step)?;

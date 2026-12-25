@@ -4,6 +4,7 @@
 use super::send_now_tests::{queue, working};
 use super::*;
 use crate::chat::protocol::ProviderRestart;
+use crate::model::LaunchRecipe;
 
 const SESSION: &str = "00000000-0000-4000-8000-000000000001";
 
@@ -157,6 +158,24 @@ fn notices(step: &Step) -> Vec<&str> {
                     },
                 ..
             }) => Some(summary.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn notice_bodies(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item(Item {
+                content:
+                    ItemContent::Delivery {
+                        kind: DeliveryKind::Notice,
+                        body,
+                        ..
+                    },
+                ..
+            }) => Some(body.as_str()),
             _ => None,
         })
         .collect()
@@ -381,7 +400,29 @@ fn background_work_holds_the_switch_until_claude_has_answered_for_it() {
     let waits = "Claude switches to YOLO when its background work ends";
     assert_eq!(status(&ended), Some(waits));
     assert_eq!(notices(&ended), [waits]);
+    assert!(
+        notice_bodies(&ended.events)[0].contains("Still running: Dev server."),
+        "{:?}",
+        ended.events
+    );
+    assert_eq!(
+        adapter.mode_wait().as_deref(),
+        Some(
+            "Claude switches to YOLO when its background work ends. Ask Claude to stop that work or choose another mode"
+        )
+    );
     assert!(adapter.take_restart().is_none());
+
+    // The one notice keeps to what still runs.
+    let fewer = background(
+        &mut adapter,
+        json!([
+            {"task_id":"b1","task_type":"local_bash","description":"Dev server"},
+            {"task_id":"b2","task_type":"local_bash","description":"Test run"},
+        ]),
+    );
+    assert!(notice_bodies(&fewer.events)[0].contains("Still running: Dev server and Test run."));
+    assert_eq!(notices(&fewer), [waits]);
 
     background(&mut adapter, json!([]));
     assert!(
@@ -390,6 +431,7 @@ fn background_work_holds_the_switch_until_claude_has_answered_for_it() {
     );
     let due = adapter.outcome_deadline().unwrap();
     assert!(adapter.expire_outcome(due).is_none());
+    assert!(adapter.mode_wait().is_none());
     let restart = restarted(&mut adapter);
     assert!(
         restart
@@ -398,6 +440,243 @@ fn background_work_holds_the_switch_until_claude_has_answered_for_it() {
             .iter()
             .any(|event| matches!(event, Event::ItemsRemoved { ids } if ids.len() == 1))
     );
+}
+
+/// Claude Code marks a task that only watches as ambient. The conversation
+/// lists none of those, so one can't hold a switch nobody could free.
+#[test]
+fn a_task_that_only_watches_does_not_hold_the_switch() {
+    let watch =
+        json!({"task_id":"m1","task_type":"local_bash","description":"Watch","ambient":true});
+    let mut adapter = asking();
+    background(&mut adapter, json!([watch]));
+    choose_bypass(&mut adapter);
+    let ended = end_turn(&mut adapter);
+    assert!(notices(&ended).is_empty(), "{:?}", ended.events);
+    assert!(adapter.mode_wait().is_none());
+    restarted(&mut adapter);
+
+    // Nor does it once the work beside it has ended.
+    let mut adapter = asking();
+    background(
+        &mut adapter,
+        json!([watch, {"task_id":"b1","task_type":"local_bash","description":"Dev server"}]),
+    );
+    choose_bypass(&mut adapter);
+    end_turn(&mut adapter);
+    background(&mut adapter, json!([watch]));
+    assert!(
+        adapter.take_restart().is_none(),
+        "its report may start a turn"
+    );
+    let due = adapter.outcome_deadline().unwrap();
+    assert!(adapter.expire_outcome(due).is_none());
+    restarted(&mut adapter);
+}
+
+/// Approving a plan names the mode the conversation goes on in, as choosing
+/// it in the picker does.
+#[test]
+fn approving_a_plan_in_an_asking_mode_withdraws_the_switch() {
+    let plan = || {
+        json!({"type":"control_request","request_id":"plan","request":{
+            "subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"plan-call",
+            "requires_user_interaction":true,"input":{"plan":"Plan"}}})
+    };
+    for approval in ["approve:manual", "approve:acceptEdits"] {
+        // After Claude Code refused the mode.
+        let mut adapter = asking();
+        let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+        choose_bypass(&mut adapter);
+        cancelled(&mut adapter, &first);
+        adapter.receive(plan()).unwrap();
+        let approved = adapter
+            .answer("plan".into(), approval.into(), vec![])
+            .unwrap();
+        assert!(!adapter.mode_pending(), "{approval}");
+        assert!(
+            written(&approved).contains(&"first"),
+            "{approval}: the queue waits for the new process no more"
+        );
+        end_turn(&mut adapter);
+        assert!(adapter.take_restart().is_none(), "{approval}");
+
+        // And before it does.
+        let mut adapter = asking();
+        let bypass = choose(&mut adapter, BYPASS);
+        adapter.receive(plan()).unwrap();
+        adapter
+            .answer("plan".into(), approval.into(), vec![])
+            .unwrap();
+        let refused = refuse_unlaunched(&mut adapter, &bypass.writes[0]);
+        assert!(errors(&refused).is_empty(), "{approval}");
+        assert!(!adapter.mode_pending(), "{approval}");
+        end_turn(&mut adapter);
+        assert!(adapter.take_restart().is_none(), "{approval}");
+    }
+}
+
+/// An answer that never comes holds the switch no longer than the next
+/// request of its kind would wait for it.
+#[test]
+fn a_lost_answer_that_changes_nothing_does_not_hold_the_switch() {
+    let mut adapter = at_rest();
+    choose_bypass(&mut adapter);
+    adapter
+        .control(json!({"subtype":"get_context_usage"}))
+        .unwrap();
+    adapter
+        .ask_permissions(json!({"subtype":"get_settings"}))
+        .unwrap();
+    assert!(adapter.take_restart().is_none());
+    let wait = adapter.outcome_deadline().unwrap() - Instant::now();
+    assert!(wait <= PERMISSION_READ_GRACE);
+
+    adapter.permissions_asked =
+        Some(Instant::now() - PERMISSION_READ_GRACE - Duration::from_millis(1));
+    assert!(
+        adapter.restart_deadline().is_none(),
+        "a time gone by wakes nobody again"
+    );
+    let restart = restarted(&mut adapter);
+    assert_eq!(written(&restart.initial), ["initialize"]);
+
+    // One that has no such bound still holds it.
+    let mut adapter = at_rest();
+    choose_bypass(&mut adapter);
+    adapter
+        .control(json!({"subtype":"set_model","model":"opus"}))
+        .unwrap();
+    assert!(adapter.take_restart().is_none());
+}
+
+#[test]
+fn a_restart_says_once_what_ended_with_the_process() {
+    let mut adapter = asking();
+    choose_bypass(&mut adapter);
+    end_turn(&mut adapter);
+    let restart = restarted(&mut adapter);
+    assert!(notices(&restart.initial).is_empty(), "nothing was lost");
+
+    let mut adapter = asking();
+    adapter.commands = vec![SlashCommand {
+        name: "add-dir".into(),
+        description: "Add a folder".into(),
+    }];
+    adapter
+        .receive(
+            json!({"type":"control_request","request_id":"command","request":{
+            "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-1",
+            "input":{"command":"cargo test"},
+            "permission_suggestions":[{"type":"addRules","behavior":"allow",
+                "destination":"localSettings",
+                "rules":[{"toolName":"Bash","ruleContent":"cargo test:*"}]}]}}),
+        )
+        .unwrap();
+    adapter
+        .answer("command".into(), "allow_session".into(), vec![])
+        .unwrap();
+    let folder = queue(&mut adapter, "/add-dir ../other", PromptMode::Steer, true);
+    for state in ["started", "completed"] {
+        adapter
+            .receive(json!({"type":"command_lifecycle","command_uuid":folder,"state":state}))
+            .unwrap();
+    }
+    let now = chat::now_ms().unwrap();
+    let hour = 60 * 60 * 1000;
+    adapter.schedule.call(
+        "job",
+        "CronCreate",
+        &json!({"cron":"*/10 * * * *","prompt":"Check the build","recurring":true}),
+    );
+    adapter.schedule.result(
+        "job",
+        false,
+        &json!({"id":"j1","humanSchedule":"Every 10 minutes","recurring":true,
+            "durable":false,"nextFireAt":now + hour}),
+        "",
+        now,
+        None,
+    );
+    adapter.schedule.call(
+        "wakeup",
+        "ScheduleWakeup",
+        &json!({"delaySeconds":3600,"reason":"watching the release","prompt":"Go on"}),
+    );
+    adapter.schedule.result(
+        "wakeup",
+        false,
+        &json!({"scheduledFor":now + hour}),
+        "",
+        now,
+        None,
+    );
+    choose_bypass(&mut adapter);
+    end_turn(&mut adapter);
+    let mut restart = restarted(&mut adapter);
+    assert_eq!(
+        notices(&restart.initial),
+        [
+            "The switch to YOLO ended 2 scheduled prompts, what you allowed for the session and folders added with /add-dir"
+        ]
+    );
+    let body = notice_bodies(&restart.initial.events)[0];
+    assert!(
+        body.contains("- Every 10 minutes: Check the build\n"),
+        "{body}"
+    );
+    assert!(body.contains(": watching the release\n"), "{body}");
+    assert!(body.contains("Ask Claude to schedule them again"), "{body}");
+    let ready = open(&mut restart);
+    assert!(notices(&ready).is_empty(), "{:?}", ready.events);
+
+    // A schedule cagents keeps goes on without the process.
+    let mut adapter = at_rest();
+    adapter.owned_schedule = true;
+    adapter.schedule.call(
+        "job",
+        "CronCreate",
+        &json!({"cron":"*/10 * * * *","prompt":"Check the build"}),
+    );
+    adapter.schedule.result(
+        "job",
+        false,
+        &json!({"id":"j1","nextFireAt":now + hour}),
+        "",
+        now,
+        None,
+    );
+    choose_bypass(&mut adapter);
+    assert!(notices(&restarted(&mut adapter).initial).is_empty());
+}
+
+/// Claude Code reads `CLAUDE_CODE_BUBBLEWRAP` as a switch and `IS_SANDBOX`
+/// exactly.
+#[test]
+fn a_sandbox_is_told_as_claude_code_reads_it() {
+    let told = |name: &str, value: &str| {
+        let mut recipe = LaunchRecipe {
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: "/".into(),
+            environment: Default::default(),
+            unset_environment: ["IS_SANDBOX", "CLAUDE_CODE_BUBBLEWRAP"]
+                .map(str::to_owned)
+                .into(),
+        };
+        recipe.environment.insert(name.into(), value.into());
+        restart::sandboxed(&recipe)
+    };
+    for value in ["1", "true", "YES", " on "] {
+        assert!(told("CLAUDE_CODE_BUBBLEWRAP", value), "{value:?}");
+    }
+    for value in ["", "0", "false", "no", "2"] {
+        assert!(!told("CLAUDE_CODE_BUBBLEWRAP", value), "{value:?}");
+    }
+    assert!(told("IS_SANDBOX", "1"));
+    for value in ["", "0", "true"] {
+        assert!(!told("IS_SANDBOX", value), "{value:?}");
+    }
 }
 
 #[test]

@@ -46,19 +46,31 @@ pub(super) fn refused_as_root(recipe: &LaunchRecipe) -> bool {
     root && !sandboxed(recipe)
 }
 
-fn sandboxed(recipe: &LaunchRecipe) -> bool {
-    ["IS_SANDBOX", "CLAUDE_CODE_BUBBLEWRAP"].iter().any(|name| {
-        recipe
-            .environment
-            .get(*name)
-            .cloned()
-            .or_else(|| {
-                (!recipe.unset_environment.contains(*name))
-                    .then(|| std::env::var(name).ok())
-                    .flatten()
-            })
-            .is_some_and(|value| value == "1")
-    })
+pub(super) fn sandboxed(recipe: &LaunchRecipe) -> bool {
+    let set = |name: &str| {
+        recipe.environment.get(name).cloned().or_else(|| {
+            (!recipe.unset_environment.contains(name))
+                .then(|| std::env::var(name).ok())
+                .flatten()
+        })
+    };
+    // Claude Code reads the one exactly and the other as a switch.
+    set("IS_SANDBOX").is_some_and(|value| value == "1")
+        || set("CLAUDE_CODE_BUBBLEWRAP").is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+/// `names` as a sentence lists them.
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
 }
 
 fn mode_label() -> &'static str {
@@ -96,8 +108,17 @@ impl Claude {
         self.queue_for_restart(step)
     }
 
-    /// The person chose a mode this process takes, which it is asked for.
-    pub(super) fn withdraw_restart(&mut self, step: &mut Step) {
+    /// The person named `mode`, in the picker or in approving a plan. One this
+    /// process takes answers for an earlier choice of [`BYPASS`]. Whatever
+    /// lets them name a mode comes here.
+    pub(super) fn mode_chosen(&mut self, mode: &str, step: &mut Step) {
+        if mode != BYPASS {
+            self.withdraw_restart(step);
+            self.settle_restart_wait(step);
+        }
+    }
+
+    fn withdraw_restart(&mut self, step: &mut Step) {
         for request in self.controls.values_mut() {
             if let Some(chosen) = request.get_mut(CHOSEN) {
                 *chosen = json!(false);
@@ -124,7 +145,7 @@ impl Claude {
             let mode = mode_label();
             if self.activity.is_busy() {
                 format!("Claude switches to {mode} when this turn ends")
-            } else if self.background_tasks() > 0 {
+            } else if self.restart_holders() > 0 {
                 format!("Claude switches to {mode} when its background work ends")
             } else {
                 format!("Claude is switching to {mode}")
@@ -132,11 +153,53 @@ impl Claude {
         })
     }
 
+    /// How much background work the restart waits for. What Claude Code marks
+    /// as only watching holds nothing up: the conversation doesn't list it, so
+    /// nobody could tell what to stop, and closing an idle conversation for
+    /// another account ends it as well.
+    pub(super) fn restart_holders(&self) -> usize {
+        if self.background_level.is_some() {
+            self.level_activity.len()
+        } else {
+            self.background_tasks()
+        }
+    }
+
+    /// Names that work, as far as Claude Code says what it is.
+    fn restart_holder_names(&self) -> Option<String> {
+        const NAMED: usize = 4;
+        self.background_level.as_ref()?;
+        let mut names: Vec<_> = self
+            .level_tasks
+            .iter()
+            .take(NAMED)
+            .map(|(_, task)| match task.label.as_str() {
+                "" if task.command => "a command".to_owned(),
+                "" => "a task".to_owned(),
+                label => label.to_owned(),
+            })
+            .collect();
+        match self.level_tasks.len().saturating_sub(NAMED) {
+            0 => {}
+            more => names.push(format!("{more} more")),
+        }
+        match self
+            .level_activity
+            .len()
+            .saturating_sub(self.level_tasks.len())
+        {
+            0 => {}
+            1 => names.push("a subagent".into()),
+            agents => names.push(format!("{agents} subagents")),
+        }
+        (!names.is_empty()).then(|| listed(&names))
+    }
+
     /// Whether what the person queues goes to the new process. While
     /// background work keeps this one, that may be long in coming, and it
     /// takes the queue as ever.
     pub(super) fn restart_takes_queue(&self) -> bool {
-        self.bypass_awaited && self.background_tasks() == 0
+        self.bypass_awaited && self.restart_holders() == 0
     }
 
     /// Takes what waits for the turn's end out of Claude Code's queue, which
@@ -177,10 +240,11 @@ impl Claude {
             return;
         }
         let busy = self.activity.is_busy();
-        let background = self.background_tasks() > 0;
+        let background = self.restart_holders() > 0;
         if background
             && !busy
             && (self.restart_notice.is_none()
+                || self.level_tasks_due
                 || step
                     .events
                     .iter()
@@ -189,15 +253,25 @@ impl Claude {
         {
             step.events.push(self.activity.status(wait.clone()));
             // A conversation at rest shows its background work rather than
-            // its status, so the transcript says it too.
-            if self.restart_notice.is_none() {
-                let id = format!("restart-wait:{}", uuid::Uuid::new_v4());
+            // its status, so the transcript says it too, and keeps to what
+            // still runs.
+            if self.restart_notice.is_none() || self.level_tasks_due {
+                let id = self
+                    .restart_notice
+                    .get_or_insert_with(|| format!("restart-wait:{}", uuid::Uuid::new_v4()))
+                    .clone();
+                let running = self
+                    .restart_holder_names()
+                    .map(|names| format!("Still running: {names}.\n\n"))
+                    .unwrap_or_default();
                 step.events.push(Event::Item(notice_item(
-                    id.clone(),
+                    id,
                     &wait,
-                    "Claude Code takes this mode only in a new process, and what runs in the background would end with this one. Stop that work to switch now, or choose another mode to stay.".into(),
+                    format!(
+                        "Claude Code takes this mode only in a new process, and what runs in the background would end with this one.\n\n{running}To switch sooner, ask Claude to stop it. To stay in the mode shown, choose any mode other than {}.",
+                        mode_label()
+                    ),
                 )));
-                self.restart_notice = Some(id);
             }
         }
         if self.held.is_empty()
@@ -226,10 +300,39 @@ impl Claude {
         }
     }
 
-    /// When a restart put off by [`BACKGROUND_REPORT_GRACE`] goes ahead.
+    /// When a restart may go ahead without another frame: once
+    /// [`BACKGROUND_REPORT_GRACE`] is over, or an answer is given up on.
     pub(super) fn restart_deadline(&self) -> Option<Instant> {
-        self.background_reported
-            .filter(|_| self.bypass_awaited && !self.activity.is_busy())
+        if !self.bypass_awaited || self.activity.is_busy() {
+            return None;
+        }
+        let now = Instant::now();
+        self.controls
+            .values()
+            .filter_map(|request| self.given_up_at(request))
+            .filter(|at| *at > now)
+            .chain(self.background_reported)
+            .min()
+    }
+
+    /// When the answer to `request`, which only asks, no longer counts, as
+    /// the next such request would find. `None` for one that counts until it
+    /// comes.
+    fn given_up_at(&self, request: &Value) -> Option<Instant> {
+        if permission_control(request) {
+            self.permissions_asked.map(|at| at + PERMISSION_READ_GRACE)
+        } else if request.get(login::CHECKS).is_some() {
+            self.login.check_given_up_at()
+        } else {
+            None
+        }
+    }
+
+    /// Whether the answer to `request` would be missed. The next process is
+    /// asked for the context's use anew.
+    fn owed_before_restart(&self, request: &Value, now: Instant) -> bool {
+        request["subtype"] != "get_context_usage"
+            && self.given_up_at(request).is_none_or(|at| now < at)
     }
 
     /// Whether nothing would be lost with this process: it is at rest, has
@@ -240,7 +343,10 @@ impl Claude {
             && !self.turn_start.is_started()
             && self.execution.is_none()
             && self.pending.is_empty()
-            && self.controls.is_empty()
+            && !self
+                .controls
+                .values()
+                .any(|request| self.owed_before_restart(request, now))
             && self.queued.is_empty()
             && self
                 .submissions
@@ -250,7 +356,7 @@ impl Claude {
             && self.courier_steer.is_none()
             && self.deferred_attention.is_empty()
             && self.tracked_compaction.is_none()
-            && self.background_tasks() == 0
+            && self.restart_holders() == 0
             && self.background_reported.is_none_or(|at| at <= now)
     }
 
@@ -270,6 +376,10 @@ impl Claude {
     /// mode shown, and the one it would reopen in, stay as they were until
     /// that process confirms the new one.
     pub(super) fn restarted(&mut self) -> Result<super::super::ProviderRestart, String> {
+        // A settings change nobody confirmed says so before it goes.
+        let mut left = Step::default();
+        self.asking_permissions(&mut left);
+        self.controls.clear();
         // Nothing fallible follows it.
         let mut initial = self.handshake()?;
         let remove = self
@@ -300,9 +410,12 @@ impl Claude {
                 detail: format!("Restarting Claude in {}", mode_label()),
             },
         ];
-        let mut retracted = Step::default();
-        self.retract_restart_notice(&mut retracted);
-        events.append(&mut retracted.events);
+        self.retract_restart_notice(&mut left);
+        let restores_schedule = saved && !self.owned_schedule && self.own_schedule_allowed;
+        if let Some(notice) = self.lost_with_process(restores_schedule) {
+            left.events.push(Event::Item(notice));
+        }
+        events.append(&mut left.events);
         events.append(&mut initial.events);
         initial.events = events;
 
@@ -316,8 +429,7 @@ impl Claude {
         });
         fresh.session_id = Some(session);
         fresh.resumed = saved;
-        fresh.restore_durable_schedule =
-            saved && !fresh.owned_schedule && fresh.own_schedule_allowed;
+        fresh.restore_durable_schedule = restores_schedule;
         fresh.level_tasks_due = true;
         Ok(super::super::ProviderRestart {
             remove,
@@ -327,10 +439,61 @@ impl Claude {
         })
     }
 
+    /// Ends the schedule this process kept for itself, and says in one notice
+    /// what the person would miss: what `restores_schedule` won't bring back
+    /// of it, and what they granted for the session only.
+    fn lost_with_process(&mut self, restores_schedule: bool) -> Option<Item> {
+        let now = self.schedule.now();
+        let ended = self.schedule.process_ended(now);
+        let prompts = if self.owned_schedule {
+            Vec::new()
+        } else {
+            schedule::described(&ended, now, |job| !(job.durable && restores_schedule))
+        };
+        let mut lost = Vec::new();
+        let mut body = Vec::new();
+        if !prompts.is_empty() {
+            lost.push(match prompts.len() {
+                1 => "a scheduled prompt".to_owned(),
+                several => format!("{several} scheduled prompts"),
+            });
+            let them = if prompts.len() == 1 { "it" } else { "them" };
+            body.push(format!(
+                "Claude had scheduled:\n\n- {}\n\nAsk Claude to schedule {them} again if you still want {them}.",
+                prompts.join("\n- "),
+            ));
+        }
+        if self.allowed_for_session {
+            lost.push("what you allowed for the session".into());
+            body.push("In a mode that asks, Claude asks about that again.".into());
+        }
+        if self.folder_added {
+            lost.push("folders added with /add-dir".into());
+            body.push("Add a folder again if Claude still needs it.".into());
+        }
+        (!lost.is_empty()).then(|| {
+            notice_item(
+                format!("restart-ended:{}", uuid::Uuid::new_v4()),
+                &format!("The switch to {} ended {}", mode_label(), listed(&lost)),
+                body.join("\n\n"),
+            )
+        })
+    }
+
+    /// Notes a folder the person's message `id` gives Claude for the session.
+    pub(super) fn note_folder_added(&mut self, id: &str) {
+        let adds = self.submissions.get(id).is_some_and(|submission| {
+            let mut words = submission.input.preview.text.split_whitespace();
+            words.next() == Some("/add-dir") && words.next().is_some()
+        });
+        if adds && self.commands.iter().any(|known| known.name == "add-dir") {
+            self.folder_added = true;
+        }
+    }
+
     /// Forgets what belongs to the process that ends, and keeps the
     /// conversation and the person's choices for it.
     fn leave_process(&mut self) {
-        self.schedule.process_ended();
         reset!(
             self,
             keep: [
@@ -408,6 +571,7 @@ impl Claude {
                 restarted_agents,
                 agent_calls,
                 addressed_agents,
+                refused_agents,
                 agent_task_calls,
                 ended_agents,
                 superseded_agents,
@@ -465,6 +629,8 @@ impl Claude {
                 submissions,
                 queued,
                 bypass_awaited,
+                allowed_for_session,
+                folder_added,
                 restart_notice,
                 background_reported,
                 awaiting_courier,

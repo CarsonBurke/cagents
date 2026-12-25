@@ -5,7 +5,8 @@
 # While fixture-first-turn-seconds holds a whole number of seconds, the first
 # turn instead finishes by itself that long after it starts, as real work
 # does, unless it is interrupted first. While fixture-turn-seconds holds one,
-# every turn does so.
+# every turn does so. While fixture-hold-turn exists, such a turn whose time is
+# up goes on until the file is removed.
 set -eu
 . "$(dirname -- "$(readlink -f -- "$0")")/lib/fixture-home.sh"
 require_fixture_home CLAUDE_CONFIG_DIR
@@ -1599,6 +1600,11 @@ next_frame() {
     while [ -n "$settle_at" ]; do
         now=${EPOCHREALTIME/./}
         remaining=$((settle_at - now))
+        if [ "$remaining" -le 0 ] && [ -e "$config/fixture-hold-turn" ]; then
+            # Held until whoever made the file has seen what it waits for.
+            settle_at=$((now + 50000))
+            continue
+        fi
         if [ "$remaining" -le 0 ]; then
             settle_first_turn
             break

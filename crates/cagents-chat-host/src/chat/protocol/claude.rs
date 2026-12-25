@@ -1395,6 +1395,11 @@ struct Claude {
     /// refused it: the conversation goes on in a new one once it is at rest.
     /// Only their own choice sets it; what the session reports never does.
     bypass_awaited: bool,
+    /// The person allowed something for the session, which this process alone
+    /// remembers.
+    allowed_for_session: bool,
+    /// They gave it a folder with `/add-dir`, which it remembers likewise.
+    folder_added: bool,
     /// The notice that says the restart waits for background work.
     restart_notice: Option<String>,
     /// When the restart may go ahead after background work ended; see

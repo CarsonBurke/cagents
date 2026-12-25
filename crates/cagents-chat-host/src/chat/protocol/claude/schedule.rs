@@ -27,6 +27,7 @@
 //! `cagents::agent_execution::schedule`) shows the schedule the daemon keeps
 //! instead, and marks the prompts it runs with [`fired_notice`].
 
+use crate::agent::background::Task;
 use crate::chat::{self, DeliveryKind, Item, ItemContent, Role, Schedule, ScheduledJob, Wakeup};
 use cagents::fs_safety::{Root, open_beneath, read_bounded};
 use serde::Deserialize;
@@ -344,13 +345,15 @@ impl Tracker {
         Some(prompt)
     }
 
-    /// The process that kept this schedule has ended, and with it what it
-    /// kept only for itself.
-    pub(super) fn process_ended(&mut self) {
+    /// The process that kept this schedule ends at `now`. Returns what it
+    /// had yet to run.
+    pub(super) fn process_ended(&mut self, now: u64) -> Schedule {
+        self.prune(now);
         self.calls.clear();
         self.jitter.clear();
         let ended = std::mem::take(&mut self.schedule);
         self.changed |= !ended.jobs.is_empty() || ended.wakeup.is_some();
+        ended
     }
 
     /// The schedule, if it changed since it was last taken.
@@ -392,6 +395,48 @@ impl Tracker {
             self.changed = true;
         }
     }
+}
+
+/// Each prompt of `schedule` the jobs `wanted` names and its wakeup run, with
+/// when, in a line.
+pub(super) fn described(
+    schedule: &Schedule,
+    now: u64,
+    wanted: impl Fn(&ScheduledJob) -> bool,
+) -> Vec<String> {
+    let line = |when: String, prompt: &str| {
+        let prompt = Task::new(None, prompt, false).label;
+        match (when.is_empty(), prompt.is_empty()) {
+            (false, false) => format!("{when}: {prompt}"),
+            (true, false) => prompt,
+            (false, true) => when,
+            (true, true) => "A prompt".into(),
+        }
+    };
+    let at = |at: u64| chat::schedule::when(at, now);
+    schedule
+        .jobs
+        .iter()
+        .filter(|job| wanted(job))
+        .map(|job| {
+            let when = if !job.description.is_empty() {
+                job.description.clone()
+            } else if job.recurring {
+                chat::schedule::describe(&job.cron)
+            } else {
+                job.next_at.map(at).unwrap_or_default()
+            };
+            line(when, &job.prompt)
+        })
+        .chain(schedule.wakeup.iter().map(|wakeup| {
+            let what = if wakeup.reason.is_empty() {
+                &wakeup.prompt
+            } else {
+                &wakeup.reason
+            };
+            line(at(wakeup.at), what)
+        }))
+        .collect()
 }
 
 fn durable_tasks(cwd: &Path) -> Option<Vec<Value>> {

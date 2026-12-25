@@ -1729,9 +1729,12 @@ impl Actor {
             IdleClose::AccountSwitch(_) | IdleClose::Default
         ) && self.adapter.mode_pending()
         {
-            // The conversation goes on in the mode it shows. The answer
-            // changes that, and the switch can be asked for from there.
-            Ok(IdleCloseOutcome::Changed)
+            match self.adapter.mode_wait() {
+                Some(wait) => decline(format!("{wait}{IDLE_CLOSE_HELD}")),
+                // The conversation goes on in the mode it shows. The answer
+                // changes that, and the switch can be asked for from there.
+                None => Ok(IdleCloseOutcome::Changed),
+            }
         } else if state.generation == request.generation
             && retirement
             && self.native_holder.is_some()

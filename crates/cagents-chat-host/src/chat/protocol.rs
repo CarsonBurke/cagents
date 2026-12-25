@@ -1055,6 +1055,11 @@ pub trait Adapter: Send {
     fn mode_pending(&self) -> bool {
         false
     }
+    /// What such a mode waits for, and what the person can do about it, where
+    /// that can take long: a sentence that goes on with what it then allows.
+    fn mode_wait(&self) -> Option<String> {
+        None
+    }
     /// The first pending outcome that can settle without another frame.
     fn outcome_deadline(&self) -> Option<Instant> {
         None

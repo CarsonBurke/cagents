@@ -47,8 +47,10 @@ fn an_open_claude_chat_goes_on_in_a_process_launched_in_bypass() {
     fs::write(root.join(".cagents-fixture-root"), "").unwrap();
     let config = root.join("config");
     fs::create_dir(&config).unwrap();
-    // The first turn runs long enough to choose the mode during it.
-    fs::write(config.join("fixture-first-turn-seconds"), "3\n").unwrap();
+    // The first turn ends once the mode was chosen during it.
+    fs::write(config.join("fixture-first-turn-seconds"), "0\n").unwrap();
+    let hold = config.join("fixture-hold-turn");
+    fs::write(&hold, "").unwrap();
     let record = root.join("launches");
     fs::write(&record, "").unwrap();
     let fixture =
@@ -147,6 +149,7 @@ exec "$FIXTURE" "$@"
     });
     assert_eq!(waiting.permission_mode.as_deref(), Some("manual"));
     assert_eq!(launches(&record).len(), 1);
+    fs::remove_file(&hold).unwrap();
 
     let switched = eventually(&handle, |snapshot| {
         snapshot.ready

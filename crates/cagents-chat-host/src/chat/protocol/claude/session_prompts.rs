@@ -571,6 +571,7 @@ impl Claude {
             };
             if let Some(mode) = approved {
                 self.permission_mode(&mode, true, &mut step);
+                self.mode_chosen(&mode, &mut step);
             }
             self.retire(id, &mut step);
             return Ok(step);
@@ -669,6 +670,7 @@ impl Claude {
             });
             self.permission_denied(denial["parent_tool_use_id"].as_str(), &denial, &mut step)?;
         }
+        self.allowed_for_session |= action == "allow_session";
         self.retire(id, &mut step);
         Ok(step)
     }

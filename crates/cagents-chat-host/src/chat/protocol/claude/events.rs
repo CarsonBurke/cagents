@@ -365,6 +365,9 @@ impl Claude {
                 held_for_restart,
                 // The person's choice for the session, which goes on.
                 bypass_awaited,
+                // Granted to the process, which goes on too.
+                allowed_for_session,
+                folder_added,
                 background_reported,
             ],
             // The rest is the discarded conversation's.
@@ -1589,6 +1592,7 @@ impl Claude {
                         if matches!(state, "started" | "completed")
                             && self.submissions.contains_key(id)
                         {
+                            self.note_folder_added(id);
                             self.accept_user_prompt(id, &mut step);
                         }
                         // A courier message is delivered as it starts; one
