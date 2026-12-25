@@ -62,7 +62,7 @@ jobs:
       - name: Check repository formatting
         run: |
           python3 -I -B tests/check_format.py FormatCheck.test_workspace_inventory
-          scripts/check-format
+          scripts/check-format --all
 
       - name: Check selected IPC source contract
         env:
@@ -100,7 +100,10 @@ jobs:
       # Several units run at once. They run even when a source check failed, so
       # one run reports every failure. `exec` lets a cancellation, which reaches
       # only the step's own process, stop the units and print what they said.
+      # GitHub cancels a job at its limit, and main's sentinel takes a cancelled run
+      # for one replaced by a newer. A step that runs out of time fails its job.
       - name: Run this job's suites
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && steps.plan.outputs.units != '[]' }}
         env:
           UNITS: ${{ steps.plan.outputs.units }}

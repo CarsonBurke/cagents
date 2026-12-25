@@ -159,7 +159,8 @@ fn repository(
         let service = RepositoryService::new("git", std::sync::Arc::new(MentionExecutor(peer)));
         run(request, &service, selected.as_ref(), &cancellation)
     } else if let Some(executor) = limits {
-        let service = RepositoryService::new("git", std::sync::Arc::new(executor));
+        let service =
+            RepositoryService::new("git", std::sync::Arc::new(executor)).with_shell_tools();
         run(request, &service, selected.as_ref(), &cancellation)
     } else {
         run(

@@ -34,14 +34,15 @@ impl LineEnding {
         }
     }
 
-    /// The ending that `text`, which follows a paragraph of rich text, begins
-    /// with. The information separators (U+001C to U+001E) end one too and
+    /// The ending that `separator`, the text between two paragraphs of rich
+    /// text, is. The information separators (U+001C to U+001E) end one too and
     /// are recorded as `Lf`, which is as long.
-    pub(crate) fn of_paragraph(text: &str) -> Self {
-        match text.chars().next() {
-            Some('\r') => Self::Cr,
-            Some('\u{85}') => Self::NextLine,
-            Some('\u{2029}') => Self::ParagraphSeparator,
+    pub(crate) fn of_paragraph(separator: &str) -> Self {
+        match separator {
+            "\r\n" => Self::CrLf,
+            "\r" => Self::Cr,
+            "\u{85}" => Self::NextLine,
+            "\u{2029}" => Self::ParagraphSeparator,
             _ => Self::Lf,
         }
     }

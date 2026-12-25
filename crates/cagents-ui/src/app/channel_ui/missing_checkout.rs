@@ -490,9 +490,6 @@ impl Cagents {
                     .into(),
             ),
             footer,
-            // Its own padding rather than the bars' fixed row: beside the
-            // panes it may be narrow enough to wrap.
-            false,
         )
     }
 }

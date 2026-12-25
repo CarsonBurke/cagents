@@ -6,7 +6,8 @@ use cagents_ui_kit::notifications_ui;
 #[derive(Debug, Clone)]
 pub enum Action {
     Observed(notifications_ui::Action),
-    Focus(notifications_ui::Action),
+    /// The observer took in what is in front, or what was read.
+    Focus,
     Verified {
         request: ReviewRequest,
         result: Result<(), String>,
@@ -20,6 +21,8 @@ pub(super) struct State {
     snapshot: notifications::Snapshot,
     pending: Option<ReviewRequest>,
     verifying: bool,
+    /// Failures in a row to pass on the review requests this window found.
+    pub report_outage: notifications_ui::Outage,
 }
 
 impl Editor {
@@ -36,11 +39,13 @@ impl Editor {
         let task = match action {
             Action::Observed(notifications_ui::Action::Snapshot(snapshot)) => {
                 self.notifications.snapshot = snapshot;
+                self.set_notice(NoticeSource::ReviewWatch, None);
                 Task::none()
             }
             Action::Observed(notifications_ui::Action::Activated(Target::PullRequest(request))) => {
                 self.notifications.pending = Some(request);
                 self.notifications.verifying = false;
+                self.set_notice(NoticeSource::RequestedReview, None);
                 self.open_requested_review()
             }
             Action::Observed(notifications_ui::Action::Activated(
@@ -53,10 +58,23 @@ impl Editor {
             Action::Observed(notifications_ui::Action::ActivateWindow(token)) => {
                 self.raise_window(token)
             }
-            Action::Observed(notifications_ui::Action::Failed(error))
-            | Action::Focus(notifications_ui::Action::Failed(error))
-            | Action::Reported(Err(error)) => {
-                self.notice = Some(format!("Review alerts: {error}"));
+            Action::Observed(notifications_ui::Action::Failed(error)) => {
+                self.announce(NoticeSource::ReviewWatch, format!("Review alerts: {error}"));
+                Task::none()
+            }
+            Action::Reported(Err(error)) => {
+                // As for the watch: a restarting daemon is not worth a notice.
+                tracing::warn!(%error, "review requests were not reported");
+                if self
+                    .notifications
+                    .report_outage
+                    .failed(std::time::Instant::now())
+                {
+                    self.set_notice(
+                        NoticeSource::ReviewReport,
+                        Some(format!("Review alerts: {error}")),
+                    );
+                }
                 Task::none()
             }
             Action::Verified { request, result } => {
@@ -66,13 +84,21 @@ impl Editor {
                 self.notifications.verifying = false;
                 if let Err(error) = result {
                     self.notifications.pending = None;
-                    self.notice = Some(format!("Review alerts: {error}"));
+                    self.set_notice(
+                        NoticeSource::RequestedReview,
+                        Some(format!("Review alerts: {error}")),
+                    );
                     Task::none()
                 } else {
                     self.open_verified_review(request)
                 }
             }
-            Action::Reported(Ok(())) | Action::Focus(_) => Task::none(),
+            Action::Reported(Ok(())) => {
+                self.notifications.report_outage = Default::default();
+                self.set_notice(NoticeSource::ReviewReport, None);
+                Task::none()
+            }
+            Action::Focus => Task::none(),
         };
         Task::batch([next, task])
     }
@@ -88,6 +114,21 @@ impl Editor {
             .map(|tab| tab.id)
     }
 
+    /// Dismissing the notice that a review alert waits for its repository
+    /// gives up on the alert too, or opening that repository much later would
+    /// jump to it.
+    pub(super) fn dismiss_requested_review(&mut self) {
+        if self
+            .sourced_notices
+            .remove(&NoticeSource::RequestedReview)
+            .is_some()
+        {
+            self.notifications.pending = None;
+        }
+    }
+
+    /// Runs after every message, so that the alert opens as soon as its
+    /// repository does.
     pub(super) fn open_requested_review(&mut self) -> Task<Message> {
         let Some(request) = self.notifications.pending.as_ref() else {
             return Task::none();
@@ -96,11 +137,15 @@ impl Editor {
             return Task::none();
         }
         if self.requested_review_tab(request).is_none() {
-            self.notice = Some("Open this review's repository to continue. The alert will be checked against your current GitHub account before opening.".into());
+            // The saved tabs may be about to bring it back.
+            if !self.restoring_session {
+                self.announce(NoticeSource::RequestedReview, "Open this review's repository to continue. The alert will be checked against your current GitHub account before opening.".into());
+            }
             return Task::none();
         }
-        self.notifications.verifying = true;
         let request = request.clone();
+        self.notifications.verifying = true;
+        self.set_notice(NoticeSource::RequestedReview, None);
         let checked = request.clone();
         iced::Task::perform(notifications::review::verify(checked), move |result| {
             Message::Notification(Action::Verified {
@@ -136,7 +181,7 @@ impl Editor {
             .notifications
             .observer
             .acknowledge(ids)
-            .map(|action| Message::Notification(Action::Focus(action)))
+            .map(|_| Message::Notification(Action::Focus))
             .map(cosmic::Action::App);
         Task::batch([
             focus,
@@ -154,7 +199,7 @@ impl Editor {
             return self.open_requested_review();
         }
         if let Err(error) = self.notifications.observer.start() {
-            self.notice = Some(format!("Review alerts: {error}"));
+            self.announce(NoticeSource::ReviewWatch, format!("Review alerts: {error}"));
             return self.open_requested_review();
         }
         let report = if requests.is_empty() {
@@ -202,7 +247,7 @@ impl Editor {
             self.notifications.observer.focus(target),
             self.notifications.observer.acknowledge(read),
         ])
-        .map(|action| Message::Notification(Action::Focus(action)))
+        .map(|_| Message::Notification(Action::Focus))
         .map(cosmic::Action::App)
     }
 }

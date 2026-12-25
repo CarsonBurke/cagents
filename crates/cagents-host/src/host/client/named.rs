@@ -18,11 +18,11 @@ use crate::terminal_ipc::named::{
     Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
     PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
     ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent,
-    StartAgentReply, StartAttached, StartAttachedReply, StewardQueue, StewardQueueReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply, WorktreeCreation,
+    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
+    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
+    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
+    UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -215,6 +215,7 @@ fn dispatch(
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
         Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
+        Some(SendOnce::CAPABILITY) => agents::send_once(host, client_id, stream, frame, proof),
         Some(AgentStandings::CAPABILITY) => agents::standings(host, client_id, frame, proof),
         Some(AgentsLost::CAPABILITY) => agents::lost(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
@@ -283,6 +284,16 @@ fn dispatch(
             let WorktreeCreation(request) = payload::<WorktreeCreation>(frame)?;
             let answer = worktree_creation::answer(host, client_id, stream, &request)?;
             reply::<WorktreeCreation>(frame, proof, answer, Vec::new())
+        }
+        Some(WatchFiles::CAPABILITY) => {
+            let WatchFiles(request) = payload::<WatchFiles>(frame)?;
+            let answer = device_files::watch(host, client_id, stream, &request)?;
+            reply::<WatchFiles>(frame, proof, answer, Vec::new())
+        }
+        Some(SearchFiles::CAPABILITY) => {
+            let SearchFiles(request) = payload::<SearchFiles>(frame)?;
+            let answer = device_files::search(host, client_id, stream, &request)?;
+            reply::<SearchFiles>(frame, proof, answer, Vec::new())
         }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)

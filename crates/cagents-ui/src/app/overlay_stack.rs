@@ -223,6 +223,13 @@ impl Cagents {
         self.any_modal_matching(|layer| layer != ModalLayer::TerminalClose)
     }
 
+    /// Whether a dialog keeps a message on its way out from going. The one
+    /// that says why the window can't close yet doesn't: it may be waiting
+    /// for that very message.
+    pub(super) fn modal_holds_sends(&self) -> bool {
+        self.any_modal_matching(|layer| layer != ModalLayer::TransientWorkClose)
+    }
+
     pub(super) fn other_modal_is_open(&self) -> bool {
         self.any_modal_matching(|layer| layer != ModalLayer::UpdateConfirmation)
     }
@@ -777,14 +784,30 @@ impl Cagents {
                 );
             }
         }
+        let (title, detail) = if let Some(blocker) = self.window_close_transient_blocker() {
+            ("Keep unsaved work before closing", Cow::Borrowed(blocker))
+        } else if let Some(lost) = self.unsent_changes_at_close() {
+            controls.push(
+                crate::ui_controls::button::destructive("Close anyway")
+                    .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                    .on_press(Message::DiscardUnsentChangesAndClose(
+                        self.dialogs.automation_close_generation,
+                    ))
+                    .into(),
+            );
+            ("Close before your changes are saved?", Cow::Owned(lost))
+        } else {
+            (
+                "Keep unsaved work before closing",
+                Cow::Borrowed("The pending work is complete. Cancel this dialog and close again."),
+            )
+        };
         Some(dialog_ui::overlay(
             dialog_ui::confirmation_surface(
                 dialog_ui::Question::CloseWithUnsavedWork,
                 widget::column::with_children(vec![
-                    design::title("Keep unsaved work before closing").into(),
-                    notice_detail(self.window_close_transient_blocker().unwrap_or(
-                        "The pending work is complete. Cancel this dialog and close again.",
-                    )),
+                    design::title(title).into(),
+                    notice_detail(detail),
                 ])
                 .spacing(space::M),
                 widget::row::with_children(controls)
@@ -866,9 +889,13 @@ impl Cagents {
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .into(),
         ];
-        if let Some(error) = runtime.save_error() {
+        for reason in runtime
+            .newer_on_disk()
+            .into_iter()
+            .chain(runtime.save_error())
+        {
             rows.push(
-                design::body(error.to_owned())
+                design::body(reason.to_owned())
                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                     .into(),
             );
@@ -881,9 +908,10 @@ impl Cagents {
                     .into(),
             );
         }
+        let save = runtime.closing_save();
         let save_message = runtime
             .can_save()
-            .then_some(if runtime.save_replaces_disk() {
+            .then_some(if save == ClosingSave::Overwrite {
                 Message::OverwriteAndCloseRepository(card)
             } else {
                 Message::SaveAndCloseRepository(card)
@@ -903,9 +931,12 @@ impl Cagents {
             );
         }
         controls.push(
-            crate::ui_controls::button::primary("Save and close")
-                .instead("Overwrite and close", runtime.save_replaces_disk())
-                .instead("Retry save and close", runtime.has_durability_warning())
+            crate::ui_controls::button::primary(ClosingSave::Save.label())
+                .instead(
+                    ClosingSave::Overwrite.label(),
+                    save == ClosingSave::Overwrite,
+                )
+                .instead(ClosingSave::Retry.label(), save == ClosingSave::Retry)
                 .id(dirty_close_control_id(card, DirtyCloseControl::Save))
                 .on_press_maybe(save_message)
                 .into(),

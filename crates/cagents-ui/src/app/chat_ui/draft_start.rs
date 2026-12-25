@@ -1195,7 +1195,7 @@ impl Cagents {
                     .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into())),
             );
         }
-        if self.modal_is_open() {
+        if self.modal_holds_sends() {
             return Some((SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL.into()));
         }
         self.workspace_holds_chat_start(target.card)
@@ -1403,6 +1403,7 @@ impl Cagents {
         };
         if !self.refresh_ui.focused
             || !self.card_holds_keyboard(target.card)
+            || self.landed_on(target.card)
             || runtime.target != target
             || runtime.session != *source
             || !runtime.choosing()
@@ -1554,7 +1555,7 @@ impl Cagents {
         }
         if self.shared_views.reopening.is_some()
             || !message_matches
-            || self.modal_is_open()
+            || self.modal_holds_sends()
             || (pending.automatic_account && self.window_exit.update_prepared)
         {
             self.release_draft_start_capture(target.card);
@@ -2085,7 +2086,7 @@ impl Cagents {
             return self.chat_send_step(
                 target,
                 command,
-                Carrying::Followups(ids, message),
+                Carrying::Followups(ids, Box::new(message)),
                 None,
                 LatestReader::Follow,
             );
@@ -2669,6 +2670,12 @@ impl Cagents {
         {
             return Task::none();
         }
+        if runtime.goes_to_own_message() {
+            return self.go_on_to_own_message(target);
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
         let scroll = runtime.settled_history_scroll();
         let edge = runtime.scroll_memory.edge(None);
         // A hidden pane with follow-ups still receives updates. Otherwise
@@ -2714,7 +2721,11 @@ impl Cagents {
         {
             return Task::none();
         }
-        let page = match runtime.deferred_page.take() {
+        // One who has gone elsewhere reads on there, beside what is loaded.
+        let deferred = runtime.deferred_page.take().filter(|page| {
+            *page != HistoryNavigation::CatchUp || runtime.scroll_memory.catching_up()
+        });
+        let page = match deferred {
             Some(page) => page,
             // A reader held at the start while its history is fetched is
             // what asks for the next page. A refresh, a reconnect or a
@@ -2749,13 +2760,18 @@ impl Cagents {
                 self.handle_chat_action(Action::Latest(target))
             }
             // The fetch survives Home, Find, or a wheel; its original snap does not.
-            HistoryNavigation::Latest if runtime.needs_latest_history() => self.chat_send_step(
-                target,
-                Command::Refresh,
-                Carrying::Nothing,
-                None,
-                LatestReader::Preserve,
-            ),
+            HistoryNavigation::Latest | HistoryNavigation::CatchUp
+                if runtime.needs_latest_history() =>
+            {
+                self.chat_send_step(
+                    target,
+                    Command::Refresh,
+                    Carrying::Nothing,
+                    None,
+                    LatestReader::Preserve,
+                )
+            }
+            HistoryNavigation::CatchUp => Task::none(),
             // Home since: the reader waits at the start instead.
             HistoryNavigation::Latest if edge != Some(scroll::Edge::Start) => Task::none(),
             HistoryNavigation::NewerEdge
@@ -2854,41 +2870,6 @@ impl Cagents {
         }
     }
 
-    /// Scrolls `session`'s open conversation to the transcript item `item`,
-    /// when its loaded window holds that item; whether it did.
-    pub(in crate::app) fn reveal_transcript_item(
-        &mut self,
-        session: TerminalId,
-        item: &str,
-    ) -> Option<Task<Message>> {
-        let (target, index, id) = self.cards.values().find_map(|runtime| {
-            let CardRuntime::Chat(runtime) = runtime else {
-                return None;
-            };
-            if runtime.session.id != session {
-                return None;
-            }
-            let (offset, id) = runtime
-                .window_items()
-                .enumerate()
-                .find_map(|(offset, row)| {
-                    let id = runtime.snapshot.items[row].id.as_str();
-                    (chat::TranscriptPart::parse(id).map_or(id, |part| part.item) == item)
-                        .then(|| (offset, id.to_owned()))
-                })?;
-            Some((
-                runtime.target,
-                runtime.snapshot.history.before + u64::try_from(offset).ok()?,
-                id,
-            ))
-        })?;
-        // It lands on the item, not on the line of a fold holding it.
-        if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.open_fold_holding(&id);
-        }
-        Some(self.seek_history(target, index, Some(0.0)))
-    }
-
     /// Moves the transcript window to the conversation's item at `index`,
     /// unless that is where it is already being moved.
     pub(super) fn seek_history(
@@ -2950,8 +2931,9 @@ impl Cagents {
     ) -> Task<Message> {
         // A draft says itself why it wasn't sent, and a first message's step
         // is not the person's press.
-        let pressed =
-            (step.is_none() && matches!(carrying, Carrying::Nothing)).then(|| command.clone());
+        let pressed = (step.is_none()
+            && matches!(carrying, Carrying::Nothing | Carrying::Again(_)))
+        .then(|| command.clone());
         let sent = self.enqueue_chat_command(target, command, carrying, step, latest_reader);
         if sent.is_none()
             && let Some(command) = pressed
@@ -3009,6 +2991,7 @@ impl Cagents {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.idle_resume = Some((attempted, pending));
+                let _ = runtime.present();
             }
         } else {
             self.say_wake_refused(target, &pending);
@@ -3034,10 +3017,13 @@ impl Cagents {
                     // box, or it was edited: what it holds now is not what
                     // was sent.
                     None => {
-                        if let Some(runtime) = self.chat_runtime_mut(target)
-                            && runtime.composer_has_draft()
+                        if self
+                            .chat_runtime(target)
+                            .is_some_and(Runtime::composer_has_draft)
                         {
-                            runtime.note_attempt(
+                            return self.decline_send(
+                                target,
+                                SendRefusal::StaleComposer,
                                 "This chat is back, but the message box changed meanwhile. Check it, then send.",
                             );
                         }
@@ -3280,9 +3266,12 @@ impl Cagents {
         }
         match carrying {
             Carrying::Nothing => {}
-            Carrying::Followups(ids, message) => pending.carry_followups(ids, message),
-            Carrying::Again(outgoing) => {
-                pending.outgoing = Some(outgoing);
+            Carrying::Followups(ids, message) => pending.carry_followups(ids, *message),
+            Carrying::Again(key) => {
+                pending.outgoing = runtime
+                    .commands
+                    .take_unconfirmed(key)
+                    .map(|(outgoing, _)| outgoing);
                 runtime.prepare_local_prompt();
             }
             Carrying::Draft => {

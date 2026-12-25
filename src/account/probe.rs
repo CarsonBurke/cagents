@@ -898,6 +898,31 @@ pub fn shell_search_path() -> Option<OsString> {
         .or_else(|| SHELL_PATH.get().cloned().flatten())
 }
 
+/// The `PATH` for what Git runs in the person's name, such as a hook: what
+/// only this process's own names, then the shell's, if it has been read.
+pub fn shell_tool_path() -> Option<OsString> {
+    login_path::added_to_own(std::env::var_os("PATH").as_deref(), &shell_search_path()?)
+}
+
+/// Reads the shell's `PATH` unless it has been, for [`shell_tool_path`].
+/// Waits seconds for a shell that hangs, and panics when called from async
+/// code, so call it only on a thread of its own or in `spawn_blocking`.
+pub fn ask_shell() {
+    // What a test's Git runs is found on the `PATH` the test was given.
+    if shell_asked() || crate::test_binary::is_test_binary() {
+        return;
+    }
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => {
+            runtime.block_on(search_path());
+        }
+        Err(error) => tracing::warn!(%error, "could not ask the shell for its PATH"),
+    }
+}
+
 /// Re-read shell startup for setup discovery and fresh native launches.
 /// Concurrent requests share one result and failures keep the last usable path.
 pub async fn refresh_search_path() -> Option<OsString> {
@@ -2254,7 +2279,7 @@ fn finish_claude_probe(
             )),
             // Most likely the service, not the account: retried with
             // backoff while the figures already on screen stay.
-            None => Err("Claude Code could not read usage just now"),
+            None => Err(super::claude::USAGE_UNREAD),
         },
     };
     let mut snapshot = match read {
@@ -2542,7 +2567,7 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, Fa
                 "This version of Codex does not report usage",
                 observed_at,
             )),
-            None => Err("Codex could not read usage just now"),
+            None => Err(super::codex::USAGE_UNREAD),
         },
     };
     let mut snapshot = match read {

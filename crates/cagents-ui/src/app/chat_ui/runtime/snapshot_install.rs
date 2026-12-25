@@ -7,8 +7,17 @@ impl Runtime {
         self.prepare_local_prompt();
         self.refresh_session();
         self.refresh_snapshot();
+        // They see all of it now, so what comes next comes in sight.
+        if self.is_visible()
+            && self.reader().is_some_and(|handle| !handle.is_behind())
+            && self.shows_publication()
+        {
+            self.scroll_memory.look_away(None);
+        }
         self.release_refused_send();
         self.settle_draft_echo();
+        // The draft they join may have waited for that.
+        self.put_answers_back();
     }
 
     /// [`Self::refresh`] unless the client's publication is the one already
@@ -133,7 +142,9 @@ impl Runtime {
                 .retain(|stop| stop.scheduled(&snapshot.schedule, now));
         }
         if !self.presents() {
+            self.settle_recalls(&snapshot);
             self.observe_plan(&snapshot);
+            self.keep_answers_of_gone_questions(&snapshot);
             self.release_transcript_presentation();
             self.settle_commands(&snapshot, false);
             Arc::make_mut(&mut snapshot).evict_transcript();
@@ -163,7 +174,7 @@ impl Runtime {
     /// installed snapshot's plan was pinned. Uses the host's `plan_turn` when
     /// reported, falling back to local change tracking for older daemons.
     pub(in crate::app) fn observe_plan(&mut self, snapshot: &Snapshot) -> bool {
-        let pinned = view::pinned_plan(&self.snapshot, self.plan_turn).is_some();
+        let pinned = self.snapshot.pinned_plan(self.plan_turn).is_some();
         if let Some(turn) = snapshot.plan_turn {
             self.plan_turn = turn;
         } else if snapshot.plan != self.snapshot.plan {
@@ -306,6 +317,28 @@ impl Runtime {
                     }))
         {
             self.unseen_activity = true;
+        }
+        // One the end left at the first line of a long message reads on from
+        // there as one who scrolled away does, so what comes after it must not
+        // push it out of the window. Out of their sight the chat moves on.
+        if let Some(rest) = self.scroll_memory.resting() {
+            let went_on = view::went_on_since(&snapshot, &rest.message);
+            if let Some(seen) = &rest.away {
+                if went_on != Some(false) && view::arrived_since(&snapshot, seen) {
+                    self.scroll_memory.catch_up();
+                    // Held for them to read in, the window stayed behind.
+                    if self.window_held || snapshot.has_later {
+                        self.deferred_page = Some(HistoryNavigation::CatchUp);
+                    }
+                }
+            } else if went_on == Some(true)
+                && self.is_visible()
+                && !self.window_held
+                && !snapshot.has_later
+                && !self.disconnected
+            {
+                self.defer_history_hold();
+            }
         }
         self.history
             .refresh(self.session.launch.provider, &snapshot.items);
@@ -545,8 +578,7 @@ impl Runtime {
                 }
             }
         }
-        self.answers
-            .retain(|(id, _), _| snapshot.requests.iter().any(|request| &request.id == id));
+        self.keep_answers_of_gone_questions(&snapshot);
         self.denial_notes
             .retain(|id| snapshot.requests.iter().any(|request| &request.id == id));
         for request in &snapshot.requests {
@@ -596,7 +628,7 @@ impl Runtime {
                 .collect();
         }
         let turns = (grouping_dirty
-            || plan_was_pinned != view::pinned_plan(&snapshot, self.plan_turn).is_some()
+            || plan_was_pinned != snapshot.pinned_plan(self.plan_turn).is_some()
             || working_on_newest(&self.snapshot) != working_on_newest(&snapshot)
             || !turn::same_structure(&self.snapshot.items, &snapshot.items)
             || !same_agents(&self.snapshot.subagents, &snapshot.subagents))

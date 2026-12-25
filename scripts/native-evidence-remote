@@ -86,8 +86,9 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   even when it fails on one, and exits with the first
                   failure's status. Both sessions share one native slot when
                   their --limit (900 seconds by default) allows both within
-                  1800 seconds; otherwise each waits for its own. The host's
-                  shots of an earlier run are cleared first. A side whose
+                  1800 seconds; otherwise each waits for its own. An earlier
+                  run's shots are cleared on HOST first and moved to
+                  DIR/earlier here, except those edited here. A side whose
                   steps fail is shot as it stopped, as SIDE-steps-stopped, and
                   shots/steps.tsv records each side's status and the last
                   `drive` command that failed. scripts/evidence-batch runs
@@ -482,8 +483,8 @@ sync_checkout() {
             git -C "$checkout" checkout --quiet --detach --force "$commit"
             git -C "$checkout" clean -fdq
         else
-            git -C "$repository" worktree prune
-            git -C "$repository" worktree add --quiet --detach "$checkout" "$commit"
+            # Forced, in case it was deleted without telling Git.
+            git -C "$repository" worktree add --quiet --force --detach "$checkout" "$commit"
         fi
         # Its Zig pin applies only once mise trusts it; the files are this commit.
         if [ -e "$checkout/mise.toml" ] && command -v mise >/dev/null 2>&1; then
@@ -610,14 +611,17 @@ receive_shots() {
     local archive=$1
     on_host --transfer "$remote_prelude"'
         [ -d "$task/shots" ] || exit 0
-        tar -C "$task/shots" -cf - .
+        taken=()
+        [ ! -f "$task/session/taken" ] || taken=(-C "$task/session" taken)
+        tar -C "$task/shots" -cf - . "${taken[@]}"
     ' >"$archive"
 }
 
 # Brings back the task's shots directory, manifest included. The host's
 # copies land in raw/; one in shots/ is replaced only while it is missing or
 # still what was last brought back, so a shot edited here, such as one with an
-# address masked out, is never overwritten by its original.
+# address masked out, is never overwritten by its original. $task/taken lists
+# those taken since a pair last began.
 fetch_shots() (
     archive=$(mktemp -- "$task/.shots.XXXXXXXX")
     incoming=$(mktemp -d -- "$task/.incoming.XXXXXXXX")
@@ -627,10 +631,31 @@ fetch_shots() (
     # Nothing comes back from a host with no shots yet.
     if [ -s "$archive" ]; then
         "${client[@]}" local tar -C "$incoming" -xf "$archive"
+        [ ! -f "$incoming/taken" ] || mv -- "$incoming/taken" "$task/taken"
         /usr/bin/python3 -I "$tool_root/scripts/native-evidence-shots.py" deliver "$task" "$incoming" ||
             die "could not keep the shots brought back from $host"
     fi
 )
+
+# Forgets, before a pair's first session, what an earlier run took. The host's
+# copies are never edited, so with --together, which reports only its own, they go.
+begin_shots() {
+    on_host "$locked_prelude"'
+        rm -f -- "$task/session/taken"
+        [ "$1" = false ] || rm -rf -- "$task/shots" "$task/raw"
+    ' "$together" || die "could not clear the earlier shots on $host"
+    rm -f -- "$task/taken"
+    [ "$together" = false ] ||
+        /usr/bin/python3 -I "$tool_root/scripts/native-evidence-shots.py" set-aside "$task" ||
+        die "could not set aside the earlier shots in $task"
+}
+
+# Where a pair's shots are, and which of the pictures there it didn't take.
+describe_shots() {
+    local taken=()
+    [ ! -f "$task/taken" ] || mapfile -t taken <"$task/taken"
+    /usr/bin/python3 -I "$tool_root/scripts/native-evidence-shots.py" describe "$task" "${taken[@]}"
+}
 
 # Wait for a complete answer before printing a retriable read's output.
 read_on_host() {
@@ -883,9 +908,14 @@ cmd_clean() {
         fi
         for role in before after tool; do
             checkout=$repository/.worktrees/cev-$name-$role
-            [ ! -e "$checkout" ] || git -C "$repository" worktree remove --force "$checkout"
+            if [ -e "$checkout" ]; then
+                git -C "$repository" worktree remove --force "$checkout"
+            else
+                # Only the record of this one. "worktree prune" drops those of
+                # all missing worktrees, and with them what was staged there.
+                git -C "$repository" worktree remove --force "$checkout" 2>/dev/null || :
+            fi
         done
-        git -C "$repository" worktree prune
         git -C "$repository" for-each-ref --format="%(refname)" "refs/native-evidence/$name/" |
             while IFS= read -r ref; do git -C "$repository" update-ref -d "$ref"; done
         rm -rf -- "$task"
@@ -1072,11 +1102,11 @@ run_pair_together() {
     done
     [ "$((2 * limit))" -le "$slot_seconds" ] || share=false
     status=0
+    begin_shots
     on_host --long "$locked_prelude
 $(app_settings)"'
         export -f evidence verify_build_revision
         export tool task
-        rm -rf -- "$task/shots" "$task/raw"
         run=() share=$1 wait_lock=$2
         shift 2
         if [ "$share" = true ]; then
@@ -1089,8 +1119,8 @@ $(app_settings)"'
         "$(recorded_revision "${sides[0]}")" "$(recorded_revision "${sides[1]}")" "${options[@]}" || status=$?
     fetch_shots
     [ "$status" -eq 0 ] ||
-        die "the pair is not complete (status $status); the shots taken are in $task/shots, and what stopped each side in $task/shots/steps.tsv" "$status"
-    printf 'shots in %s\n' "$task/shots"
+        die "the pair is not complete (status $status); $(describe_shots); what stopped each side is in $task/shots/steps.tsv" "$status"
+    describe_shots
 }
 
 cmd_pair() {
@@ -1183,6 +1213,7 @@ cmd_pair() {
     for index in "${!sides[@]}"; do
         side=${sides[index]}
         build_pair_side "$side"
+        [ "$index" -ne 0 ] || begin_shots
         printf 'running %s on %s\n' "$side" "$host"
         status=0
         on_host --long "$locked_prelude
@@ -1193,10 +1224,10 @@ $side_session" "$side" "$(recorded_revision "$side")" "$(cat -- "$steps")" "$kee
         if [ "$status" -ne 0 ]; then
             local skipped=
             [ "$index" -eq 0 ] && skipped="; the ${sides[1]} side was not built or run"
-            die "the steps failed on the $side side (status $status)$skipped; the shots taken so far are in $task/shots" "$status"
+            die "the steps failed on the $side side (status $status)$skipped; $(describe_shots)" "$status"
         fi
     done
-    printf 'shots in %s\n' "$task/shots"
+    describe_shots
 }
 
 # A pair's job, which a pair, wait or cancel here follows or ends. Its
@@ -1253,7 +1284,8 @@ cmd_pair_job() {
     mkdir -p -- "$job"
     exec {launch}>>"$job/.launch.lock"
     flock "$launch"
-    # What the pair is: its arguments, the sources' contents and its steps.
+    # What the pair is: its arguments, the caller's settings, the sources'
+    # contents and its steps.
     # Asked again for the same while it runs, this follows it rather than
     # refusing.
     local key steps='' argument previous='' identity=()
@@ -1264,7 +1296,7 @@ cmd_pair_job() {
         esac
         previous=$argument
     done
-    key=$({ printf '%s\0' "$PWD" "$(app_settings)" "$@" "${identity[@]}"; [ ! -f "$steps" ] || cat -- "$steps"; } |
+    key=$({ printf '%s\0' "$PWD" "$(app_settings)" "$(compiler_settings)" "$@" "${identity[@]}"; [ ! -f "$steps" ] || cat -- "$steps"; } |
         sha256sum | cut -d' ' -f1)
     if job_process >/dev/null; then
         [ "$(cat -- "$job/key" 2>/dev/null)" = "$key" ] ||

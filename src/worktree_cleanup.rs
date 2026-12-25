@@ -1,11 +1,16 @@
 //! Conservative automatic cleanup and process-owned protection of worktrees.
 //!
 //! The leases themselves are in [`crate::worktree_protection`].
+#[cfg(feature = "host")]
+mod aside;
+
 use crate::worktree_protection::acquire;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use crate::worktree_protection::fixture_protection;
 pub use crate::worktree_protection::protect_root_operation;
+#[cfg(feature = "host")]
+pub use aside::{Survey, recover, survey};
 #[cfg(any(feature = "host", feature = "ui", not(test)))]
 pub(crate) use cagents_repository::worktree_cleanup::protect_operation;
 pub use cagents_repository::worktree_cleanup::{Protection, protect};
@@ -249,27 +254,74 @@ fn cleanup_ref_storage_command(repository: &Path) -> crate::process::CommandSpec
         .git_read(repository, ["config", "--get", "extensions.refStorage"])
 }
 
+/// Git's own check for changed and untracked files. `git worktree remove`
+/// makes one like it.
 #[cfg(feature = "host")]
-fn cleanup_removal_command(
+fn cleanup_status_command(path: &Path) -> crate::process::CommandSpec {
+    crate::repository::RepositoryService::system("git")
+        .git_base(path, false)
+        // Its configuration may hide them.
+        .args(["-c", "status.showUntrackedFiles=all"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["status", "--porcelain", "--ignore-submodules=none"])
+}
+
+/// Removes Git's record of a worktree whose folder has been taken away. Git
+/// isn't told to force it, so it keeps a folder with work in it that comes to
+/// be there in between.
+#[cfg(feature = "host")]
+fn cleanup_retire_command(repository: &Path, path: &Path) -> crate::process::CommandSpec {
+    crate::repository::RepositoryService::system("git")
+        .git_base(repository, false)
+        .args(["-c", "status.showUntrackedFiles=all"])
+        .args(["worktree", "remove", "--"])
+        .arg(path.as_os_str())
+        .output_limits(64 * 1024, 64 * 1024)
+}
+
+/// The record of the worktree whose canonical path is `path`. Git may know it
+/// by a path that leads there through a link.
+#[cfg(feature = "host")]
+fn record_at<'a>(
+    records: &'a [crate::repository::WorktreeRecord],
+    path: &Path,
+) -> Option<&'a crate::repository::WorktreeRecord> {
+    records.iter().find(|record| {
+        record.path == path
+            || crate::project_location::canonicalize_with_missing_tail(&record.path)
+                .is_ok_and(|resolved| resolved == path)
+    })
+}
+
+/// [`cleanup_retire_command`] for the worktree whose canonical path was
+/// `path`, unless Git has no such record any more.
+#[cfg(feature = "host")]
+fn retire(
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
     repository: &Path,
     path: &Path,
-    force: bool,
-    timeout: std::time::Duration,
-) -> crate::process::CommandSpec {
-    let mut command = crate::repository::RepositoryService::system("git")
-        .git_base(repository, false)
-        // Unless forced, Git refuses a worktree with untracked files, but not
-        // where its configuration hides them.
-        .args(["-c", "status.showUntrackedFiles=all"])
-        .args(["worktree", "remove"]);
-    if force {
-        command = command.arg("--force");
+) -> Result<(), String> {
+    let cancellation = crate::process::CancellationToken::new();
+    let registered = || {
+        service
+            .list_worktrees(repository, &cancellation)
+            .map(|records| record_at(&records, path).map(|record| record.path.clone()))
+            .map_err(|error| error.to_string())
+    };
+    let Some(known) = registered()? else {
+        return Ok(());
+    };
+    let command = cleanup_retire_command(repository, &known);
+    let result = service
+        .executor()
+        .execute(&command, &cancellation)
+        .and_then(|output| output.require_success(&command.program));
+    if let Err(error) = result
+        && registered()?.is_some()
+    {
+        return Err(error.reported_detail());
     }
-    command
-        .arg("--")
-        .arg(path.as_os_str())
-        .timeout(timeout)
-        .output_limits(64 * 1024, 64 * 1024)
+    Ok(())
 }
 
 #[cfg(feature = "host")]
@@ -326,10 +378,11 @@ pub enum WindowPolicy {
 /// verified, the independent-editor census, the exclusive directory lease,
 /// and Git's own locks on HEAD and the branch. `verify` runs once the
 /// target's identity is confirmed under those locks; it may still refuse, or
-/// act on the worktree before it goes. Git's locks on packed refs and config
-/// are checked after it. `force` removes
-/// it even with changes, which `verify` must have accounted for; Git gets
-/// `timeout` to delete the tree.
+/// act on the worktree before it goes. It returns a [`survey`] from just
+/// before it read what is in there, so that a write at any time after shows.
+/// Git's locks on packed refs and config are checked after it. The folder is then taken away, and `left` is told
+/// where it is, to refuse if something still uses it. `force` removes it even
+/// with changes, which `verify` must have accounted for.
 ///
 /// Automatic cleanup holds the exclusive control gate through this call,
 /// which `admit` checks for global quiescence. A removal the worktree's own
@@ -340,9 +393,9 @@ pub fn remove_fenced(
     target: FencedTarget,
     windows: WindowPolicy,
     admit: impl FnOnce(&[crate::instance::VerifiedWindow]) -> Result<(), String>,
-    verify: impl FnOnce() -> Result<(), String>,
+    verify: impl FnOnce() -> Result<Survey, String>,
+    left: impl FnOnce(&Path) -> Result<(), String>,
     force: bool,
-    timeout: std::time::Duration,
 ) -> Result<crate::repository::RemovedWorktree, String> {
     let launch = crate::instance::worktree_mutation_launch_fence().map_err(|_| {
         "An update or another worktree removal is in progress; retry shortly".to_owned()
@@ -374,8 +427,8 @@ pub fn remove_fenced(
     remove_fenced_checkout(
         target,
         verify,
+        left,
         force,
-        timeout,
         &crate::repository::RepositoryService::system("git"),
     )
 }
@@ -383,19 +436,19 @@ pub fn remove_fenced(
 /// Removes a worktree as [`remove_fenced`] does, for a person who confirmed
 /// what would be lost. It takes no window lease: a window showing the
 /// worktree, theirs included, does not stop its deletion. The caller holds
-/// the worktree's removal reservation, and `verify` rules out other
+/// the worktree's removal reservation, and `verify` and `left` rule out other
 /// processes.
 #[cfg(feature = "host")]
 pub fn remove_confirmed(
     target: FencedTarget,
-    verify: impl FnOnce() -> Result<(), String>,
-    timeout: std::time::Duration,
+    verify: impl FnOnce() -> Result<Survey, String>,
+    left: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<RemovedWorktree, String> {
     remove_fenced_checkout(
         target,
         verify,
+        left,
         true,
-        timeout,
         &crate::repository::RepositoryService::system("git"),
     )
 }
@@ -434,12 +487,17 @@ pub fn running_windows() -> Result<Vec<crate::instance::VerifiedWindow>, String>
     }
 }
 
+/// What was in the worktree's folder is no longer what was checked.
+#[cfg(feature = "host")]
+pub const WRITTEN_MEANWHILE: &str =
+    "Something wrote in the worktree while it was being deleted. Nothing was deleted.";
+
 #[cfg(feature = "host")]
 fn remove_fenced_checkout(
     target: FencedTarget,
-    verify: impl FnOnce() -> Result<(), String>,
+    verify: impl FnOnce() -> Result<Survey, String>,
+    left: impl FnOnce(&Path) -> Result<(), String>,
     force: bool,
-    timeout: std::time::Duration,
     service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
 ) -> Result<RemovedWorktree, String> {
     let path = target.checkout.path();
@@ -486,11 +544,14 @@ fn remove_fenced_checkout(
     {
         return Err("Worktree administrative identity changed".into());
     }
-    verify()?;
+    let locks = std::iter::once(&head).chain(&branch).collect::<Vec<_>>();
+    let mut removal =
+        aside::Removal::begin(&target.common_dir, &target.checkout, &target.admin, &locks)
+            .map_err(|error| format!("The removal can't be recorded: {error}"))?;
+    let checked = verify()?;
     // The repository-wide locks confirm that no ref packing or config write
     // is in flight as the removal commits, then go: the HEAD and branch locks
-    // alone fix the confirmed head while Git deletes the tree, which can take
-    // minutes that other worktrees of the repository need not wait out.
+    // alone fix the confirmed head.
     for name in ["packed-refs", "config"] {
         crate::repository::GitFileLock::acquire(&target.common_dir.join(name))
             .and_then(|lock| lock.check())
@@ -505,31 +566,60 @@ fn remove_fenced_checkout(
         .map_err(|error| error.to_string())?;
     crate::repository::refuse_nested_worktrees(path, &records)?;
     // Git's registration can still name the path after a checkout swap.
-    let command = cleanup_removal_command(&target.repository, path, force, timeout);
     target.ensure_directories_current()?;
-    let result = service
-        .executor()
-        .execute(&command, &cancellation)
-        .and_then(|output| output.require_success(&command.program));
-    if let Err(error) = result {
-        // A timeout does not certify removal. Preserve the UI row unless
-        // both Git's registration and the exact directory are gone.
-        let records = service
-            .list_worktrees(&target.repository, &cancellation)
-            .map_err(|_| error.reported_detail())?;
-        if records.iter().any(|record| record.path == path) {
-            return Err(error.reported_detail());
+    let record = record_at(&records, path)
+        .ok_or("Git no longer lists this worktree. Nothing was deleted.")?;
+    if record.lock.locked {
+        return Err(match &record.lock.reason {
+            Some(reason) => format!(
+                "This worktree is locked: {}. Unlock it with git worktree unlock first.",
+                reason.trim().trim_end_matches('.')
+            ),
+            None => "This worktree is locked. Unlock it with git worktree unlock first.".into(),
+        });
+    }
+    if !force {
+        let command = cleanup_status_command(path);
+        let changes = service
+            .executor()
+            .execute(&command, &cancellation)
+            .and_then(|output| output.require_success(&command.program))
+            .map_err(|error| error.reported_detail())?;
+        if !changes.stdout.is_empty() {
+            return Err("The worktree has changed or untracked files. Nothing was deleted.".into());
         }
-        // Git retires the record even when it can't delete every file.
-        if path.exists() {
-            return Err(format!(
-                "Git removed this worktree but couldn't delete all of its folder. Delete {} \
-                 yourself. Git said: {}",
-                path.display(),
-                error.reported_detail()
-            ));
+        if std::fs::read_dir(target.admin.path().join("modules"))
+            .is_ok_and(|mut modules| modules.next().is_some())
+        {
+            return Err("The worktree has submodules of its own. Nothing was deleted.".into());
         }
     }
+    target.ensure_directories_current()?;
+    removal.set_aside()?;
+    // Nobody can reach the folder by its path any more. What was in it
+    // already, or wrote since it was checked, shows now.
+    let aside = removal.aside();
+    let settled = left(&aside)
+        .and_then(|()| {
+            if aside::survey(&aside)? == checked {
+                Ok(())
+            } else {
+                Err(WRITTEN_MEANWHILE.into())
+            }
+        })
+        .and_then(|()| {
+            removal.decide().map_err(|error| {
+                format!("What the repository keeps of the worktree couldn't be written to disk: {error}. Nothing was deleted.")
+            })
+        })
+        .and_then(|()| {
+            removal.let_go();
+            retire(service, &target.repository, path)
+        });
+    if let Err(reason) = settled {
+        return Err(removal.put_back(&reason));
+    }
+    removal.delete_in_background();
     head.retired_with_directory();
     Ok(crate::repository::RemovedWorktree {
         common_dir: target.common_dir,
@@ -589,7 +679,12 @@ fn initial_editor_protections(runtime: &Path, paths: &[PathBuf]) -> io::Result<V
                 .parent()
                 .ok_or_else(|| io::Error::other("editor path has no parent"))?
         };
-        directories.insert(directory.canonicalize()?);
+        match directory.canonicalize() {
+            Ok(directory) => directories.insert(directory),
+            // Cleanup has nothing to remove there; opening the path reports it.
+            Err(error) if names_nothing(&error) => continue,
+            Err(error) => return Err(unprotected(directory, &error)),
+        };
         if let Ok(target) = absolute.canonicalize()
             && target != absolute
             && !target.is_dir()
@@ -598,10 +693,30 @@ fn initial_editor_protections(runtime: &Path, paths: &[PathBuf]) -> io::Result<V
             directories.insert(parent.to_owned());
         }
     }
-    directories
-        .into_iter()
-        .map(|directory| acquire(runtime, &directory, false))
-        .collect()
+    let mut guards = Vec::with_capacity(directories.len());
+    for directory in directories {
+        match acquire(runtime, &directory, false) {
+            Ok(guard) => guards.push(guard),
+            // The runtime directory can be what is missing, so the folder has
+            // to be gone too.
+            Err(error) if names_nothing(&error) && !directory.is_dir() => {}
+            Err(error) => return Err(unprotected(&directory, &error)),
+        }
+    }
+    Ok(guards)
+}
+
+/// Whether `error` says a path leads to no folder, rather than that the
+/// folder can't be reached.
+fn names_nothing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+fn unprotected(directory: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", directory.display()))
 }
 
 /// Selected scopes and restored editor descriptors remain protected even
@@ -1111,7 +1226,7 @@ mod tests {
         tempfile::tempdir_in(parent).unwrap()
     }
 
-    fn fixture_git(root: &Path) -> std::process::Command {
+    pub(super) fn fixture_git(root: &Path) -> std::process::Command {
         let mut command = std::process::Command::new("git");
         command
             .args(["-c", "core.hooksPath=/dev/null", "-C"])
@@ -1186,7 +1301,7 @@ mod tests {
             },
             repository::RepositoryService,
         };
-        use std::{os::unix::fs::symlink, sync::Arc, time::Duration};
+        use std::{os::unix::fs::symlink, sync::Arc};
 
         struct ChangeCheckout {
             path: PathBuf,
@@ -1261,7 +1376,7 @@ mod tests {
             );
 
             let failure =
-                remove_fenced_checkout(target, || Ok(()), true, Duration::from_secs(30), &service)
+                remove_fenced_checkout(target, || survey(&checkout), |_| Ok(()), true, &service)
                     .unwrap_err();
 
             assert_eq!(failure, "Worktree directory was replaced");
@@ -1276,12 +1391,12 @@ mod tests {
 
     #[cfg(feature = "host")]
     #[test]
-    fn unforced_removal_sees_untracked_files_a_repository_hides() {
+    fn retiring_a_record_keeps_untracked_files_a_repository_hides() {
         use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
 
         let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
             module_path!(),
-            "::unforced_removal_sees_untracked_files_a_repository_hides"
+            "::retiring_a_record_keeps_untracked_files_a_repository_hides"
         )) else {
             return;
         };
@@ -1311,8 +1426,7 @@ mod tests {
             );
         }
         let remove = || {
-            let timeout = std::time::Duration::from_secs(30);
-            let command = cleanup_removal_command(&repository, &checkout, false, timeout);
+            let command = cleanup_retire_command(&repository, &checkout);
             SystemProcessExecutor
                 .execute(&command, &CancellationToken::new())
                 .unwrap()
@@ -1349,12 +1463,7 @@ mod tests {
             let mut removal = request();
             removal.repository = root.join("primary");
             removal.path = root.join("worktree");
-            let command = cleanup_removal_command(
-                &removal.repository,
-                &removal.path,
-                false,
-                std::time::Duration::from_secs(30),
-            );
+            let command = cleanup_retire_command(&removal.repository, &removal.path);
             let removed = crate::process::SystemProcessExecutor
                 .execute(&command, &cancellation)
                 .unwrap();
@@ -1648,6 +1757,48 @@ mod tests {
         );
         drop(guards);
         acquire(runtime.path(), worktree.path(), true).unwrap();
+    }
+
+    #[test]
+    fn independent_editor_startup_skips_only_folders_that_are_gone() {
+        use std::os::unix::fs::symlink;
+        let runtime = fixture_directory();
+        let worktree = fixture_directory();
+        let file = worktree.path().join("notes.txt");
+        std::fs::write(&file, "preserve").unwrap();
+        let guards = initial_editor_protections(
+            runtime.path(),
+            &[
+                worktree.path().join("removed/lib.rs"),
+                // A folder replaced by a file.
+                file.join("lib.rs"),
+                file.join("nested/lib.rs"),
+                file,
+            ],
+        )
+        .unwrap();
+        assert_eq!(guards.len(), 1);
+        assert_eq!(
+            acquire(runtime.path(), worktree.path(), true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(guards);
+
+        // A folder that may still be there is an error that names it.
+        let looped = worktree.path().join("looped");
+        symlink(&looped, &looped).unwrap();
+        let error =
+            initial_editor_protections(runtime.path(), &[looped.join("lib.rs")]).unwrap_err();
+        assert!(error.to_string().contains("/looped: "), "{error}");
+        let _removal = acquire(runtime.path(), worktree.path(), true).unwrap();
+        let error = initial_editor_protections(runtime.path(), &[worktree.path().join("new.txt")])
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        // Nor is a lease that has nowhere to be kept a missing folder.
+        let no_runtime = worktree.path().join("notes.txt");
+        assert!(initial_editor_protections(&no_runtime, &[worktree.path().to_owned()]).is_err());
     }
 
     #[test]
