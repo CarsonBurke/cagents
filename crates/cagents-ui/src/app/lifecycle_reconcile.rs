@@ -1403,6 +1403,14 @@ impl Cagents {
                 );
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
+            BrowserEvent::InUse => {
+                // Its pane says so, with what to do; nothing went wrong that
+                // a notice would add to.
+                let failure = terminal_failure::Failure::BrowserInUse;
+                self.fail_runtime_with(id, failure.message().to_owned(), failure);
+                durable_changed = true;
+                tasks.push(cosmic::task::message(Message::LifecycleSweep));
+            }
             BrowserEvent::ClosedByContent => {
                 tasks.push(cosmic::task::message(Message::PageClosed(id)));
             }

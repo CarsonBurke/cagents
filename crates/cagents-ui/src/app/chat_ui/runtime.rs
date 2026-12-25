@@ -2277,6 +2277,7 @@ impl Runtime {
             opened: Revised::default(),
             settled_folds: HashSet::new(),
             settled_generation: 0,
+            turn_began: None,
             kept_previews: Revised::default(),
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
@@ -2352,6 +2353,7 @@ impl Runtime {
             picker_opener: None,
             history: Default::default(),
             selection_bookmarks: Default::default(),
+            selection_menu_link: Default::default(),
             selection_document: Default::default(),
             denial_inputs: Default::default(),
             scroll: view::Scroll::default(),
@@ -3734,6 +3736,7 @@ impl Runtime {
 
     pub(in crate::app) fn awaits_history_viewport(&self) -> bool {
         self.deferred_hold
+            || self.awaits_own_place()
             || self
                 .deferred_page
                 .is_some_and(|page| page.needs_viewport(self.scroll_memory.edge(None)))

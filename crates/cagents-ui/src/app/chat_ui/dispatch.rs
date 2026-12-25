@@ -1139,6 +1139,10 @@ impl Cagents {
             Action::ProjectTrustChecked(checked) => {
                 return self.project_trust_checked(*checked);
             }
+            Action::ProjectTrustListed(generation, answers) => {
+                self.project_trust_listed(generation, answers);
+                return Task::none();
+            }
             Action::AnswerProjectTrust(target, trusted) => {
                 return self.answer_project_trust(target, trusted);
             }
@@ -3295,6 +3299,7 @@ impl Cagents {
                         runtime.earlier_asked = None;
                         runtime.later_asked = None;
                         runtime.sought = None;
+                        runtime.scroll_memory.no_window_comes();
                         if runtime.deferred_page != Some(HistoryNavigation::Seek) {
                             runtime.scroll_memory.release(scroll::Edge::Start);
                             runtime.scroll_memory.cancel_landing();
@@ -3335,11 +3340,13 @@ impl Cagents {
                             runtime.later_asked = None;
                             runtime.sought = None;
                             runtime.own_message_seek_failed();
+                            runtime.scroll_memory.no_window_comes();
                             // Stop the failed request's own continuation.
                             // A newer gesture still gets to choose the next window.
                             if runtime.deferred_page != Some(HistoryNavigation::Seek) {
                                 runtime.scroll_memory.release(scroll::Edge::Start);
                                 runtime.scroll_memory.cancel_landing();
+                                runtime.scroll_memory.give_up_return();
                                 if runtime.deferred_page == Some(HistoryNavigation::ContinueSeek) {
                                     runtime.deferred_page = None;
                                 }
@@ -3971,21 +3978,18 @@ impl Cagents {
                 let explicit_pressure = self
                     .chat_runtime_mut(target)
                     .and_then(|runtime| images::complete(runtime, &item, attempt, loaded));
-                if let Some(mut missing) = explicit_pressure {
+                if let Some(missing) = explicit_pressure {
                     // Explicit reader interest outranks automatic previews in
                     // other panes too. Their live widget/gallery clones keep
                     // their leases until redraw or close actually retires them.
-                    missing = self.release_unseen_figures(missing, Some(target));
-                    for card in self.cards.values_mut() {
-                        if let CardRuntime::Chat(runtime) = card
-                            && runtime.target != target
-                        {
-                            missing = images::evict_ready(runtime, missing);
-                            if missing == 0 {
-                                break;
-                            }
+                    let missing = self.release_unseen_figures(missing, Some(target));
+                    let others = self.cards.values_mut().filter_map(|card| match card {
+                        CardRuntime::Chat(runtime) if runtime.target != target => {
+                            Some(&mut **runtime)
                         }
-                    }
+                        _ => None,
+                    });
+                    images::make_room(others, missing);
                 }
             }
             Action::OpenImageExternally(target, row) => {
@@ -4023,7 +4027,6 @@ impl Cagents {
             | Action::FocusImage(_)
             | Action::ImageKeyboard(..)
             | Action::CloseImage(_)
-            | Action::EscapeImageDialog
             | Action::ImageNext(..)
             | Action::ViewerLoaded(..)
             | Action::ResumeImageViewer(..)
@@ -4346,6 +4349,20 @@ impl Cagents {
                 return self
                     .chat_runtime(target)
                     .map_or_else(Task::none, |runtime| runtime.take_selection(purpose));
+            }
+            Action::CopyLink(target, link) => {
+                let Some(runtime) = self.chat_runtime(target) else {
+                    return Task::none();
+                };
+                let document = runtime.document_link_origin();
+                let (copied, text) =
+                    match crate::app::file_ui::link_path(document.as_deref(), &link) {
+                        Some(path) => ("Copied path", path),
+                        None => ("Copied link", link.to_string()),
+                    };
+                text_copy::invalidate();
+                self.status = Some(TransientNotice::success(Raised::Asked, copied));
+                return iced::clipboard::write(text).map(cosmic::Action::App);
             }
             Action::QuoteWords(target, words) => {
                 return self.quote_words_in_draft(target, &words);

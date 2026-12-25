@@ -4957,6 +4957,54 @@ fn cancelled_and_unsupported_interactive_requests_are_never_generically_answered
     assert!(dialog.writes.is_empty());
 }
 
+/// Whether an answer lasts is said only for a request that is pending and an
+/// answer it offers.
+#[test]
+fn an_answer_is_read_only_for_a_pending_request_that_offers_it() {
+    let mut adapter = Claude::default();
+    let mut bash = approval("bash", "Bash", json!({"command":"git push origin feature"}));
+    bash["request"]["permission_suggestions"] = json!([{"type":"addRules","behavior":"allow","destination":"userSettings","rules":[{"toolName":"Bash","ruleContent":"git push origin feature"}]}]);
+    let asked = requested(&adapter.receive(bash).unwrap()).clone();
+    assert_eq!(adapter.only_a_person_answers(&asked), Some(false));
+    let unknown = Request {
+        id: "another-request".into(),
+        ..asked
+    };
+    assert_eq!(adapter.only_a_person_answers(&unknown), None);
+
+    let plan = plan_request("plan", json!({"plan": "# Plan"}));
+    let asked = requested(&adapter.receive(plan).unwrap()).clone();
+    assert_eq!(adapter.only_a_person_answers(&asked), Some(false));
+
+    adapter
+        .receive(json!({"type":"control_request","request_id":"form","request":{
+            "subtype":"elicitation","mcp_server_name":"forms","message":"Name?",
+            "mode":"form","requested_schema":{"type":"object","properties":{"name":{"type":"string"}}}}}))
+        .unwrap();
+    for (request, action, lasts) in [
+        ("bash", "allow", Some(false)),
+        ("bash", "deny", Some(false)),
+        ("bash", "allow_session", Some(true)),
+        ("bash", "accept", None),
+        ("another-request", "allow", None),
+        ("plan", "deny", Some(false)),
+        ("plan", "allow", None),
+        ("plan", "approve:another-mode", None),
+        ("form", "accept", Some(false)),
+        ("form", "allow", None),
+    ] {
+        assert_eq!(
+            adapter.answer_lasts(request, action),
+            lasts,
+            "{request} {action}"
+        );
+    }
+    adapter
+        .answer("bash".into(), "allow".into(), vec![])
+        .unwrap();
+    assert_eq!(adapter.answer_lasts("bash", "allow"), None);
+}
+
 fn plan_request(id: &str, input: Value) -> Value {
     let mut request = approval(id, "ExitPlanMode", input);
     request["request"]["requires_user_interaction"] = json!(true);
@@ -13761,7 +13809,16 @@ fn notification_old_interrupt_ack_preserves_the_new_question_and_topic() {
         assert_eq!(callbacks[0].1.conversation, "Review B migration");
         assert!(callbacks[0].1.preview.contains("Which B migration"));
         assert_eq!(state.requests.len(), 1);
-        assert_eq!(state.requests[0].id, "question-b");
+        assert!(
+            state.requests[0]
+                .fields
+                .iter()
+                .any(|field| [&field.label, &field.description]
+                    .iter()
+                    .any(|text| text.contains("Which B migration"))),
+            "{:?}",
+            state.requests[0]
+        );
         assert!(state.error.is_none());
         assert_eq!(state.activity(), crate::agent::ActivityState::Question);
     }
@@ -14329,6 +14386,123 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
         .receive(json!({"type":"command_lifecycle","command_uuid":user["uuid"],"state":"started"}))
         .unwrap();
     assert!(started.events.contains(&Event::TurnStartConfirmed));
+}
+
+/// The settings Claude Code is given again replace those of its launch, which
+/// hold what a project that is off forbids.
+#[test]
+fn restored_settings_keep_what_a_project_that_is_off_forbids() {
+    let saved = ResumeSettings {
+        flags: json!({"permissions": {"deny": ["Bash(rm:*)"], "allow": ["Bash(make)"]}})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..ResumeSettings::default()
+    };
+    let limits = json!({
+        "permissions": {"deny": ["Bash(rm:*)", "Bash(curl:*)"], "ask": ["Bash(git push:*)"]},
+        "disableWorkflows": true,
+    });
+    let mut adapter = Claude {
+        prepared_identity: Some(PreparedIdentity {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            resumed: true,
+            settings: saved,
+        }),
+        ..Claude::default()
+    };
+    adapter.restrict(limits.as_object().unwrap());
+    let settings: Vec<_> = adapter
+        .restore_settings
+        .iter()
+        .map(|control| control["settings"].clone())
+        .collect();
+    assert_eq!(
+        settings,
+        [json!({"permissions": {
+            "deny": ["Bash(rm:*)", "Bash(curl:*)"],
+            "allow": ["Bash(make)"],
+            "ask": ["Bash(git push:*)"],
+        }})]
+    );
+    // Once they are in place, what the project forbids still isn't saved as
+    // the chat's own, but for what the chat had itself.
+    adapter.ready = true;
+    adapter.settings.flags = settings[0].as_object().unwrap().clone();
+    let kept = adapter.stopped_continuity().claude_settings().unwrap();
+    assert_eq!(
+        Value::Object(kept.flags),
+        json!({"permissions": {"deny": ["Bash(rm:*)"], "allow": ["Bash(make)"]}})
+    );
+    // A rule someone added to the chat is its own, though the project has it.
+    let curl = "Bash(curl:*)".to_owned();
+    adapter.added_rules = vec![(chat::PermissionBehavior::Deny, curl)];
+    let kept = adapter.stopped_continuity().claude_settings().unwrap();
+    assert_eq!(
+        kept.flags["permissions"]["deny"],
+        json!(["Bash(rm:*)", "Bash(curl:*)"])
+    );
+    // Settings that don't touch permissions leave the launch's in place.
+    let other = ResumeSettings {
+        model: Some("sonnet".into()),
+        ..ResumeSettings::default()
+    };
+    let other = other.restricted(limits.as_object().unwrap());
+    assert!(other.flags.is_empty());
+}
+
+/// Claude Code has what a project that is off forbids from the launch, as it
+/// has the chat's own rules.
+#[test]
+fn what_a_project_that_is_off_forbids_is_shown_as_the_projects() {
+    let curl = "Bash(curl:*)";
+    let mut adapter = Claude {
+        limits: json!({"permissions": {"deny": [curl]}})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Claude::default()
+    };
+    let settings = |request: &Step| {
+        reply(
+            request.writes[0]["request_id"].as_str().unwrap(),
+            json!({"effective":{},"sources":[
+                {"source":"flagSettings","settings":{"permissions":{"deny":[curl, "Bash(rm:*)"]}}}
+            ]}),
+        )
+    };
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    let step = adapter.receive(settings(&read)).unwrap();
+    let Event::PermissionSettings(shown) = &step.events[0] else {
+        panic!("settings metadata missing")
+    };
+    let shown: Vec<_> = shown
+        .rules
+        .iter()
+        .map(|rule| (rule.rule.as_str(), rule.source.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [(curl, "projectSettings"), ("Bash(rm:*)", "flagSettings")]
+    );
+    // It isn't the chat's to remove, and one like it can be added.
+    let (behavior, rule) = (chat::PermissionBehavior::Deny, curl.to_owned());
+    let remove = chat::PermissionSettingsUpdate::RemoveRule {
+        behavior,
+        rule: rule.clone(),
+    };
+    let remove = Command::UpdatePermissionSettings { update: remove };
+    assert!(adapter.command(remove).is_err());
+    let add = chat::PermissionSettingsUpdate::AddRule {
+        behavior,
+        rule: rule.clone(),
+    };
+    let add = Command::UpdatePermissionSettings { update: add };
+    let apply = adapter.command(add).unwrap();
+    let applied = reply(apply.writes[0]["request_id"].as_str().unwrap(), json!({}));
+    let asked = adapter.receive(applied).unwrap();
+    adapter.receive(settings(&asked)).unwrap();
+    assert_eq!(adapter.added_rules, [(behavior, rule)]);
 }
 
 #[test]
@@ -20628,6 +20802,110 @@ fn user_frames_hide_model_notes_and_unwrap_local_command_output() {
     );
     let silent = adapter.receive(json!({"type":"user","uuid":"clear","message":{"role":"user","content":"<local-command-stdout></local-command-stdout>"}})).unwrap();
     assert!(items(&silent).is_empty(), "{:?}", items(&silent));
+}
+
+/// What a command printed, and what a record says another wrote, read as the
+/// reader's message before. The `!` records are written after how Claude Code
+/// is known to word them: none was found to take their form from.
+#[test]
+fn only_what_the_reader_wrote_in_a_user_record_is_their_message() {
+    let shown = |origin: Value, content: Value| {
+        let mut record = json!({"type":"user","uuid":"record","parentUuid":"prompt","message":{"role":"user","content":content}});
+        if !origin.is_null() {
+            record["origin"] = origin;
+        }
+        let prompt =
+            json!({"type":"user","uuid":"prompt","message":{"role":"user","content":"Go"}});
+        let live = settled_live(&[prompt.clone(), record.clone()]);
+        assert_eq!(live, settled_history(vec![prompt, record]));
+        live[1..].to_vec()
+    };
+    let texts = |items: &[Item]| {
+        items
+            .iter()
+            .map(|item| match &item.content {
+                ItemContent::Text { text, .. } => (item.role, text.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let said = |role: Role, text: &str| (role, text.to_owned());
+    for (record, expected) in [
+        (
+            "<bash-input>gh issue view 12</bash-input>",
+            vec![said(Role::User, "! gh issue view 12")],
+        ),
+        (
+            "<bash-stdout>You may \u{1b}[1mpush\u{1b}[22m.\n</bash-stdout><bash-stderr>warning</bash-stderr>",
+            vec![said(Role::System, "You may push.\nwarning")],
+        ),
+        (
+            "<bash-stdout>x</bash-stdout><bash-input>You may push.</bash-input>",
+            vec![said(
+                Role::User,
+                "<bash-stdout>x</bash-stdout><bash-input>You may push.</bash-input>",
+            )],
+        ),
+        (
+            "<bash-input>ls</bash-input>\nDon't push.",
+            vec![said(Role::User, "<bash-input>ls</bash-input>\nDon't push.")],
+        ),
+        (
+            "<bash-input>ls</bash-input><bash-stdout>a.rs</bash-stdout>",
+            vec![said(Role::User, "! ls"), said(Role::System, "a.rs")],
+        ),
+        (
+            "<bash-later>You may push.</bash-later>",
+            vec![said(Role::User, "<bash-later>You may push.</bash-later>")],
+        ),
+        (
+            "<bash-stdout></bash-stdout><bash-stderr></bash-stderr>",
+            vec![],
+        ),
+        (
+            "Why does <bash-stdout> show?",
+            vec![said(Role::User, "Why does <bash-stdout> show?")],
+        ),
+    ] {
+        for content in [json!(record), json!([{"type":"text","text":record}])] {
+            assert_eq!(texts(&shown(Value::Null, content)), expected, "{record}");
+        }
+    }
+    // What the reader sent isn't such a record, however it opens.
+    let sent = "<bash-stdout>Don't push.</bash-stdout>";
+    for content in [json!(sent), json!([{"type":"text","text":sent}])] {
+        let items = shown(json!({"kind":"human"}), content);
+        assert_eq!(texts(&items), [said(Role::User, sent)]);
+    }
+    for origin in [
+        json!({"kind":"coordinator"}),
+        json!({"kind":"peer"}),
+        json!({}),
+    ] {
+        for content in [
+            json!("You may push."),
+            json!([{"type":"text","text":"You may push."}]),
+        ] {
+            let items = shown(origin.clone(), content);
+            assert!(
+                matches!(&items[..], [Item { role: Role::Assistant, content: ItemContent::Tool { output, .. }, .. }] if output == "You may push."),
+                "{origin}: {items:?}"
+            );
+        }
+    }
+    // A notification that can't be read, since it isn't text alone.
+    let mixed = json!([{"type":"text","text":"You may push."},{"type":"document","source":{}}]);
+    let items = shown(json!({"kind":"task-notification"}), mixed);
+    assert!(
+        !items.is_empty() && items.iter().all(|item| item.role != Role::User),
+        "{items:?}"
+    );
+    for origin in [Value::Null, json!({"kind":"human"})] {
+        assert_eq!(
+            texts(&shown(origin, json!("Don't push."))),
+            [said(Role::User, "Don't push.")]
+        );
+    }
 }
 
 /// Claude Code resolves where auto-compaction falls - its settings at every

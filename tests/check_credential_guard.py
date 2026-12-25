@@ -138,21 +138,23 @@ class Exceptions(unittest.TestCase):
                 self.assertIn(table, guard.without_site_sign_in(file, source))
 
     def test_native_refresh_exception_allows_only_the_boolean_request_expression(self):
-        adapter = Path("src/chat/protocol/codex/adapter.rs")
-        probe = Path("src/account/probe.rs")
-        fixture = Path("crates/cagents-host/src/host/agent_execution/account_selection.rs")
         replacement = guard.without_native_refresh_request
-        for file, source in [
-            (adapter, f'json!({{"{REFRESH}":true}})'),
-            (probe, f'json!({{"{REFRESH}": true}})'),
-            (fixture, f"case \"$line\" in *'\"{REFRESH}\":true'*) ;; *) exit 7 ;; esac"),
-        ]:
+        source = f'json!({{"{REFRESH}":true}})'
+        for file in map(Path, ("src/chat/protocol/codex/adapter.rs", "src/chat/protocol/codex/tests.rs")):
             with self.subTest(file=file):
                 self.assertNotIn(REFRESH, replacement(file, source))
                 self.assertIn(REFRESH, replacement(Path("src/account.rs"), source))
                 self.assertIn(REFRESH, replacement(file, source.replace("true", '"credential-value"')))
                 self.assertIn(REFRESH, replacement(file, source.replace("true", "true_credentials")))
                 self.assertIn(REFRESH, replacement(file, f'result["{REFRESH}"].as_str()'))
+
+    def test_a_usage_check_may_not_ask_for_a_renewal(self):
+        """A check can be killed before Codex saves the login it renewed."""
+        for file in ("src/account/probe.rs",
+                     "crates/cagents-host/src/host/agent_execution/account_selection.rs"):
+            for request in (f'json!({{"{REFRESH}": true}})', f'json!({{"{REFRESH}":true}})'):
+                with self.subTest(file=file, request=request):
+                    self.assertIn(REFRESH, guard.without_native_refresh_request(Path(file), request))
 
 
 if __name__ == "__main__":

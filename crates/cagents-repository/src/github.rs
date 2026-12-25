@@ -272,12 +272,12 @@ pub struct GitHubBranchName {
 
 /// Source identity is never inferred from the PR's base repository or author.
 impl PullRequest {
-    /// Keeps only what its description opens with. A listing is held
+    /// Keeps only the first sentence of its description. A listing is held
     /// in memory, on disk and in caches other processes read, and shows no
     /// more of it than that.
     pub fn summarize(&mut self) {
         if let Some(body) = self.body.take() {
-            self.summary = crate::work::opening(&body);
+            self.summary = crate::work::first_sentence(&body);
         }
     }
 
@@ -316,7 +316,8 @@ pub struct PullRequest {
     pub title: String,
     #[serde(default)]
     pub body: Option<String>,
-    /// What its description opens with, in a listing that kept no more of it.
+    /// The first sentence of its description, in a listing that kept no more
+    /// of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub state: RemoteValue,
@@ -1700,6 +1701,12 @@ impl GitHubAvailability {
         !matches!(self, Self::Failed { .. } | Self::RateLimited { .. })
     }
 
+    /// Whether the read failed for want of a connection, before GitHub was
+    /// asked anything.
+    pub fn is_out_of_reach(&self) -> bool {
+        matches!(self, Self::Failed { detail } if is_connection_failure(detail))
+    }
+
     /// Whether nothing can be read from GitHub until gh is installed,
     /// upgraded or signed in.
     pub fn needs_setup(&self) -> bool {
@@ -2046,6 +2053,9 @@ struct GhAuthAccount {
     scopes: Option<String>,
     #[serde(default)]
     git_protocol: Option<String>,
+    /// Why gh couldn't check the account, where it couldn't.
+    #[serde(default)]
+    error: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3559,6 +3569,18 @@ pub fn parse_auth_status(output: &[u8], host: &str) -> Result<GhAuthStatus, GitH
         .iter()
         .find(|account| account.active)
         .ok_or_else(|| GitHubError::NoActiveAccount(host.into()))?;
+    // Offline, gh reports the account as one it couldn't check. That says
+    // nothing about whether it is signed in.
+    let unreached = match (account.state.as_str(), account.error.as_deref()) {
+        ("timeout", _) => Some("the check of its account timed out"),
+        ("error", Some(error)) if is_connection_failure(error) => Some(error),
+        _ => None,
+    };
+    if let Some(why) = unreached {
+        return Err(GitHubError::Inspection(format!(
+            "error connecting to {host}: {why}"
+        )));
+    }
     let state = match account.state.as_str() {
         "success" => GhAuthState::Authenticated,
         "none" | "unauthenticated" => GhAuthState::Unauthenticated,

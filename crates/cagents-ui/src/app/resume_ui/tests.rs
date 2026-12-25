@@ -20,8 +20,8 @@ fn climbing_counts_keep_the_reach_segments_in_place() {
             nested: Vec::new(),
         }),
     };
-    let segments = |counts: [usize; 3]| {
-        let mut bar = resume_reaches(&scope, &counts);
+    let segments = |unsent: bool, counts: [usize; 4]| {
+        let mut bar = resume_reaches(&scope, unsent, &counts);
         let renderer = crate::app::tests::headless_renderer();
         let mut tree = Tree::new(bar.as_widget());
         let node = bar.as_widget_mut().layout(
@@ -36,12 +36,14 @@ fn climbing_counts_keep_the_reach_segments_in_place() {
             .iter()
             .flat_map(|bar| bar.children().iter().map(layout::Node::bounds))
             .collect();
-        assert_eq!(segments.len(), 3, "{counts:?}");
+        assert_eq!(segments.len(), 3 + usize::from(unsent), "{counts:?}");
         (node.size(), segments)
     };
-    let first = segments([1, 4, 9]);
-    for counts in [[12, 40, 98], [120, 400, 999]] {
-        assert_eq!(segments(counts), first, "{counts:?}");
+    for unsent in [false, true] {
+        let first = segments(unsent, [1, 4, 9, 1]);
+        for counts in [[12, 40, 98, 12], [120, 400, 999, 120]] {
+            assert_eq!(segments(unsent, counts), first, "{counts:?}");
+        }
     }
 }
 
@@ -507,6 +509,83 @@ fn a_resume_selection_waits_without_replacing_or_closing_a_pane() {
         assert_eq!(app.workspace.focused(), focused);
         assert_eq!(app.durable.cards.len(), cards);
         assert!(app.resume_ui.reopening.is_empty());
+    }
+}
+
+/// A conversation chosen over a pull request form shows beneath the form,
+/// which keeps its text and has the keyboard. The Enter that chose it doesn't
+/// submit the form, however long it is held.
+#[test]
+fn a_conversation_chosen_over_a_pull_request_form_leaves_the_form_the_keyboard() {
+    use super::super::chat_ui::tests::live_chat_in;
+    use crate::app::tests::{
+        KeyPress, Keyboard, authorize_pull_request_test, pull_request_test_dialog,
+    };
+    use keyboard::key::Named;
+
+    for open_already in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().into());
+        let mut entry = saved(directory.path());
+        let chosen = live_chat_in(
+            &mut app,
+            Provider::Claude,
+            directory.path(),
+            Some("f0e49307-af96-4edd-b23f-60b185fe4fea"),
+        );
+        let other = live_chat_in(
+            &mut app,
+            Provider::Claude,
+            directory.path(),
+            Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+        );
+        drop(app.workspace.focus(other));
+        if open_already {
+            entry.session = saved_chat(&app, chosen).unwrap();
+        } else {
+            // Never started, it opens as a draft, with its input drawn.
+            entry.session.launch.session_id = None;
+            entry.session.proof = None;
+            entry.session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        }
+        let form = pull_request_test_dialog();
+        authorize_pull_request_test(&mut app, &form);
+        app.dialogs.pull_request = Some(form.clone());
+        app.resume_ui.open = true;
+        list(&mut app, 0, vec![entry]);
+        let panes = app.workspace.order().count();
+
+        let mut window = Keyboard::new(&mut app);
+        window.focus(&focus_id());
+        window.press(Named::Enter);
+        assert!(!window.app.resume_ui.open);
+        assert_eq!(window.app.dialogs.pull_request, Some(form));
+        assert_eq!(
+            window.focused(),
+            Some(crate::app::pull_request_dialog_focus_id()),
+            "open already: {open_already}"
+        );
+        let shown = window.app.workspace.focused().unwrap();
+        if open_already {
+            assert_eq!(shown, chosen);
+            assert_eq!(window.app.workspace.order().count(), panes);
+        } else {
+            assert!(![chosen, other].contains(&shown), "a pane of its own");
+        }
+        assert!(!window.app.landed_on(shown), "it was chosen");
+
+        let mut submits = |repeat| {
+            let enter = KeyPress::named(Named::Enter).repeat(repeat).event();
+            let (messages, _) = window.deliver_event(enter);
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::SubmitPullRequest))
+        };
+        assert!(!submits(true), "still held from the picker");
+        assert!(submits(false), "pressed for the form");
     }
 }
 
@@ -2134,7 +2213,7 @@ fn the_keyboard_scrolls_the_list_it_builds_to_the_selection() {
     assert!(built.contains(&selected), "{built:?}");
     assert!(built.len() < 40, "only the rows near view: {built:?}");
     // A new search starts from the top again.
-    drop(app.update_resume(Action::Query(String::new())));
+    drop(app.update_resume(Action::Query("review".into())));
     assert_eq!(app.resume_ui.results.offset(), 0.0);
 }
 
@@ -3606,7 +3685,7 @@ fn the_picker_looks_in_its_project_until_told_to_look_wider() {
         cards
     };
     assert_eq!(listed(&app), sorted(vec![inside.card, branch.card]));
-    assert_eq!(app.resume_ui.counts, [1, 2, 3]);
+    assert_eq!(app.resume_ui.counts, [1, 2, 3, 0]);
     let tab = |app: &mut Cagents, shift: bool| {
         let mut event = crate::app::dialog_ui::tests::key_press(keyboard::key::Named::Tab);
         if let keyboard::Event::KeyPressed { modifiers, .. } = &mut event {
@@ -3630,7 +3709,7 @@ fn the_picker_looks_in_its_project_until_told_to_look_wider() {
     let _ = app.update_resume(Action::Reach(Reach::Project));
     let _ = app.update_resume(Action::Query("zzzz".into()));
     assert!(listed(&app).is_empty());
-    assert_eq!(app.resume_ui.counts, [0, 0, 0]);
+    assert_eq!(app.resume_ui.counts, [0, 0, 0, 0]);
 }
 
 /// Chats of other projects can be read before this one's, so an empty list says
@@ -3914,11 +3993,14 @@ fn a_loose_match_is_listed_only_when_no_chat_has_the_word() {
         resume_matches(rows, query, &heard::Listening::default(), scope, None)
     };
     let mut rows = vec![row(here, "Port a rewrite")];
-    assert_eq!(matches(&rows, "port", Some(&scope)), (vec![0], [0, 1, 1]));
-    assert_eq!(matches(&rows, "prt", Some(&scope)), (vec![0], [0, 1, 1]));
+    assert_eq!(
+        matches(&rows, "port", Some(&scope)),
+        (vec![0], [0, 1, 1, 0])
+    );
+    assert_eq!(matches(&rows, "prt", Some(&scope)), (vec![0], [0, 1, 1, 0]));
     rows.push(row(there, "Read the prt file"));
-    assert_eq!(matches(&rows, "prt", Some(&scope)), (vec![], [0, 0, 1]));
-    assert_eq!(matches(&rows, "prt", None), (vec![1], [0, 0, 1]));
+    assert_eq!(matches(&rows, "prt", Some(&scope)), (vec![], [0, 0, 1, 0]));
+    assert_eq!(matches(&rows, "prt", None), (vec![1], [0, 0, 1, 0]));
 }
 
 /// The row the reader chose stays the one Enter resumes when a chat that has
@@ -3964,16 +4046,16 @@ fn a_chosen_loose_match_stays_chosen_when_a_chat_with_the_word_arrives() {
     assert_eq!(listed(&app), ["Part of the plan"]);
     assert_eq!(chosen(&app), "Part of the plan");
     // Each reach counts what it lists: elsewhere, only the chat with the word.
-    assert_eq!(app.resume_ui.counts, [0, 1, 1]);
+    assert_eq!(app.resume_ui.counts, [0, 1, 1, 0]);
 
     arrives(&mut app, row(here, "Open a prt file", 4));
     assert_eq!(listed(&app), ["Part of the plan", "Open a prt file"]);
     assert_eq!(chosen(&app), "Part of the plan");
-    assert_eq!(app.resume_ui.counts, [0, 2, 2]);
+    assert_eq!(app.resume_ui.counts, [0, 2, 2, 0]);
 
     let _ = app.update_resume(Action::Reach(Reach::Everywhere));
     assert_eq!(listed(&app), ["Open a prt file", "Read the prt file"]);
-    assert_eq!(app.resume_ui.counts, [0, 1, 2]);
+    assert_eq!(app.resume_ui.counts, [0, 1, 2, 0]);
 }
 
 /// An open picker listing a chat for each of `titles`, the newest first.
@@ -4072,6 +4154,42 @@ fn a_chat_is_found_by_what_was_said_in_the_middle_of_it() {
     assert!(listed(&app).is_empty());
     let _ = app.update_resume(Action::Query(String::new()));
     assert_eq!(listed(&app), ["Sweep warnings", "Port a rewrite"]);
+}
+
+/// The message a chat was found by is from somewhere in the middle, so the
+/// preview doesn't set it as the answer to the first one.
+#[test]
+fn what_a_chat_was_found_by_does_not_read_as_an_answer_to_its_first_message() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Port a rewrite"]);
+    let summary = Arc::make_mut(app.resume_ui.rows[0].summary.as_mut().unwrap());
+    summary.first_prompt = Some("Port the rewrite".into());
+    summary.last_prompt = Some("Commit it".into());
+    summary.last_reply = Some("All of it is committed".into());
+    (summary.prompts, summary.replies) = (12, 12);
+    let asides = |app: &Cagents| {
+        let row = app.resume_ui.selected_row().unwrap();
+        let drawn = crate::app::chat_ui::tests::texts(
+            app.resume_conversation(row),
+            iced::Size::new(500.0, 800.0),
+        );
+        drawn
+            .into_iter()
+            .filter(|text| text == "Further on" || text.contains("more message"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(asides(&app), ["21 more messages"]);
+
+    let _ = app.update_resume(Action::Query("marmalade clause".into()));
+    let line = "It is the marmalade clause that fails";
+    let told = said_in(&app, "Port a rewrite", 2, line);
+    hears(&mut app, vec![told], false);
+    assert_eq!(asides(&app), ["Further on", "20 more messages"]);
+
+    // Alone at the top it answers nothing.
+    let summary = Arc::make_mut(app.resume_ui.rows[0].summary.as_mut().unwrap());
+    summary.first_prompt = summary.last_prompt.clone();
+    assert_eq!(asides(&app), ["21 more messages"]);
 }
 
 /// A chat opens at the words that were said in it. Its title and place are
@@ -4769,12 +4887,12 @@ fn an_agent_lists_its_conversations_and_says_which_are_held() {
     assert_eq!(state.rows[1].updated_at_unix_ms, now - 1);
     // Active this very moment, but held by nothing: no warning.
     assert_eq!(
-        resume_warning(&state.rows[0], now, false).as_deref(),
+        resume_warning(&state.rows[0], now, false, false).as_deref(),
         Some(
             "Antigravity is using this chat now, perhaps in another terminal. Resuming it may not work until that ends."
         )
     );
-    assert_eq!(resume_warning(&state.rows[1], now, false), None);
+    assert_eq!(resume_warning(&state.rows[1], now, false, false), None);
     let outside = state.rows[0].card;
 
     // Asked again, the agent no longer lists one; the one it still
@@ -5152,6 +5270,171 @@ fn a_closed_chat_says_it_has_an_unsent_message_and_is_found_by_its_words() {
     assert!(app.kept_chat_entry(entry.card).is_none());
 }
 
+/// The Unsent reach lists what was never sent wherever its chat ran, and is
+/// offered only while there is some.
+#[test]
+fn unsent_messages_of_every_project_are_one_press_away() {
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let sent = SavedConversation {
+        session: {
+            let mut session = saved(here.path()).session;
+            session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+            session
+        },
+        ..saved(here.path())
+    };
+    let unsent = saved(there.path());
+    let looked = |app: &mut Cagents| {
+        let scope = Scope {
+            reach: Reach::Project,
+            project: "shop".into(),
+            roots: vec![here.path().into()],
+            worktree: None,
+        };
+        app.resume_ui.open = true;
+        app.resume_ui.scope = Some(scope);
+        let generation = app.resume_ui.generation;
+        app.resume_ui.rows.clear();
+        list(app, generation, vec![sent.clone(), unsent.clone()]);
+    };
+    let back = |app: &mut Cagents| {
+        assert!(app.step_resume_reach(true).units() > 0);
+        app.resume_ui.scope.as_ref().unwrap().reach
+    };
+    looked(&mut app);
+    assert_eq!(app.resume_ui.counts, [0, 1, 2, 0]);
+    assert_eq!(back(&mut app), Reach::Everywhere, "nothing is unsent");
+
+    closed_with(&mut app, &unsent, "Ask about the invoice");
+    looked(&mut app);
+    assert_eq!(app.resume_ui.counts, [0, 1, 2, 1]);
+    assert_eq!(app.resume_ui.row_at(0).unwrap().card, sent.card);
+    assert_eq!(back(&mut app), Reach::Unsent);
+    assert_eq!(app.resume_ui.visible.len(), 1);
+    assert_eq!(app.resume_ui.row_at(0).unwrap().card, unsent.card);
+    // A search that finds none of them keeps it, to say so.
+    let _ = app.update_resume(Action::Query("zzzz".into()));
+    hears(&mut app, Vec::new(), false);
+    assert_eq!(app.resume_empty_reason(), "No chats match “zzzz”.");
+    assert!(app.resume_ui.holds_unsent());
+}
+
+/// In its last week the preview says until when an unsent message is kept.
+#[test]
+fn an_unsent_message_says_when_it_goes_in_its_last_week() {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    let now = unix_millis();
+    let kept = |days_ago: i64| crate::model::KeptChatDraft {
+        text: "Ask about the invoice".into(),
+        closed_at_unix_ms: now - days_ago * DAY,
+        ..Default::default()
+    };
+    let ends = |drafts: &[&crate::model::KeptChatDraft]| {
+        let unsent = unsent::Unsent::of(drafts, false, Vec::new()).unwrap();
+        unsent.ends(now)
+    };
+    let (new, old) = (kept(1), kept(27));
+    assert_eq!(ends(&[&new]), None);
+    assert!(ends(&[&old]).is_some());
+    assert_eq!(ends(&[&new, &old]), ends(&[&old]), "the first to go");
+}
+
+/// Delete, with nothing typed, throws an unsent message away: a chat never
+/// started leaves the list, any other loses its mark. Undo brings back each in
+/// turn, and only leaving the list lets go of them.
+#[test]
+fn an_unsent_message_is_thrown_away_and_taken_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let started = saved(directory.path());
+    let draft = never_started(directory.path());
+    let queued = SavedConversation {
+        card: CardId::new(),
+        ..never_started(directory.path())
+    };
+    closed_with(&mut app, &started, "Ask about the zeppelin invoice");
+    closed_with(&mut app, &draft, "Sketch the harbour map");
+    closed_with(&mut app, &queued, "And the pier");
+    let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
+    drafts
+        .get_mut(&queued.card)
+        .unwrap()
+        .waiting
+        .push(chat::QueuedMessage {
+            id: "waiting".into(),
+            text: "Then the lighthouse".into(),
+            editable: true,
+            delivery: Default::default(),
+            attachments: Vec::new(),
+        });
+    list_kept(&mut app);
+    let choose = |app: &mut Cagents, card: CardId| {
+        let state = &app.resume_ui;
+        let at = state
+            .visible
+            .iter()
+            .position(|&index| state.rows[index].card == card)
+            .expect("listed");
+        drop(app.update_resume(Action::Point(at, card)));
+    };
+    let delete = crate::app::tests::KeyPress::named(keyboard::key::Named::Delete).event();
+    let undo = crate::app::tests::KeyPress::character("z")
+        .modifiers(keyboard::Modifiers::COMMAND)
+        .event();
+    assert!(app.resume_key_event(&undo).is_none(), "nothing to undo");
+
+    choose(&mut app, queued.card);
+    assert!(app.resume_key_event(&delete).is_none(), "it waits to go");
+
+    // An empty field tells of the key too, which leaves the chosen row chosen.
+    choose(&mut app, draft.card);
+    drop(app.update_resume(Action::Query(String::new())));
+    assert!(app.resume_key_event(&delete).is_some());
+    assert_eq!(app.resume_ui.visible.len(), 2);
+    choose(&mut app, started.card);
+    assert!(app.resume_key_event(&delete).is_some());
+    assert_eq!(row_label(&app, started.card), None);
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, started.card);
+    assert!(app.resume_key_event(&delete).is_none(), "nothing is left");
+    assert_eq!(app.durable.kept_chat_drafts.len(), 3, "until it closes");
+
+    assert!(app.resume_key_event(&undo).is_some());
+    assert_eq!(row_label(&app, started.card), Some("Unsent message"));
+    assert!(app.resume_key_event(&undo).is_some());
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, draft.card);
+    drop(app.update_resume(Action::Query("zeppelin".into())));
+    assert_eq!(app.resume_ui.visible.len(), 1, "found by its words again");
+    assert!(app.resume_key_event(&delete).is_none(), "a letter's");
+    // The field empties before the key is told of here.
+    // The keys that led there come first.
+    drop(app.update_resume(Action::Query(String::new())));
+    let all = crate::app::tests::KeyPress::character("a")
+        .modifiers(keyboard::Modifiers::COMMAND)
+        .event();
+    assert!(app.resume_key_event(&all).is_none());
+    assert!(app.resume_key_event(&delete).is_none(), "the last letter's");
+    choose(&mut app, started.card);
+    app.resume_ui.loading = true;
+    assert!(app.resume_key_event(&delete).is_none(), "a chat is opening");
+    app.resume_ui.loading = false;
+    assert!(app.resume_key_event(&delete).is_some());
+    assert!(app.resume_key_event(&undo).is_some());
+    drop(app.update_resume(Action::Query("zeppelin".into())));
+
+    drop(app.update_resume(Action::Discard(draft.card)));
+    drop(app.update_resume(Action::Discard(started.card)));
+    assert!(app.resume_ui.visible.is_empty());
+    // What was written since isn't what was thrown away.
+    let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
+    drafts.get_mut(&started.card).unwrap().text = "Ask again".into();
+    drop(app.update_resume(Action::Close));
+    let kept = &app.durable.kept_chat_drafts;
+    assert!(!kept.contains_key(&draft.card));
+    assert_eq!(kept[&started.card].text, "Ask again");
+    assert!(kept.contains_key(&queued.card));
+}
+
 /// A chat found by what it had not sent stays where it was left: its words
 /// are in the composer, and those a sent message shares aren't what was
 /// looked for.
@@ -5221,6 +5504,67 @@ fn chats_never_started_are_rows_that_open_with_their_text_unsent() {
     );
 }
 
+/// A chat saved here takes its place and its warning from its transcript,
+/// which a terminal may have written since.
+#[test]
+fn a_saved_chat_is_as_recent_as_its_transcript() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    let now = unix_millis();
+    let chat = |saved_at| {
+        let mut entry = saved(directory.path());
+        entry.session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        entry.updated_at_unix_ms = saved_at;
+        entry
+    };
+    // Continued in a terminal since it was saved, and closed here just now.
+    let (continued, closed) = (chat(1), chat(now));
+    list(
+        &mut app,
+        generation,
+        vec![continued.clone(), closed.clone()],
+    );
+    let row = |app: &Cagents, entry: &SavedConversation| {
+        let rows = &app.resume_ui.rows;
+        rows.iter().position(|row| row.card == entry.card).unwrap()
+    };
+    let notice = |app: &Cagents, entry: &SavedConversation| {
+        let row = &app.resume_ui.rows[row(app, entry)];
+        app.resume_notice(row, now).map(|(text, _)| text)
+    };
+    assert_eq!(row(&app, &closed), 0);
+    // Saving it says nothing of whether it runs.
+    assert_eq!(notice(&app, &closed), None);
+
+    let wrote = |app: &mut Cagents, entry: &SavedConversation, at| {
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::Found {
+                conversations: Vec::new(),
+                titles: Vec::new(),
+                matched: vec![(entry.card, found(directory.path(), "Found", at))],
+                read: 1,
+            },
+        ));
+    };
+    let running = "Active moments ago. It may still be running in another window or terminal.";
+    wrote(&mut app, &closed, now - 1_000);
+    wrote(&mut app, &continued, now + 1_000);
+    assert_eq!(row(&app, &continued), 0, "it was active last");
+    assert_eq!(notice(&app, &continued).as_deref(), Some(running));
+    assert_eq!(notice(&app, &closed).as_deref(), Some(running));
+
+    // Once this window knows that its own chat stopped, what that chat wrote
+    // is no sign of another. What is written afterwards is.
+    app.note_conversation_stopped(&closed.session);
+    assert_eq!(notice(&app, &closed), None);
+    assert_eq!(notice(&app, &continued).as_deref(), Some(running));
+    wrote(&mut app, &closed, now + 60_000);
+    assert_eq!(notice(&app, &closed).as_deref(), Some(running));
+}
+
 #[test]
 fn unsent_text_opens_in_the_open_project_once_its_folder_is_gone() {
     let root = tempfile::tempdir().unwrap();
@@ -5236,7 +5580,7 @@ fn unsent_text_opens_in_the_open_project_once_its_folder_is_gone() {
     assert!(app.resume_ui.missing.contains(&gone));
     let row = &app.resume_ui.rows[0];
     assert_eq!(
-        resume_warning(row, unix_millis(), true).as_deref(),
+        resume_warning(row, unix_millis(), true, false).as_deref(),
         Some("Its folder no longer exists, so its unsent message opens in a new chat.")
     );
     drop(app.update_resume(Action::Resume(entry.card)));
@@ -5434,6 +5778,62 @@ fn a_file_a_device_never_received_is_found_with_its_closed_chat() {
         let _ = app.update_resume(Action::Query("first.txt".into()));
         assert_eq!(app.resume_ui.visible.len(), 1);
     }
+}
+
+/// What was thrown away is not brought back by opening the chat: neither
+/// into a new chat, where the folder is gone, nor onto the clipboard, where
+/// another window has the chat.
+#[test]
+fn an_unsent_message_thrown_away_is_not_used_by_opening_its_chat() {
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("gone");
+    let here = root.path().join("here");
+    std::fs::create_dir(&here).unwrap();
+    // Claude's opens as history without its folder; another agent's can't.
+    for provider in [Provider::Claude, Provider::Codex] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let mut closed = saved(&gone);
+        let account = crate::account::Account::system(provider);
+        let mut session =
+            chat::fresh_session(provider, TerminalId::new(), gone.clone(), &account).unwrap();
+        session.launch.session_id = closed.session.launch.session_id.take();
+        session.proof = closed.session.proof.take();
+        closed.session = session;
+        closed_with(&mut app, &closed, "Text from the removed folder");
+        app.active_workspace = Some(here.clone());
+        list_kept(&mut app);
+        assert!(app.offers_unsent_work(&closed));
+        drop(app.update_resume(Action::Discard(closed.card)));
+        assert!(!app.offers_unsent_work(&closed));
+        drop(app.update_resume(Action::UndoDiscard));
+        assert!(app.offers_unsent_work(&closed));
+        drop(app.update_resume(Action::Discard(closed.card)));
+        drop(app.update_resume(Action::Resume(closed.card)));
+        assert!(
+            app.workspace.order().all(|card| {
+                app.chat_composer_text(card)
+                    .is_none_or(|text| !text.contains("removed folder"))
+            }),
+            "{provider:?}"
+        );
+    }
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let earlier = saved(&here);
+    closed_with(&mut app, &earlier, "Then the shed");
+    let there = SavedConversation {
+        card: CardId::new(),
+        open: true,
+        ..earlier.clone()
+    };
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    list(&mut app, generation, vec![there.clone()]);
+    assert_eq!(row_label(&app, there.card), Some("Unsent message"));
+    drop(app.update_resume(Action::Discard(there.card)));
+    assert!(app.copy_unsent_words(&there).is_none());
+    drop(app.update_resume(Action::Close));
+    assert!(app.durable.kept_chat_drafts.is_empty());
 }
 
 /// This window can't go to a chat another one has open, but it has the words

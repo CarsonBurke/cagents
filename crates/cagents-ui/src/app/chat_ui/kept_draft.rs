@@ -1014,23 +1014,19 @@ impl Cagents {
         }
         let mut ask = false;
         for (_, origin) in &origins {
-            let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
-            let Some(draft) = drafts.get_mut(origin) else {
+            let Some((written, unsent)) = self.take_kept_text(*origin) else {
                 continue;
             };
-            let text = std::mem::take(&mut draft.text);
-            let attachments = std::mem::take(&mut draft.attachments);
-            let unconfirmed = std::mem::take(&mut draft.unconfirmed);
-            let sent_after = std::mem::take(&mut draft.sent_after);
-            let sent_after = std::mem::take(&mut draft.sending).then_some(sent_after);
-            draft.unsent_attachments = false;
-            if !draft.has_saved_data() {
-                drafts.remove(origin);
-            }
-            self.resolve_notice(NoticeKey::KeptDraft(*origin));
-            ask |= !unconfirmed.is_empty();
-            self.put_kept_text(card, text, attachments, unconfirmed, sent_after);
-            if let Some(unsent) = self.chat_ui.kept_attachments.remove(origin) {
+            ask |= !written.unconfirmed.is_empty();
+            let sent_after = written.sending.then_some(written.sent_after);
+            self.put_kept_text(
+                card,
+                written.text,
+                written.attachments,
+                written.unconfirmed,
+                sent_after,
+            );
+            if let Some(unsent) = unsent {
                 self.put_kept_attachments(card, unsent);
             }
         }
@@ -1044,6 +1040,36 @@ impl Cagents {
             }
             _ => Task::none(),
         }
+    }
+
+    /// Takes the words and files kept from the closed pane `origin`, with the
+    /// attachments its device never received. A queue, and the record of one,
+    /// stay kept.
+    fn take_kept_text(
+        &mut self,
+        origin: CardId,
+    ) -> Option<(KeptChatDraft, Option<attachment_inserts::Unsent>)> {
+        let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
+        let draft = drafts.get_mut(&origin)?;
+        let taken = KeptChatDraft {
+            text: std::mem::take(&mut draft.text),
+            attachments: std::mem::take(&mut draft.attachments),
+            unconfirmed: std::mem::take(&mut draft.unconfirmed),
+            sending: std::mem::take(&mut draft.sending),
+            sent_after: std::mem::take(&mut draft.sent_after),
+            unsent_attachments: std::mem::take(&mut draft.unsent_attachments),
+            ..KeptChatDraft::default()
+        };
+        if !draft.has_saved_data() {
+            drafts.remove(&origin);
+        }
+        self.resolve_notice(NoticeKey::KeptDraft(origin));
+        Some((taken, self.chat_ui.kept_attachments.remove(&origin)))
+    }
+
+    /// Lets go of the words and files kept from the closed pane `origin`.
+    pub(in crate::app) fn discard_kept_text(&mut self, origin: CardId) {
+        drop(self.take_kept_text(origin));
     }
 
     /// The closed panes that keep words or files for the open chat `card`,

@@ -95,12 +95,35 @@ wrap_app! {
             (!crate::snapshot::role()).then(render::handler)
         }
 
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(BrowserProcessBuilder::new(Application))
+        }
+
         fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
             if let Some(registrar) = registrar
                 && crate::snapshot::role()
             {
                 crate::snapshot::register_scheme(registrar);
             }
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct BrowserProcessBuilder {
+        application: Application,
+    }
+
+    impl BrowserProcessHandler {
+        /// Another host was started with this one's profile, as another
+        /// cagents window's is, and exits. Unhandled, Chromium would open a
+        /// window of its own for it.
+        fn on_already_running_app_relaunch(
+            &self,
+            _command_line: Option<&mut CommandLine>,
+            _current_directory: Option<&CefString>,
+        ) -> i32 {
+            1
         }
     }
 }

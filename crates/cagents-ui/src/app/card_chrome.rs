@@ -1464,7 +1464,13 @@ impl Cagents {
             || self.antigravity_recovery_home(card).is_some()
         {
             FailedPaneLead::Nothing
-        } else if browser && self.browser_unavailable_reason().is_some() {
+        } else if browser
+            && (self.browser_unavailable_reason().is_some()
+                || matches!(
+                    self.cards.get(&card),
+                    Some(CardRuntime::Failed(terminal_failure::Failure::BrowserInUse))
+                ))
+        {
             FailedPaneLead::SystemBrowser
         } else if self.terminal_retry_unavailable(card) {
             FailedPaneLead::NewTerminal

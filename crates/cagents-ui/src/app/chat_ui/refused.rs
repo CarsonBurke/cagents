@@ -324,7 +324,9 @@ impl Cagents {
                 .iter()
                 .any(|request| &request.id == request_id)
         {
-            return Some(format!("{provider} no longer waits for that answer."));
+            return Some(format!(
+                "{provider} no longer waits on that prompt. Nothing was answered. Read what it asks now."
+            ));
         } else {
             return None;
         };
@@ -530,6 +532,23 @@ mod tests {
         );
         drop(app.chat_send(target, Command::StopSubagent { id: "one".into() }, false));
         assert!(note(&app, card).contains("so the subagent wasn't stopped. "));
+        assert!(chat_runtime(&app, card).commands.is_idle());
+    }
+
+    /// An answer to a prompt the chat no longer shows isn't sent, and says so.
+    #[test]
+    fn an_answer_to_a_prompt_that_has_gone_is_not_sent() {
+        let (mut app, card, target) = live_app_for(Provider::Codex, Some("answered"));
+        let answer = Command::Answer {
+            request_id: "gone".into(),
+            action: "accept".into(),
+            answers: Vec::new(),
+        };
+        drop(app.chat_send(target, answer, false));
+        assert_eq!(
+            note(&app, card),
+            "Codex no longer waits on that prompt. Nothing was answered. Read what it asks now."
+        );
         assert!(chat_runtime(&app, card).commands.is_idle());
     }
 

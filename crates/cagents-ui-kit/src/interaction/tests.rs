@@ -64,6 +64,48 @@ fn a_resting_key_does_nothing_until_another_is_pressed() {
     assert!(!answer_key_rests(&named(Named::Enter)));
 }
 
+/// The window never sees the key an open menu takes. Pressed again right after
+/// it, that key does nothing behind the menu, and in the menu it goes on
+/// working.
+#[test]
+fn a_key_a_menu_took_does_nothing_behind_it_pressed_again() {
+    use super::{answer_key_pressed_again, note_answer_key, rest_menu_key};
+    use cosmic::iced::keyboard::{Key, key::Named};
+    use cosmic::iced::{Event, mouse};
+    use std::time::Duration;
+
+    super::set_second_press_for_test(Duration::from_secs(60));
+    let enter = Key::Named(Named::Enter);
+    let escape = Key::Named(Named::Escape);
+    let space = Key::Character(" ".into());
+    let pressed = |key: &Key, repeat| Event::Keyboard(press(key.clone(), repeat));
+    for (key, other) in [(&enter, &escape), (&escape, &enter), (&space, &enter)] {
+        rest_menu_key(&pressed(key, false));
+        rest_menu_key(&pressed(key, false));
+        assert!(!answer_key_pressed_again(), "{key:?} in the menu");
+        for repeat in [false, true] {
+            note_answer_key(&pressed(key, repeat));
+            assert!(answer_key_pressed_again(), "{key:?}, held {repeat}");
+        }
+        note_answer_key(&pressed(other, false));
+        assert!(!answer_key_pressed_again(), "{other:?} after {key:?}");
+        note_answer_key(&pressed(key, false));
+        assert!(!answer_key_pressed_again(), "{key:?} after {other:?}");
+    }
+
+    rest_menu_key(&pressed(&enter, false));
+    note_answer_key(&Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    )));
+    note_answer_key(&pressed(&enter, false));
+    assert!(!answer_key_pressed_again(), "after a click");
+
+    // An arrow the menu took rests nothing.
+    rest_menu_key(&pressed(&Key::Named(Named::ArrowDown), false));
+    note_answer_key(&pressed(&enter, false));
+    assert!(!answer_key_pressed_again(), "after an arrow");
+}
+
 /// A key that closed something is spent for as long as it is held down.
 #[test]
 fn a_key_that_closed_something_is_spent_until_the_next_press() {
@@ -4986,6 +5028,91 @@ fn option_types_on_macos_and_alt_is_a_chord_elsewhere() {
     }
 }
 
+/// Escape is a dialog's ahead of the field that would blur on it. A menu open
+/// in the dialog takes it first, and one held down answers once.
+#[test]
+fn escape_answers_a_dialog_once_the_menu_open_in_it_has_closed() {
+    use cosmic::iced::keyboard::{Event as Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Point, Size, event::Status, keyboard};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Entry;
+    impl widget::menu::Action for Entry {
+        type Message = u8;
+        fn message(&self) -> u8 {
+            2
+        }
+    }
+
+    let escape = |repeat| {
+        Event::Keyboard(Key::KeyPressed {
+            key: keyboard::Key::Named(Named::Escape),
+            modified_key: keyboard::Key::Named(Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat,
+        })
+    };
+    let field = Id::from("dialog.field");
+    let content = widget::column::with_children(vec![
+        context_menu(
+            widget::button::custom(cosmic::iced::widget::Space::new().width(100).height(40))
+                .on_press(0_u8),
+            widget::menu::items(
+                &std::collections::HashMap::new(),
+                vec![widget::menu::Item::Button("Copy", None, Entry)],
+            ),
+        ),
+        widget::text_input("", "typed")
+            .id(field.clone())
+            .on_input(|_| 0_u8)
+            .into(),
+    ]);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        dialog(content, || 1_u8),
+        Size::new(400.0, 400.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut send = |events: &[Event]| {
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            events,
+            mouse::Cursor::Available(Point::new(20.0, 20.0)),
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        (messages, statuses)
+    };
+    send(&[
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+    ]);
+    assert!(send(&[escape(false)]).0.is_empty(), "the menu's");
+    assert_eq!(
+        send(&[escape(true)]),
+        (Vec::new(), vec![Status::Captured]),
+        "held from the menu"
+    );
+    assert_eq!(send(&[escape(false)]), (vec![1], vec![Status::Captured]));
+
+    ui.operate(&renderer, &mut operation::focusable::focus::<()>(field));
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[escape(false)],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut cosmic::iced::advanced::clipboard::Null,
+        &mut messages,
+    );
+    assert_eq!(messages, [1], "from a field in it");
+}
+
 /// A dialog says what it is by its title, however its header is built. One that
 /// takes its place is the same node, whose new title is said.
 #[test]
@@ -5012,7 +5139,7 @@ fn a_dialog_is_named_by_its_title() {
         ])
         .into();
         let ui = UserInterface::build(
-            dialog(content),
+            dialog(content, || ()),
             Size::new(400.0, 200.0),
             std::mem::take(cache),
             &mut renderer,
@@ -5054,6 +5181,187 @@ fn a_dialog_is_named_by_its_title() {
         assert_eq!(live, Some(Live::Polite));
         assert_eq!(first, next);
     }
+}
+
+/// A tooltip never opens for a screen reader, so what it says beyond its
+/// control's name is the control's description: once, and only where the tip
+/// itself would show.
+#[test]
+fn a_tooltip_describes_its_control_once() {
+    use iced_accessibility::accesskit::Role;
+
+    let button = || {
+        widget::button::custom(widget::Space::new().width(40).height(20))
+            .name("Commit")
+            .on_press(())
+    };
+    let greyed = || widget::button::custom(widget::Space::new()).name("Commit");
+    // Each button's description, in order.
+    let described = |element: Element<'_, ()>| -> Vec<Option<String>> {
+        let mut element = element;
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 200.0)),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .filter(|node| node.node().role() == Role::Button)
+            .map(|node| node.node().description().map(str::to_owned))
+            .collect()
+    };
+    let says = |text: &str| vec![Some(text.to_owned())];
+
+    assert_eq!(
+        described(tooltip(button(), "Stage changes first")),
+        says("Stage changes first")
+    );
+    assert_eq!(described(tooltip(button(), "Commit")), [None::<String>]);
+    assert_eq!(
+        described(tooltip(
+            button(),
+            RichTip::new("Commit").shortcut("Shift+F8").note("On main")
+        )),
+        says("Shortcut: Shift F8\nOn main")
+    );
+    assert_eq!(
+        described(tooltip(button().description("Its own words"), "Others")),
+        says("Its own words")
+    );
+    assert_eq!(
+        described(tooltip_above_live(
+            button(),
+            || 1,
+            || TipBody::from("Up to date".to_owned())
+        )),
+        says("Up to date"),
+        "never having opened"
+    );
+
+    // Only a whole phrase of the name counts as said.
+    let named = |name: &'static str| {
+        widget::button::custom(widget::Space::new().width(40).height(20))
+            .name(name)
+            .on_press(())
+    };
+    for (name, tip) in [
+        ("Close other tabs", "Close"),
+        ("Close other tabs", "tabs"),
+        ("Context 15% used", "5% used"),
+        ("Recommit", "commit"),
+    ] {
+        assert_eq!(described(tooltip(named(name), tip)), says(tip), "{name}");
+    }
+    for (name, tip) in [
+        ("Account: Work, 5% left", "Work"),
+        ("Account: Work, 5% left", "5% left"),
+        ("Fix login · Cagents", "Fix login"),
+        ("Open (Ready)", "Ready"),
+        ("Nothing to commit", "Nothing to commit."),
+        (
+            "Runs again at 09:00, show the schedule",
+            "Show the schedule",
+        ),
+        ("Load\nUp to date", "Up to date"),
+    ] {
+        assert_eq!(
+            described(tooltip(named(name), tip)),
+            [None::<String>],
+            "{name}"
+        );
+    }
+
+    // libcosmic's own buttons describe themselves with nothing, which is no
+    // description. A tip that only repeats the label leaves it so.
+    let link = |label: &'static str| widget::button::link(label).on_press(());
+    let address = "https://example.test/plan.md";
+    assert_eq!(
+        described(tooltip(link("Open artifact: Plan"), address)),
+        says(address)
+    );
+    assert_eq!(
+        described(tooltip(link("Turn on").description(" "), "Offer it again")),
+        says("Offer it again")
+    );
+    assert_eq!(described(tooltip(link(address), address)), says(""));
+    assert_eq!(
+        described(tooltip(
+            link("Open artifact: https://example.test/plan.md"),
+            address
+        )),
+        says("")
+    );
+    assert_eq!(
+        described(tooltip(link("Open").description("Its own words"), "Others")),
+        says("Its own words")
+    );
+
+    // A row can show what the name says in other words.
+    let picker = RichTip::new("Choose a model")
+        .row(TipRow::new("Model", "Synthetic").named())
+        .note("Applies from the next turn");
+    assert!(
+        TipBody::from(picker.clone())
+            .plain()
+            .contains("Model: Synthetic")
+    );
+    assert_eq!(
+        described(tooltip(named("Choose a model, now Synthetic"), picker)),
+        says("Applies from the next turn")
+    );
+
+    // A tip can come with the words to say, or with none.
+    assert_eq!(
+        described(tooltip_described(button(), "Commit\nmain", "On main")),
+        says("On main")
+    );
+    assert_eq!(
+        described(tooltip_described(button(), "On main", "")),
+        [None::<String>]
+    );
+
+    // A disabled control's tip shows only to say why it is.
+    assert_eq!(
+        described(tooltip(greyed(), "Stage changes")),
+        [None::<String>]
+    );
+    assert_eq!(
+        described(disabled_tooltip(greyed(), "Nothing to commit")),
+        says("Nothing to commit")
+    );
+
+    // The tip speaks for the control it is on, not for its neighbours, and
+    // one around several controls for none of them.
+    let pair =
+        |first: Element<'static, ()>| widget::row::with_children(vec![first, button().into()]);
+    assert_eq!(
+        described(pair(tooltip(button(), "First")).into()),
+        [Some("First".to_owned()), None]
+    );
+    assert_eq!(
+        described(tooltip(pair(button().into()), "Both")),
+        [None::<String>, None]
+    );
+    // An icon button names and describes itself by the same tip.
+    assert_eq!(
+        described(
+            crate::ui_controls::icon_button(
+                crate::ui_controls::Icon::Close,
+                RichTip::new("Close").shortcut("F8"),
+            )
+            .on_press(())
+            .into()
+        ),
+        says("Shortcut: F8")
+    );
 }
 
 /// What a key does from a control is heard after what the control says of

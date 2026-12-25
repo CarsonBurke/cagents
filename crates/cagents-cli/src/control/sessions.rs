@@ -3,7 +3,7 @@ use super::format::listing_output;
 use super::*;
 use cagents::agent::standing::Standing;
 use cagents::agent_execution::{
-    Authority, Operation, Reply,
+    Operation, Reply,
     directory::{
         Entry, Listed as Selection, Listing as DaemonListing, Member, Members, Owner,
         PanePlacement, PromptCache, Relation, Scope, SessionAccount, Sessions, Surface, TtlBasis,
@@ -408,7 +408,7 @@ fn format_member_line(member: &Member) -> String {
         .as_deref()
         .map(str::trim)
         .filter(|title| !title.is_empty())
-        .unwrap_or("(untitled)");
+        .map_or_else(|| "(untitled)".to_owned(), super::format::plain);
     let mut extras = Vec::new();
     if member.session.relation == Relation::Myself {
         extras.push("me".to_owned());
@@ -420,8 +420,8 @@ fn format_member_line(member: &Member) -> String {
         }
         extras.push(label);
     }
-    if let Some(request) = &member.request {
-        extras.push(format!("needs: {}", request.summary));
+    if let Some(needs) = needs(member) {
+        extras.push(format!("needs: {needs}"));
     }
     extras.extend(left_going(member, now_ms()));
     if extras.is_empty() {
@@ -498,7 +498,7 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
                 .title
                 .as_deref()
                 .filter(|title| !title.is_empty())
-                .unwrap_or("untitled");
+                .map_or_else(|| "untitled".to_owned(), super::format::plain);
             lines.push(format!(
                 "  {} ({label}): {}",
                 approval.session_id, approval.summary
@@ -569,7 +569,7 @@ fn format_counted_breakdown(counts: &BTreeMap<String, usize>) -> String {
     entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     entries
         .into_iter()
-        .map(|(name, count)| format!("{name} {count}"))
+        .map(|(name, count)| format!("{} {count}", super::format::plain(name)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -594,7 +594,7 @@ fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> St
     for project in &report.projects {
         lines.push(format!(
             "{}  {}",
-            project.project_name,
+            super::format::plain(&project.project_name),
             format_scope_summary(&project.rollup)
         ));
         let count = project.worktrees.len();
@@ -610,7 +610,8 @@ fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> St
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| worktree.path.display().to_string());
             lines.push(format!(
-                "  {connector}{name}  {}",
+                "  {connector}{}  {}",
+                super::format::plain(&name),
                 format_scope_summary(&worktree.rollup)
             ));
         }
@@ -895,7 +896,8 @@ pub(super) fn listing_json<'a>(
 /// `relation` is `me`, `parent` or `child`, and left out for a peer.
 /// `surface` is left out for a chat. `state` is the one a listing shows:
 /// `exited` or `limited` outrank the provider's last activity, and a live
-/// terminal with no observed agent has none. `background` says, for a person,
+/// terminal with no observed agent has none. `needs` is what it waits for an
+/// answer to. `background` says, for a person,
 /// what an agent at rest left running or when it runs again. `project`
 /// is the open project's name, `worktree` the checkout containing
 /// `directory` where that is not `directory` itself, and `account` the ID
@@ -942,6 +944,7 @@ pub(super) fn session_row(
             "state",
             member.state_label().map(|state| state.replace(' ', "_")),
         )
+        .put("needs", needs(member))
         .put("background", left_going(member, now))
         .put("title", &entry.title)
         .put("project", &entry.project_name)
@@ -1354,6 +1357,12 @@ impl<'a> From<&'a Member> for Row<'a> {
     }
 }
 
+/// What a session waits for the person, or its owner, to answer.
+fn needs(member: &Member) -> Option<&str> {
+    let request = member.request.as_ref().filter(|_| !member.exited)?;
+    Some(&request.summary)
+}
+
 /// What an agent that does nothing itself left running, or when it runs
 /// again, in the words every view says it.
 pub(super) fn left_going(member: &Member, now: u64) -> Option<String> {
@@ -1700,6 +1709,12 @@ fn context_parts(
     if let Some(limit) = row.limit {
         context.push(Part::Kept(stopped_phrase(limit, now)));
     }
+    if let Some(needs) = needs(row.member) {
+        context.push(Part::Kept(format!(
+            "needs: {}",
+            super::format::clip(&super::format::plain(needs), TITLE_WIDTH)
+        )));
+    }
     if row.limit.is_none()
         && let Some(going) = left_going(row.member, now)
     {
@@ -1789,7 +1804,8 @@ fn context_parts(
     context
 }
 
-/// How many columns of a title a row shows; the whole title is in `--json`.
+/// How many columns of a title, or of what a session asks, a row shows; the
+/// whole of it is in `--json`.
 const TITLE_WIDTH: usize = 60;
 
 /// How many columns of an account's label a listing or an account phrase
@@ -1960,7 +1976,7 @@ fn read(scope: Scope) -> Result<Sessions, AppError> {
 pub(super) fn read_with(client: &mut ControlClient, scope: Scope) -> Result<Sessions, AppError> {
     let reply = client
         .agent(
-            Authority::from_environment(),
+            effective_authority(),
             Operation::Context {
                 scope,
                 standing: true,
@@ -1983,7 +1999,7 @@ pub(super) fn read_with(client: &mut ControlClient, scope: Scope) -> Result<Sess
 fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u32), AppError> {
     let mut client = control_daemon_client()?;
     if let Some(mut reply) = client
-        .session_listing(Authority::from_environment(), listed.clone(), answerers)
+        .session_listing(effective_authority(), listed.clone(), answerers)
         .map_err(protocol_error)?
     {
         let (caller, sessions) = match &mut reply.listing {
@@ -1998,7 +2014,7 @@ fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u3
     }
     let operation = baseline_operation(listed, answerers)?;
     let listing = match client
-        .agent(Authority::from_environment(), operation)
+        .agent(effective_authority(), operation)
         .map_err(protocol_error)?
     {
         Reply::SessionsWithPlacement(listing) => DaemonListing::Sessions(listing),
@@ -2013,7 +2029,7 @@ fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u3
 /// failed read may leave its reply behind.
 pub(super) fn standings(client: &mut ControlClient) -> BTreeMap<TerminalId, Standing> {
     client
-        .agent_standings(Authority::from_environment())
+        .agent_standings(effective_authority())
         .unwrap_or_else(|error| {
             tracing::debug!(%error, "cannot read what each agent is doing");
             BTreeMap::new()

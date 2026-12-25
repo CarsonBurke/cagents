@@ -1575,6 +1575,30 @@ fn a_pane_hidden_for_a_close_that_was_dropped_comes_back() {
     assert_eq!(app.workspace.focused(), Some(card));
 }
 
+/// A terminal that closes without a dialog keeps an update from taking the
+/// window until the daemon has answered, whether it was running or had ended.
+#[test]
+fn an_update_waits_for_a_terminal_closing_out_of_sight() {
+    for ended in [false, true] {
+        let (mut app, card) = closing_unasked();
+        let _neighbour = queued_terminal(&mut app, card);
+        drop(app.update(Message::FocusCard(card)));
+        if ended {
+            app.retire_ended_terminal(card, 0, None, true);
+        }
+        assert_eq!(app.window_update_blocker(), None);
+
+        drop(app.update(Message::CloseCard(card)));
+        assert!(!in_sight(&app, card), "the pane has gone");
+        assert!(!app.other_modal_is_open(), "nothing on screen says so");
+        assert!(app.window_update_blocker().is_some());
+
+        app.terminal_close_state.intent = None;
+        app.terminal_close_state.completed_release = None;
+        assert_eq!(app.window_update_blocker(), None);
+    }
+}
+
 /// An ended terminal's pane goes at once too when its release won't ask,
 /// and stays gone if the release fails, which is then owed; one that may
 /// ask stays.
@@ -2110,6 +2134,38 @@ fn an_update_holds_the_queue_until_it_lets_go() {
         Some(behind)
     );
     assert!(app.status.is_none());
+}
+
+/// A pane told that it closes once the reader decides about unsaved changes
+/// closes when they cancel, and when the question goes with its own pane.
+#[test]
+fn a_pane_behind_a_question_about_unsaved_changes_closes_once_that_ends() {
+    for cancelled in [true, false] {
+        let (mut app, first) = retry_close_fixture();
+        let behind = queued_terminal(&mut app, first);
+        super::super::tests::insert_dirty_repository(&mut app, first);
+        drop(app.update(Message::CloseCard(first)));
+        app.queue_card_close_behind(behind, first, false);
+        drop(app.next_queued_card_close());
+        assert!(app.close_waiting_its_turn(behind), "the question holds it");
+
+        if cancelled {
+            drop(app.update(Message::CancelRepositoryClose));
+        } else {
+            app.cards.remove(&first);
+            drop(app.update(Message::DismissStatus));
+        }
+        assert!(app.dialogs.dirty_repository_close.is_none());
+        assert!(app.terminal_close_state.queued.is_empty());
+        assert_eq!(
+            app.terminal_close_state
+                .intent
+                .as_ref()
+                .map(|intent| intent.card),
+            Some(behind),
+            "cancelled {cancelled}"
+        );
+    }
 }
 
 /// A pane behind a discard dialog or in a group is spoken for, so Retry can't

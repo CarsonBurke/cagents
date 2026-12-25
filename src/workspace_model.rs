@@ -1320,23 +1320,7 @@ impl CheckoutFixture {
         let directory = tempfile::tempdir().unwrap();
         let main = directory.path().join("repo");
         std::fs::create_dir(&main).unwrap();
-        let git = |arguments: &[&str]| {
-            let status = std::process::Command::new("git")
-                .args(arguments)
-                .current_dir(&main)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_AUTHOR_NAME", "Cagents")
-                .env("GIT_AUTHOR_EMAIL", "cagents@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Cagents")
-                .env("GIT_COMMITTER_EMAIL", "cagents@example.invalid")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .expect("git runs");
-            assert!(status.success(), "git {arguments:?}");
-        };
+        let git = |arguments: &[&str]| fixture_git(&main, arguments);
         git(&["init", "--quiet"]);
         git(&["commit", "--quiet", "--allow-empty", "-m", "start"]);
         git(&["worktree", "add", "--quiet", "-b", "feature", "../feature"]);
@@ -1347,6 +1331,165 @@ impl CheckoutFixture {
             main,
             directory,
         }
+    }
+}
+
+/// Runs Git in a test's own `directory`, without the person's configuration.
+#[cfg(any(test, feature = "test-support"))]
+pub fn fixture_git(directory: &Path, arguments: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(arguments)
+        .current_dir(directory)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Cagents")
+        .env("GIT_AUTHOR_EMAIL", "cagents@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Cagents")
+        .env("GIT_COMMITTER_EMAIL", "cagents@example.invalid")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {arguments:?}");
+}
+
+/// A Git repository whose directory no checkout holds as its `.git`, with one
+/// linked worktree, for tests of whose checkout that is.
+#[cfg(any(test, feature = "test-support"))]
+pub struct ApartFixture {
+    pub shape: &'static str,
+    pub directory: tempfile::TempDir,
+    /// The repository key: the common Git directory, canonical.
+    pub repository: PathBuf,
+    /// The checkout whose `.git` file names the repository. A bare one has
+    /// none.
+    pub main: Option<PathBuf>,
+    pub linked: PathBuf,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ApartFixture {
+    /// A plain bare repository, a submodule and a repository made with
+    /// `--separate-git-dir`.
+    pub fn all() -> [Self; 3] {
+        [Self::bare(), Self::submodule(), Self::separate()]
+    }
+
+    fn bare() -> Self {
+        let source = CheckoutFixture::new();
+        fixture_git(
+            source.directory.path(),
+            &["clone", "--quiet", "--bare", "repo", "plain.git"],
+        );
+        Self::linked("bare", source.directory, "plain.git", None)
+    }
+
+    fn submodule() -> Self {
+        let source = CheckoutFixture::new();
+        let directory = source.directory.path();
+        fixture_git(directory, &["init", "--quiet", "around"]);
+        let url = source.main.to_str().unwrap();
+        fixture_git(
+            &directory.join("around"),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "add",
+                url,
+                "part",
+            ],
+        );
+        Self::linked(
+            "submodule",
+            source.directory,
+            "around/.git/modules/part",
+            Some("around/part"),
+        )
+    }
+
+    fn separate() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let repository = path.join("kept.git");
+        let repository = repository.to_str().unwrap();
+        fixture_git(
+            path,
+            &[
+                "init",
+                "--quiet",
+                "--separate-git-dir",
+                repository,
+                "checkout",
+            ],
+        );
+        fixture_git(
+            &path.join("checkout"),
+            &["commit", "--quiet", "--allow-empty", "-m", "start"],
+        );
+        Self::linked("separate", directory, "kept.git", Some("checkout"))
+    }
+
+    fn linked(
+        shape: &'static str,
+        directory: tempfile::TempDir,
+        repository: &str,
+        main: Option<&str>,
+    ) -> Self {
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let linked = root.join("linked");
+        fixture_git(
+            &root.join(main.unwrap_or(repository)),
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "topic",
+                linked.to_str().unwrap(),
+            ],
+        );
+        Self {
+            shape,
+            repository: root.join(repository),
+            main: main.map(|main| root.join(main)),
+            linked,
+            directory,
+        }
+    }
+
+    /// Makes what the repository keeps about its worktrees unreadable until
+    /// the result is dropped. `None` for a user no permission holds back.
+    pub fn lock_worktrees(&self) -> Option<LockedDirectory> {
+        LockedDirectory::new(self.repository.join("worktrees"))
+    }
+}
+
+/// A test's directory nothing in can be reached, until this is dropped.
+#[cfg(any(test, feature = "test-support"))]
+pub struct LockedDirectory(PathBuf);
+
+#[cfg(any(test, feature = "test-support"))]
+impl LockedDirectory {
+    pub fn new(directory: PathBuf) -> Option<Self> {
+        let locked = Self(directory);
+        locked.allow(0o000);
+        std::fs::read_dir(&locked.0).is_err().then_some(locked)
+    }
+
+    fn allow(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for LockedDirectory {
+    fn drop(&mut self) {
+        // So that the test's directory can be removed.
+        self.allow(0o700);
     }
 }
 

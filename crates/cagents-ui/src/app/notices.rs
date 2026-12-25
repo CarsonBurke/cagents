@@ -140,6 +140,9 @@ pub(super) enum NoticeKey {
     /// Browser profile storing cookies without a system keyring, said once.
     #[cfg(target_os = "linux")]
     BrowserKeyring,
+    /// Taking this page over from its agent. The page becoming the person's,
+    /// or its agent going, withdraws it.
+    BrowserTakeOver(crate::model::BrowserId),
     /// Saving the reservation for this already running terminal.
     TerminalSave(CardId, TerminalId),
     /// Starting or restoring the terminal in this card.
@@ -790,6 +793,18 @@ pub(super) fn damaged_window_notice(kept: &std::path::Path) -> TransientNotice {
     ))
 }
 
+/// This window opened without the panes it showed last, because it stopped
+/// each time it opened with them.
+pub(super) fn keeps_stopping_notice() -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Background,
+        "cagents kept stopping as it opened, so it didn't show your last panes this time.",
+    )
+    .with_details(
+        "Nothing is lost: open them again from the sidebar. If cagents stops again right after you open one, that pane may be the cause.",
+    )
+}
+
 /// The background service replaced its damaged registry, as `report` has it.
 pub(super) fn damaged_registry_notice(report: &crate::damaged_database::Report) -> TransientNotice {
     use crate::damaged_database::Loss;
@@ -837,7 +852,7 @@ pub(super) fn device_layouts_restore_notice(unread: usize) -> Option<TransientNo
 pub(super) fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
     TransientNotice::error(Raised::Background, "A chat's move to a terminal is not saved")
         .with_details(
-            "The terminal keeps running in this pane, but the change is not saved. If saving does not recover, close the pane: that ends the terminal and clears this notice.",
+            "The terminal is still running. Leave this pane open until cagents can save again; Notices says what is stopping it.",
         )
         .with_key(NoticeKey::ChatReturn(card))
 }
@@ -1411,7 +1426,13 @@ pub(super) fn save_lane_view(
                 "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast saved: {last_success}",
                 unix_time_label(*first_failed_at_unix_ms),
             ),
-            "Automatic retries are still running; cagents remains usable.".into(),
+            match category {
+                crate::session::SaveFailureCategory::DiskFull => {
+                    "Free up some space. cagents keeps trying to save."
+                }
+                _ => "cagents keeps trying to save. Leave this window open until it has.",
+            }
+            .into(),
             None,
         ),
         SessionSaveHealth::RetryExhausted {
@@ -1475,7 +1496,7 @@ pub(super) fn save_lane_view(
             NoticeSeverity::Error,
             "Changes in this window can't be saved".to_owned(),
             format!("Database: {path}\nLast saved: {last_success}"),
-            "Keep cagents open if you need the running terminals, then restart it to save again."
+            "Copy anything you haven't sent or saved, then restart cagents. Your chats and terminals keep running."
                 .into(),
             None,
         ),

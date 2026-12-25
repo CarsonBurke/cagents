@@ -747,10 +747,12 @@ impl Codex {
     }
 
     pub(super) fn resume_child(&mut self, id: &str, step: &mut Step) -> Result<(), String> {
+        let mut params = json!({"threadId":id,"excludeTurns":true,"initialTurnsPage":{"limit":4,"sortDirection":"desc","itemsView":"full"}});
+        self.settle_project(&mut params, !self.chose_permissions);
         self.call(
             step,
             "thread/resume",
-            json!({"threadId":id,"excludeTurns":true,"initialTurnsPage":{"limit":4,"sortDirection":"desc","itemsView":"full"}}),
+            params,
             Pending::ChildResume(id.into()),
         )
     }
@@ -1152,7 +1154,7 @@ impl Codex {
             && !self
                 .pending
                 .values()
-                .any(|pending| matches!(pending, Pending::Skills))
+                .any(|pending| matches!(pending, Pending::Skills | Pending::Limits))
         {
             self.initializing = false;
             self.ready = true;
@@ -2469,7 +2471,9 @@ impl Codex {
                 // the command would run.
                 let details = command_approval_details(params);
                 let network = details.contains_key("networkApprovalContext");
-                let runs = !details.contains_key("kind") || details["kind"] == "humanCommand";
+                let kind = details.get("kind");
+                let runs = kind.is_none_or(|kind| kind == "humanCommand");
+                let continues = kind.is_some_and(|kind| kind == "writeStdin");
                 if runs && !network {
                     asked = terms::Asked::Command;
                 }
@@ -2477,17 +2481,19 @@ impl Codex {
                     format!("{agent} wants to use the network")
                 } else if runs {
                     format!("{agent} wants to run a command")
-                } else if details["kind"] == "writeStdin" {
+                } else if continues {
                     format!("{agent} wants to continue a command")
                 } else {
-                    // A kind of request a later Codex adds is not known to
-                    // be about what its command says.
-                    subject.unshown =
-                        "This version of cagents doesn\u{2019}t know this kind of request.".into();
                     format!("{agent} asks to continue")
                 };
+                // A kind of request a later Codex adds is not known to be
+                // about what its command says.
+                let known = runs || continues;
+                if !known {
+                    subject.unshown = chat::subject::UNKNOWN_KIND.into();
+                }
                 subject.literal = params["command"].as_str().unwrap_or_default().to_owned();
-                if subject.literal.trim().is_empty() && !network {
+                if subject.literal.trim().is_empty() && !network && known {
                     subject.unshown =
                         "Codex didn\u{2019}t say which command it wants to run.".into();
                 }
@@ -2531,11 +2537,7 @@ impl Codex {
                 }
                 let mut beyond_parts = String::new();
                 if !kinds.is_empty() {
-                    unshown.push(
-                        "This version of cagents doesn\u{2019}t know what Codex would do to a \
-                         file here."
-                            .into(),
-                    );
+                    unshown.push(chat::subject::UNKNOWN_CHANGE.into());
                     let (named, patches) = take_unknown(&mut changes, &kinds);
                     beyond_parts = format!("\nUnknown kind of change:\n{named}\n{patches}");
                     subject.detail("Unknown kind", named);
@@ -2724,6 +2726,7 @@ impl Codex {
             // answer; see its terms.
             subject.allows = None;
         }
+        let for_a_person = subject.is_for_a_person();
         step.events.push(Event::Request(Request {
             kind: match &kind {
                 RequestKind::Decision | RequestKind::Permissions => chat::RequestKind::Approval,
@@ -2754,6 +2757,7 @@ impl Codex {
                 frame,
                 actions,
                 kind,
+                for_a_person,
             },
         );
         Ok(())

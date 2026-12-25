@@ -6745,7 +6745,10 @@ fn cancelled_interaction_cannot_be_answered_or_approved_late() {
     assert!(
         matches!(&request.events[0], Event::Request(request) if request.actions.iter().any(|choice|choice.id=="cancel"))
     );
+    assert_eq!(adapter.answer_lasts("permission", "submit"), Some(false));
+    assert_eq!(adapter.answer_lasts("permission", "another-action"), None);
     adapter.receive(json!({"type":"extension_ui_request","id":"cancel-notice","method":"cancel","targetId":"permission"})).unwrap();
+    assert_eq!(adapter.answer_lasts("permission", "submit"), None);
     assert!(
         adapter
             .command(Command::Answer {
@@ -7918,6 +7921,134 @@ fn omp_forgets_a_follow_up_queued_before_one_it_took_in() {
         [("begin", false), ("taken", false), ("dropped", true)]
             .map(|(text, steered)| (text.to_owned(), steered))
     );
+}
+
+/// OMP shows a steer only once it takes it in. Until then what the person
+/// steered is told apart, however it leaves.
+#[test]
+fn what_the_person_steered_is_unread_until_omp_takes_it_in() {
+    let mut adapter = Omp {
+        ready: true,
+        session_id: Some("session".into()),
+        ..Default::default()
+    };
+    adapter.receive(json!({"type":"agent_start"})).unwrap();
+    let steer = |adapter: &mut Omp, text: &str| {
+        let step = adapter
+            .command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap();
+        let steer = step.writes.iter().find(|write| write["type"] == "steer");
+        steer.unwrap()["id"].clone()
+    };
+    let unread = |adapter: &Omp| -> Vec<String> {
+        let chat::UnreadPrompts::Known(unread) = adapter.unread_prompts() else {
+            panic!("what was steered is not known");
+        };
+        unread.into_iter().map(|message| message.text).collect()
+    };
+    let taken = steer(&mut adapter, "taken in");
+    let refused = steer(&mut adapter, "refused");
+    let dropped = steer(&mut adapter, "dropped");
+    assert_eq!(unread(&adapter), ["taken in", "refused", "dropped"]);
+    for (id, success) in [(&taken, true), (&refused, false), (&dropped, true)] {
+        adapter
+            .receive(json!({"type":"response","id":id,"command":"steer","success":success}))
+            .unwrap();
+    }
+    assert_eq!(unread(&adapter), ["taken in", "dropped"]);
+    // OMP repeats a message as it starts and as it ends.
+    for kind in ["message_start", "message_end"] {
+        adapter
+            .receive(json!({"type":kind,
+                "message":{"role":"user","steering":true,"timestamp":1,"content":"taken in"}}))
+            .unwrap();
+    }
+    assert_eq!(unread(&adapter), ["dropped"]);
+
+    // A stop drops the rest, which only OMP's count says. A count asked for
+    // before a steer says nothing of it.
+    let asked = |adapter: &mut Omp| {
+        let request = adapter.request("get_state");
+        request["id"].clone()
+    };
+    let empty = |id: &Value| {
+        json!({"type":"response","id":id,"command":"get_state","success":true,
+            "data":{"sessionId":"session","isStreaming":true,"queuedMessageCount":0}})
+    };
+    let before = asked(&mut adapter);
+    let later = steer(&mut adapter, "later");
+    adapter.receive(empty(&before)).unwrap();
+    assert_eq!(unread(&adapter), ["later"]);
+    adapter
+        .receive(json!({"type":"response","id":later,"command":"steer","success":true}))
+        .unwrap();
+    let after = asked(&mut adapter);
+    adapter.receive(empty(&after)).unwrap();
+    assert_eq!(unread(&adapter), [] as [&str; 0]);
+}
+
+/// 18.2.9 only counts what waits, and reports a template in the words it
+/// makes of it. The count may be of a steer behind one it has read.
+#[test]
+fn a_steer_counted_with_a_queued_template_stays_unread() {
+    let mut adapter = working_adapter();
+    let unread = |adapter: &Omp| {
+        let chat::UnreadPrompts::Known(unread) = adapter.unread_prompts() else {
+            panic!("what was steered is not known");
+        };
+        let texts = unread.into_iter().map(|message| message.text);
+        texts.collect::<Vec<_>>()
+    };
+    let (template, _) = hand(&mut adapter, "/review", PromptMode::Queue);
+    adapter.receive(answer(&template, None)).unwrap();
+    adapter.receive(reads("Review the changes", false)).unwrap();
+    let (steer, _) = hand(&mut adapter, "Don't push", PromptMode::Steer);
+    adapter.receive(answer(&steer, None)).unwrap();
+    observe_queue(&mut adapter, json!({"queuedMessageCount":1}));
+    assert_eq!(unread(&adapter), ["Don't push"]);
+    observe_queue(&mut adapter, json!({"queuedMessageCount":0}));
+    assert_eq!(unread(&adapter), [] as [&str; 0]);
+}
+
+/// Once the state can't tell what a Stop did to a message, OMP may read it
+/// yet, until nothing waits any more or the conversation is another.
+#[test]
+fn a_message_a_stop_left_unclear_may_still_be_read() {
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        for (session, ending) in [
+            (
+                "session",
+                json!({"isStreaming":false,"queuedMessageCount":0}),
+            ),
+            ("another", json!({})),
+        ] {
+            let mut adapter = working_adapter();
+            let (message, _) = hand(&mut adapter, "Don't push", mode);
+            let stop = adapter.interrupt_by_reader().unwrap();
+            adapter.receive(answer(&message, None)).unwrap();
+            let both = adapter.receive(abort_reply(&stop.writes[0])).unwrap();
+            let moving = json!({"isStreaming":true,"queuedMessageCount":0});
+            let known = state(&mut adapter, &both, &moving);
+            assert_eq!(settled(&known, &message), unconfirmed(), "{mode:?}");
+            assert_eq!(adapter.unread_prompts(), chat::UnreadPrompts::Lost);
+            // It isn't whole while OMP works.
+            observe_queue(&mut adapter, moving);
+            assert_eq!(adapter.unread_prompts(), chat::UnreadPrompts::Lost);
+
+            let request = adapter.request("get_state");
+            let mut reply = state_reply(&request, session);
+            for (key, value) in ending.as_object().unwrap() {
+                reply["data"][key] = value.clone();
+            }
+            adapter.receive(reply).unwrap();
+            let none = chat::UnreadPrompts::Known(Vec::new());
+            assert_eq!(adapter.unread_prompts(), none, "{mode:?} {session}");
+        }
+    }
 }
 
 fn working_adapter() -> Omp {
