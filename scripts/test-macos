@@ -2,12 +2,15 @@
 # Run on a Mac what only a Mac can answer. The build host type-checks the macOS
 # code (`mise run check:macos:LANE`) but can't run it.
 #
-#   scripts/test-macos STEP [OUTPUT]
+#   scripts/test-macos STEP [OUTPUT [EXPECT]]
 #
 #   system  files, folders, volumes, ports, watching and finding tools
 #   daemon  starting, stopping and losing processes
 #   ui      the interface's libraries and the Trash
 #   app     build the app and open its window, with pictures in OUTPUT
+#   update  build two versions and update from one to the other with work open,
+#           once undisturbed and once killing the new daemon as it initializes.
+#           EXPECT is what its next start must do then: recovers or refuses.
 #
 # .github/workflows/macos.yml runs each step nightly. Every suite in a step runs
 # whether or not one before it failed. Written for macOS's own Bash 3.2.
@@ -151,6 +154,17 @@ case $STEP in
             [ "$command" != "$PWD/target/debug/cagentsd" ] || kill "$pid"
         done
         ;;
-    *) fail 'usage: scripts/test-macos system|daemon|ui|app [OUTPUT]' ;;
+    update)
+        # Without #4739 an interrupted initialization is refused for good.
+        expect=${3:-refuses}
+        builds=$(mktemp -d "${TMPDIR:-/tmp}/cagents-update-builds.XXXXXX") || exit
+        trap 'rm -rf "$builds"' EXIT
+        scripts/rehearse-update-macos build --output "$builds" || exit
+        scripts/rehearse-update-macos run --builds "$builds" --logs "$OUTPUT/update-complete" \
+            --case complete || FAILED="$FAILED update-complete"
+        scripts/rehearse-update-macos run --builds "$builds" --logs "$OUTPUT/update-interrupted" \
+            --case interrupted --expect "$expect" || FAILED="$FAILED update-interrupted"
+        ;;
+    *) fail 'usage: scripts/test-macos system|daemon|ui|app|update [OUTPUT [recovers|refuses]]' ;;
 esac
 [ -z "$FAILED" ] || { echo "test-macos: failed:$FAILED" >&2; exit 1; }
