@@ -10,7 +10,8 @@ use super::super::{
 use super::{
     Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND, active_run,
     advance_agent_run_in, channel_open, decode, encode, is_live_agent, limits,
-    pin_agent_directory_in, read_agent, require_checkout, require_placement, saved_conversation,
+    pin_agent_directory_in, read_agent, require_checkout, require_placement, run_is_unsent,
+    same_dispatch_agent, saved_conversation,
 };
 use crate::{
     agent_execution::{
@@ -524,6 +525,52 @@ impl Registry {
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
+    }
+
+    /// Has the agent of `accepted`, whose run is unsent and which has no
+    /// conversation yet, start on the account, model and effort of `spec`.
+    /// Nothing else of `spec` is taken: the agent keeps the permission mode
+    /// and directory it was accepted with. The request stays as it was asked,
+    /// so a retry still finds its agent.
+    pub(in crate::host) fn unstarted_agent_goes_to(
+        &mut self,
+        accepted: &Accepted,
+        spec: &Spec,
+    ) -> Result<Accepted, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut agent = read_agent(&tx, accepted.agent.id)?;
+        if agent.session.is_some()
+            || !same_dispatch_agent(&agent, &accepted.agent)
+            || !is_live_agent(&tx, agent.id)?
+            || !run_is_unsent(&tx, accepted.run.id)?
+        {
+            return Err("The accepted execution changed before its account was settled".into());
+        }
+        agent.spec = Spec {
+            account: spec.account.clone(),
+            model: spec.model.clone(),
+            reasoning_effort: spec.reasoning_effort.clone(),
+            ..agent.spec
+        };
+        // The record can hold more than an agent reads of it.
+        tx.execute(
+            "UPDATE agents SET record = json_set(record, '$.spec', json(?2)) WHERE id = ?1",
+            params![agent.id.to_string(), encode(&agent.spec)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Accepted {
+            agent,
+            ..accepted.clone()
+        })
     }
 
     /// Whether `run` waits, unsent, for a free agent slot.

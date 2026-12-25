@@ -1,0 +1,327 @@
+//! Which account a new agent starts on once it gets the slot it waited for.
+use super::*;
+use crate::{
+    account::UsageStatus,
+    agent_execution::{concurrency::Setting, permission::acts_unasked},
+    host::agent_execution::account_selection::tests::Accounts,
+};
+use std::path::PathBuf;
+
+/// A new agent that waits for its slot, accepted on the default account.
+struct Waiting {
+    host: SharedHost,
+    root: PathBuf,
+    accounts: Accounts,
+    request: Submit,
+    accepted: Accepted,
+}
+
+/// The name [`isolated`] runs `test` of this module by.
+fn name(test: &str) -> String {
+    format!("host::agent_execution::tests::waiting_account::{test}")
+}
+
+fn chosen(accounts: &Accounts, project: &Path, account: &Account) {
+    accounts.edit(|registry| registry.set_project_default(project, account));
+}
+
+/// Removes `account` and its home, as its removal in cagents does.
+fn remove(accounts: &Accounts, account: &Account) {
+    accounts.edit(|registry| {
+        registry.unregister(account.registry_key().unwrap());
+    });
+    std::fs::remove_dir_all(home(account)).unwrap();
+}
+
+fn home(account: &Account) -> PathBuf {
+    account.home_directory(&|_| None).unwrap()
+}
+
+impl Waiting {
+    fn new(ask: impl FnOnce(&mut Spec, &Accounts)) -> Self {
+        let (host, mut request, path) = fixture();
+        let accounts = Accounts::of(Provider::Claude);
+        accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+        accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
+        take_the_only_slot(&host, &request);
+        request.idempotency_key = "waits".into();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        ask(spec, &accounts);
+        let accepted = submit(&host, &Authority::default(), request.clone()).unwrap();
+        assert!(waits_for_slot(&host, accepted.run.id));
+        assert_eq!(
+            accepted.agent.spec.account,
+            Some(accounts.default.id()),
+            "it was accepted on the default"
+        );
+        Self {
+            host,
+            root: path.parent().unwrap().to_owned(),
+            accounts,
+            request,
+            accepted,
+        }
+    }
+
+    fn project(&self) -> &Path {
+        &self.accepted.agent.spec.target.repository
+    }
+
+    /// Frees a slot and has the courier start the agent. Returns how its run
+    /// ended and the agent as it is saved.
+    fn starts(&self) -> (Run, Agent) {
+        registry(&self.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .use_concurrency(Setting::fixed(2));
+        self.courier_starts_it()
+    }
+
+    fn courier_starts_it(&self) -> (Run, Agent) {
+        let id = self.accepted.agent.id;
+        super::super::start_queued(&self.host, |accepted| accepted.agent.id != id).unwrap();
+        let run = settled(&self.host, self.accepted.run.id);
+        let agent = registry(&self.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent(id)
+            .unwrap();
+        (run, agent)
+    }
+
+    /// Checks that the agent ran on `account`, and is saved as being on it.
+    fn ran_on(&self, account: &Account) -> Agent {
+        let (run, agent) = self.starts();
+        started_on(&run, &agent, account);
+        agent
+    }
+
+    /// Checks that the agent never started, and returns why.
+    fn refused(&self) -> String {
+        let (run, agent) = self.starts();
+        assert_eq!(run.state, State::Failed, "{run:?}");
+        assert_eq!(agent.session, None);
+        assert_eq!(agent.spec, self.accepted.agent.spec);
+        assert!(!self.root.join("spawns").exists(), "a provider started");
+        assert_eq!(
+            self.host.account_reservations().lock().unwrap().len(),
+            0,
+            "nothing is held for an agent that won't start"
+        );
+        run.result.diagnostic.unwrap()
+    }
+}
+
+fn started_on(run: &Run, agent: &Agent, account: &Account) {
+    assert_eq!(run.state, State::Succeeded, "{run:?}");
+    assert_eq!(agent.spec.account, Some(account.id()));
+    let Some(HostedSession::Chat(session)) = &agent.session else {
+        panic!("the agent has a conversation");
+    };
+    assert_eq!(
+        session
+            .launch
+            .recipe
+            .environment
+            .get("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from),
+        Some(home(account))
+    );
+}
+
+#[test]
+fn a_waiting_agent_starts_on_the_account_its_project_was_given() {
+    if isolated(&name(
+        "a_waiting_agent_starts_on_the_account_its_project_was_given",
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let waiting = Waiting::new(|spec, _| spec.permission_mode = Some("acceptEdits".into()));
+    chosen(
+        &waiting.accounts,
+        waiting.project(),
+        &waiting.accounts.other,
+    );
+    let agent = waiting.ran_on(&waiting.accounts.other);
+    assert_eq!(
+        agent.spec,
+        Spec {
+            account: Some(waiting.accounts.other.id()),
+            ..waiting.accepted.agent.spec.clone()
+        },
+        "only its account changed"
+    );
+    let arguments = std::fs::read_to_string(waiting.root.join("claude-arguments")).unwrap();
+    assert!(arguments.contains("acceptEdits"), "{arguments}");
+
+    // The request is still the one the caller made, so a retry finds it.
+    let again = submit(
+        &waiting.host,
+        &Authority::default(),
+        waiting.request.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        (again.run.id, again.created),
+        (waiting.accepted.run.id, false)
+    );
+}
+
+#[test]
+fn a_waiting_agent_stays_when_the_default_account_changes() {
+    if isolated(&name(
+        "a_waiting_agent_stays_when_the_default_account_changes",
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let waiting = Waiting::new(|_, _| {});
+    let accounts = &waiting.accounts;
+    accounts.edit(|registry| registry.set_default(&accounts.other));
+    waiting.ran_on(&accounts.default);
+}
+
+#[test]
+fn a_waiting_agent_stays_on_the_account_named_for_it() {
+    if isolated(&name("a_waiting_agent_stays_on_the_account_named_for_it")).is_some() {
+        return;
+    }
+    let waiting = Waiting::new(|spec, accounts| spec.account = Some(accounts.default.id()));
+    chosen(
+        &waiting.accounts,
+        waiting.project(),
+        &waiting.accounts.other,
+    );
+    waiting.ran_on(&waiting.accounts.default);
+}
+
+/// Nobody chose another account for an agent whose own was named.
+#[test]
+fn a_waiting_agent_ends_with_the_account_named_for_it() {
+    if isolated(&name("a_waiting_agent_ends_with_the_account_named_for_it")).is_some() {
+        return;
+    }
+    let waiting = Waiting::new(|spec, accounts| spec.account = Some(accounts.default.id()));
+    remove(&waiting.accounts, &waiting.accounts.default);
+    let (run, _) = waiting.starts();
+    assert_eq!(run.state, State::Failed);
+    let why = run.result.diagnostic.unwrap();
+    assert!(why.contains("removed"), "{why}");
+}
+
+#[test]
+fn a_waiting_agent_whose_account_was_removed_starts_on_another() {
+    if isolated(&name(
+        "a_waiting_agent_whose_account_was_removed_starts_on_another",
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let waiting = Waiting::new(|_, _| {});
+    let accounts = &waiting.accounts;
+    accounts.edit(|registry| registry.set_default(&accounts.other));
+    remove(accounts, &accounts.default);
+    let agent = waiting.ran_on(&accounts.other);
+    assert_eq!(agent.spec.permission_mode, None);
+}
+
+/// A daemon that ended with the slot taken and nothing else done leaves an
+/// agent that waits for none, and has its account settled all the same.
+#[test]
+fn a_restart_after_the_slot_was_taken_still_settles_the_account() {
+    if isolated(&name(
+        "a_restart_after_the_slot_was_taken_still_settles_the_account",
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let mut waiting = Waiting::new(|_, _| {});
+    chosen(
+        &waiting.accounts,
+        waiting.project(),
+        &waiting.accounts.other,
+    );
+    {
+        let store = registry(&waiting.host).unwrap();
+        let mut store = store.lock().unwrap();
+        store.use_concurrency(Setting::fixed(2));
+        assert!(store.take_agent_slot(waiting.accepted.run.id).unwrap());
+    }
+    waiting.host = fixture_after_a_reboot().0;
+    assert!(!waits_for_slot(&waiting.host, waiting.accepted.run.id));
+    let (run, agent) = waiting.courier_starts_it();
+    started_on(&run, &agent, &waiting.accounts.other);
+}
+
+/// The mode is the one it was accepted in or none at all: an account that
+/// forbids it doesn't get the agent in another.
+#[test]
+fn a_waiting_agent_does_not_start_where_its_permission_mode_is_forbidden() {
+    if isolated(&name(
+        "a_waiting_agent_does_not_start_where_its_permission_mode_is_forbidden",
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let waiting = Waiting::new(|spec, _| spec.permission_mode = Some("bypassPermissions".into()));
+    let other = &waiting.accounts.other;
+    std::fs::write(
+        home(other).join("settings.json"),
+        r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+    )
+    .unwrap();
+    chosen(&waiting.accounts, waiting.project(), other);
+    let why = waiting.refused();
+    assert!(why.contains("permission mode YOLO"), "{why}");
+}
+
+/// One that left its mode to its account's settings doesn't start where the
+/// settings allow what the removed account may not have.
+#[test]
+fn a_waiting_agent_without_a_mode_gets_no_more_permission_elsewhere() {
+    if isolated(&name(
+        "a_waiting_agent_without_a_mode_gets_no_more_permission_elsewhere",
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let waiting = Waiting::new(|_, _| {});
+    assert_eq!(waiting.accepted.agent.spec.permission_mode, None);
+    assert_eq!(acts_unasked(Provider::Claude, "acceptEdits"), Some(true));
+    std::fs::write(
+        waiting.root.join("home/.claude/settings.json"),
+        r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+    )
+    .unwrap();
+    remove(&waiting.accounts, &waiting.accounts.default);
+    let why = waiting.refused();
+    assert!(why.contains("Auto-accept edits"), "{why}");
+}
+
+#[test]
+fn a_waiting_agent_does_not_start_where_the_model_it_named_is_missing() {
+    if isolated(&name(
+        "a_waiting_agent_does_not_start_where_the_model_it_named_is_missing",
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let waiting = Waiting::new(|spec, _| spec.model = Some("spark".into()));
+    let other = &waiting.accounts.other;
+    Accounts::lists(other, &["opus"], now());
+    chosen(&waiting.accounts, waiting.project(), other);
+    let why = waiting.refused();
+    assert!(why.contains("doesn't offer the model spark"), "{why}");
+}

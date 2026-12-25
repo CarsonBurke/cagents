@@ -15,7 +15,7 @@ use crate::{
     agent::Provider,
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement,
-        ResultSummary, Run, State, Submit, Update, WAITS_FOR_SLOT,
+        ResultSummary, Run, Spec, State, Submit, Update, WAITS_FOR_SLOT,
     },
     model::{AgentId, CardKind, ChannelId, RunId, TerminalId},
 };
@@ -2814,6 +2814,25 @@ impl Registry {
         agent_hold(&self.db, agent)
     }
 
+    /// What the request that created `agent` asked for, where it named no
+    /// account for it. `None` for one that did, for a conversation that goes
+    /// on where it was kept, and for an automation's agent, whose scheduler
+    /// chooses its account.
+    pub(in crate::host) fn agent_asked_without_account(
+        &self,
+        agent: &Agent,
+    ) -> Result<Option<Spec>, String> {
+        if matches!(agent.origin, Origin::Automation { .. }) {
+            return Ok(None);
+        }
+        Ok(
+            match first_request(&self.db, agent.id)?.map(|first| first.destination) {
+                Some(Destination::New(asked)) if asked.account.is_none() => Some(asked),
+                _ => None,
+            },
+        )
+    }
+
     pub(crate) fn latest_agent_run(&self, agent: AgentId) -> Result<Run, String> {
         let record: String = self
             .db
@@ -4840,6 +4859,19 @@ fn state_key(state: State) -> &'static str {
     state.key()
 }
 
+/// The request that created `agent`.
+fn first_request(db: &Connection, agent: AgentId) -> Result<Option<Submit>, String> {
+    let first: Option<String> = db
+        .query_row(
+            "SELECT request FROM agent_runs WHERE agent = ?1 ORDER BY rowid LIMIT 1",
+            [agent.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    first.as_deref().map(decode).transpose()
+}
+
 /// [`Registry::agent_hold`], inside the caller's transaction.
 fn agent_hold(db: &Connection, agent: &Agent) -> Result<Option<Hold>, String> {
     if let Origin::Automation { id } = agent.origin {
@@ -4852,18 +4884,10 @@ fn agent_hold(db: &Connection, agent: &Agent) -> Result<Option<Hold>, String> {
             .hold()
             .or_else(|| (agent.spec.account != saved.agent.account).then_some(Hold::Preferred)));
     }
-    let first: Option<String> = db
-        .query_row(
-            "SELECT request FROM agent_runs WHERE agent = ?1 ORDER BY rowid LIMIT 1",
-            [agent.id.to_string()],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    let Some(first) = first else {
+    let Some(first) = first_request(db, agent.id)? else {
         return Ok(None);
     };
-    Ok(match decode::<Submit>(&first)?.destination {
+    Ok(match first.destination {
         Destination::New(asked) if asked.account.is_none() => Some(Hold::Preferred),
         Destination::New(_) => Some(Hold::Pinned),
         // Its account is where it was kept, which nobody chose for it now.

@@ -19,6 +19,7 @@ mod retained_automation;
 pub(in crate::host) use retained_automation::{HandedOver, isolated_retained};
 mod sandbox_approval;
 mod transcript;
+mod waiting_account;
 mod waiting_automation;
 mod working_directory;
 

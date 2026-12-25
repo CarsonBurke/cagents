@@ -268,3 +268,44 @@ fn a_named_model_or_effort_the_account_does_not_list_is_said() {
     };
     assert_eq!(unlisted(&named, None), None);
 }
+
+/// An agent that starts on another account than it was accepted with keeps the
+/// model its request named, while one that was only a default is settled again.
+#[test]
+fn only_a_default_model_gives_way_to_what_another_account_lists() {
+    let home = tempfile::tempdir().unwrap();
+    let account = claude(home.path(), "{}");
+    let asked = spec(Provider::Claude, home.path());
+    let accepted = Spec {
+        model: Some("spark".into()),
+        reasoning_effort: Some("high".into()),
+        permission_mode: Some("default".into()),
+        ..asked.clone()
+    };
+    let settled = |models: Option<&[&str]>| {
+        let mut spec = accepted.clone();
+        Starting::accepted(&accepted, &asked)
+            .unwrap()
+            .settle(&mut spec, &account, models.map(catalog).as_ref())
+            .unwrap();
+        spec
+    };
+    assert_eq!(settled(None), accepted);
+    assert_eq!(settled(Some(&["spark"])), accepted);
+    assert_eq!(
+        settled(Some(&["sonnet"])),
+        Spec {
+            model: None,
+            reasoning_effort: None,
+            ..accepted.clone()
+        }
+    );
+
+    assert!(Starting::accepted(&accepted, &accepted).is_none());
+    assert_eq!(
+        not_offered(&accepted, Some(&catalog(&["sonnet"]))),
+        Some("spark")
+    );
+    assert_eq!(not_offered(&accepted, Some(&catalog(&["spark"]))), None);
+    assert_eq!(not_offered(&accepted, None), None);
+}

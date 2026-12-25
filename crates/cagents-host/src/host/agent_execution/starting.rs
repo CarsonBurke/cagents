@@ -13,8 +13,8 @@ use crate::{
     account::{Account, observations::CatalogObservation},
     agent::Provider,
     agent_execution::{Spec, valid_reasoning_effort},
-    chat::{draft_model, permission_mode},
-    new_agents::{self, Defaults, Replaced},
+    chat::{Model, draft_model, permission_mode},
+    new_agents::{self, Choice, Defaults, Replaced},
     settings::AppSettings,
 };
 
@@ -52,6 +52,29 @@ pub(super) fn settings() -> Result<AppSettings, String> {
 }
 
 impl Starting {
+    /// The model and effort `spec` was accepted with, where the request that
+    /// `asked` for it named no model: they were defaults, which another
+    /// account settles again. A default that changed since isn't read.
+    pub(super) fn accepted(spec: &Spec, asked: &Spec) -> Option<Self> {
+        (asked.model.is_none() && spec.model.is_some()).then(|| Self {
+            defaults: Defaults {
+                choices: [(
+                    spec.provider.executable().to_owned(),
+                    Choice {
+                        model: spec.model.clone(),
+                        reasoning: spec.reasoning_effort.clone(),
+                        permission_mode: None,
+                    },
+                )]
+                .into(),
+                ..Defaults::default()
+            },
+            model: true,
+            effort: asked.reasoning_effort.is_none(),
+            mode: false,
+        })
+    }
+
     /// What `spec` leaves to the person's defaults, or `None` where it names
     /// everything or they set none.
     pub(super) fn of(spec: &Spec, unnamed: Unnamed) -> Result<Option<Self>, String> {
@@ -158,6 +181,49 @@ impl Starting {
 /// list can have one of them only as its default's label.
 const CLAUDE_ALIASES: [&str; 6] = ["opus", "sonnet", "haiku", "fable", "best", "opusplan"];
 
+/// Whether a model's name can be held against what `provider` lists.
+fn names_compare(provider: Provider) -> bool {
+    matches!(provider, Provider::Claude | Provider::Codex)
+}
+
+/// The model `catalog` lists that `model` names.
+fn listed<'a>(
+    provider: Provider,
+    catalog: &'a CatalogObservation,
+    model: &str,
+) -> Option<&'a Model> {
+    catalog
+        .models
+        .iter()
+        .find(|listed| listed.id == model)
+        // Claude Code takes more spellings than it lists.
+        .or_else(|| {
+            (provider == Provider::Claude)
+                .then(|| draft_model::listed(&catalog.models, model))
+                .flatten()
+        })
+}
+
+/// Whether `provider` takes `model` by that name without listing it.
+fn takes_unlisted(provider: Provider, model: &str) -> bool {
+    let bare = model.split_once('[').map_or(model, |(bare, _)| bare);
+    provider == Provider::Claude && (model.contains("claude") || CLAUDE_ALIASES.contains(&bare))
+}
+
+/// The model `spec` names where `catalog`, the list of the account it would
+/// run on, doesn't offer it.
+pub(super) fn not_offered<'a>(
+    spec: &'a Spec,
+    catalog: Option<&CatalogObservation>,
+) -> Option<&'a str> {
+    let (catalog, model) = (catalog?, spec.model.as_deref()?);
+    (names_compare(spec.provider)
+        && !catalog.models.is_empty()
+        && listed(spec.provider, catalog, model).is_none()
+        && !takes_unlisted(spec.provider, model))
+    .then_some(model)
+}
+
 /// What to say of the model or effort that `asked`, a new agent's spec once
 /// its defaults are settled, names where the account's list, `catalog`,
 /// lacks it. It is passed on all the same: a provider can run what it doesn't
@@ -168,23 +234,11 @@ const CLAUDE_ALIASES: [&str; 6] = ["opus", "sonnet", "haiku", "fable", "best", "
 pub(super) fn unlisted(asked: &Spec, catalog: Option<&CatalogObservation>) -> Option<String> {
     let (catalog, model) = (catalog?, asked.model.as_deref()?);
     let provider = asked.provider;
-    let claude = provider == Provider::Claude;
-    if !claude && provider != Provider::Codex {
+    if !names_compare(provider) {
         return None;
     }
-    let listed = catalog
-        .models
-        .iter()
-        .find(|listed| listed.id == model)
-        // Claude Code takes more spellings than it lists.
-        .or_else(|| {
-            claude
-                .then(|| draft_model::listed(&catalog.models, model))
-                .flatten()
-        });
-    let Some(listed) = listed else {
-        let bare = model.split_once('[').map_or(model, |(bare, _)| bare);
-        if claude && (model.contains("claude") || CLAUDE_ALIASES.contains(&bare)) {
+    let Some(listed) = listed(provider, catalog, model) else {
+        if takes_unlisted(provider, model) {
             return None;
         }
         let ids: Vec<_> = catalog

@@ -49,6 +49,7 @@ pub(super) use starting::Unnamed;
 pub(super) mod terminals;
 mod transcript;
 pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_id, sessions};
+mod waiting_account;
 pub(super) mod working_directory;
 pub(super) use ownership::{
     AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive_unless,
@@ -1293,7 +1294,16 @@ fn start_with_interrupt(
                     return give_up(hosted_chat(&agent), error);
                 }
             }
-            dispatch_accepted(host, current(agent))?;
+            let mut accepted = current(agent);
+            // However long ago it was accepted, and also where a daemon that
+            // ended had taken its slot already.
+            if accepted.agent.session.is_none()
+                && let Some(settled) = waiting_account::settle(host, &registry, &accepted, &fail)?
+            {
+                accepted = settled;
+                announce(host, &registry);
+            }
+            dispatch_accepted(host, accepted)?;
             Ok((Start::Sent { resumed: false }, None))
         }
         Some(Provider::Gone(_)) if goes_on_in.is_some() => {
