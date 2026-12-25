@@ -1467,7 +1467,6 @@ impl State {
             } else {
                 self.last_refresh.map(|last| last + REVIEW_REFRESH_INTERVAL)
             }?;
-            let base = (self.discussion_waited_for()).map_or(base, |until| base.max(until));
             return Some(host_ready.map_or(base, |ready| base.max(ready)));
         }
         let source = self.source.as_ref()?;
@@ -2232,18 +2231,30 @@ impl State {
                     Ok(loaded) => {
                         self.review_read_ms = Some(crate::live_read::now_ms());
                         self.shown_as_of_ms = Some(self.load_asked_ms);
+                        let previous = self.loaded_snapshot.as_ref();
+                        let same_discussion = previous.is_some_and(|previous| {
+                            loaded.discussion_stamp.is_some()
+                                && loaded.discussion_stamp == previous.discussion_stamp
+                                && same_diff_authority(&loaded.context, &previous.context)
+                        });
+                        // Another account's isn't waited for.
+                        if previous.is_some_and(|previous| {
+                            loaded.context.viewer != previous.context.viewer
+                        }) {
+                            self.discussion.stop_reading();
+                        }
                         let unchanged_conversation = !self.force_conversation
                             && loaded.context.pending.is_none()
                             && self.discussion.has_conversation()
-                            && self.loaded_snapshot.as_ref().is_some_and(|previous| {
-                                loaded.discussion_stamp.is_some()
-                                    && loaded.discussion_stamp == previous.discussion_stamp
-                                    && same_diff_authority(&loaded.context, &previous.context)
-                            });
+                            && same_discussion;
                         self.loaded_snapshot = Some(loaded.clone());
                         self.adopt(&loaded);
                         self.look_for_pictures_again();
                         let comparing = self.start_comparisons();
+                        if self.discussion.loading {
+                            self.discussion.outdated |= !same_discussion;
+                            return comparing;
+                        }
                         if unchanged_conversation {
                             return comparing;
                         }
@@ -2960,7 +2971,7 @@ impl State {
         let failed = matches!(self.load, LoadState::Failed(_));
         if ((behind || stale) && !self.refreshing) || failed {
             // Asking again for what failed is the user's own retry.
-            self.refresh_mode(stale || failed)
+            self.refresh_mode(stale || failed, Instant::now())
         } else {
             ActionTask::none()
         }
@@ -3043,7 +3054,7 @@ impl State {
     }
 
     fn refresh(&mut self) -> ActionTask {
-        self.refresh_mode(true)
+        self.refresh_mode(true, Instant::now())
     }
 
     /// Abandons an in-flight browser read that has hung past
@@ -3061,6 +3072,7 @@ impl State {
                 self.cancellation.cancel();
                 self.cancellation = CancellationToken::new();
                 self.load_generation = self.load_generation.wrapping_add(1);
+                self.discussion.stop_reading();
                 self.refreshing = false;
                 self.load_started = None;
                 self.review_catch_up_owed = false;
@@ -3109,7 +3121,7 @@ impl State {
             return ActionTask::batch([open, search]);
         }
         if self.review_refresh_due(now) {
-            self.refresh_mode(false)
+            self.refresh_mode(false, now)
         } else {
             ActionTask::none()
         }
@@ -3124,8 +3136,7 @@ impl State {
         // The previous read's reread of hidden marks goes first.
         let rereading_hidden =
             self.pages.error.is_none() && self.hidden_revalidation_origin().is_some();
-        let reading_discussion = (self.discussion_waited_for()).is_some_and(|until| now < until);
-        !(self.refreshing || rereading_hidden || reading_discussion || self.discussion_is_busy())
+        !(self.refreshing || rereading_hidden || self.discussion_is_busy())
             && self.target.as_ref().is_some_and(|target| {
                 self.api
                     .polling_ready(&target.repository.authority(), false)
@@ -3137,16 +3148,20 @@ impl State {
                 }))
     }
 
-    /// How long the next automatic read waits for the discussion the last one
-    /// is still bringing, which it would replace: a long discussion would
-    /// never arrive. After a wake or reconnect it may well be lost.
-    fn discussion_waited_for(&self) -> Option<Instant> {
+    /// The load whose discussion is still on its way at `now`, and when it was
+    /// asked for. An automatic read goes on beside it: replaced by each, a
+    /// long discussion would never arrive. After a wake or reconnect it may
+    /// well be lost.
+    fn discussion_on_its_way(&self, now: Instant) -> Option<(u64, Instant)> {
         let limit = if self.review_catch_up_owed {
             crate::live_read::ABANDON_AFTER
         } else {
             REVIEW_LOAD_LIMIT
         };
-        (self.last_refresh.filter(|_| self.discussion.loading)).map(|asked| asked + limit)
+        let asked =
+            (self.discussion.kept).or_else(|| Some((self.load_generation, self.last_refresh?)));
+        asked
+            .filter(|(_, at)| self.discussion.loading && now.saturating_duration_since(*at) < limit)
     }
 
     /// Reads the review again after a press, behind a notice saying it
@@ -3171,7 +3186,7 @@ impl State {
         task
     }
 
-    fn refresh_mode(&mut self, manual: bool) -> ActionTask {
+    fn refresh_mode(&mut self, manual: bool, now: Instant) -> ActionTask {
         self.force_conversation |= manual;
         if self.target.is_none() || self.discussion_is_busy() {
             return ActionTask::none();
@@ -3207,7 +3222,11 @@ impl State {
         } else {
             self.clear_answered_notice();
         }
-        self.start_load()
+        let kept = self.discussion_on_its_way(now).filter(|_| !manual);
+        let load = self.start_load();
+        self.discussion.loading = kept.is_some();
+        self.discussion.kept = kept;
+        load
     }
 
     fn start_load(&mut self) -> ActionTask {
@@ -3222,7 +3241,7 @@ impl State {
         self.review_catch_up_due = None;
         self.load_generation = self.load_generation.wrapping_add(1);
         self.pages.hidden_reread = true;
-        self.discussion.loading = false;
+        self.discussion.stop_reading();
         self.viewed_after_load.clear();
         self.pages.loading = false;
         let generation = self.generation;

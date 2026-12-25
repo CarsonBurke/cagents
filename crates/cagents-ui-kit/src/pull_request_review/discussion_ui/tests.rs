@@ -1528,6 +1528,15 @@ fn a_discussion_on_a_file_no_longer_changed_shows_beneath_the_description() {
     assert!(state.has_leading_annotation("other.rs", [9, 9]));
     state.selected = None;
 
+    // Taken up again, it is where it was written rather than above a file.
+    drop(state.update_discussion(Action::Cancel));
+    let composer = state.question_ids.composer.clone();
+    let undone = state.update_discussion(Action::Undo);
+    assert!(crate::ui_controls::focuses(undone, &composer));
+    assert_eq!(draft(&state).unwrap().1, "Agreed");
+    assert_eq!(state.selected, None);
+    assert!(shows(&state, "This answers"));
+
     drop(state.update_discussion(Action::Cancel));
     let back = loaded(vec![entry("file.rs", ChangeKind::Modified)], vec![]);
     finish_load(&mut state, back);

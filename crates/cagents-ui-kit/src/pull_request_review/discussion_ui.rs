@@ -366,6 +366,11 @@ pub(super) struct DiscussionState {
     write: Write,
     unknown: Option<String>,
     pub(super) loading: bool,
+    /// The load the discussion being read was asked for with, and when, once
+    /// the review is read again beside it.
+    pub(super) kept: Option<(u64, Instant)>,
+    /// That later read found that the discussion had changed.
+    pub(super) outdated: bool,
     /// A write may have changed the pending comments since they were read.
     rewritten: bool,
     drafts_saved: bool,
@@ -418,6 +423,8 @@ impl Default for DiscussionState {
             write: Write::default(),
             unknown: None,
             loading: false,
+            kept: None,
+            outdated: false,
             rewritten: false,
             drafts_saved: true,
             typed: false,
@@ -432,6 +439,14 @@ impl Default for DiscussionState {
 }
 
 impl DiscussionState {
+    /// Has nothing wait for the discussion being read, whose answer is
+    /// dropped or here.
+    pub(super) fn stop_reading(&mut self) {
+        self.loading = false;
+        self.kept = None;
+        self.outdated = false;
+    }
+
     /// Park only local input; conversations and rendered threads reload on return.
     pub(super) fn into_draft_state(mut self) -> Self {
         Self {
@@ -781,6 +796,7 @@ impl State {
         let load = self.load_generation;
         let api = Arc::clone(&self.api);
         let cancellation = self.cancellation.clone();
+        self.discussion.stop_reading();
         self.discussion.loading = true;
         // Owed until it is read, however this one ends.
         self.force_conversation = true;
@@ -1000,7 +1016,7 @@ impl State {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.refreshing = false;
         self.load_started = None;
-        self.discussion.loading = false;
+        self.discussion.stop_reading();
         self.pages.loading = false;
         let generation = self.generation;
         let api = Arc::clone(&self.api);
@@ -1087,10 +1103,12 @@ impl State {
                 load,
                 result,
             } => {
-                if generation != self.generation || load != self.load_generation {
+                let kept = self.discussion.kept.map(|(kept, _)| kept);
+                if generation != self.generation || load != kept.unwrap_or(self.load_generation) {
                     return ActionTask::none();
                 }
-                self.discussion.loading = false;
+                let outdated = self.discussion.outdated;
+                self.discussion.stop_reading();
                 // As after the review itself.
                 self.last_refresh = Some(Instant::now());
                 match result {
@@ -1157,6 +1175,9 @@ impl State {
                             && self.comment(&id).is_none()
                         {
                             self.discussion.cancelled.push(deleted);
+                        }
+                        if outdated {
+                            return self.load_discussion();
                         }
                     }
                     Err(error) => {
@@ -2357,6 +2378,10 @@ impl State {
     /// the file `on` if one is given. It gets the keyboard once the changes it
     /// is on are read, if no other control has it.
     fn bring_composer(&mut self, place: Option<Destination>, on: Option<RepoPath>) {
+        // Beneath the description it is on screen already.
+        if on.is_none() && self.shows_description() && self.answered_left_behind().is_some() {
+            return;
+        }
         let Some(composer) = &self.discussion.composer else {
             return;
         };

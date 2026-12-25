@@ -625,8 +625,10 @@ review** instead. Once you have a draft review, **Add to review** is the main
 button, `Ctrl+Enter` adds to the draft, and **Comment now** posts at once. Replies
 work the same way. **Preview** renders the Markdown first. Existing discussions
 appear below their lines, with file and outdated threads above the file.
-Resolved threads collapse. You can reply, resolve or reopen a thread, and edit
-or delete your own pending comments. After you cancel or delete a comment,
+Resolved threads collapse, and pressing any thread's header folds or unfolds it.
+Threads on files that the pull request no longer changes appear beneath its
+description. You can reply, resolve or reopen a thread, and edit or delete your
+own pending comments. After you cancel or delete a comment,
 **Undo** opens its text again as a draft until you leave the pull request, the
 latest one first. A reply or an edit whose thread is gone comes back as a new
 comment on its line or file. Discarding a pending review can't be undone.
