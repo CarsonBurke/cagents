@@ -154,6 +154,9 @@ struct QueuedReviewUpdate {
 
 const TERMINAL_WAIT_PREFIX: &str = "terminal-wait:";
 
+/// Evidence key prefix for daemon-memory sandbox approval waiting notices.
+pub(in crate::host) const SANDBOX_WAIT_PREFIX: &str = "sandbox:";
+
 /// A request an agent saved for the person to decide, as to schedule work. It
 /// waits whatever its conversation does meanwhile, until it is decided.
 const SAVED_REQUEST_PREFIX: &str = "saved-request:";
@@ -2681,6 +2684,18 @@ impl JournalTestBridge {
         Ok(())
     }
 
+    pub(in crate::host) fn flush_direct_events(&mut self) -> Result<Vec<Notice>, String> {
+        self.flush_waiting_clears()?;
+        let events = std::mem::take(&mut self.handle.0.pending.lock().unwrap().events);
+        let mut recorded = Vec::new();
+        for event in events.into_values() {
+            if let Some(notice) = self.journal.record(event, false)? {
+                recorded.push(notice);
+            }
+        }
+        Ok(recorded)
+    }
+
     fn commit_next_with(
         &mut self,
         commit: impl FnOnce(&mut Journal, Event, CommitReceipt) -> Result<Option<Notice>, String>,
@@ -2776,6 +2791,34 @@ fn journal_path() -> Option<PathBuf> {
     crate::instance::project_dirs().map(|dirs| dirs.data_dir().join(FILE_NAME))
 }
 
+/// Clears pre-crash sandbox waiting notices once, on the broker's first
+/// successful journal open. Later mid-run reopens must leave live sandbox
+/// approvals created during this daemon's lifetime intact.
+fn clear_startup_sandbox_waits(
+    store: &mut journal::Reopening,
+    cleared_startup_sandbox_waits: &mut bool,
+    withdrawals: &mut Withdrawals,
+    delivery: &mut BTreeMap<Target, Notice>,
+) {
+    if *cleared_startup_sandbox_waits {
+        return;
+    }
+    let error = match store.journal() {
+        Ok(journal) => match journal.acknowledge_sandbox_waiting() {
+            Ok(rows) => {
+                *cleared_startup_sandbox_waits = true;
+                withdraw_sessions(withdrawals, delivery, rows);
+                None
+            }
+            Err(error) => Some(error),
+        },
+        Err(_) => None,
+    };
+    if let Some(error) = error {
+        store.suspend(error, Instant::now());
+    }
+}
+
 async fn run(
     shared: Weak<Shared>,
     host: Weak<HostLock>,
@@ -2836,6 +2879,13 @@ async fn run(
         ..Default::default()
     };
     let mut review_monitor = ReviewMonitor::default();
+    let mut cleared_startup_sandbox_waits = false;
+    clear_startup_sandbox_waits(
+        &mut store,
+        &mut cleared_startup_sandbox_waits,
+        &mut withdrawals,
+        &mut delivery,
+    );
     let retrying = store.retry_at().is_some();
     match store.journal() {
         Ok(journal) => {
@@ -2992,40 +3042,46 @@ async fn run(
             proxy = None;
             next_attempt = Instant::now();
         }
-        if let Some(recovered) = store.reopen_if_due(Instant::now())
-            && let Ok(journal) = store.journal()
-        {
-            tracing::info!(error = %recovered, "the notification journal is available again");
-            // The journal error replaced any settings error at startup;
-            // recovering the journal shows that one again.
-            if snapshot.diagnostic.as_ref() == Some(&recovered) {
-                snapshot.diagnostic.clone_from(&settings_error);
-            }
-            if let Err(error) = restore(journal, &policy, &mut snapshot, &mut withdrawals) {
-                snapshot.diagnostic = Some(error);
-            }
-            catch_up.read(
-                journal,
-                &shared,
-                &mut snapshot,
-                started + presenters::RETURN,
-            );
-            restore_automation_attention(
-                journal,
-                &host,
-                &mut snapshot,
+        if let Some(recovered) = store.reopen_if_due(Instant::now()) {
+            clear_startup_sandbox_waits(
+                &mut store,
+                &mut cleared_startup_sandbox_waits,
                 &mut withdrawals,
-                true,
-                &mut automation_retry,
+                &mut delivery,
             );
-            publish(&shared, &host, snapshot.clone());
-            if let Some(shared) = shared.upgrade() {
-                shared
-                    .restored
-                    .store(true, std::sync::atomic::Ordering::Release);
-            }
-            if let Some(host) = host.upgrade() {
-                super::work::merged_notices::settings_changed(&host);
+            if let Ok(journal) = store.journal() {
+                tracing::info!(error = %recovered, "the notification journal is available again");
+                // The journal error replaced any settings error at startup;
+                // recovering the journal shows that one again.
+                if snapshot.diagnostic.as_ref() == Some(&recovered) {
+                    snapshot.diagnostic.clone_from(&settings_error);
+                }
+                if let Err(error) = restore(journal, &policy, &mut snapshot, &mut withdrawals) {
+                    snapshot.diagnostic = Some(error);
+                }
+                catch_up.read(
+                    journal,
+                    &shared,
+                    &mut snapshot,
+                    started + presenters::RETURN,
+                );
+                restore_automation_attention(
+                    journal,
+                    &host,
+                    &mut snapshot,
+                    &mut withdrawals,
+                    true,
+                    &mut automation_retry,
+                );
+                publish(&shared, &host, snapshot.clone());
+                if let Some(shared) = shared.upgrade() {
+                    shared
+                        .restored
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                if let Some(host) = host.upgrade() {
+                    super::work::merged_notices::settings_changed(&host);
+                }
             }
         }
         let retrying = store.retry_at().is_some();

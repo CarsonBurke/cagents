@@ -809,6 +809,40 @@ thread_local! {
     static ATTENTION_REGISTRY_REACHED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Whether `id`'s attention belongs to an automation run (or ownership could
+/// not be verified) rather than a session-scoped notification.
+///
+/// Always called outside `HostState` and `ChatStream`.
+fn automation_owns_attention(host: &SharedHost, id: TerminalId) -> bool {
+    let Ok(registry) = super::agent_execution::registry(host) else {
+        return false;
+    };
+    #[cfg(test)]
+    ATTENTION_REGISTRY_REACHED.with(|signal| {
+        if let Some(signal) = signal.borrow_mut().take() {
+            let _ = signal.send(());
+        }
+    });
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let owned = registry.agent_for_session(id).and_then(|agent| match agent {
+        Some(agent) => Ok(matches!(
+            agent.origin,
+            crate::agent_execution::Origin::Automation { .. }
+        )),
+        // An observation can arrive just after the saved run
+        // moves to history. Its attention is still run-scoped.
+        None => registry.archived_automation_session(id),
+    });
+    match owned {
+        Ok(true) => true,
+        Err(error) => {
+            tracing::warn!(%error, "cannot resolve native attention ownership");
+            true
+        }
+        Ok(false) => false,
+    }
+}
+
 fn changed_for_instance(
     host: &Weak<HostLock>,
     id: TerminalId,
@@ -832,39 +866,13 @@ fn changed_for_instance(
     if matches!(
         &update,
         Update::Attention(_) | Update::AttentionContext { .. }
-    ) {
+    ) && automation_owns_attention(&host, id)
+    {
         // Scheduled outcomes belong to the accepted run, not its temporary
         // provider process. The scheduler publishes committed run evidence.
         // Read outside HostState; a failed ownership read cannot safely turn
         // that evidence into a second, session-scoped notification.
-        if let Ok(registry) = super::agent_execution::registry(&host) {
-            #[cfg(test)]
-            ATTENTION_REGISTRY_REACHED.with(|signal| {
-                if let Some(signal) = signal.borrow_mut().take() {
-                    let _ = signal.send(());
-                }
-            });
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let automation_owns_attention = registry.agent_for_session(id).and_then(|agent| {
-                match agent {
-                    Some(agent) => Ok(matches!(
-                        agent.origin,
-                        crate::agent_execution::Origin::Automation { .. }
-                    )),
-                    // An observation can arrive just after the saved run
-                    // moves to history. Its attention is still run-scoped.
-                    None => registry.archived_automation_session(id),
-                }
-            });
-            match automation_owns_attention {
-                Ok(true) => return,
-                Err(error) => {
-                    tracing::warn!(%error, "cannot resolve native attention ownership");
-                    return;
-                }
-                Ok(false) => {}
-            }
-        }
+        return;
     }
     let predecessors = if matches!(update, Update::TurnStarted { .. }) {
         super::notifications::predecessor_sessions(&host, id).unwrap_or_else(|error| {

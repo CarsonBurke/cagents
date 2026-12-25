@@ -186,7 +186,12 @@ impl ChatOverlay {
             Some(&entry.reading),
         );
         // The journal drops a key it has seen, so this needs its own.
-        let key = format!("sandbox:{}:{}", entry.id, uuid::Uuid::new_v4());
+        let key = format!(
+            "{}{}:{}",
+            super::notifications::SANDBOX_WAIT_PREFIX,
+            entry.id,
+            uuid::Uuid::new_v4()
+        );
         notifications.record(approval_event(session, key, summary));
         self.notice = Notice::Approval(entry.id.clone());
     }
@@ -782,7 +787,7 @@ pub(in crate::host) fn notify_chat_changed(
         );
         if let Some(notifications) = host.services().notifications() {
             if let (Some(request_id), Some(summary)) = (added_request_id, added_summary) {
-                let key = format!("sandbox:{request_id}");
+                let key = format!("{}{request_id}", super::notifications::SANDBOX_WAIT_PREFIX);
                 notifications.record(approval_event(&stream.session, key, summary));
             } else {
                 settle_approvals(&approvals, &stream, &notifications);

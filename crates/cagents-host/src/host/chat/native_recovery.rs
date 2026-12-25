@@ -883,6 +883,7 @@ fn restore_authenticated(
     state.inventory_changed();
     drop(state);
     drop(retired);
+    reconcile_adopted_attention(host, id, execution_instance);
     // The agent's record, and possibly its pane, now name the successor, which
     // is installed; watching windows learn it from the edge. A refusal above
     // leaves the change for the next announcement.
@@ -890,6 +891,73 @@ fn restore_authenticated(
         super::super::agent_execution::announce(host, registry);
     }
     Ok(response)
+}
+
+/// Reconciles attention notifications for a freshly adopted Codex attachment.
+///
+/// `Handle::start_adopted` runs `thread/resume` before `state.chats.insert`,
+/// so `changed_owned` callbacks emitted during adoption find no stream yet and
+/// are dropped. Conversely, an adopted server that already settled to `Idle`
+/// never transitions away from the actor's initial `ActivityState::Idle`, so
+/// `Update::Activity` never fires to clear a pre-crash `Waiting` badge.
+fn reconcile_adopted_attention(host: &SharedHost, id: TerminalId, instance: uuid::Uuid) {
+    let Some(stream_arc) = host.chat_presentation().stream(id) else {
+        return;
+    };
+    let Some(notifications) = host.services().notifications() else {
+        let waiting = {
+            let stream = stream_arc.lock();
+            stream.execution_instance == instance && stream.handle.activity().waits_on_user()
+        };
+        if waiting {
+            super::super::automations::prompts::wake(host);
+        }
+        return;
+    };
+    // Check automation ownership before locking `ChatStream` so the SQLite
+    // registry mutex is never acquired under a leaf lock.
+    let automation_owned = automation_owns_attention(host, id);
+    let stream = stream_arc.lock();
+    if stream.execution_instance != instance {
+        return;
+    }
+    let mut activity = stream.handle.activity();
+    if activity.waits_on_user() {
+        let requests = stream.handle.requests();
+        let leading = chat::leading_request(&requests);
+        if leading.is_none() {
+            activity = stream.handle.activity();
+        }
+        if leading.is_some() || activity.waits_on_user() {
+            if !automation_owned {
+                let key = match leading {
+                    Some(request) => format!("adopted-waiting:{}", request.id),
+                    None => format!("adopted-waiting:status:{instance}"),
+                };
+                let mut event = crate::notifications::Event::session(
+                    id,
+                    stream.session.launch.provider,
+                    stream.session.launch.recipe.working_directory.clone(),
+                    crate::notifications::Evidence {
+                        key,
+                        kind: crate::notifications::Kind::Waiting,
+                    },
+                );
+                event.content = stream.handle.waiting_content();
+                notifications.record(event);
+                host.services().sandbox_approvals().provider_waiting(id);
+                host.watchers().mobile_sessions_changed();
+            }
+            drop(stream);
+            super::super::automations::prompts::wake(host);
+            return;
+        }
+    }
+    if activity.at_rest() || activity == crate::agent::ActivityState::Working {
+        host.services()
+            .sandbox_approvals()
+            .settle_provider_waiting(&stream.session, &notifications);
+    }
 }
 
 pub(super) fn retained_upgrade_sources(
@@ -1459,5 +1527,242 @@ mod tests {
             ordinary.validate().is_err(),
             "ordinary relaunches still require distinct daemon proofs"
         );
+    }
+
+    #[test]
+    fn adopted_attention_reconciliation_publishes_pending_request_and_clears_idle_waiting() {
+        use crate::{
+            agent_execution::{
+                Destination, HostedSession, Origin, Spec, Submit, Surface, Target as ExecTarget,
+            },
+            model::{BootId, HostIncarnation, HostSessionId},
+            notifications::{Evidence, Kind, RequestType, Target},
+            workspace_model::ModelEdit,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("adopted-attention"),
+            host_incarnation: HostIncarnation::new("current"),
+            boot_id: BootId::new("same-boot"),
+        };
+        let mut state = HostState::new(proof);
+        state.install_model(
+            crate::host::model::Registry::at(&root.path().join("registry.sqlite3")).unwrap(),
+        );
+        let host = Arc::new(HostLock::new(state));
+        let (notifications, mut bridge) = crate::host::notifications::JournalTestBridge::new(
+            &root.path().join("attention.sqlite3"),
+        )
+        .unwrap();
+        host.services()
+            .set_notifications(Some(notifications.clone()));
+
+        let insert_chat = |host: &SharedHost, source: &Session, handle: Handle| -> uuid::Uuid {
+            let instance = uuid::Uuid::new_v4();
+            let stream = crate::host::chat::presentation::ChatStream::shared(
+                handle,
+                instance,
+                source,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
+            host.lock().unwrap().chats.insert(
+                source.id,
+                Record {
+                    console_recipe: None,
+                    paired_terminal: None,
+                    source_process: None,
+                    stream,
+                    completion_observed: false,
+                },
+            );
+            instance
+        };
+
+        // An adopted chat carrying a live approval request publishes a Waiting
+        // notice with a deterministic request key and deduplicates on repeat.
+        let waiting_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let request = crate::chat::Request {
+            kind: crate::chat::RequestKind::Approval,
+            id: "codex-req-1".into(),
+            title: "Approve command".into(),
+            description: "echo check".into(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            subject: None,
+        };
+        let waiting_instance = insert_chat(
+            &host,
+            &waiting_source,
+            Handle::fixture_asking_remote(vec![request.clone()]),
+        );
+        reconcile_adopted_attention(&host, waiting_source.id, waiting_instance);
+        assert!(!bridge.waiting_clear_pending(waiting_source.id));
+        let recorded = bridge.flush_direct_events().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].event.target, Target::Session(waiting_source.id));
+        assert_eq!(recorded[0].event.evidence.kind, Kind::Waiting);
+        assert_eq!(
+            recorded[0].event.evidence.key,
+            format!("adopted-waiting:{}", request.id)
+        );
+        let content = recorded[0].event.content.as_ref().unwrap();
+        assert_eq!(content.request, Some(RequestType::Approval));
+        assert!(content.preview.contains("echo check"));
+
+        // Reconciling the same pending request again does not duplicate or
+        // resurrect an already-acknowledged notice.
+        bridge.acknowledge(recorded[0].id).unwrap();
+        reconcile_adopted_attention(&host, waiting_source.id, waiting_instance);
+        assert!(bridge.flush_direct_events().unwrap().is_empty());
+
+        // An automation-owned session publishes no session-scoped Waiting notice.
+        let automation_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        {
+            let registry = crate::host::agent_execution::registry(&host).unwrap();
+            let mut registry = registry.lock().unwrap();
+            registry
+                .apply(&ModelEdit::OpenProject {
+                    repository: root.path().to_path_buf(),
+                    name: "Fixture".into(),
+                    kind: crate::model::ProjectKind::Folder,
+                })
+                .unwrap();
+            let accepted = registry
+                .submit_agent(
+                    &Origin::Automation {
+                        id: uuid::Uuid::new_v4(),
+                    },
+                    &Submit {
+                        name: None,
+                        destination: Destination::New(Spec {
+                            provider: Provider::Codex,
+                            account: None,
+                            target: ExecTarget {
+                                repository: root.path().to_path_buf(),
+                                directory: root.path().to_path_buf(),
+                                placement: None,
+                            },
+                            surface: Surface::Chat,
+                            model: None,
+                            permission_mode: None,
+                            reasoning_effort: None,
+                        }),
+                        prompt: "Run scheduled check".into(),
+                        idempotency_key: "automation-adopted-waiting".into(),
+                    },
+                    1,
+                )
+                .unwrap();
+            registry
+                .bind_agent(
+                    accepted.agent.id,
+                    None,
+                    HostedSession::Chat(automation_source.clone()),
+                )
+                .unwrap();
+        }
+        let automation_instance = insert_chat(
+            &host,
+            &automation_source,
+            Handle::fixture_asking_remote(vec![request]),
+        );
+        reconcile_adopted_attention(&host, automation_source.id, automation_instance);
+        assert!(bridge.flush_direct_events().unwrap().is_empty());
+
+        // An adopted Idle chat clears a pre-crash provider Waiting notice
+        // while preserving an unrelated Succeeded notice.
+        let idle_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let finished_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        notifications.record(crate::notifications::Event::session(
+            idle_source.id,
+            Provider::Codex,
+            root.path().to_path_buf(),
+            Evidence {
+                key: "pre-crash-turn:waiting:2".into(),
+                kind: Kind::Waiting,
+            },
+        ));
+        notifications.record(crate::notifications::Event::session(
+            finished_source.id,
+            Provider::Codex,
+            root.path().to_path_buf(),
+            Evidence {
+                key: "pre-crash-turn:done".into(),
+                kind: Kind::Succeeded,
+            },
+        ));
+        assert_eq!(bridge.flush_direct_events().unwrap().len(), 2);
+
+        let (idle_handle, _) = Handle::fixture_remote_attachment_pair();
+        let idle_instance = insert_chat(&host, &idle_source, idle_handle.clone());
+        reconcile_adopted_attention(&host, idle_source.id, idle_instance);
+        assert!(bridge.waiting_clear_pending(idle_source.id));
+        let finished_instance = insert_chat(&host, &finished_source, idle_handle);
+        reconcile_adopted_attention(&host, finished_source.id, finished_instance);
+        bridge.flush_waiting_clears().unwrap();
+
+        let notices = bridge.list().unwrap();
+        assert!(
+            notices
+                .iter()
+                .find(|notice| notice.event.target == Target::Session(idle_source.id))
+                .unwrap()
+                .acknowledged
+        );
+        assert!(
+            !notices
+                .iter()
+                .find(|notice| notice.event.target == Target::Session(finished_source.id))
+                .unwrap()
+                .acknowledged
+        );
+
+        // An exited/disconnected handle (Unknown activity) does not clear
+        // a Waiting notice.
+        let unknown_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        notifications.record(crate::notifications::Event::session(
+            unknown_source.id,
+            Provider::Codex,
+            root.path().to_path_buf(),
+            Evidence {
+                key: "pre-crash-turn:waiting:9".into(),
+                kind: Kind::Waiting,
+            },
+        ));
+        assert_eq!(bridge.flush_direct_events().unwrap().len(), 1);
+        let unknown_instance = insert_chat(&host, &unknown_source, Handle::fixture_ended_remote());
+        reconcile_adopted_attention(&host, unknown_source.id, unknown_instance);
+        assert!(!bridge.waiting_clear_pending(unknown_source.id));
     }
 }

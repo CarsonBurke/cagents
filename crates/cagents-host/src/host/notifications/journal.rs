@@ -1266,6 +1266,72 @@ impl Journal {
         Ok(Some(parsed))
     }
 
+    /// Acknowledges unread sandbox-approval waiting notices left behind by a
+    /// previous daemon. Pending sandbox approvals exist only in daemon memory
+    /// and fail closed on termination, so any unread `sandbox:` waiting row
+    /// present when this daemon first opens the journal is stale.
+    pub fn acknowledge_sandbox_waiting(&mut self) -> Result<Vec<(String, String)>, String> {
+        let prefix = super::SANDBOX_WAIT_PREFIX;
+        let prefix_len = prefix.chars().count() as i64;
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        let stale: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT session, event FROM attention_notices \
+                     WHERE acknowledged = 0 AND instr(session, ':') = 0 \
+                       AND CASE WHEN json_valid(event) \
+                           THEN json_extract(event, '$.evidence.kind') = 'Waiting' \
+                            AND json_type(event, '$.evidence.key') = 'text' \
+                            AND substr(json_extract(event, '$.evidence.key'), 1, ?1) = ?2 \
+                           ELSE 0 END",
+                )
+                .map_err(|error| error.to_string())?;
+            stmt.query_map(params![prefix_len, prefix], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter_map(|(session, serialized)| {
+                let event = Event::from_journal(&serialized).ok()?;
+                (event.evidence.kind == crate::notifications::Kind::Waiting
+                    && event.evidence.key.starts_with(prefix))
+                .then_some(session)
+            })
+            .collect()
+        };
+        if stale.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut acknowledged = Vec::with_capacity(stale.len());
+        for batch in stale.chunks(QUERY_BATCH) {
+            let sql = format!(
+                "UPDATE attention_notices SET acknowledged = 1, delivered = 1 \
+                 WHERE session IN ({}) AND acknowledged = 0 \
+                 RETURNING session, id",
+                placeholders(batch.len())
+            );
+            let rows = {
+                let mut stmt = tx.prepare(&sql).map_err(|error| error.to_string())?;
+                stmt.query_map(params_from_iter(batch.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| error.to_string())?
+            };
+            for (session, id) in &rows {
+                remember_notice_withdrawal(&tx, session, id)
+                    .map_err(|error| error.to_string())?;
+            }
+            acknowledged.extend(rows);
+        }
+        prune_acknowledged(&tx, 0).map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(acknowledged)
+    }
+
     pub fn retire(&mut self, target: Target) -> Result<(), String> {
         let key = target.storage_key();
         let tx = self.0.transaction().map_err(|error| error.to_string())?;

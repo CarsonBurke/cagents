@@ -3737,3 +3737,276 @@ fn a_request_decided_before_a_restart_leaves_no_unread_notice() {
     assert_eq!(told(waiting), Ok(true));
     assert_eq!(told(Uuid::new_v4()), Ok(false));
 }
+
+#[tokio::test]
+async fn broker_clears_stale_sandbox_waiting_once_at_first_open_and_preserves_live_ones() {
+    use std::{
+        future::{Future, poll_fn},
+        pin::pin,
+        task::Poll,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("attention.sqlite3");
+    let waiting = |session, key: &str| {
+        let mut event = attention_event(session, key);
+        event.evidence.kind = Kind::Waiting;
+        event
+    };
+    let (stale_first, stale_second, provider, saved, finished) = {
+        let mut journal = Journal::open(&path).unwrap();
+        let stale_first = journal
+            .record(
+                waiting(TerminalId::new(), "sandbox:cagents:sandbox:stale-1"),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let stale_second = journal
+            .record(
+                waiting(
+                    TerminalId::new(),
+                    "sandbox:cagents:sandbox:stale-2:reannounced",
+                ),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let provider = journal
+            .record(waiting(TerminalId::new(), "turn-1:waiting:4"), false)
+            .unwrap()
+            .unwrap();
+        let saved = journal
+            .record(
+                waiting(TerminalId::new(), &saved_request_key(Uuid::new_v4())),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let finished = journal
+            .record(attention_event(TerminalId::new(), "turn-2:done"), false)
+            .unwrap()
+            .unwrap();
+        (stale_first, stale_second, provider, saved, finished)
+    };
+
+    let (shared, receiver) = shared();
+    let handle = Handle(shared.clone());
+    let mut broker = pin!(run(
+        Arc::downgrade(&shared),
+        Weak::new(),
+        receiver,
+        Default::default(),
+        Some(path.clone()),
+        || Ok(Preferences {
+            enabled: false,
+            ..Default::default()
+        }),
+        async |_, _, _| Err("Fixture desktop does not answer".into()),
+    ));
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+
+    let snapshot = handle.snapshot();
+    let notice = |id: Uuid| {
+        snapshot
+            .notices
+            .iter()
+            .find(|notice| notice.id == id)
+            .expect("restored notice must remain listed")
+    };
+    assert!(notice(stale_first.id).acknowledged);
+    assert!(notice(stale_first.id).delivered);
+    assert!(notice(stale_second.id).acknowledged);
+    assert!(notice(stale_second.id).delivered);
+    assert!(!notice(provider.id).acknowledged);
+    assert!(!notice(saved.id).acknowledged);
+    assert!(!notice(finished.id).acknowledged);
+
+    let withdrawals = Journal::open_reader(&path)
+        .unwrap()
+        .group_withdrawals_for(&[])
+        .unwrap();
+    for stale in [&stale_first, &stale_second] {
+        assert!(withdrawals.contains(&stale.id));
+        assert!(withdrawals.contains(&batching::desktop_id(&stale.event.target)));
+    }
+    assert!(!withdrawals.contains(&provider.id));
+    assert!(!withdrawals.contains(&saved.id));
+
+    // A new live sandbox approval created after startup records normally.
+    let live_sandbox_session = TerminalId::new();
+    handle.record(waiting(
+        live_sandbox_session,
+        "sandbox:cagents:sandbox:live-after-start",
+    ));
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+    assert!(handle.snapshot().notices.iter().any(|notice| {
+        notice.event.target == Target::Session(live_sandbox_session) && !notice.acknowledged
+    }));
+
+    // Trigger a mid-run transient journal write failure so the broker closes
+    // and later reopens via `reopen_if_due`. Live sandbox waits from this
+    // daemon's lifetime must survive that reopen.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_new_notice BEFORE INSERT ON seen
+             BEGIN SELECT raise(ABORT, 'temporarily cannot write'); END;",
+    )
+    .unwrap();
+    let reopened_session = TerminalId::new();
+    handle.record(attention_event(reopened_session, "after-reopen"));
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+    assert!(
+        handle
+            .snapshot()
+            .diagnostic
+            .as_deref()
+            .is_some_and(|message| message.contains("temporarily cannot write"))
+    );
+    db.execute_batch("DROP TRIGGER refuse_new_notice").unwrap();
+    drop(db);
+
+    let snapshot = tokio::time::timeout(
+        Duration::from_secs(10),
+        poll_fn(|context| {
+            assert!(broker.as_mut().poll(context).is_pending());
+            let snapshot = handle.snapshot();
+            if snapshot
+                .notices
+                .iter()
+                .any(|notice| notice.event.target == Target::Session(reopened_session))
+            {
+                Poll::Ready(snapshot)
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("mid-run journal reopen must recover and record deferred work");
+    assert!(snapshot.notices.iter().any(|notice| {
+        notice.event.target == Target::Session(live_sandbox_session) && !notice.acknowledged
+    }));
+    let committed = Journal::committed_notices(&path).unwrap();
+    assert!(committed.iter().any(|notice| {
+        notice.event.target == Target::Session(live_sandbox_session) && !notice.acknowledged
+    }));
+
+    handle.change(|pending| pending.stopped = true);
+    assert!(futures_util::poll!(broker.as_mut()).is_ready());
+}
+
+#[tokio::test]
+async fn broker_clears_stale_sandbox_waiting_on_first_delayed_reopen_without_dropping_new_ones() {
+    use std::{
+        future::{Future, poll_fn},
+        pin::pin,
+        task::Poll,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let recovered = root.path().join("recovered");
+    let data = root.path().join("data");
+    let path = data.join("attention.sqlite3");
+    let waiting = |session, key: &str| {
+        let mut event = attention_event(session, key);
+        event.evidence.kind = Kind::Waiting;
+        event
+    };
+    let (stale_sandbox, provider_waiting) = {
+        let mut journal = Journal::open(&recovered.join("attention.sqlite3")).unwrap();
+        let stale = journal
+            .record(
+                waiting(TerminalId::new(), "sandbox:cagents:sandbox:pre-crash"),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let provider = journal
+            .record(waiting(TerminalId::new(), "turn:waiting:1"), false)
+            .unwrap()
+            .unwrap();
+        (stale, provider)
+    };
+    // Block initial open with a regular file where the data directory belongs.
+    std::fs::write(&data, b"").unwrap();
+
+    let (shared, receiver) = shared();
+    let handle = Handle(shared.clone());
+    let mut broker = pin!(run(
+        Arc::downgrade(&shared),
+        Weak::new(),
+        receiver,
+        Default::default(),
+        Some(path.clone()),
+        || Ok(Preferences {
+            enabled: false,
+            ..Default::default()
+        }),
+        async |_, _, _| Err("Fixture desktop does not answer".into()),
+    ));
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+    assert!(handle.snapshot().diagnostic.is_some());
+    assert!(handle.snapshot().notices.is_empty());
+
+    // Queue a live sandbox approval while the journal is still unavailable.
+    let live_sandbox_session = TerminalId::new();
+    handle.record(waiting(
+        live_sandbox_session,
+        "sandbox:cagents:sandbox:live-while-reopening",
+    ));
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+
+    std::fs::remove_file(&data).unwrap();
+    std::fs::rename(recovered, data).unwrap();
+    let snapshot = tokio::time::timeout(
+        Duration::from_secs(10),
+        poll_fn(|context| {
+            assert!(broker.as_mut().poll(context).is_pending());
+            let snapshot = handle.snapshot();
+            if snapshot
+                .notices
+                .iter()
+                .any(|notice| notice.event.target == Target::Session(live_sandbox_session))
+            {
+                Poll::Ready(snapshot)
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("delayed first journal reopen must settle stale sandbox waits and record live work");
+
+    let find = |notices: &[Notice], id: Uuid| {
+        notices
+            .iter()
+            .find(|notice| notice.id == id)
+            .expect("pre-existing notice must remain listed")
+    };
+    assert!(find(&snapshot.notices, stale_sandbox.id).acknowledged);
+    assert!(find(&snapshot.notices, stale_sandbox.id).delivered);
+    assert!(!find(&snapshot.notices, provider_waiting.id).acknowledged);
+    assert!(snapshot.notices.iter().any(|notice| {
+        notice.event.target == Target::Session(live_sandbox_session)
+            && notice.event.evidence.key == "sandbox:cagents:sandbox:live-while-reopening"
+            && !notice.acknowledged
+    }));
+
+    let committed = Journal::committed_notices(&path).unwrap();
+    assert!(find(&committed, stale_sandbox.id).acknowledged);
+    assert!(!find(&committed, provider_waiting.id).acknowledged);
+    assert!(committed.iter().any(|notice| {
+        notice.event.target == Target::Session(live_sandbox_session) && !notice.acknowledged
+    }));
+    let withdrawals = Journal::open_reader(&path)
+        .unwrap()
+        .group_withdrawals_for(&[])
+        .unwrap();
+    assert!(withdrawals.contains(&stale_sandbox.id));
+    assert!(withdrawals.contains(&batching::desktop_id(&stale_sandbox.event.target)));
+    assert!(!withdrawals.contains(&provider_waiting.id));
+
+    handle.change(|pending| pending.stopped = true);
+    assert!(futures_util::poll!(broker.as_mut()).is_ready());
+}
