@@ -1792,6 +1792,152 @@ fn a_reply_sent_just_before_the_daemon_closes_arrives_whole() {
     assert_eq!(received, REPLY);
 }
 
+/// What the other side is told of a stream, except for how much room it has.
+fn told(outbound: &Outbound) -> Vec<(Kind, Vec<u8>)> {
+    let mut decoder = Decoder::default();
+    decoder.extend(&outbound.bytes.iter().copied().collect::<Vec<_>>());
+    std::iter::from_fn(|| decoder.next().unwrap())
+        .filter(|frame| frame.kind != Kind::Credit)
+        .map(|frame| (frame.kind, frame.payload))
+        .collect()
+}
+
+fn typed(keys: &[u8]) -> Frame {
+    Frame {
+        kind: Kind::Data,
+        stream: 7,
+        payload: keys.to_vec(),
+    }
+}
+
+/// The other side has written that many bytes to its socket.
+fn written(bytes: u32) -> Frame {
+    Frame {
+        kind: Kind::Credit,
+        stream: 7,
+        payload: bytes.to_be_bytes().to_vec(),
+    }
+}
+
+/// A service that is replaced says so and closes its connections. Keys typed
+/// at that moment no longer reach it, and must not cost the window its last
+/// words: from them it knows that the keys can be sent again.
+#[test]
+fn what_a_service_said_last_arrives_though_the_window_was_still_writing() {
+    for read_by_the_service in [None, Some(false), Some(true)] {
+        let (ours, mut service) = UnixStream::pair().unwrap();
+        let mut relay = Relay::new(ours).unwrap();
+        let mut outbound = Outbound::default();
+        // Some keys it took, some it left unread.
+        if let Some(read) = read_by_the_service {
+            assert!(!relay.apply(&typed(b"keys"), 7, &mut outbound).unwrap());
+            if read {
+                service.read_exact(&mut [0; 4]).unwrap();
+            }
+        }
+        service.write_all(b"leaving").unwrap();
+        drop(service);
+        // And some came too late.
+        assert!(!relay.apply(&typed(b"more"), 7, &mut outbound).unwrap());
+        assert!(!relay.apply(&typed(b"keys"), 7, &mut outbound).unwrap());
+        while !(relay.read_done && relay.write_done) {
+            let mut descriptors = [relay.pollfd(&outbound)];
+            poll(&mut descriptors, Some(Duration::from_secs(5))).unwrap();
+            assert_ne!(descriptors[0].revents, 0, "the stream never ends");
+            let pumped = relay.pump(7, descriptors[0].revents, &mut outbound);
+            assert!(matches!(pumped, Pumped::Open));
+        }
+        assert!(relay.apply(&written(7), 7, &mut outbound).unwrap());
+        assert_eq!(
+            told(&outbound),
+            [
+                (Kind::Data, b"leaving".to_vec()),
+                (Kind::Eof, Vec::new()),
+                (Kind::Close, vec![0]),
+            ]
+        );
+    }
+}
+
+/// The service gets everything a window wrote before it was closed, and until
+/// it has, somebody takes what it says itself: else each could wait for the
+/// other.
+#[test]
+fn a_closed_window_leaves_once_all_it_wrote_has_arrived() {
+    let (ours, mut window) = UnixStream::pair().unwrap();
+    let mut relay = Relay::new(ours).unwrap();
+    let mut outbound = Outbound::default();
+    window.write_all(b"keys").unwrap();
+    drop(window);
+    let closed = libc::POLLIN | libc::POLLHUP;
+    for _ in 0..2 {
+        let pumped = relay.pump(7, closed, &mut outbound);
+        assert!(matches!(pumped, Pumped::Open));
+    }
+    let typed_keys = [(Kind::Data, b"keys".to_vec()), (Kind::Eof, Vec::new())];
+    assert_eq!(told(&outbound), typed_keys);
+    // It waits for the other side alone, or its loop would never rest.
+    assert_eq!(relay.pollfd(&outbound).fd, -1);
+    outbound = Outbound::default();
+    for _ in 0..8 {
+        let much = typed(&[7; WINDOW / 4]);
+        assert!(!relay.apply(&much, 7, &mut outbound).unwrap());
+    }
+    assert!(!relay.apply(&written(3), 7, &mut outbound).unwrap());
+    assert!(told(&outbound).is_empty());
+    assert!(relay.apply(&written(1), 7, &mut outbound).unwrap());
+    assert_eq!(told(&outbound), [(Kind::Close, vec![0])]);
+}
+
+/// Once all that a service said is passed on, and it is gone, what the
+/// window still sends ends the stream there too.
+#[test]
+fn a_window_that_writes_to_a_service_long_gone_hears_the_end() {
+    let (ours, service) = UnixStream::pair().unwrap();
+    let mut relay = Relay::new(ours).unwrap();
+    let mut outbound = Outbound::default();
+    service.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(matches!(
+        relay.pump(7, libc::POLLIN, &mut outbound),
+        Pumped::Open
+    ));
+    drop(service);
+    assert!(relay.apply(&typed(b"keys"), 7, &mut outbound).unwrap());
+    assert_eq!(
+        told(&outbound),
+        [(Kind::Eof, Vec::new()), (Kind::Close, vec![0])]
+    );
+}
+
+/// A window that closes while its service is still busy sending: the service
+/// gets rid of the rest and reads what the window wrote, however much waits
+/// in both directions.
+#[test]
+fn a_closed_window_never_leaves_its_service_waiting() {
+    let (finished, done) = mpsc::channel();
+    let bridge = Bridge::start(move |_| {
+        let finished = finished.clone();
+        device(Arc::new(move || {
+            let (ours, daemon) =
+                UnixStream::pair().map_err(|error| Refusal::Failed(error.to_string()))?;
+            let finished = finished.clone();
+            thread::spawn(move || {
+                let _ = io::copy(&mut &daemon, &mut &daemon);
+                let _ = finished.send(());
+            });
+            Ok(ours)
+        }))
+    });
+    let mut stream = bridge.connect();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    // More than fits on the way there and back, so both directions are full.
+    let _ = stream.write_all(&vec![7u8; 8 * 1024 * 1024]);
+    drop(stream);
+    done.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
 /// A device whose window says only what a test has it say, by a clock that
 /// only the test moves.
 pub(super) struct Attended {
