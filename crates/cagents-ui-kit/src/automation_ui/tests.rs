@@ -6815,7 +6815,11 @@ fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup(
     held.blocked = Some("Its session could not be closed".into());
     assert!(held_reason(&held, None).unwrap().contains("stopped at"));
     let cleaning = held_reason(&held, Some(LifecycleCause::PrecheckInterrupted));
-    assert!(cleaning.unwrap().contains("Restarting the computer"));
+    assert!(
+        cleaning
+            .unwrap()
+            .contains("Restarting the computer it runs on")
+    );
 
     // What was said of the block is over once the daemon says so.
     held.enabled = false;
