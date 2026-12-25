@@ -2988,6 +2988,7 @@ fn codex_cost_estimate_keeps_active_turn_tariff_through_model_and_fast_changes()
 pub(super) fn adapter() -> Codex {
     Codex {
         idle_retirement: IdleRetirement::default(),
+        goals: Default::default(),
         permission_mode: None,
         cache_reading_total: 0,
         context_config: ContextConfig::default(),
@@ -3960,7 +3961,7 @@ fn an_error_s_code_tells_its_kind_where_its_words_do_not() {
         // The words say it better than the code, or it says nothing certain.
         (
             json!("usageLimitExceeded"),
-            "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
+            "To use Codex with your ChatGPT plan, upgrade to Plus: https://example.com/plus.",
             None,
         ),
         (
@@ -5213,29 +5214,70 @@ fn a_queue_removal_is_answered_as_removed_or_refused() {
 
 #[test]
 fn a_codex_that_cannot_remove_queued_messages_says_so_and_stops_offering_it() {
-    let mut adapter = adapter();
-    assert!(adapter.capabilities().queue_remove);
-    let request = adapter
-        .command(Command::RemoveQueued { id: "q1".into() })
-        .unwrap();
-    let step = adapter
-        .receive(json!({
-            "id": request.writes[0]["id"],
-            "error": {"code": -32601, "message": "Method not found"},
-        }))
-        .unwrap();
-    assert!(
-        step.events
-            .contains(&Event::QueueRemoval(chat::QueueRemoval {
-                id: "q1".into(),
-                removed: false,
-            }))
-    );
-    assert!(step.events.iter().any(|event| matches!(
-        event,
-        Event::Capabilities(capabilities)
-            if !capabilities.queue_remove && capabilities.queue && capabilities.queue_start
-    )));
+    for error in [
+        json!({"code":-32601,"message":"Method not found"}),
+        unknown_method("thread/queue/delete"),
+    ] {
+        let mut adapter = adapter();
+        assert!(adapter.capabilities().queue_remove);
+        let request = adapter
+            .command(Command::RemoveQueued { id: "q1".into() })
+            .unwrap();
+        let step = adapter
+            .receive(json!({"id":request.writes[0]["id"],"error":error}))
+            .unwrap();
+        assert!(
+            step.events
+                .contains(&Event::QueueRemoval(chat::QueueRemoval {
+                    id: "q1".into(),
+                    removed: false,
+                }))
+        );
+        assert!(step.events.iter().any(|event| matches!(
+            event,
+            Event::Capabilities(capabilities)
+                if !capabilities.queue_remove && capabilities.queue && capabilities.queue_start
+        )));
+    }
+}
+
+/// How Codex's releases answer a method they don't have.
+fn unknown_method(method: &str) -> Value {
+    let known = ["`thread/some/method`"; 200].join(", ");
+    json!({"code":-32600,
+        "message":format!("Invalid request: unknown variant `{method}`, expected one of {known}")})
+}
+
+#[test]
+fn a_refusal_is_never_shown_at_length() {
+    let long = "é".repeat(5_000);
+    for (error, shown) in [
+        (
+            unknown_method("thread/queue/start"),
+            "This version of Codex doesn't know thread/queue/start. Update Codex to use it."
+                .to_owned(),
+        ),
+        (
+            json!({"code":-32600,"message":long}),
+            format!("{}…", "é".repeat(1_000)),
+        ),
+        (
+            json!({"code":-32600,"message":"unknown variant `x`, expected `y`"}),
+            "unknown variant `x`, expected `y`".to_owned(),
+        ),
+    ] {
+        let mut adapter = adapter();
+        let request = adapter
+            .command(Command::StartQueued { id: "q1".into() })
+            .unwrap();
+        let step = adapter
+            .receive(json!({"id":request.writes[0]["id"],"error":error}))
+            .unwrap();
+        assert!(step.events.contains(&Event::Error {
+            message: format!("{}{shown}", chat::CODEX_REFUSED_PREFIX),
+            fatal: false,
+        }));
+    }
 }
 
 #[test]
@@ -10507,6 +10549,58 @@ fn changing_model_never_sends_control_to_a_turn_codex_has_not_started() {
             })
             .is_err()
     );
+}
+
+#[test]
+fn a_message_for_a_turn_codex_is_not_running_still_goes() {
+    let steer = || Command::Prompt {
+        text: "and the docs".into(),
+        attachments: vec![],
+        mode: PromptMode::Steer,
+    };
+    // The turn it was written for has ended: it starts the next one.
+    let mut idle = adapter();
+    let sent = idle.command(steer()).unwrap();
+    assert_eq!(sent.writes[0]["method"], "turn/start");
+    // Codex has yet to name the turn just begun: it waits for the next one.
+    assert_eq!(idle.turn(), None);
+    let sent = idle.command(steer()).unwrap();
+    assert_eq!(sent.writes[0]["method"], "thread/queue/add");
+    idle.queue_available = false;
+    assert!(idle.command(steer()).is_err());
+}
+
+/// Whoever steered the message waits for Codex's answer, and has it back if
+/// Codex refuses the turn it was to start.
+#[test]
+fn a_steer_that_starts_a_turn_is_answered_by_that_start() {
+    for refused in [false, true] {
+        let mut adapter = adapter();
+        let sent = adapter
+            .command(Command::Prompt {
+                text: "and the docs".into(),
+                attachments: vec![],
+                mode: PromptMode::Steer,
+            })
+            .unwrap();
+        assert_eq!(sent.writes[0]["method"], "turn/start");
+        let id = sent.writes[0]["id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            sent.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Pending(request)) if request == id
+        ));
+        let answer = if refused {
+            json!({"id":id,"error":{"code":-32600,"message":"not now"}})
+        } else {
+            json!({"id":id,"result":{"turn":{"id":"next","status":"inProgress"}}})
+        };
+        let answered = adapter.receive(answer).unwrap();
+        assert!(matches!(
+            answered.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Settled { request, result })
+                if request == id && result.is_err() == refused
+        ));
+    }
 }
 
 #[test]

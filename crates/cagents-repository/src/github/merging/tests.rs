@@ -279,7 +279,10 @@ fn only_what_was_not_shown_is_new() {
 #[cfg(feature = "host")]
 mod acting {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
 
     /// GitHub, with one pull request it can merge.
     struct Forge {

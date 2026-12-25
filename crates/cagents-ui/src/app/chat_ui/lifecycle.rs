@@ -1136,6 +1136,9 @@ impl Cagents {
         let Some(working_directory) = directory.or_else(|| self.terminal_directory()) else {
             return (None, cosmic::task::message(Message::OpenRepository));
         };
+        if self.refuse_without_main_checkout(&working_directory) {
+            return (None, Task::none());
+        }
         // The conversation joins the view the window shows, if any, rather
         // than its directory's (see `new_pane_view`), so that view's writes
         // are what admit it.
@@ -1391,10 +1394,14 @@ impl Cagents {
         if session.is_unstarted() {
             return self.open_chat_draft(card, session);
         }
-        // A conversation whose close was refused still runs: the pane goes
-        // back to it rather than start another beside it.
+        // A conversation whose close was refused still runs, as does one whose
+        // agent outlived its pane: the pane goes back to it rather than start
+        // another beside it.
         let intent = if session.native_continuity.retains_provider()
             || self.reopens_refused_close(&session)
+            || self
+                .agent_left_without_pane(&session)
+                .is_some_and(|running| running.id == session.id)
         {
             chat::Intent::Restore
         } else {

@@ -1129,6 +1129,58 @@ fn launched_daemon_that_dies_while_restoring_fails_without_its_allowance() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+#[test]
+fn a_daemon_that_ends_over_an_interrupted_update_is_named_for_it() {
+    use crate::upgrade::handoff::Store;
+    use std::os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        process::ExitStatusExt,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let exited = || HostedTerminalStartError::HostExited {
+        path: "daemon.sock".into(),
+        status: ExitStatus::from_raw(1 << 8),
+    };
+    let closed = || HostedTerminalStartError::HostProtocol(ControlError::ConnectionClosed);
+    let slow = || HostedTerminalStartError::HostReadyTimeout {
+        path: "daemon.sock".into(),
+        timeout: Duration::from_secs(5),
+    };
+    let named = |error| {
+        matches!(
+            name_interrupted_update(error, || store.holds_interrupted_update()),
+            HostedTerminalStartError::UpdateInterrupted
+        )
+    };
+    assert!(
+        !named(exited()) && !named(closed()),
+        "no update was running"
+    );
+    for (phase, interrupted) in [("Prepared", true), ("Ready", false), ("Restoring", true)] {
+        let checkpoint = serde_json::json!({
+            "version": 5,
+            "proof": {"host_session_id": "host", "boot_id": "boot", "host_incarnation": "daemon"},
+            "phase": phase,
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&store.path)
+            .unwrap();
+        serde_json::to_writer(&mut file, &checkpoint).unwrap();
+        assert_eq!(named(exited()), interrupted, "{phase}");
+        assert_eq!(named(closed()), interrupted, "{phase}");
+        assert!(!named(slow()), "{phase}");
+    }
+    std::fs::write(&store.path, "damaged").unwrap();
+    assert!(!named(exited()));
+}
+
 fn scope_fixture_lease(root: &Path) -> crate::daemon::lease_handoff::LeaseHandoff {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;

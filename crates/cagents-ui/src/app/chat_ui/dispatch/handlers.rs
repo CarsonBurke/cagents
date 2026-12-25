@@ -582,6 +582,9 @@ impl Cagents {
     }
 
     pub(super) fn handle_chat_submit(&mut self, target: Target, mode: PromptMode) -> Task<Message> {
+        if let Some(runtime) = self.chat_runtime(target) {
+            runtime.find_navigation.reader_moved();
+        }
         // Sending while dictating waits for the last words.
         if let Some(task) = self.dictation_send(target, mode) {
             return task;
