@@ -1767,7 +1767,8 @@ impl<'a> Attempt<'a> {
         {
             // What its provider said, and every reading since, is known of
             // the process that was stopped.
-            return super::current_chat_limit(self.wait.session.launch.provider, handle).is_none();
+            return super::current_chat_limit(self.host, self.wait.session.launch.provider, handle)
+                .is_none();
         }
         let reset = self.wait.waits_for.as_ref().is_some_and(|waits| {
             (waits.own || waits.account == current.map(Account::id))
@@ -2551,7 +2552,7 @@ fn picked(
     let failure = handle.failure();
     let left = if signed_out(provider, &handle) {
         Cause::SignIn
-    } else if super::current_chat_limit(provider, &handle).is_some()
+    } else if super::current_chat_limit(host, provider, &handle).is_some()
         || refused_before_it_began(failure.as_deref())
         || with_registry(host, |registry| registry.limit_wait_of(chat))?.is_some()
     {
@@ -2805,7 +2806,7 @@ fn begin_picked(
         wait,
         live,
         original,
-        limit: super::current_chat_limit(session.launch.provider, handle),
+        limit: super::current_chat_limit(host, session.launch.provider, handle),
         pressed: true,
         reread: false,
         not_before: 0,

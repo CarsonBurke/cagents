@@ -16,7 +16,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Account, AccountId, UsageSnapshot, UsageStatus, UsageWindow, WindowKind,
+    Account, AccountId, UsageSnapshot, UsageSource, UsageStatus, UsageWindow, WindowKind,
     cache::RoutingEntry,
     claude,
     observations::Entry,
@@ -128,6 +128,26 @@ impl ReportedLimits {
         readings: &mut BTreeMap<String, RoutingEntry>,
         now: u64,
     ) -> BTreeSet<String> {
+        self.apply_to(accounts, readings, now)
+    }
+
+    /// As [`Self::apply`], over cached [`Entry`] readings as account reporting
+    /// and session listings read them.
+    pub fn apply_entries(
+        &self,
+        accounts: &[Account],
+        entries: &mut BTreeMap<String, Entry>,
+        now: u64,
+    ) -> BTreeSet<String> {
+        self.apply_to(accounts, entries, now)
+    }
+
+    fn apply_to<R: Reading>(
+        &self,
+        accounts: &[Account],
+        readings: &mut BTreeMap<String, R>,
+        now: u64,
+    ) -> BTreeSet<String> {
         let mut changed = BTreeSet::new();
         for account in accounts {
             let id = account.id();
@@ -145,7 +165,7 @@ impl ReportedLimits {
             let known = readings.get(&key);
             // A reading that failed says nothing of what is left.
             let read = known
-                .map(RoutingEntry::snapshot)
+                .map(R::snapshot)
                 .filter(|snapshot| snapshot.status != UsageStatus::Unavailable)
                 .map(|snapshot| snapshot.observed_at);
             reports.retain(|report| match read {
@@ -156,7 +176,7 @@ impl ReportedLimits {
                 continue;
             }
             let mut reading = known.cloned().unwrap_or_else(|| {
-                RoutingEntry::of(Entry {
+                R::from_entry(Entry {
                     identity: None,
                     snapshot: UsageSnapshot::state(UsageStatus::Unavailable, "", 0),
                     inventory_observed_at: None,
@@ -173,15 +193,17 @@ impl ReportedLimits {
             });
             let (mut told, mut counts) = (false, false);
             for report in reports {
-                if report.tell(account.provider, &mut reading.entry.snapshot) {
+                if report.tell(account.provider, reading.snapshot_mut(), now) {
                     told = true;
                     counts |= report.holds(now);
                 }
             }
-            if counts {
-                changed.insert(key.clone());
-            }
-            if told {
+            let synthetic_unavailable =
+                known.is_none() && reading.snapshot().status == UsageStatus::Unavailable;
+            if told && (R::KEEP_SYNTHETIC_UNAVAILABLE || !synthetic_unavailable) {
+                if counts {
+                    changed.insert(key.clone());
+                }
                 readings.insert(key, reading);
             }
         }
@@ -233,6 +255,48 @@ fn path(directory: &Path) -> PathBuf {
     directory.join(FILE_NAME)
 }
 
+trait Reading: Clone {
+    /// Routing retains a synthetic `Unavailable` scratchpad so model-scoped
+    /// refusals still block that model before any probe; display readers must
+    /// not invent an `Unavailable` / `observed_at: 0` observation.
+    const KEEP_SYNTHETIC_UNAVAILABLE: bool;
+    fn from_entry(entry: Entry) -> Self;
+    fn snapshot(&self) -> &UsageSnapshot;
+    fn snapshot_mut(&mut self) -> &mut UsageSnapshot;
+}
+
+impl Reading for Entry {
+    const KEEP_SYNTHETIC_UNAVAILABLE: bool = false;
+
+    fn from_entry(entry: Entry) -> Self {
+        entry
+    }
+
+    fn snapshot(&self) -> &UsageSnapshot {
+        &self.snapshot
+    }
+
+    fn snapshot_mut(&mut self) -> &mut UsageSnapshot {
+        &mut self.snapshot
+    }
+}
+
+impl Reading for RoutingEntry {
+    const KEEP_SYNTHETIC_UNAVAILABLE: bool = true;
+
+    fn from_entry(entry: Entry) -> Self {
+        Self::of(entry)
+    }
+
+    fn snapshot(&self) -> &UsageSnapshot {
+        &self.entry.snapshot
+    }
+
+    fn snapshot_mut(&mut self) -> &mut UsageSnapshot {
+        &mut self.entry.snapshot
+    }
+}
+
 impl Report {
     /// Learns when it resets, unless that is not known now either. A reset
     /// before the refusal is not the one that ends it. Returns whether that
@@ -268,7 +332,7 @@ impl Report {
 
     /// Marks what was refused as spent in `snapshot`, which is older. Returns
     /// whether it could tell what that was.
-    fn tell(&self, provider: Provider, snapshot: &mut UsageSnapshot) -> bool {
+    fn tell(&self, provider: Provider, snapshot: &mut UsageSnapshot, now: u64) -> bool {
         let model = self.model.as_deref();
         if provider == Provider::Antigravity {
             // Each pool of models has allowances of its own.
@@ -315,18 +379,96 @@ impl Report {
             "session" => Some(WindowKind::Session),
             _ => None,
         };
-        // Its reset says when the account is back, unless that has passed.
-        for window in snapshot.windows.iter_mut().filter(|window| {
-            Some(window.kind) == kind && window.reset_ms().is_some_and(|reset| reset > self.at)
-        }) {
-            window.used = window.used.max(1.0);
+        let active_reset = self
+            .resets_at
+            .filter(|reset| *reset > self.at && now < *reset);
+        let active_reset_secs =
+            active_reset.and_then(|reset_ms| i64::try_from(reset_ms.div_ceil(1_000)).ok());
+        if let Some(kind) = kind {
+            // Its reset says when the account is back, unless that has passed.
+            // A named window whose reset fell after the refusal and has now
+            // passed has refilled, so an undated refusal no longer holds.
+            let mut saw_post_refusal = false;
+            let mut marked = false;
+            for window in snapshot.windows.iter_mut().filter(|window| {
+                window.kind == kind && window.reset_ms().is_some_and(|reset| reset > self.at)
+            }) {
+                saw_post_refusal = true;
+                if window.reset_ms().is_some_and(|reset| reset > now) {
+                    window.used = window.used.max(1.0);
+                    if let Some(resets_at) = active_reset_secs {
+                        window.resets_at = Some(resets_at);
+                    }
+                    marked = true;
+                }
+            }
+            if saw_post_refusal && !marked && active_reset.is_none() {
+                return false;
+            }
+            if !marked && let Some(resets_at) = active_reset_secs {
+                if let Some(window) = snapshot
+                    .windows
+                    .iter_mut()
+                    .find(|window| window.kind == kind)
+                {
+                    window.used = window.used.max(1.0);
+                    window.resets_at = Some(resets_at);
+                    marked = true;
+                } else {
+                    let (key, label) = match kind {
+                        WindowKind::Session => ("session", "Session"),
+                        WindowKind::Weekly => ("weekly", "Weekly"),
+                        _ => unreachable!(),
+                    };
+                    snapshot.windows.push(UsageWindow {
+                        key: key.to_owned(),
+                        kind,
+                        label: label.to_owned(),
+                        used: 1.0,
+                        resets_at: Some(resets_at),
+                        span_secs: None,
+                        binding: false,
+                    });
+                    marked = true;
+                }
+            }
+            if marked {
+                for window in &mut snapshot.windows {
+                    window.binding = window.kind == kind && window.used >= 1.0;
+                }
+            }
+        } else if let Some(reset_ms) = active_reset {
+            // A generic refusal with a known reset dates the account-wide
+            // window whose reset matches it, if the cached reading has one.
+            let mut marked = false;
+            for window in snapshot.windows.iter_mut().filter(|window| {
+                window.kind != WindowKind::Scoped
+                    && window
+                        .reset_ms()
+                        .is_some_and(|reset| reset > self.at && reset.abs_diff(reset_ms) <= 60_000)
+            }) {
+                window.used = window.used.max(1.0);
+                marked = true;
+            }
+            if marked {
+                for window in &mut snapshot.windows {
+                    window.binding = window.kind != WindowKind::Scoped
+                        && window.used >= 1.0
+                        && window.reset_ms().is_some_and(|reset| {
+                            reset > self.at && reset.abs_diff(reset_ms) <= 60_000
+                        });
+                }
+            }
+        }
+        if snapshot.status == UsageStatus::Unavailable || snapshot.detail.as_deref() == Some("") {
+            snapshot.detail = None;
         }
         snapshot.status = UsageStatus::Limited;
         snapshot.observed_at = snapshot.observed_at.max(self.at);
+        snapshot.source = UsageSource::Live;
+        snapshot.codex_partial_observations = Default::default();
         if provider == Provider::Codex {
             snapshot.ordinary_usage_allowed = Some(false);
-        } else {
-            snapshot.codex_partial_observations = Default::default();
         }
         true
     }
@@ -639,5 +781,309 @@ mod tests {
         let used: Vec<_> = reading.snapshot().windows.iter().map(|w| w.used).collect();
         assert_eq!(used, [1.0, 0.2, 0.9]);
         assert_eq!(reading.snapshot().status, UsageStatus::Ok);
+    }
+
+    #[test]
+    fn apply_entries_overlays_active_refusals_and_clears_after_reset() {
+        let account = Account::managed(
+            Provider::Claude,
+            uuid::Uuid::from_u128(2),
+            std::path::PathBuf::from("/nonexistent/account"),
+        );
+        let key = account.cache_key().unwrap();
+        let reset = NOW + 3_600_000;
+        let cached = || {
+            BTreeMap::from([(
+                key.clone(),
+                Entry {
+                    identity: None,
+                    snapshot: read(
+                        UsageStatus::Ok,
+                        NOW - 600_000,
+                        vec![
+                            window("session", WindowKind::Session, 0.18, reset),
+                            window("weekly_all", WindowKind::Weekly, 0.41, NOW + 3 * DAY),
+                        ],
+                    ),
+                    inventory_observed_at: Some(NOW - 600_000),
+                },
+            )])
+        };
+
+        // Named session refusal with an explicit reset marks Session spent and
+        // stops overriding once `now >= resets_at`.
+        let mut limits = ReportedLimits::default();
+        limits.report(
+            Provider::Claude,
+            &account.id(),
+            "Claude session limit reached",
+            NOW - 60_000,
+            Some(reset),
+            || None,
+        );
+        let mut active = cached();
+        assert!(
+            limits
+                .apply_entries(std::slice::from_ref(&account), &mut active, NOW)
+                .contains(&key)
+        );
+        let snapshot = &active[&key].snapshot;
+        assert_eq!(snapshot.status, UsageStatus::Limited);
+        assert_eq!(snapshot.source, UsageSource::Live);
+        assert_eq!(snapshot.windows[0].used, 1.0);
+        assert_eq!(snapshot.windows[0].resets_at, Some((reset / 1_000) as i64));
+        assert_eq!(snapshot.windows[1].used, 0.41);
+
+        let mut expired = cached();
+        assert!(
+            limits
+                .apply_entries(std::slice::from_ref(&account), &mut expired, reset)
+                .is_empty()
+        );
+        assert_eq!(expired[&key].snapshot.status, UsageStatus::Ok);
+        assert_eq!(expired[&key].snapshot.windows[0].used, 0.18);
+
+        // Even without an explicit `resets_at` on the report, once the named
+        // cached window resets it no longer overrides the cached status.
+        let mut undated_session = ReportedLimits::default();
+        undated_session.report(
+            Provider::Claude,
+            &account.id(),
+            "Claude session limit reached",
+            NOW - 60_000,
+            None,
+            || None,
+        );
+        let mut after_window_reset = cached();
+        assert!(
+            undated_session
+                .apply_entries(
+                    std::slice::from_ref(&account),
+                    &mut after_window_reset,
+                    reset
+                )
+                .is_empty()
+        );
+        assert_eq!(after_window_reset[&key].snapshot.status, UsageStatus::Ok);
+        assert_eq!(after_window_reset[&key].snapshot.windows[0].used, 0.18);
+
+        // A generic refusal with a known reset dates the matching window; an
+        // undated generic refusal marks the account Limited without inventing
+        // a spent window.
+        let mut dated_generic = ReportedLimits::default();
+        dated_generic.report(
+            Provider::Claude,
+            &account.id(),
+            "Claude usage limit reached",
+            NOW - 60_000,
+            Some(reset),
+            || None,
+        );
+        let mut matched = cached();
+        dated_generic.apply_entries(std::slice::from_ref(&account), &mut matched, NOW);
+        assert_eq!(matched[&key].snapshot.status, UsageStatus::Limited);
+        assert_eq!(matched[&key].snapshot.windows[0].used, 1.0);
+        assert_eq!(matched[&key].snapshot.windows[1].used, 0.41);
+
+        let mut undated_generic = ReportedLimits::default();
+        undated_generic.report(
+            Provider::Claude,
+            &account.id(),
+            "Claude usage limit reached",
+            NOW - 60_000,
+            None,
+            || None,
+        );
+        let mut unexhausted = cached();
+        undated_generic.apply_entries(std::slice::from_ref(&account), &mut unexhausted, NOW);
+        assert_eq!(unexhausted[&key].snapshot.status, UsageStatus::Limited);
+        assert_eq!(unexhausted[&key].snapshot.windows[0].used, 0.18);
+        assert_eq!(unexhausted[&key].snapshot.windows[1].used, 0.41);
+
+        // When the cached reading lacks the named window, an explicit reset on
+        // a named refusal supplies that window so callers still see its reset.
+        let mut weekly_only = BTreeMap::from([(
+            key.clone(),
+            Entry {
+                identity: None,
+                snapshot: read(
+                    UsageStatus::Ok,
+                    NOW - 600_000,
+                    vec![window(
+                        "weekly_all",
+                        WindowKind::Weekly,
+                        0.41,
+                        NOW + 3 * DAY,
+                    )],
+                ),
+                inventory_observed_at: Some(NOW - 600_000),
+            },
+        )]);
+        limits.apply_entries(std::slice::from_ref(&account), &mut weekly_only, NOW);
+        let synthesized = &weekly_only[&key].snapshot;
+        assert_eq!(synthesized.status, UsageStatus::Limited);
+        assert_eq!(synthesized.back_at(NOW), Some(reset));
+
+        // An explicit refusal reset replaces a cached window's different future
+        // reset, whether later or sooner.
+        for override_reset in [NOW + 4 * 3_600_000, NOW + 1_800_000] {
+            let mut explicit = ReportedLimits::default();
+            explicit.report(
+                Provider::Claude,
+                &account.id(),
+                "Claude session limit reached",
+                NOW - 60_000,
+                Some(override_reset),
+                || None,
+            );
+            let mut entries = cached();
+            explicit.apply_entries(std::slice::from_ref(&account), &mut entries, NOW);
+            let updated = &entries[&key].snapshot;
+            assert_eq!(updated.windows[0].used, 1.0);
+            assert_eq!(
+                updated.windows[0].resets_at,
+                Some((override_reset / 1_000) as i64)
+            );
+            assert_eq!(updated.back_at(NOW), Some(override_reset));
+        }
+
+        // Upgrading an Unavailable entry clears its prior failure detail.
+        let mut unavailable = BTreeMap::from([(
+            key.clone(),
+            Entry {
+                identity: None,
+                snapshot: UsageSnapshot::state(
+                    UsageStatus::Unavailable,
+                    "provider timed out",
+                    NOW - 30_000,
+                ),
+                inventory_observed_at: None,
+            },
+        )]);
+        limits.apply_entries(std::slice::from_ref(&account), &mut unavailable, NOW);
+        assert_eq!(unavailable[&key].snapshot.status, UsageStatus::Limited);
+        assert_eq!(unavailable[&key].snapshot.detail, None);
+    }
+
+    #[test]
+    fn codex_account_wide_refusal_clears_stale_partial_observations() {
+        use super::super::info::RemainingWindow;
+        let account = Account::managed(
+            Provider::Codex,
+            uuid::Uuid::from_u128(3),
+            std::path::PathBuf::from("/nonexistent/codex-account"),
+        );
+        let key = account.cache_key().unwrap();
+        let probe_at = NOW - 2 * DISPLAY_STALE_AFTER;
+        let refusal_at = NOW - 60_000;
+        let reset = NOW + 3_600_000;
+        let mut snapshot = read(
+            UsageStatus::Ok,
+            probe_at,
+            vec![
+                window("codex:primary", WindowKind::Session, 0.2, reset),
+                window("codex:secondary", WindowKind::Weekly, 0.4, NOW + 3 * DAY),
+            ],
+        );
+        snapshot.ordinary_usage_allowed = Some(true);
+        snapshot.codex_partial_observations.baseline = Some(probe_at);
+        snapshot
+            .codex_partial_observations
+            .windows
+            .insert("codex:primary".into(), probe_at);
+        let mut entries = BTreeMap::from([(
+            key.clone(),
+            Entry {
+                identity: None,
+                snapshot,
+                inventory_observed_at: Some(probe_at),
+            },
+        )]);
+
+        let mut limits = ReportedLimits::default();
+        limits.report(
+            Provider::Codex,
+            &account.id(),
+            "Codex session limit reached",
+            refusal_at,
+            Some(reset),
+            || None,
+        );
+        limits.apply_entries(std::slice::from_ref(&account), &mut entries, NOW);
+        let overlaid = &entries[&key].snapshot;
+        assert_eq!(overlaid.status, UsageStatus::Limited);
+        assert_eq!(overlaid.ordinary_usage_allowed, Some(false));
+        assert!(overlaid.codex_partial_observations.is_empty());
+        assert_eq!(overlaid.summary_observed_at(NOW), refusal_at);
+        let remaining = RemainingWindow::of(overlaid, NOW);
+        assert!(!RemainingWindow::stale(overlaid, &remaining, NOW));
+    }
+
+    #[test]
+    fn unprobed_account_omits_synthetic_unavailable_on_model_limit_but_reports_account_limit() {
+        let account = Account::managed(
+            Provider::Claude,
+            uuid::Uuid::from_u128(4),
+            std::path::PathBuf::from("/nonexistent/unprobed"),
+        );
+        let key = account.cache_key().unwrap();
+        let refusal_at = NOW - 60_000;
+        let reset = NOW + 3_600_000;
+
+        let mut model_only = ReportedLimits::default();
+        model_only.report(
+            Provider::Claude,
+            &account.id(),
+            "Claude Opus limit reached",
+            refusal_at,
+            None,
+            || None,
+        );
+        let mut display_entries = BTreeMap::new();
+        assert!(
+            model_only
+                .apply_entries(std::slice::from_ref(&account), &mut display_entries, NOW)
+                .is_empty()
+        );
+        assert!(
+            !display_entries.contains_key(&key),
+            "display overlays must not synthesize an Unavailable/epoch-0 entry"
+        );
+        // Routing still tracks the model-scoped refusal before any probe.
+        let mut routing_entries = BTreeMap::new();
+        assert!(
+            model_only
+                .apply(std::slice::from_ref(&account), &mut routing_entries, NOW)
+                .contains(&key)
+        );
+        assert!(routing::refuses(
+            &account,
+            &routing_entries[&key],
+            NOW,
+            Some("claude-opus-5-6"),
+            None
+        ));
+
+        let mut account_wide = ReportedLimits::default();
+        account_wide.report(
+            Provider::Claude,
+            &account.id(),
+            "Claude session limit reached",
+            refusal_at,
+            Some(reset),
+            || None,
+        );
+        let mut entries = BTreeMap::new();
+        assert!(
+            account_wide
+                .apply_entries(std::slice::from_ref(&account), &mut entries, NOW)
+                .contains(&key)
+        );
+        let snapshot = &entries[&key].snapshot;
+        assert_eq!(snapshot.status, UsageStatus::Limited);
+        assert_eq!(snapshot.observed_at, refusal_at);
+        assert_eq!(snapshot.source, UsageSource::Live);
+        assert_eq!(snapshot.detail, None);
+        assert_eq!(snapshot.back_at(NOW), Some(reset));
     }
 }
