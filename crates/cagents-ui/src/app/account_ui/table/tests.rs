@@ -1544,7 +1544,8 @@ fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
         // The menu is the row's one control: usage keeps itself current.
         assert!(bounds("Check now").is_none(), "{reported} {width}");
         {
-            let label = "Account actions";
+            let account = app.account_ui.account(&id).unwrap();
+            let label = &format!("Actions for {}", app.account_ui.display_name(account));
             let target = bounds(label).expect("essential action remains accessible");
             assert_eq!(target.width, design::COMPACT_CONTROL_SIZE);
             assert_eq!(target.height, design::COMPACT_CONTROL_SIZE);
@@ -2415,7 +2416,11 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     };
     let history = bounds(format!("{} usage history", Provider::Claude.label()));
     let menu = bounds(format!("{} actions", Provider::Claude.label()));
-    let account_actions = bounds("Account actions".to_owned());
+    let account = app.account_ui.account(&id).unwrap();
+    let account_actions = bounds(format!(
+        "Actions for {}",
+        app.account_ui.display_name(account)
+    ));
     for control in [history, menu] {
         assert!(control.x + control.width <= size.width + 0.5, "{control:?}");
     }

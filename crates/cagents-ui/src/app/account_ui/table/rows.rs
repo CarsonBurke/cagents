@@ -1334,10 +1334,13 @@ pub(super) fn actions<'a>(
     }
     let open = state.table.menu.as_ref() == Some(&account.id);
     crate::ui_controls::popover(
-        crate::ui_controls::icon_button(Icon::More, "Account actions")
-            .compact()
-            .id(menu_id(&account.id))
-            .on_press(Message::AccountUi(Action::Menu(Some(account.id.clone())))),
+        crate::ui_controls::icon_button(
+            Icon::More,
+            format!("Actions for {}", state.display_name(account)),
+        )
+        .compact()
+        .id(menu_id(&account.id))
+        .on_press(Message::AccountUi(Action::Menu(Some(account.id.clone())))),
         open.then(|| menu(app, account, project, turn_off)),
         widget::popover::Position::Bottom,
         crate::ui_controls::Close::new(

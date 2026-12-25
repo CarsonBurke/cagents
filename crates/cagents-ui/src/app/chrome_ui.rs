@@ -875,11 +875,15 @@ impl Cagents {
     }
 
     /// Puts the keyboard on the control popup `popup` is on, or opens on:
-    /// the first one, for a popup whose Tab walks what it draws. A popup
-    /// that opened by itself leaves the keyboard where it is.
+    /// the first one, for a popup whose Tab walks what it draws, but for the
+    /// phone popover, whose first can change a phone. A popup that opened by
+    /// itself leaves the keyboard where it is.
     fn focus_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
         if self.chrome_ui.popup_opened_itself {
             return Task::none();
+        }
+        if popup == Popup::Phone {
+            return self.enter_phone_popover();
         }
         if let Some(scope) = popup.focus_scope() {
             return crate::ui_controls::focus_within(scope, crate::ui_controls::FocusStep::First);

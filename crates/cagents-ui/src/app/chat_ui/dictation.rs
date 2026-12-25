@@ -101,13 +101,26 @@ pub(in crate::app) struct Shared {
     /// The model download under way and how far it has got.
     progress: Option<(&'static str, u64, u64)>,
     /// Why the last download or removal failed, for Settings.
-    pub(super) problem: Option<String>,
+    problem: Option<String>,
+    /// The models that problem, or one before it, was with, until each is
+    /// downloaded or removed again.
+    failed: Vec<&'static str>,
     /// The models downloaded, read when the app starts and after each
     /// download or removal rather than from disk at each view.
     installed: Vec<&'static str>,
 }
 
 impl Shared {
+    /// Notes how a download or removal of `model` stands: under way or done,
+    /// or why it failed.
+    pub(super) fn attempted(&mut self, model: &'static str, problem: Option<String>) {
+        self.failed.retain(|failed| *failed != model);
+        if problem.is_some() {
+            self.failed.push(model);
+        }
+        self.problem = problem;
+    }
+
     /// The key that started the session, while it is held: its release
     /// ends push-to-talk, whatever has the keyboard then.
     pub(in crate::app) fn held_key(&self) -> Option<keyboard::key::Physical> {
@@ -128,6 +141,7 @@ impl Default for Shared {
             forgotten: HashSet::new(),
             progress: None,
             problem: None,
+            failed: Vec::new(),
             installed: installed_models(),
         }
     }
@@ -1545,7 +1559,7 @@ impl Cagents {
         if shared.client.installing() == Some(model) {
             return Ok(());
         }
-        shared.problem = None;
+        shared.attempted(model, None);
         shared.client.install(model)?;
         shared.progress = Some((model, 0, 0));
         Ok(())
@@ -1572,7 +1586,9 @@ impl Cagents {
         if self.chat_ui.dictation.sessions.is_empty() {
             self.chat_ui.dictation.client.release();
         }
-        self.chat_ui.dictation.problem = self.chat_ui.dictation.client.remove(model).err();
+        let shared = &mut self.chat_ui.dictation;
+        let problem = shared.client.remove(model).err();
+        shared.attempted(model, problem);
     }
 
     /// How the speech models stand, for Settings.
@@ -1583,6 +1599,7 @@ impl Cagents {
             installed: &shared.installed,
             downloading: shared.progress,
             problem: shared.problem.as_deref(),
+            failed: &shared.failed,
         }
     }
 
@@ -1732,7 +1749,9 @@ impl Cagents {
                         self.chat_ui.dictation.client.installed(model);
                         self.chat_ui.dictation.progress = None;
                         let message = format!("The speech model did not download: {message}");
-                        self.chat_ui.dictation.problem = Some(message.clone());
+                        self.chat_ui
+                            .dictation
+                            .attempted(model, Some(message.clone()));
                         if matches!(
                             &self.chat_ui.dictation.pull_request.pane,
                             Some(Pane::Downloading(m)) if m.id == model
@@ -1751,11 +1770,12 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Update::Removed { result, .. } => {
+            Update::Removed { model, result } => {
                 self.chat_ui.dictation.installed = installed_models();
-                self.chat_ui.dictation.problem = result
+                let problem = result
                     .err()
                     .map(|message| format!("The speech model was not removed: {message}"));
+                self.chat_ui.dictation.attempted(model, problem);
                 Task::none()
             }
         }

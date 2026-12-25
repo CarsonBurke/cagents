@@ -665,6 +665,8 @@ pub struct DictationSettings<'a> {
     pub downloading: Option<(&'static str, u64, u64)>,
     /// Why the last download or removal failed.
     pub problem: Option<&'a str>,
+    /// The models whose own last download or removal failed.
+    pub failed: &'a [&'static str],
 }
 
 fn settings_category_controls<'a>(
@@ -2196,7 +2198,7 @@ fn dictation_group<'a>(
             let described = format!("{}. {state}", model.languages);
             // The keyboard is on the command, or elsewhere by the time a
             // download ends or is cancelled. Why one failed is said beneath
-            // the models.
+            // the models, so that model says nothing until it is tried again.
             let said = interaction::said_on_change(
                 widget::Id::new(format!("settings.dictation.{}", model.id)),
                 if downloading.is_some() {
@@ -2204,9 +2206,7 @@ fn dictation_group<'a>(
                 } else if installed {
                     Some(format!("{} is downloaded", model.name))
                 } else {
-                    dictation
-                        .problem
-                        .is_none()
+                    (!dictation.failed.contains(&model.id))
                         .then(|| format!("{} isn’t downloaded", model.name))
                 },
             );
@@ -3543,6 +3543,7 @@ mod keyboard_table_tests {
                 installed: &[v2],
                 downloading: None,
                 problem: None,
+                failed: &[],
             },
         );
         let download = find(&idle, "Download Parakeet TDT 0.6B v3");
@@ -3557,6 +3558,7 @@ mod keyboard_table_tests {
                 installed: &[],
                 downloading: Some((v3, 10, 100)),
                 problem: None,
+                failed: &[],
             },
         );
         assert!(find(&busy, "Cancel downloading Parakeet TDT 0.6B v3").enabled);
@@ -4615,6 +4617,8 @@ mod keyboard_table_tests {
     fn a_dictation_model_says_where_it_stands() {
         const MODEL: &str = "parakeet-tdt-0.6b-v3";
         const NAME: &str = "Parakeet TDT 0.6B v3";
+        const OTHER: &str = "parakeet-tdt-0.6b-v2";
+        const OTHER_NAME: &str = "Parakeet TDT 0.6B v2";
         let draft = SettingsDraft::from_settings(&AppSettings::default());
         let invalid = HashMap::new();
         let dictation = |installed, downloading| DictationSettings {
@@ -4622,6 +4626,7 @@ mod keyboard_table_tests {
             installed,
             downloading,
             problem: None,
+            failed: &[],
         };
         let without = || vec![format!("{NAME} isn’t downloaded")];
         let page = |dictation| {
@@ -4651,6 +4656,40 @@ mod keyboard_table_tests {
             (dictation(&[], None), without()),
         ] {
             assert_eq!(said(&mut tree, &mut page(state)), heard);
+        }
+
+        // Why one failed is said beneath the models. Neither that nor another
+        // try, of it or of the other model, makes a model speak that nothing
+        // happened to.
+        let failing = |downloading, problem, failed| DictationSettings {
+            available: true,
+            installed: &[],
+            downloading,
+            problem,
+            failed,
+        };
+        let why = Some("The speech model did not download: no network.");
+        let mut tree = iced::advanced::widget::Tree::new(page(dictation(&[], None)).as_widget());
+        for (state, heard) in [
+            (
+                failing(Some((MODEL, 10, 100)), None, &[]),
+                vec![format!("Downloading {NAME}")],
+            ),
+            (failing(None, why, &[MODEL]), vec![]),
+            (
+                failing(Some((MODEL, 10, 100)), None, &[]),
+                vec![format!("Downloading {NAME}")],
+            ),
+            (failing(None, why, &[MODEL]), vec![]),
+            (
+                failing(Some((OTHER, 10, 100)), None, &[MODEL]),
+                vec![format!("Downloading {OTHER_NAME}")],
+            ),
+            (failing(None, why, &[MODEL, OTHER]), vec![]),
+        ] {
+            let mut words = said(&mut tree, &mut page(state));
+            words.retain(|words| words.contains("Parakeet"));
+            assert_eq!(words, heard);
         }
 
         let described = |downloading| {

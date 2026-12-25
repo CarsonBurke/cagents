@@ -568,6 +568,16 @@ impl Cagents {
     /// The dialog open over the window, if one is: its scrim and card, as
     /// wide and as tall as the window.
     pub(super) fn modal_view(&self) -> Option<Element<'_, Message>> {
+        let dialog = self.open_dialog_view()?;
+        // Nothing beneath a dialog is read, so what can't wait for it to
+        // close is said beside it.
+        Some(crate::interaction::layer(
+            dialog,
+            crate::interaction::said(widget::Id::new("dialog.phone.said"), self.phone_asks()),
+        ))
+    }
+
+    fn open_dialog_view(&self) -> Option<Element<'_, Message>> {
         for &layer in ModalLayer::ALL {
             if !self.is_modal_layer_open(layer) {
                 continue;
