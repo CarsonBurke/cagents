@@ -2167,6 +2167,11 @@ pub(super) fn mode_arrived(
     {
         return false;
     }
+    // A mode that nobody chose, such as the one an agent plans in, isn't kept,
+    // so there can have been none for this one to take the place of.
+    if modes.row(&place.name).is_none() && super::starts_in_more(host, chat, mode) {
+        held.has(mode, place.instance, true, None);
+    }
     if place.provider == Provider::Codex {
         held.confirms(mode.to_owned());
     }
