@@ -405,6 +405,12 @@ pub enum Action {
     },
     Discarded(bool, Result<Box<Candidate>, String>),
     OpenPullRequest,
+    /// Open an existing pull request for this candidate in the review pane
+    /// when possible, or on GitHub otherwise.
+    ViewPullRequest {
+        number: Option<u64>,
+        url: String,
+    },
     OpenChannel,
     ChannelReady(Result<Box<Candidate>, String>),
     OpenSession(TerminalId),
@@ -529,6 +535,13 @@ pub enum Effect {
     /// Open the pull request dialog for the candidate's worktree, filled in
     /// from it.
     CreatePullRequest(Box<Candidate>),
+    /// Open an existing pull request for this candidate in the review pane
+    /// when possible, or on GitHub otherwise.
+    OpenPullRequest {
+        project: Option<PathBuf>,
+        number: Option<u64>,
+        url: String,
+    },
     OpenUrl(String),
 }
 
@@ -1037,11 +1050,24 @@ impl Page {
                 self.send(Feedback::Comment(text.to_owned()))
             }
             Action::SendReview => {
-                if self.drafts.is_empty() || self.sending.is_some() {
+                if self.sending.is_some() {
                     return Vec::new();
                 }
-                let comments = self.drafts.iter().map(Draft::comment).collect();
-                self.send(Feedback::Review(comments))
+                let closed_editor = self.editing.is_some();
+                if closed_editor {
+                    self.keep_comment();
+                    self.relines();
+                }
+                let mut effects = if self.drafts.is_empty() {
+                    Vec::new()
+                } else {
+                    let comments = self.drafts.iter().map(Draft::comment).collect();
+                    self.send(Feedback::Review(comments))
+                };
+                if closed_editor {
+                    effects.extend(self.load_tab(local, false));
+                }
+                effects
             }
             Action::Retry => match self.failed.take() {
                 Some((outgoing, _)) if self.sending.is_none() => {
@@ -1283,6 +1309,7 @@ impl Page {
                         let worktree = (delete_worktree && !candidate.worktree_gone)
                             .then(|| candidate.worktree.clone());
                         self.set_candidate(*candidate);
+                        self.read.cancel();
                         let mut effects = self.refresh();
                         effects.extend(worktree.map(Effect::DeleteWorktree));
                         effects
@@ -1300,6 +1327,21 @@ impl Page {
                 Some(candidate) => vec![Effect::CreatePullRequest(Box::new(candidate.clone()))],
                 None => Vec::new(),
             },
+            Action::ViewPullRequest { number, url } => {
+                let number = number.or_else(|| {
+                    crate::github_identity::PullRequestKey::from_url(&url)
+                        .ok()
+                        .map(|key| key.number)
+                });
+                vec![Effect::OpenPullRequest {
+                    project: self
+                        .candidate
+                        .as_ref()
+                        .map(|candidate| candidate.project.clone()),
+                    number,
+                    url,
+                }]
+            }
             Action::OpenChannel => match self.candidate.as_ref().and_then(|c| c.channel) {
                 Some(channel) => vec![Effect::OpenChannel(channel)],
                 None if !self.ensuring_channel => {
@@ -1315,7 +1357,10 @@ impl Page {
                     Ok(candidate) => {
                         let channel = candidate.channel;
                         self.set_candidate(*candidate);
-                        channel.map(Effect::OpenChannel).into_iter().collect()
+                        self.read.cancel();
+                        let mut effects = self.refresh();
+                        effects.extend(channel.map(Effect::OpenChannel));
+                        effects
                     }
                     Err(error) => {
                         self.notice = Some(format!(

@@ -787,16 +787,16 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
     );
     // Its controls sit under a dialog like the rest of the pane, while the
     // dialog viewer's are the dialog's own.
-    assert!(!Action::Image(viewer, images::ImageCommand::Copy).allowed_while_modal());
+    assert!(Action::Image(viewer, images::ImageCommand::Copy).is_from_reader());
     assert!(
-        Action::Image(
+        !Action::Image(
             images::ImageRef::Viewer(images::ViewerHost::Dialog, shown.id()),
             images::ImageCommand::Copy
         )
-        .allowed_while_modal()
+        .is_from_reader()
     );
-    assert!(Action::ImageCopied(text_copy::Intent::begin(), Ok(None)).allowed_while_modal());
-    assert!(!Action::Image(preview, images::ImageCommand::Copy).allowed_while_modal());
+    assert!(!Action::ImageCopied(text_copy::Intent::begin(), Ok(None)).is_from_reader());
+    assert!(Action::Image(preview, images::ImageCommand::Copy).is_from_reader());
 
     // Ctrl+C in the viewer copies the image it shows, by physical key on
     // any layout (here Cyrillic), once per press rather than per repeat.
@@ -960,13 +960,13 @@ fn image_loads_ignore_replaced_items_and_retired_runtime_generations() {
             .is_none()
     );
     assert!(
-        Action::ImageLoaded(
+        !Action::ImageLoaded(
             target,
             image("/unused"),
             0,
             images::Loaded::Unavailable.into()
         )
-        .allowed_while_modal()
+        .is_from_reader()
     );
 }
 #[test]
@@ -5374,6 +5374,44 @@ fn found_by_the_daemon(
     ))
 }
 
+/// What the search came to is said, and nothing of it on the way: neither
+/// for each letter typed nor for the output that arrives meanwhile.
+#[test]
+fn find_says_what_it_came_to_once() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    let said = |app: &Cagents| chat_runtime(app, card).find_said().unwrap_or_default();
+    drop(app.handle_chat_ui(Action::Find(target, "need".into())));
+    assert_eq!(said(&app), "", "it goes on");
+    search_needles(&mut app, target);
+    assert!(said(&app).starts_with("No matches"), "{}", said(&app));
+    assert!(
+        test_support::announced(&app, card)
+            .iter()
+            .any(|said| said.starts_with("No matches"))
+    );
+
+    drop(found_before_the_window(&mut app, target));
+    assert!(said(&app).starts_with("1 message"), "{}", said(&app));
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    let at = said(&app);
+    assert!(at.starts_with("message 1 of 1"), "{at}");
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot
+            .items
+            .push(presentation_text("more", "Another needle"));
+    });
+    assert_eq!(said(&app), at, "while it is searched");
+    drop(find_navigation::settle_current_find_for_test(
+        &mut app, target,
+    ));
+    assert_eq!(chat_runtime(&app, card).find_count(), "message 2 of 2");
+    assert_eq!(said(&app), at, "the reader is where they were");
+
+    drop(app.handle_chat_ui(Action::Find(target, String::new())));
+    assert_eq!(said(&app), "");
+}
+
 #[test]
 fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
     let (mut app, card, target, handle) = history_app();
@@ -6021,6 +6059,58 @@ fn escape_goes_back_with_the_list_of_matches_open_or_closed() {
         assert_eq!((&runtime.find, runtime.find_list()), (&None, None));
         assert_eq!(runtime.scroll_memory.ticks(), (0, None));
         assert_eq!(runtime.scroll_memory.returning(), Some((230, 0.0)));
+    }
+}
+
+/// Closed by key, Find gives the keyboard to the message, where the key
+/// pressed twice stops no turn and sends no draft.
+#[test]
+fn a_key_that_closes_find_twice_stops_nothing_and_sends_nothing() {
+    use crate::app::tests::Keyboard;
+    use keyboard::key::Named;
+    // Escape in its field closes it, or Enter on its close button, whose press
+    // is given apart here.
+    for (closes, clicked) in [
+        (Named::Escape, false),
+        (Named::Enter, false),
+        (Named::Enter, true),
+    ] {
+        let (mut app, card, target, handle) = history_app();
+        publish_live_history(&mut app, target, &handle);
+        publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+        drop(app.workspace.resize_viewport(1600.0));
+        chat_runtime_mut(&mut app, card)
+            .replace_draft(text_editor::Content::with_text("Half a message"));
+        let composer = card_control_id(card, "chat-composer");
+        let mut window = Keyboard::new(&mut app);
+        window.update(Message::ChatUi(Action::Find(target, String::new())));
+        if clicked {
+            window.click(&composer);
+        } else {
+            window.focus(&card_control_id(card, "chat-find"));
+            window.press(closes);
+        }
+        if closes == Named::Enter {
+            window.update(Message::ChatUi(Action::CloseFind(target)));
+        }
+        assert_eq!(window.focused(), Some(composer));
+        let runtime = chat_runtime(window.app, card);
+        assert_eq!(runtime.find, None);
+        assert_eq!(runtime.composer_keys_rest(), !clicked);
+        if clicked {
+            continue;
+        }
+
+        window.press(closes);
+        let runtime = chat_runtime(window.app, card);
+        assert!(runtime.commands.is_idle(), "the turn goes on");
+        assert!(runtime.queued.is_none() && runtime.followups.is_empty());
+        assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+
+        // Once it is a press of its own, Escape stops the turn.
+        runtime.composer_rests.set(None);
+        window.press(Named::Escape);
+        assert!(!chat_runtime(window.app, card).commands.is_idle());
     }
 }
 
@@ -7460,6 +7550,29 @@ fn moving_the_window_through_an_idle_chat_is_not_new_activity() {
         chat_runtime(&app, card).unseen_activity,
         "an item arriving after a window that stays put is new"
     );
+}
+
+/// The button goes with its press, so a key that pressed it has the keyboard
+/// in the message box, where the key pressed twice sends nothing.
+#[test]
+fn a_key_that_jumps_to_new_activity_leaves_the_keyboard_in_the_message_box() {
+    for clicked in [false, true] {
+        let (mut app, card, target, _handle) = history_app();
+        drop(app.workspace.resize_viewport(1600.0));
+        let composer = card_control_id(card, "chat-composer");
+        let mut window = crate::app::tests::Keyboard::new(&mut app);
+        if clicked {
+            window.click(&composer);
+        } else {
+            window.press(keyboard::key::Named::Shift);
+        }
+        let jumped = app.handle_chat_ui(Action::JumpToLatest(target));
+        assert_eq!(chat_runtime(&app, card).composer_keys_rest(), !clicked);
+        assert_eq!(
+            crate::app::tests::task_focuses(jumped, &composer).0,
+            !clicked
+        );
+    }
 }
 
 #[test]
@@ -11939,6 +12052,48 @@ fn escape_in_the_waiting_message_input_cancels_the_send() {
     let text = visible_text(&app, card);
     assert!(text.iter().any(|text| text == "Cancelling…"), "{text:?}");
     assert!(!text.iter().any(|text| text == "Cancel"), "{text:?}");
+}
+
+/// Held on, that Escape asks for no more than its press did.
+#[test]
+fn an_escape_held_in_the_waiting_message_input_asks_once() {
+    use iced::advanced::{clipboard, widget::operation::focusable};
+    use iced::runtime::user_interface::{Cache, UserInterface};
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(app.chat_account_move_pending(card));
+    let pressed =
+        super::test_support::coded_key(keyboard::key::Named::Escape, keyboard::key::Code::Escape);
+    let mut held = pressed.clone();
+    if let keyboard::Event::KeyPressed { repeat, .. } = &mut held {
+        *repeat = true;
+    }
+    let mut renderer = crate::app::tests::headless_renderer();
+    let mut ui = UserInterface::build(
+        app.chat_view(card),
+        iced::Size::new(900.0, 980.0),
+        Cache::default(),
+        &mut renderer,
+    );
+    let mut messages = Vec::new();
+    ui.operate(
+        &renderer,
+        &mut focusable::focus::<()>(card_control_id(card, "chat-composer")),
+    );
+    ui.update(
+        &[pressed, held.clone(), held].map(iced::Event::Keyboard),
+        iced::mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    drop(ui);
+    let cancels = messages
+        .iter()
+        .filter(|message| matches!(message, Message::ChatUi(Action::CancelAutomaticSend(_))))
+        .count();
+    assert_eq!(cancels, 1, "{messages:?}");
 }
 
 /// A new conversation, which runs nothing until its first message is
@@ -32961,11 +33116,14 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     // The device refuses - its provider reports no sign-in, say. The
     // offer stays, with what refused it.
     let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
+    // The answer is heard under a dialog opened while it was on its way.
+    app.settings_ui.reset_confirm = true;
     let _ = app.update(Message::ChatUi(Action::AccountRestored(
         card,
         request,
         Err("Codex reports no sign-in for this account, so it was not restored.".into()),
     )));
+    app.settings_ui.reset_confirm = false;
     assert_eq!(
         app.chat_ui.restorable_accounts.get(&card).map(|offer| (
             offer.provider,
@@ -33024,6 +33182,22 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
         Some(&home.to_str().unwrap().to_owned()),
         "the chat starts again on its own account"
     );
+
+    // While an update is prepared the account comes back, and nothing starts
+    // for the update to cut off.
+    refuse(&mut app, &source, Some(removed));
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
+    app.window_exit.update_prepared = true;
+    let _ = app.update(Message::ChatUi(Action::AccountRestored(
+        card,
+        request,
+        Ok(Box::new(crate::account::remote::RestoredHome {
+            registry: restored(),
+            restored: crate::account::registry::Restored::Listed,
+        })),
+    )));
+    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    assert!(app.chat_ui.attempt(card).is_none());
     assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(source));
 }
 
@@ -37356,20 +37530,20 @@ fn file_review_replies_finish_while_modal_input_is_blocked() {
         generation: 1,
     };
     assert!(
-        Action::ChangesLoaded(
+        !Action::ChangesLoaded(
             target,
             1,
             Err("reply".into()),
             Arc::from([]),
             crate::settings::SyntaxTheme::default(),
         )
-        .allowed_while_modal()
+        .is_from_reader()
     );
     assert!(
-        Action::ChangedFileResolved(target, 1, "/reported".into(), Err("reply".into()))
-            .allowed_while_modal()
+        !Action::ChangedFileResolved(target, 1, "/reported".into(), Err("reply".into()))
+            .is_from_reader()
     );
-    assert!(!Action::OpenChangedFile(target, "/reported".into()).allowed_while_modal());
+    assert!(Action::OpenChangedFile(target, "/reported".into()).is_from_reader());
 }
 #[test]
 fn composer_actions_navigate_dismiss_and_ignore_stale_targets() {
@@ -42194,7 +42368,7 @@ fn a_draft_whose_provider_is_missing_names_one_to_choose_instead() {
     assert_eq!(
         runtime.error.as_deref(),
         Some(
-            "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex there."
+            "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex."
         )
     );
     // The composer doesn't say it a second time.
@@ -42269,7 +42443,7 @@ fn shared_draft_keeps_its_provider_when_the_blank_window_discovers_it_missing() 
     assert_eq!(
         host.draft_provider_note(card).as_deref(),
         Some(
-            "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex there."
+            "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex."
         )
     );
 }
@@ -42279,7 +42453,7 @@ fn shared_draft_keeps_its_provider_when_the_blank_window_discovers_it_missing() 
 /// first send, while it is typed in, until the provider is found (#4413).
 #[test]
 fn a_touched_draft_on_a_missing_provider_says_so_and_stays() {
-    let note = "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex there.";
+    let note = "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex.";
     for typed in [true, false] {
         let (mut app, card, target) = draft_app_for(Provider::Codex);
         let runtime = chat_runtime_mut(&mut app, card);
@@ -42320,8 +42494,171 @@ fn a_touched_draft_on_a_missing_provider_says_so_and_stays() {
     );
     assert_eq!(
         app.draft_provider_note(card).as_deref(),
-        Some("Codex isn't installed on this computer. Install it there to start this chat.")
+        Some("Codex isn't installed on this computer. Install it to start this chat.")
     );
+}
+
+#[test]
+fn missing_provider_note_uses_local_or_remote_phrasing() {
+    use super::lifecycle::format_missing_provider_note;
+
+    assert_eq!(
+        format_missing_provider_note("Claude Code", None, None, false),
+        "Claude Code isn't installed on this computer. Install it to start this chat."
+    );
+    assert_eq!(
+        format_missing_provider_note("Claude Code", None, None, true),
+        "Claude Code isn't installed on this computer. Install it, then try again."
+    );
+    assert_eq!(
+        format_missing_provider_note("Codex", None, Some("Claude"), false),
+        "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex."
+    );
+    assert_eq!(
+        format_missing_provider_note("Claude Code", Some("fw16"), None, false),
+        "Claude Code isn't installed on fw16. Install it there to start this chat."
+    );
+    assert_eq!(
+        format_missing_provider_note("Claude Code", Some("fw16"), None, true),
+        "Claude Code isn't installed on fw16. Install it there, then try again."
+    );
+    assert_eq!(
+        format_missing_provider_note("Codex", Some("fw16"), Some("Claude"), false),
+        "Codex isn't installed on fw16. Choose a model under Claude in the model menu, or install Codex there."
+    );
+}
+
+#[test]
+fn missing_cli_start_failure_on_draft_offers_install_and_try_again() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    for provider in Provider::ALL {
+        app.account_ui.set_cli_for_test(provider, false);
+    }
+    let (card, target) = starting_chat_for_provider(&mut app, Provider::Claude);
+    answer_start(
+        &mut app,
+        target,
+        Err(chat::StartFailure::retry(
+            chat::failure::provider_not_installed("claude"),
+        )),
+    );
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.is_draft());
+    assert_eq!(runtime.missing_cli_provider(), Some(Provider::Claude));
+    assert_eq!(
+        runtime.error.as_deref(),
+        Some("Claude Code isn't installed on this computer. Install it, then try again.")
+    );
+    let labels = recovery_labels(app.card_view(card, true, false));
+    assert!(
+        labels.iter().any(|label| label
+            == "Claude Code isn't installed on this computer. Install it, then try again."),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Install Claude Code"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .all(|label| !label.contains("isn't connected") && label != "Reconnect"),
+        "{labels:?}"
+    );
+
+    // Once Accounts sees the CLI installed, Try again stays available without
+    // offering Install again.
+    app.account_ui.set_cli_for_test(Provider::Claude, true);
+    let labels = recovery_labels(app.card_view(card, true, false));
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().all(|label| label != "Install Claude Code"),
+        "{labels:?}"
+    );
+}
+
+#[test]
+fn missing_cli_start_failure_on_existing_chat_does_not_enter_reconnect_loop() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    for provider in Provider::ALL {
+        app.account_ui.set_cli_for_test(provider, false);
+    }
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+    let session = chat_runtime(&app, card).session.clone();
+    drop(app.start_chat(card, session, chat::Intent::RetryStart, None, false));
+    let target = chat_runtime_attempt(&app, card);
+    answer_start(
+        &mut app,
+        target,
+        Err(chat::StartFailure::retry(
+            chat::failure::provider_not_installed("claude"),
+        )),
+    );
+
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.is_draft());
+    assert!(runtime.disconnected);
+    assert_eq!(runtime.missing_cli_provider(), Some(Provider::Claude));
+    assert!(!runtime.connection_offer_stands());
+    assert!(!runtime.says_reconnecting());
+    assert!(!runtime.sends_by_reconnecting());
+    assert_eq!(runtime.readiness(false, false), stopped::Readiness::Cannot);
+    assert_eq!(
+        runtime.way_back("send", false).as_deref(),
+        Some("Install Claude Code, press Try again above, then send.")
+    );
+
+    let stopped = runtime.stopped(false, false);
+    assert_eq!(
+        stopped.guidance,
+        "Claude Code isn't installed on this computer. Install it, then try again."
+    );
+    assert_eq!(
+        stopped.primary,
+        Some((
+            "Install Claude Code",
+            stopped::Press::Install(Provider::Claude),
+            true,
+        ))
+    );
+    assert_eq!(
+        stopped.secondary,
+        Some(("Try again", stopped::Press::Reconnect, true))
+    );
+
+    let labels = recovery_labels(app.card_view(card, true, false));
+    assert!(
+        labels.iter().any(|label| label
+            == "Claude Code isn't installed on this computer. Install it, then try again."),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Install Claude Code"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().all(|label| {
+            !label.contains("isn't connected")
+                && !label.contains("didn't connect")
+                && label != "Reconnect"
+        }),
+        "{labels:?}"
+    );
+
+    // A later unrelated error replaces the missing-CLI recovery.
+    chat_runtime_mut(&mut app, card).error = Some("Daemon disconnected".into());
+    assert_eq!(chat_runtime(&app, card).missing_cli_provider(), None);
 }
 
 /// A draft opened on a provider Accounts already found missing, as one

@@ -49,7 +49,14 @@ fn login() -> Shown {
 }
 
 fn text(shown: &Shown) -> String {
-    show_human(shown, "cagents", 120, NOW)
+    show_human(
+        shown,
+        "cagents",
+        "cagents work show 7 --limit 0",
+        120,
+        None,
+        NOW,
+    )
 }
 
 /// The holder's cell in the CONTEXT column.
@@ -245,11 +252,12 @@ fn an_agent_in_the_worktree_is_listed_as_only_there() {
 SESSION   PROVIDER  STATE    CONTEXT
 1a2b3c4d  claude    working  in its worktree; \"Fix login\"
 
-No chat or terminal on this computer is known to have worked on it.
+No edits, commits, pushes or pull request activity have been recorded yet.
 What an agent does shows here within a minute."
         ),
         "{listed}"
     );
+    assert!(!listed.contains(NOBODY), "{listed}");
     let json = show_json(&shown, NOW);
     assert_eq!(
         json["in_worktree"],
@@ -266,6 +274,75 @@ What an agent does shows here within a minute."
         ..shown
     };
     assert!(text(&asked_by_it).contains("me; in its worktree"));
+}
+
+#[test]
+fn a_worktree_chat_with_no_recorded_work_does_not_contradict_its_table() {
+    let session = HOLDER.parse().unwrap();
+    let idle_card = Shown {
+        branch: Some("feat/config-reload".into()),
+        worktree: Some("/work/app/.worktrees/config-reload".into()),
+        column: Some(Column::Active),
+        pull_request: None,
+        holder: None,
+        others: Vec::new(),
+        present: vec![Occupant {
+            session,
+            lineage: Lineage(session),
+            provider: Some(Provider::Claude),
+            title: Some("cfg-reload · Add hot config reload settings".into()),
+            state: Standing::Idle,
+        }],
+        ..Shown::default()
+    };
+    let listed = text(&idle_card);
+    assert_eq!(
+        listed,
+        "\
+feat/config-reload
+active, no pull request found, in /work/app/.worktrees/config-reload
+
+SESSION   PROVIDER  STATE  CONTEXT
+1a2b3c4d  claude    idle   in its worktree; \"cfg-reload · Add hot config reload settings\"
+
+No edits, commits, pushes or pull request activity have been recorded yet."
+    );
+    assert!(!listed.contains(NOBODY), "{listed}");
+    assert!(!listed.contains("within a minute"), "{listed}");
+
+    let incomplete_with_chat = Shown {
+        pull_request: Some(PullRequest::numbered(7)),
+        forge_error: Some("could not resolve host".into()),
+        ..idle_card.clone()
+    };
+    let incomplete_text = text(&incomplete_with_chat);
+    assert!(!incomplete_text.contains(UNSURE), "{incomplete_text}");
+    assert!(!incomplete_text.contains(NOBODY), "{incomplete_text}");
+    assert!(
+        incomplete_text.contains(NO_RECORDED_WORK),
+        "{incomplete_text}"
+    );
+    assert!(
+        incomplete_text.ends_with(
+            "GitHub could not be read, so someone may be missing: could not resolve host"
+        ),
+        "{incomplete_text}"
+    );
+
+    let empty_card = Shown {
+        present: Vec::new(),
+        ..idle_card
+    };
+    let empty_text = text(&empty_card);
+    assert_eq!(
+        empty_text,
+        "\
+feat/config-reload
+active, no pull request found, in /work/app/.worktrees/config-reload
+
+No chat or terminal on this computer is known to have worked on it."
+    );
+    assert!(!empty_text.contains(NO_RECORDED_WORK), "{empty_text}");
 }
 
 #[test]
@@ -362,4 +439,100 @@ fn a_long_history_is_counted_past_the_first_rows() {
     shown.others = vec![reviewer; budget::DEFAULT_ROWS + 1];
     let text = text(&shown);
     assert!(text.contains("\n+2 more chats and terminals\n"), "{text}");
+    assert!(
+        text.contains("`cagents work show 7 --limit 0` lists them all"),
+        "{text}"
+    );
+}
+
+#[test]
+fn waiting_and_failed_holders_suggest_requests_and_transcript() {
+    for provider in [Provider::Claude, Provider::Omp] {
+        let mut waiting = login();
+        let holder = waiting.holder.as_mut().unwrap();
+        holder.state = Standing::Waiting;
+        holder.provider = Some(provider);
+        let output = text(&waiting);
+        assert!(
+            output.ends_with("hint: `cagents agent requests 1a2b3c4d` lists what its holder asks"),
+            "{provider:?}: {output}"
+        );
+        assert!(!output.contains("`cagents send "), "{provider:?}: {output}");
+    }
+
+    for state in [Standing::Failed, Standing::Crashed, Standing::CutOff] {
+        let mut shown = login();
+        shown.holder.as_mut().unwrap().state = state;
+        let output = text(&shown);
+        assert!(
+            output.ends_with("hint: `cagents transcript 1a2b3c4d` reads its holder's chat"),
+            "{state:?}: {output}"
+        );
+        assert!(!output.contains("`cagents send "), "{state:?}: {output}");
+
+        let mut omp = shown;
+        omp.holder.as_mut().unwrap().provider = Some(Provider::Omp);
+        let output = text(&omp);
+        assert!(!output.contains("hint:"), "{state:?} omp: {output}");
+    }
+
+    let mut exited_omp = login();
+    let holder = exited_omp.holder.as_mut().unwrap();
+    holder.state = Standing::Exited;
+    holder.provider = Some(Provider::Omp);
+    assert!(
+        !text(&exited_omp).contains("hint:"),
+        "{}",
+        text(&exited_omp)
+    );
+}
+
+#[test]
+fn limit_controls_shown_sessions_and_how_to_show_them_all() {
+    let mut shown = login();
+    let reviewer = shown.others[0].clone();
+    shown.others = vec![reviewer; budget::DEFAULT_ROWS + 1];
+
+    let all = show_human(
+        &shown,
+        "cagents",
+        "cagents work show 7 --limit 0",
+        120,
+        Some(0),
+        NOW,
+    );
+    assert!(!all.contains("more chats and terminals"), "{all}");
+    assert!(!all.contains("--limit 0"), "{all}");
+    let table_rows = all
+        .lines()
+        .skip_while(|line| !line.starts_with("SESSION"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("hint: "))
+        .count();
+    assert_eq!(table_rows, budget::DEFAULT_ROWS + 2, "{all}");
+
+    let one = show_human(
+        &shown,
+        "cagents",
+        "cagents work show 7 --limit 0",
+        120,
+        Some(1),
+        NOW,
+    );
+    assert!(one.contains("\n+21 more chats and terminals\n"), "{one}");
+    assert!(one.contains("1a2b3c4d"), "{one}");
+    assert!(!one.contains("5e6f7a8b"), "{one}");
+
+    assert_eq!(
+        show_all_command("cagents", "7", None),
+        "cagents work show 7 --limit 0"
+    );
+    assert_eq!(
+        show_all_command("cagents", "#7", Some(std::path::Path::new("my repo"))),
+        "cagents work show --project 'my repo' '#7' --limit 0"
+    );
+    assert_eq!(
+        show_all_command("cagents", "-branch", Some(std::path::Path::new("-repo"))),
+        "cagents work show --project=-repo --limit 0 -- -branch"
+    );
 }

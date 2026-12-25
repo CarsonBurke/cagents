@@ -455,6 +455,10 @@ fn an_open_connection_proves_itself_again_or_loses_its_capability_and_closes() {
     ] {
         refused(&host, client, request);
     }
+    // Nor what a local agent with Full approvals may do as the person does.
+    let error =
+        super::super::agent_execution::terminals::admit_person_or_full(&host, client).unwrap_err();
+    assert!(error.message.contains("capability has ended"), "{error:?}");
     assert!(
         super::super::agent_execution::terminals::authenticate(&host, client, &lowered).is_err()
     );
@@ -557,9 +561,21 @@ fn forgetting_or_rekeying_a_peer_ends_its_open_connections_at_once() {
     assert!(peer_origin(&host, &d).unwrap().is_ok());
 }
 
+fn remove_worktree() -> crate::terminal::ipc::ClientRequest {
+    crate::terminal::ipc::ClientRequest::Work(crate::work::Request::Remove(Box::new(
+        crate::work::Removal {
+            scope: crate::work::Scope::All,
+            item: "fix/login".into(),
+            token: "token".into(),
+            keep: crate::work::Keep::Snapshot,
+            delete_branch: false,
+        },
+    )))
+}
+
 /// A linked computer's session runs on that computer, not as this one's
 /// user, so Full approvals there reach no further here: it is refused what
-/// a local agent with Full approvals may do, in the words it always was.
+/// a local agent with Full approvals may do, and told who can.
 #[test]
 fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
     use crate::terminal::ipc::ClientRequest;
@@ -591,6 +607,7 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
             },
         },
         ClientRequest::ChatList,
+        remove_worktree(),
         ClientRequest::Shutdown,
         ClientRequest::DeviceTrust {
             request: Request::Links,
@@ -605,20 +622,21 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
         assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
         assert_eq!(
             error.message,
-            "An agent session's connection may only read terminals and change its own",
+            "An agent session's connection may only read terminals and change its own. Ask the person to do this in cagents.",
             "{request:?}"
         );
     }
-    // Nor does the connection that relays its mail, or it itself, merge.
+    // Nor does the connection that relays its mail, or it itself, merge, remove
+    // or restore a worktree, or approve a project's setup commands.
     let relay: ClientId = 8;
     host.peers().lock().issue_relay(relay, peer);
     for client in [client, relay] {
-        let error = super::super::agent_execution::terminals::admit_person_only(
-            &host,
-            client,
-            super::super::agent_execution::terminals::Guardrail::Merging,
-        )
-        .unwrap_err();
+        let error = super::super::agent_execution::terminals::admit_person_or_full(&host, client)
+            .unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+        let error =
+            super::super::agent_execution::terminals::admit(&host, client, &remove_worktree())
+                .unwrap_err();
         assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
     }
 }

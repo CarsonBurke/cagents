@@ -1338,6 +1338,7 @@ mod tests {
             proof: selected.source.clone(),
             phase: Phase::Restoring,
             digest: "c".repeat(64),
+            promises_terminals: false,
         };
         let eligible = |intent: &Intent, checkpoint: &CheckpointStatus| {
             checkpoint_retirement_matches(state, intent, checkpoint).unwrap()
