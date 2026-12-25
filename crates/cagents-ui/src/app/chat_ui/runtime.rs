@@ -923,6 +923,7 @@ impl Runtime {
                 .chain(self.commands.unsent())
                 .all(|outgoing| outgoing.in_transcript())
             && self.followups.is_empty()
+            && self.waiting_work.rows().is_empty()
     }
 
     pub(in crate::app) fn queue_taken_back(&self, id: &str) -> bool {
@@ -2179,6 +2180,7 @@ impl Runtime {
             files_elsewhere: None,
             usage_limit: None,
             limit_wait: Default::default(),
+            waiting_work: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
             has_keyboard: Default::default(),

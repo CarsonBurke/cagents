@@ -642,14 +642,29 @@ impl Census {
     }
     /// Inspection is read-only. A Prepared checkpoint never authorizes an old
     /// restart; the capable-target owner must prove job causality and custody.
-    pub(crate) fn inspect_restart(&self) -> Result<Receipt, UpdateError> {
+    ///
+    /// `installer` is the program an installer is installing. Its refusal says
+    /// how to go on; an update worker's doesn't, as it is still at work.
+    /// Nobody may start the previous version over either checkpoint, as that
+    /// could start a second agent in a chat, so the steps set it aside first.
+    pub(crate) fn inspect_restart(&self, installer: Option<&Path>) -> Result<Receipt, UpdateError> {
         let Some(status) = checkpoint_status()? else {
             return self.receipt(Outcome::RestartPermitted);
         };
+        let explain = |installer: &Path, detail: &str| {
+            stuck::explain(detail, status.phase, installer, Locks::Unknown)
+        };
         if self.source.as_ref() != Some(&status.proof) {
-            return Err(invalid(
-                "A different source owns the checkpoint. Keep it unchanged and inspect the staged build's recovery; do not restart the previous build.",
-            ));
+            const DETAIL: &str = "a different source owns the checkpoint";
+            // Nothing ran, and the checkpoint was there, before this
+            // installation began. Any other can belong to a newer update.
+            let was_stuck = self.source.is_none() && self.checkpoint_before.is_some();
+            return Err(invalid(match installer.filter(|_| was_stuck) {
+                Some(installer) => explain(installer, DETAIL),
+                None => format!(
+                    "Another update of Cagents saved your chats and hasn't reopened them yet, so this one can't go on. Your chats are kept. ({DETAIL})"
+                ),
+            }));
         }
         match status.phase {
             crate::upgrade::handoff::Phase::Prepared => {
@@ -659,9 +674,15 @@ impl Census {
                 })
             }
             crate::upgrade::handoff::Phase::Ready => self.receipt(Outcome::RestartPermitted),
-            crate::upgrade::handoff::Phase::Restoring => Err(invalid(
-                "Partial checkpoint restoration is unverified. Keep the checkpoint and inspect the staged build's recovery; do not restart the previous build.",
-            )),
+            crate::upgrade::handoff::Phase::Restoring => {
+                const DETAIL: &str = "partial checkpoint restoration is unverified";
+                Err(invalid(match installer {
+                    Some(installer) => explain(installer, DETAIL),
+                    None => format!(
+                        "This update stopped while it was reopening your chats, so it can't go on. Your chats are kept. ({DETAIL})"
+                    ),
+                }))
+            }
         }
     }
 }
@@ -848,14 +869,105 @@ fn observe_with<E>(
         &Path,
     ) -> Result<E, UpdateError>,
 ) -> Result<(Observation, E), UpdateError> {
+    read_inventory_with(&mut local_client(busy)?, read_evidence)
+}
+
+fn local_client(busy: BusyPatience) -> Result<source::Client, UpdateError> {
     if crate::device::is_remote() {
         return Err(invalid(
             "Update recovery requires the local background service",
         ));
     }
-    let socket = crate::terminal_ipc::daemon_socket_path()?;
-    let mut client = inventory_client(&socket, busy)?;
-    read_inventory_with(&mut client, read_evidence)
+    inventory_client(&crate::terminal_ipc::daemon_socket_path()?, busy)
+}
+
+/// How far the serving daemon's startup got. One that can't be asked may still
+/// be restoring.
+///
+/// It takes no inventory fence, which a daemon in recovery-only mode refuses
+/// as it refuses to stop.
+pub(super) fn serving_state() -> Option<StartupState> {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some((state, _)) = fake::service() {
+        return Some(state);
+    }
+    local_client(BusyPatience::for_one_run())
+        .and_then(|mut client| client.startup_state())
+        .ok()
+}
+
+/// What a daemon in recovery-only mode says that it hosts.
+#[derive(Clone, Debug)]
+pub(crate) struct RecoveryOnly {
+    /// The chats whose agent is Codex.
+    pub(crate) codex: Vec<crate::model::TerminalId>,
+    pub(crate) open_terminals: usize,
+}
+
+/// Asks the daemon that `proof` names, which has to be the process `pid`. An
+/// error unless it is in recovery-only mode.
+pub(crate) fn recovery_only(
+    proof: &HostSessionProof,
+    pid: u32,
+) -> Result<RecoveryOnly, UpdateError> {
+    let hosts = |state: StartupState, hosts: RecoveryOnly| match state {
+        StartupState::Retained { .. } => Ok(hosts),
+        StartupState::Ready | StartupState::Restoring { .. } => Err(invalid(
+            "The background service isn't in recovery-only mode any more",
+        )),
+    };
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some((state, answer)) = fake::service() {
+        return hosts(state, answer);
+    }
+    let mut client = local_client(BusyPatience::for_one_run())?;
+    if client.proof() != proof || client.peer_pid() != pid {
+        return Err(invalid("Another background service answered"));
+    }
+    let codex = client
+        .list_chats()?
+        .into_iter()
+        .filter(|chat| chat.launch.provider == crate::agent::Provider::Codex)
+        .map(|chat| chat.id)
+        .collect();
+    let open_terminals = client
+        .list()?
+        .iter()
+        .filter(|terminal| {
+            matches!(
+                terminal.session.continuity,
+                TerminalContinuity::Live { .. } | TerminalContinuity::DetachedSameBoot { .. }
+            )
+        })
+        .count();
+    let state = client.startup_state()?;
+    hosts(
+        state,
+        RecoveryOnly {
+            codex,
+            open_terminals,
+        },
+    )
+}
+
+/// The answers of a daemon in tests whose daemon is a process that only holds
+/// the lease.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod fake {
+    use super::{RecoveryOnly, StartupState};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SERVICE: RefCell<Option<(StartupState, RecoveryOnly)>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn service() -> Option<(StartupState, RecoveryOnly)> {
+        SERVICE.with_borrow(Clone::clone)
+    }
+
+    pub(crate) fn answer(state: StartupState, hosts: RecoveryOnly) {
+        SERVICE.set(Some((state, hosts)));
+    }
 }
 
 #[cfg(test)]
@@ -1352,9 +1464,15 @@ fn inspect_pending_source_inner(
     if crate::device::is_remote() {
         return Err(invalid("Update recovery requires the local service"));
     }
-    let Some(mut pending) =
-        crate::upgrade::recovery::PendingRecovery::inspect().map_err(invalid)?
-    else {
+    let inspected = crate::upgrade::recovery::PendingRecovery::inspect().map_err(|error| {
+        invalid(stuck::explain(
+            error,
+            crate::upgrade::handoff::Phase::Restoring,
+            candidate_hint,
+            Locks::Unknown,
+        ))
+    })?;
+    let Some(mut pending) = inspected else {
         return Ok(None);
     };
     match serving_prepared(&pending, busy) {
@@ -1952,7 +2070,8 @@ pub fn verify_file_with_candidate(
     candidate_cli: Option<&Path>,
 ) -> Result<Receipt, UpdateError> {
     let original = Census::load(census)?;
-    let permission = original.inspect_restart()?;
+    let caller = crate::process::current_executable()?;
+    let permission = original.inspect_restart(Some(candidate_cli.unwrap_or(&caller)))?;
     if let Some(mut required) = permission.target_required() {
         permission.save(outcome)?;
         if let Some(candidate_cli) = candidate_cli {
@@ -2021,7 +2140,7 @@ fn verify_file_within(
             Err(error) => census.unobserved(&error)?,
         }
     } else if inspect {
-        match census.inspect_restart() {
+        match census.inspect_restart(None) {
             Ok(r) => r,
             Err(e) => census.unverified(e.to_string())?,
         }

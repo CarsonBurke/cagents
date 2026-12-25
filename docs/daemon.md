@@ -286,7 +286,9 @@ cagents daemon stop --confirm
   terminals that session controls; see
   [Hosted agent execution](agent-execution.md#finding-other-sessions).
 - `project close` asks for `--yes` before deleting the channels a project
-  still holds, since closing a project removes them in every window. If
+  still holds, since closing a project removes them in every window, and before
+  stopping a terminal or a chat that isn't idle. It stops the project's chats and
+  terminals first, and keeps the project if one can't be stopped. If
   another window creates a channel while the command runs, the project is not
   closed without `--yes`, and the refusal names the new channel. With `--yes`,
   the output lists every channel that was deleted.
@@ -630,9 +632,10 @@ update aside and starts, and the daemon saves the conversation IDs as described
 above. It sets aside only the update it told you about: if that has changed
 since, starting cagents says what it finds. Terminals that were running need to
 be started again. Agents that were cut off [go on by
-themselves](agent-execution.md#results-and-retries), except after an update from
-0.2.19: that version didn't record whether someone had asked an agent to stop, so
-they wait for you to continue them. Other chats reopen by
+themselves](agent-execution.md#results-and-retries), but not one whose chat you
+have written in, and none after an update from 0.2.19: that version didn't
+record whether someone had asked an agent to stop. Continue those yourself.
+Other chats reopen by
 themselves only if **Reopen chats and agents** is on
 ([`resume_sessions_after_reboot`](configuration.md)). You find your chats under
 **Resume chat** in the new tab (+) menu.

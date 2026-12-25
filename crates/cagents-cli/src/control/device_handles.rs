@@ -151,10 +151,7 @@ impl Missing {
     /// the command could take it on another computer.
     pub(super) fn from(message: &str, handles: &[String]) -> Option<Self> {
         const NOT_HERE: &[(&str, Takes)] = &[
-            (
-                "No open agent or run of yours is named or starts with ",
-                Takes::OwnAgent,
-            ),
+            ("No open agent or run of yours goes by ", Takes::OwnAgent),
             ("No recipient matches ", Takes::Recipient),
             // `compact` and `resume`, then `transcript`.
             ("No session or agent matches ", Takes::Id),
@@ -406,7 +403,8 @@ mod tests {
     }
 
     const NO_RECIPIENT: &str = "No recipient matches \"tests\". Use an agent name";
-    const NO_AGENT: &str = "No open agent or run of yours is named or starts with tests; `cagents agent list` lists them";
+    const NO_AGENT: &str =
+        "No open agent or run of yours goes by tests; `cagents agent list` lists them";
 
     #[test]
     fn a_handle_missing_here_is_named_on_each_device_that_lists_it() {

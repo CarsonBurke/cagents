@@ -12,7 +12,7 @@ use cagents::{
         TAKEN_OVER_AFTER_INTERRUPTION, Target,
         directory::{self, Member, Relation, Scope},
     },
-    model::{AgentId, RunId, TerminalId},
+    model::{AgentId, RunId, TerminalId, id_prefix},
     terminal::ipc::{capabilities::Capability, named::AgentLost},
     workspace_model::primary_checkout,
 };
@@ -1076,6 +1076,7 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
     {
         return Ok(Some(Handle::Agent(summary.agent.id)));
     }
+    let prefix = id_prefix(&wanted);
     let mut matches: Vec<(Handle, String)> = Vec::new();
     for summary in summaries {
         for (candidate, text) in [
@@ -1088,7 +1089,11 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
             if text == wanted {
                 return Ok(Some(candidate));
             }
-            if text.starts_with(&wanted) && !matches.iter().any(|(known, _)| *known == candidate) {
+            if prefix
+                .as_deref()
+                .is_some_and(|prefix| text.starts_with(prefix))
+                && !matches.iter().any(|(known, _)| *known == candidate)
+            {
                 matches.push((candidate, text));
             }
         }
@@ -1100,7 +1105,7 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
             Err(_) => Err(AppError::new(
                 "handle",
                 format!(
-                    "No open agent or run of yours is named or starts with {handle}; `{} agent list` lists them",
+                    "No open agent or run of yours goes by {handle}; `{} agent list` lists them",
                     super::format::program()
                 ),
             )),

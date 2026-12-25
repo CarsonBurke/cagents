@@ -1,6 +1,9 @@
 //! Shared exact-session recovery authority and durable daemon upgrade handoff.
 pub mod floor;
 mod left_running;
+pub(crate) use left_running::InstallerAsks;
+mod old_service;
+pub(crate) use old_service::{OldService, after_ending};
 pub mod recovery;
 #[cfg(all(target_os = "macos", any(feature = "host", feature = "ui")))]
 mod surviving_darwin;
@@ -1525,10 +1528,13 @@ pub mod handoff {
         pub(crate) proof: HostSessionProof,
         pub(crate) phase: Phase,
         pub(crate) digest: String,
+        /// It promised that terminals go on running. A daemon refuses to start
+        /// without those, and no restart of the computer leaves them.
+        pub(crate) promises_terminals: bool,
     }
 
     impl CheckpointStatus {
-        fn is_from_another_boot(&self) -> Result<bool, String> {
+        pub(crate) fn is_from_another_boot(&self) -> Result<bool, String> {
             let boot = crate::daemon::read_boot_id().map_err(|error| error.to_string())?;
             Ok(self.proof.boot_id != boot)
         }
@@ -2618,7 +2624,7 @@ pub mod handoff {
                 || header.phase != "Prepared")
         }
 
-        pub(super) fn read_bytes(&self) -> Result<Option<Vec<u8>>, String> {
+        pub(crate) fn read_bytes(&self) -> Result<Option<Vec<u8>>, String> {
             self.read_named(FILE)
         }
 
@@ -2673,6 +2679,10 @@ pub mod handoff {
                 version: u16,
                 proof: HostSessionProof,
                 phase: Phase,
+                #[serde(default)]
+                preserve_carried: bool,
+                #[serde(default)]
+                carried: Vec<serde::de::IgnoredAny>,
             }
             let envelope: Envelope = serde_json::from_slice(&bytes)
                 .map_err(|error| format!("Cannot read upgrade checkpoint status: {error}"))?;
@@ -2689,7 +2699,31 @@ pub mod handoff {
                 proof: envelope.proof,
                 phase: envelope.phase,
                 digest: sha256_hex(&bytes),
+                promises_terminals: envelope.preserve_carried && !envelope.carried.is_empty(),
             }))
+        }
+
+        /// The chats that the checkpoint names, by the IDs a daemon restores
+        /// them under.
+        pub(crate) fn chat_ids(&self) -> Result<Vec<crate::model::TerminalId>, String> {
+            #[derive(Deserialize)]
+            struct Chats {
+                chats: Vec<Named>,
+            }
+            #[derive(Deserialize)]
+            struct Named {
+                source: Source,
+            }
+            #[derive(Deserialize)]
+            struct Source {
+                id: crate::model::TerminalId,
+            }
+            let Some(bytes) = self.read_bytes()? else {
+                return Ok(Vec::new());
+            };
+            let Chats { chats } = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("Cannot read the chats of an update: {error}"))?;
+            Ok(chats.into_iter().map(|chat| chat.source.id).collect())
         }
 
         /// The checkpoint, if an update of this boot stopped partway and left it.
@@ -4195,13 +4229,51 @@ impl RefusedUpdate {
     }
 
     fn is_in_the_way(&self) -> Result<bool, String> {
-        let Some(store) = handoff::Store::observe_existing()? else {
-            return Ok(false);
-        };
-        Ok(store
-            .checkpoint_status()?
-            .is_some_and(|checkpoint| checkpoint.digest == self.digest))
+        is_retained(&self.digest)
     }
+}
+
+/// Whether the checkpoint is still the exact one a person was asked about.
+fn is_retained(digest: &str) -> Result<bool, String> {
+    let Some(store) = handoff::Store::observe_existing()? else {
+        return Ok(false);
+    };
+    Ok(store
+        .checkpoint_status()?
+        .is_some_and(|checkpoint| checkpoint.digest == digest))
+}
+
+/// The one thing an installer asks of a person while the computer hasn't been
+/// restarted since the update stopped.
+pub(crate) const RESTART_AND_INSTALL: &str = "Restart this computer, then run the installer again.";
+
+/// The installers' option that answers their question about an interrupted
+/// update with yes.
+pub(crate) const SET_ASIDE_INTERRUPTED_UPDATE: &str = "--set-aside-interrupted-update";
+
+/// Refuse an installation while an agent program from before could still work
+/// in a chat.
+pub(crate) fn refuse_left_running(asks: InstallerAsks) -> Result<(), String> {
+    left_running::refuse(left_running::Asked::Installer(asks))
+}
+
+/// [`abandon`] for a person who told an installer to go on without the
+/// checkpoint `digest`. `program` is in the installation it replaces, as the
+/// installer's own program isn't in one yet.
+pub(crate) fn abandon_for_installer(
+    digest: &str,
+    program: &Path,
+    asks: InstallerAsks,
+) -> Result<Abandoned, String> {
+    abandon_from(Some(program), || {
+        refuse_left_running(asks)?;
+        // The person took a while to answer.
+        if is_retained(digest)? {
+            Ok(())
+        } else {
+            Err("The interrupted update changed, so nothing was set aside. Run the installer again.".into())
+        }
+    })
 }
 
 /// `admit` runs while no daemon can start on this data or serves it, and while
@@ -4210,6 +4282,17 @@ impl RefusedUpdate {
 fn abandon_after(admit: impl FnOnce() -> Result<(), String>) -> Result<Abandoned, String> {
     // Without its path no installation can be told, and nothing else needs it.
     abandon_from(crate::process::current_executable().ok().as_deref(), admit)
+}
+
+/// A macOS update that still has the saved work can be at work, or can have
+/// ended before anybody claimed it or while it returned to the old version. A
+/// restart of the computer releases it in each case.
+#[cfg(any(target_os = "macos", test))]
+fn reservation_refusal(error: crate::update::UpdateError) -> String {
+    match error {
+        crate::update::UpdateError::Busy => "Another update of Cagents hasn't finished, so nothing was changed. Wait until it has finished. If it doesn't finish, restart this computer, then try again.".into(),
+        error => error.to_string(),
+    }
 }
 
 /// `executable` is in the installation whose update jobs count.
@@ -4226,8 +4309,7 @@ fn abandon_from(
     let _publication =
         crate::install_guard::reserve_darwin_publication().map_err(|error| error.to_string())?;
     #[cfg(target_os = "macos")]
-    let reserved =
-        crate::update::abandon_claimed_darwin_update().map_err(|error| error.to_string())?;
+    let reserved = crate::update::abandon_claimed_darwin_update().map_err(reservation_refusal)?;
     let paths = crate::daemon::RuntimePaths::discover().map_err(|error| error.to_string())?;
     let _lease = crate::daemon::HostLease::acquire_for_maintenance(&paths)
         .map_err(|error| error.to_string())?;
@@ -4242,6 +4324,17 @@ fn abandon_from(
     let job_runs = executable.is_some_and(crate::update::job_runs);
     if job_runs {
         return Err("The update can't be set aside while cagents is updating, so nothing was changed. Try again when that has finished.".into());
+    }
+    // A macOS reservation can outlast its checkpoint and still be in the way.
+    #[cfg(target_os = "macos")]
+    let reservation_left = reserved.is_some();
+    #[cfg(not(target_os = "macos"))]
+    let reservation_left = false;
+    // One that can't be read is still archived below.
+    let is_there = handoff::Store::existing()?
+        .is_some_and(|store| !matches!(store.has_checkpoint(), Ok(false)));
+    if !reservation_left && !is_there {
+        return Err("There is no interrupted update to set aside, so nothing was changed.".into());
     }
     admit()?;
     let store = handoff::Store::discover()?;

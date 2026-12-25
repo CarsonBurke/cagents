@@ -111,7 +111,7 @@ SCENES = (
     "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",
     "live-agent-status-scene.sh",
     "message-card-scene.sh", "mobile-scene.sh", "nested-agents-scene.sh", "owner-message-scene.sh",
-    "plan-card-scene.sh", "plan-reopen-scene.sh",
+    "plan-card-scene.sh", "plan-reopen-scene.sh", "queued-for-agent-scene.sh",
     "reasoning-row-scene.sh", "reboot-scene.sh", "result-in-chat-scene.sh",
     "seed-refusal-scene.sh", "sidebar-rail-scene.sh", "spawn-label-attention-scene.sh",
     "spawn-placement-scene.sh", "stranded-agent-scene.sh", "streaming-chats-scene.sh",

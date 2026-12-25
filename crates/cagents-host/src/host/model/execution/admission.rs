@@ -8,9 +8,10 @@ use super::super::{
     lineage, mailbox, repository_key, take_ordinal, views, worktree_repair,
 };
 use super::{
-    Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND, active_run,
-    advance_agent_run_in, channel_open, decode, encode, is_live_agent, limits,
-    pin_agent_directory_in, read_agent, require_checkout, require_placement,
+    Registry, SCHEDULED, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND,
+    active_run, advance_agent_run_in, channel_open, decode, encode, is_live_agent, limits,
+    pin_agent_directory_in, read_agent, read_agent_run, require_checkout, require_placement,
+    run_is_unsent,
     sandbox::{self, Led},
     saved_conversation,
 };
@@ -20,7 +21,10 @@ use crate::{
         Placement, ResultSummary, Run, Spec, State, Submit, Submitted, Update, WAITS_FOR_SLOT,
         concurrency::{self, Holder, LimitReached},
     },
-    chat,
+    chat::{
+        self,
+        waiting_work::{For, TEXT_BYTES},
+    },
     commands::RunError,
     model::{AgentId, ChannelId, RunId},
     workspace_model::TARGET_PROJECT_NOT_OPEN,
@@ -600,6 +604,121 @@ impl Registry {
         interrupted: RunId,
     ) -> Result<Option<Accepted>, String> {
         previous_acceptance(&self.db, origin, request, Some(interrupted))
+    }
+}
+
+/// A run accepted for an agent whose provider has yet to be given it.
+pub(in crate::host) struct WaitingRun {
+    pub(in crate::host) id: RunId,
+    pub(in crate::host) key: String,
+    /// The start of its prompt, which is sealed where the run was made of a
+    /// message.
+    pub(in crate::host) prompt: String,
+    pub(in crate::host) files: usize,
+    pub(in crate::host) waits: For,
+}
+
+impl Registry {
+    /// `agent`'s runs that no provider has been given, in the order they go.
+    /// One that carries on a turn was given before, so it only holds up the
+    /// rest.
+    pub(in crate::host) fn waiting_agent_runs(
+        &self,
+        agent: AgentId,
+    ) -> Result<Vec<WaitingRun>, String> {
+        let mut query = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT r.id, r.idempotency_key,
+                        substr(json_extract(r.request, '$.prompt'), 1, ?2),
+                        coalesce(json_array_length(r.request, '$.attachments'), 0),
+                        json_extract(r.record, '$.provider_key') IS NOT NULL,
+                        {slot}, {held}
+                 FROM agent_runs r
+                 WHERE r.agent = ?1 AND r.state = 'accepted' AND NOT ({SCHEDULED})
+                 ORDER BY r.rowid",
+                slot = awaits_slot(),
+                held = limits::HELD,
+            ))
+            .map_err(|error| error.to_string())?;
+        let rows = query
+            .query_map(params![agent.to_string(), TEXT_BYTES as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, usize>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, bool>(5)?,
+                    row.get::<_, bool>(6)?,
+                ))
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        // What stopped the run that holds up those behind it.
+        let mut stopped = None;
+        let mut waiting = Vec::new();
+        for (id, key, prompt, files, given, slot, held) in rows {
+            let id: RunId = id.parse().map_err(|_| "Stored agent run ID is invalid")?;
+            if held {
+                stopped = Some(if limits::stopped_by_usage(&self.db, id)? {
+                    For::Usage
+                } else {
+                    For::Access
+                });
+            }
+            if given {
+                continue;
+            }
+            waiting.push(WaitingRun {
+                id,
+                key,
+                prompt,
+                files,
+                waits: stopped.unwrap_or(if slot { For::Slot } else { For::Turn }),
+            });
+        }
+        Ok(waiting)
+    }
+
+    /// Ends `run`, one of `agent`'s [`Self::waiting_agent_runs`], for good
+    /// and for the reason `why`, as the person dropped it. Returns it, or
+    /// `None` where it may have gone to the provider. `undelivered` is
+    /// whether the dispatcher that claimed it is known to hold its prompt back.
+    pub(in crate::host) fn drop_waiting_run(
+        &mut self,
+        agent: AgentId,
+        run: RunId,
+        undelivered: bool,
+        why: &str,
+        now_ms: u64,
+    ) -> Result<Option<WaitingRun>, String> {
+        let Some(waiting) = self
+            .waiting_agent_runs(agent)?
+            .into_iter()
+            .find(|waiting| waiting.id == run)
+        else {
+            return Ok(None);
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !undelivered && !run_is_unsent(&tx, run)? {
+            return Ok(None);
+        }
+        mailbox::read_run_message_in(&tx, run)?;
+        let dropped = Update::Finished {
+            state: State::Cancelled,
+            result: ResultSummary {
+                diagnostic: Some(why.into()),
+                ..Default::default()
+            },
+        };
+        let revision = read_agent_run(&tx, run)?.revision;
+        advance_agent_run_in(&tx, run, revision, dropped, now_ms, Settler::PutAway)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Some(waiting))
     }
 }
 
