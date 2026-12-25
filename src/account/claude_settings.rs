@@ -4,7 +4,8 @@
 //! the plan the home is signed in to, so a copied setting would charge the
 //! work of a new account to it without anyone choosing that. An address in the
 //! settings would likewise have the new sign-in sent there. A new account's
-//! copy therefore leaves all of these out.
+//! copy therefore leaves all of these out, and a sign-in method or gateway the
+//! settings require.
 //!
 //! Only the *names* of settings leave this module. A value is never stored,
 //! logged or put into an error, and the reader's own file is only read.
@@ -23,27 +24,19 @@ const KEY_HELPER: &str = "apiKeyHelper";
 /// The object of environment variables Claude Code sets for itself.
 const ENVIRONMENT: &str = "env";
 
-/// The settings that decide by themselves what Claude Code's work is charged
-/// to, the one it prefers first. See docs/user-guide.md, "Account credential
-/// isolation", for the source.
-const DECIDING: [&str; 12] = [
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_USE_MANTLE",
-    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_API_KEY",
-    KEY_HELPER,
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_PROFILE",
-    "ANTHROPIC_FEDERATION_RULE_ID",
-];
-
 /// Where requests go, and what goes with them. They decide nothing about who
 /// pays by themselves, but would send the new sign-in to that address.
 const GATEWAY: [&str; 2] = ["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"];
+/// The setting that allows one way to sign in. The Console's, for one, is
+/// charged per use.
+const LOGIN_METHOD: &str = "forceLoginMethod";
+/// The way that uses a plan, which the reader would choose here anyway.
+const PLAN_LOGIN: &str = "claudeai";
+/// The setting that has a sign-in go through a gateway.
+const LOGIN_GATEWAY: &str = "forceLoginGatewayUrl";
+/// The names above that are settings themselves. The others are variables in
+/// [`ENVIRONMENT`].
+const TOP_LEVEL: [&str; 3] = [KEY_HELPER, LOGIN_METHOD, LOGIN_GATEWAY];
 
 /// The settings in `bytes`, or `None` when they aren't a JSON object. An
 /// empty file sets nothing.
@@ -58,7 +51,7 @@ fn parse(bytes: &[u8]) -> Option<Map<String, Value>> {
 /// Whether `settings` gives `name` a value Claude Code would act on. An empty
 /// one is no key, and a cloud provider's switch can be turned off.
 fn is_set(settings: &Map<String, Value>, name: &str) -> bool {
-    let value = if name == KEY_HELPER {
+    let value = if TOP_LEVEL.contains(&name) {
         settings.get(name)
     } else {
         settings
@@ -75,6 +68,8 @@ fn is_set(settings: &Map<String, Value>, name: &str) -> bool {
         ["1", "true", "yes", "on"]
             .iter()
             .any(|on| text.eq_ignore_ascii_case(on))
+    } else if name == LOGIN_METHOD {
+        !text.is_empty() && text != PLAN_LOGIN
     } else {
         !text.is_empty()
     }
@@ -87,6 +82,7 @@ fn not_copied(settings: &Map<String, Value>) -> Vec<&'static str> {
         .copied()
         .chain([KEY_HELPER])
         .chain(GATEWAY)
+        .chain([LOGIN_METHOD, LOGIN_GATEWAY])
         .filter(|name| is_set(settings, name))
         .collect()
 }
@@ -106,7 +102,7 @@ pub(super) fn for_new_account(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
         return Ok(bytes);
     }
     for name in names {
-        if name == KEY_HELPER {
+        if TOP_LEVEL.contains(&name) {
             settings.remove(name);
         } else if let Some(Value::Object(environment)) = settings.get_mut(ENVIRONMENT) {
             environment.remove(name);
@@ -223,6 +219,20 @@ mod tests {
     }
 
     #[test]
+    fn a_required_sign_in_is_left_out_unless_it_uses_a_plan() {
+        let (copy, left_out) = added(
+            r#"{"forceLoginMethod":"console","forceLoginGatewayUrl":"https://gateway.invalid","model":"opus"}"#,
+        );
+        assert!(copy.get(LOGIN_METHOD).is_none());
+        assert!(copy.get(LOGIN_GATEWAY).is_none());
+        assert_eq!(copy["model"], "opus");
+        assert_eq!(left_out, [LOGIN_METHOD, LOGIN_GATEWAY]);
+        let (copy, left_out) = added(r#"{"forceLoginMethod":"claudeai"}"#);
+        assert_eq!(copy[LOGIN_METHOD], PLAN_LOGIN);
+        assert!(left_out.is_empty());
+    }
+
+    #[test]
     fn settings_without_a_credential_are_copied_as_they_are() {
         for settings in [
             "",
@@ -253,5 +263,9 @@ mod tests {
             .to_string();
         assert!(error.contains("settings.json is not valid JSON"), "{error}");
         assert!(!error.contains("fake-key"), "{error}");
+        assert!(
+            !system.with_file_name("accounts").exists(),
+            "no home is left"
+        );
     }
 }
