@@ -377,50 +377,95 @@ fn checkout(directory: &Path) -> Option<(PathBuf, PathBuf)> {
 /// Where a Git directory kept apart from its checkout names that checkout,
 /// if Git's own `core.worktree` doesn't. What it says is checked when it is
 /// read, so one that is out of date only stops helping.
-const CHECKOUT_RECORD: &str = "cagents/checkout";
+const CHECKOUT_RECORD: &str = "cagents-checkout";
 
-/// Keeps the main checkout that `selected` is in with its `repository`. Git
-/// writes no way back there for `--separate-git-dir`, and the project is known
-/// by that directory from here on, in every window and after a restart.
+/// Keeps the main checkout that `selected` is in with its `repository`, where
+/// nothing leads back to one. Git writes no way there for
+/// `--separate-git-dir`, and the project is known by that directory from here
+/// on, in every window and after a restart.
 fn remember_checkout(selected: &Path, repository: &Path) {
-    if primary_checkout(repository) != repository {
-        return;
-    }
-    let Some((root, _)) = checkout(selected) else {
-        return;
-    };
-    if !is_primary_checkout(&root, repository)
-        || primary_git_checkout(repository, repository, &Default::default()).as_ref() == Some(&root)
+    let cancellation = Default::default();
+    if let Some(root) = separate_checkout(selected, repository, &cancellation)
+        && primary_git_checkout(repository, repository, &cancellation).is_none()
     {
-        return;
+        record_checkout(repository, &root);
     }
+}
+
+/// Has the project at `repository` found by the checkout that `selected` is
+/// in from now on, because the person opened that one. A copied checkout names
+/// the same Git directory as the one it was copied from, and only this tells
+/// which of them they work in.
+pub fn remember_opened_checkout(selected: &Path, repository: &Path) {
+    let cancellation = Default::default();
+    if let Some(root) = separate_checkout(selected, repository, &cancellation)
+        && primary_git_checkout(repository, repository, &cancellation).as_ref() != Some(&root)
+    {
+        record_checkout(repository, &root);
+    }
+}
+
+/// The main checkout that `selected` is in, for a `repository` whose path
+/// doesn't name it.
+fn separate_checkout(
+    selected: &Path,
+    repository: &Path,
+    cancellation: &crate::process::CancellationToken,
+) -> Option<PathBuf> {
+    if primary_checkout(repository) != repository {
+        return None;
+    }
+    let (root, _) = checkout(selected)?;
+    works_as_primary(&root, repository, cancellation).then_some(root)
+}
+
+/// Whether `root` is the main checkout of `repository`, and Git run there
+/// works on its files. A submodule that was moved by hand still names its Git
+/// directory, whose `core.worktree` names the folder it was moved from.
+fn works_as_primary(
+    root: &Path,
+    repository: &Path,
+    cancellation: &crate::process::CancellationToken,
+) -> bool {
+    is_primary_checkout(root, repository)
+        && verified_root(root, repository, cancellation).as_deref() == Some(root)
+}
+
+fn record_checkout(repository: &Path, root: &Path) {
     // One that can't be written leaves the project as it was without it.
-    if let Err(error) = write_checkout_record(repository, &root) {
+    if let Err(error) = write_checkout_record(repository, root) {
         tracing::debug!(repository = %repository.display(), %error, "Main checkout not recorded");
     }
 }
 
+/// Whoever may read or write the repository may do so with its record, as Git
+/// has it for a repository that several people share.
 fn write_checkout_record(repository: &Path, root: &Path) -> io::Result<()> {
     use std::{
         io::Write,
-        os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+        os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     };
 
-    let record = repository.join(CHECKOUT_RECORD);
-    let directory = record.parent().unwrap_or(repository);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    let shared = fs::metadata(repository)?.permissions().mode() & 0o666;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(CHECKOUT_RECORD)
+        .tempfile_in(repository)?;
     temporary.write_all(root.as_os_str().as_bytes())?;
-    temporary.persist(record).map_err(|error| error.error)?;
+    temporary
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(shared))?;
+    temporary
+        .persist(repository.join(CHECKOUT_RECORD))
+        .map_err(|error| error.error)?;
     Ok(())
 }
 
 /// The main checkout recorded for `repository` when it was last opened, as
 /// long as it still is that.
-pub(crate) fn remembered_checkout(repository: &Path) -> Option<PathBuf> {
+pub(crate) fn remembered_checkout(
+    repository: &Path,
+    cancellation: &crate::process::CancellationToken,
+) -> Option<PathBuf> {
     use std::{
         io::Read,
         os::unix::{ffi::OsStringExt, fs::OpenOptionsExt},
@@ -443,7 +488,7 @@ pub(crate) fn remembered_checkout(repository: &Path) -> Option<PathBuf> {
         return None;
     }
     let root = recorded.canonicalize().ok()?;
-    is_primary_checkout(&root, repository).then_some(root)
+    works_as_primary(&root, repository, cancellation).then_some(root)
 }
 
 /// The folder a person knows the project at `repository` by, to print in place
@@ -467,24 +512,31 @@ pub fn primary_git_checkout(
     repository: &Path,
     cancellation: &crate::process::CancellationToken,
 ) -> Option<PathBuf> {
+    verified_root(selected, repository, cancellation).or_else(|| {
+        (selected != repository)
+            .then(|| verified_root(repository, repository, cancellation))
+            .flatten()
+            .or_else(|| remembered_checkout(repository, cancellation))
+    })
+}
+
+/// The folder Git works on when it is run in `from`, if that is the main
+/// checkout of `repository`.
+fn verified_root(
+    from: &Path,
+    repository: &Path,
+    cancellation: &crate::process::CancellationToken,
+) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
 
-    let verified_root = |from: &Path| {
-        let output = rev_parse(from, "--show-toplevel", cancellation).ok()?;
-        let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
-        let path = Path::new(std::ffi::OsStr::from_bytes(path));
-        if !path.is_absolute() {
-            return None;
-        }
-        let root = path.canonicalize().ok()?;
-        is_primary_checkout(&root, repository).then_some(root)
-    };
-    verified_root(selected).or_else(|| {
-        (selected != repository)
-            .then(|| verified_root(repository))
-            .flatten()
-            .or_else(|| remembered_checkout(repository))
-    })
+    let output = rev_parse(from, "--show-toplevel", cancellation).ok()?;
+    let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    let path = Path::new(std::ffi::OsStr::from_bytes(path));
+    if !path.is_absolute() {
+        return None;
+    }
+    let root = path.canonicalize().ok()?;
+    is_primary_checkout(&root, repository).then_some(root)
 }
 
 /// What Git answers `query` with from `from`, whichever repository the
@@ -1112,6 +1164,7 @@ mod tests {
             &apart,
             &["worktree", "add", "--quiet", "--detach", "../linked"],
         );
+        use std::os::unix::fs::PermissionsExt;
         let service = crate::repository::RepositoryService::system("git");
         let cancellation = CancellationToken::new();
         let found = || {
@@ -1142,12 +1195,80 @@ mod tests {
         fs::rename(&plain, &apart).unwrap();
         assert_eq!(found(), None);
         assert_eq!(discover(&moved).unwrap().key, key);
-        assert_eq!(found(), Some(moved));
+        assert_eq!(found(), Some(moved.clone()));
+
+        // A copy names the same Git directory. Coming by it changes nothing
+        // while the one known is there; opening it does.
+        let copy = root.join("copy");
+        fs::create_dir(&copy).unwrap();
+        fs::copy(moved.join(".git"), copy.join(".git")).unwrap();
+        assert_eq!(discover(&copy).unwrap().key, key);
+        assert_eq!(found(), Some(moved.clone()));
+        remember_opened_checkout(&copy, &key);
+        assert_eq!(found(), Some(copy.clone()));
+        remember_opened_checkout(&root.join("linked"), &key);
+        assert_eq!(found(), Some(copy));
+
+        // Everyone the repository is shared with can read and replace it.
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
+        for (shared, kept) in [(0o700, 0o600), (0o755, 0o644), (0o2775, 0o664)] {
+            fs::set_permissions(&key, fs::Permissions::from_mode(shared)).unwrap();
+            fs::remove_file(key.join(CHECKOUT_RECORD)).unwrap();
+            remember_opened_checkout(&moved, &key);
+            assert_eq!(mode(&key.join(CHECKOUT_RECORD)) & 0o777, kept);
+        }
 
         // A repository inside its checkout needs no record.
         assert_eq!(discover(&apart).unwrap().key, apart.join(".git"));
         assert!(!apart.join(".git").join(CHECKOUT_RECORD).exists());
         assert_eq!(project_folder(&apart.join(".git")), apart);
+    }
+
+    /// Git run in a submodule that was moved by hand works on the folder it
+    /// was moved from, once there is one again. An agent started where it is
+    /// now would change files it can't see.
+    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[test]
+    fn a_checkout_that_git_works_on_elsewhere_is_never_remembered() {
+        use std::os::unix::ffi::OsStrExt;
+
+        if isolated_git_case(concat!(
+            module_path!(),
+            "::a_checkout_that_git_works_on_elsewhere_is_never_remembered"
+        )) {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (key, sub, moved) = (root.join("modules"), root.join("sub"), root.join("moved"));
+        git(
+            &root,
+            &[
+                "init",
+                "--quiet",
+                "--template=",
+                "--separate-git-dir",
+                "modules",
+                "sub",
+            ]
+            .map(AsRef::as_ref),
+        );
+        git(
+            &sub,
+            &["config", "core.worktree", "../sub"].map(AsRef::as_ref),
+        );
+        let found = || primary_git_checkout(&key, &key, &CancellationToken::new());
+        assert_eq!(found(), Some(sub.clone()));
+
+        fs::rename(&sub, &moved).unwrap();
+        fs::create_dir(&sub).unwrap();
+        assert_eq!(discover(&moved).unwrap().key, key);
+        remember_opened_checkout(&moved, &key);
+        assert!(!key.join(CHECKOUT_RECORD).exists());
+        // Nor is one trusted that was true before.
+        fs::write(key.join(CHECKOUT_RECORD), moved.as_os_str().as_bytes()).unwrap();
+        assert_eq!(found(), None);
+        assert_eq!(project_folder(&key), key);
     }
 
     /// Git lists a submodule's main checkout, and a `--separate-git-dir` one,

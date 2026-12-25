@@ -3438,7 +3438,13 @@ impl ResolveProject for ProjectCommand {
     ) -> Result<ResolvedProject, AppError> {
         Ok(match self {
             Self::Open { path } => {
-                let (location, name) = resolve_named_project(path, model)?;
+                let from = project_directory(path)?;
+                let (location, name) = resolve_named_directory(&from, model)?;
+                if location.kind == cagents::model::ProjectKind::Git
+                    && !cagents::device::is_remote()
+                {
+                    cagents::project_location::remember_opened_checkout(&from, &location.key);
+                }
                 ResolvedProject::Open {
                     repository: location.key,
                     name,
@@ -3676,7 +3682,7 @@ fn remove_project(
 fn project_line(project: &ModelProject) -> String {
     format!(
         "{}\t{}",
-        cagents::project_location::project_folder(&project.repository).display(),
+        format::project_folder(&project.repository).display(),
         project.name
     )
 }
@@ -4052,7 +4058,7 @@ fn channel_line(channel: &ModelChannel) -> String {
     format!(
         "{}\t{}\t{}",
         channel.id,
-        cagents::project_location::project_folder(&channel.repository).display(),
+        format::project_folder(&channel.repository).display(),
         channel.title,
     )
 }
@@ -4218,19 +4224,26 @@ fn resolve_named_project(
     path: Option<PathBuf>,
     model: Option<&WorkspaceModel>,
 ) -> Result<(cagents::project_location::ProjectLocation, String), AppError> {
+    resolve_named_directory(&project_directory(path)?, model)
+}
+
+/// [`resolve_named_project`] from what [`project_directory`] answered.
+fn resolve_named_directory(
+    from: &Path,
+    model: Option<&WorkspaceModel>,
+) -> Result<(cagents::project_location::ProjectLocation, String), AppError> {
     use cagents::{
         device_service::{Operation, Reply},
         model::ProjectKind,
     };
-    let from = project_directory(path)?;
-    let location = resolve_project_at(&from, model)?;
+    let location = resolve_project_at(from, model)?;
     let key = &location.key;
     let primary = if location.kind == ProjectKind::Folder {
         Some(key.clone())
     } else if cagents::device::is_remote() {
         match cagents::device_service::request_with(
             Operation::ProjectNavigation {
-                repository: from,
+                repository: from.to_path_buf(),
                 kind: location.kind,
             },
             effective_authority(),
@@ -4242,7 +4255,7 @@ fn resolve_named_project(
         }
     } else {
         cagents::project_location::primary_git_checkout(
-            &from,
+            from,
             key,
             &cagents::process::CancellationToken::new(),
         )

@@ -131,6 +131,9 @@ impl Cagents {
                             display_path(&checkout)
                         )));
                     }
+                    if location.kind == ProjectKind::Git {
+                        crate::project_location::remember_opened_checkout(&checkout, &location.key);
+                    }
                     location
                 };
                 Ok(PickedRepository {
