@@ -360,9 +360,9 @@ mod tests {
     /// `source`'s conversation as it runs on another account.
     fn running_elsewhere(source: &chat::Session, home: &str) -> chat::Session {
         let mut moved = source.account_successor();
-        moved
-            .launch
-            .recipe
+        let recipe = &mut moved.launch.recipe;
+        recipe.unset_environment.remove("CLAUDE_CONFIG_DIR");
+        recipe
             .environment
             .insert("CLAUDE_CONFIG_DIR".into(), home.into());
         moved.proof = source.proof.clone();
@@ -383,17 +383,17 @@ mod tests {
 
     /// A saved chat with something typed.
     fn saved(directory: &std::path::Path) -> (Cagents, CardId, Target, chat::Session) {
-        saved_as(directory, |_| {})
+        saved_as(directory, |_, _| {})
     }
 
     fn saved_as(
         directory: &std::path::Path,
-        change: impl FnOnce(&mut chat::Session),
+        change: impl FnOnce(&mut Cagents, &mut chat::Session),
     ) -> (Cagents, CardId, Target, chat::Session) {
         let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
-        let runtime = app.chat_runtime_mut(target).unwrap();
-        change(&mut runtime.session);
-        let source = runtime.session.clone();
+        let mut source = chat_runtime(&app, card).session.clone();
+        change(&mut app, &mut source);
+        app.chat_runtime_mut(target).unwrap().session = source.clone();
         app.install_chat_session(card, source.clone());
         app.chat_runtime_mut(target)
             .unwrap()
@@ -407,12 +407,12 @@ mod tests {
     /// A saved chat whose person sent something, which is resuming it, with
     /// another message queued behind that.
     fn resuming(directory: &std::path::Path) -> (Cagents, CardId, chat::Session) {
-        resuming_as(directory, |_| {})
+        resuming_as(directory, |_, _| {})
     }
 
     fn resuming_as(
         directory: &std::path::Path,
-        change: impl FnOnce(&mut chat::Session),
+        change: impl FnOnce(&mut Cagents, &mut chat::Session),
     ) -> (Cagents, CardId, chat::Session) {
         let (mut app, card, target, source) = saved_as(directory, change);
         app.chat_runtime_mut(target)
@@ -577,7 +577,7 @@ mod tests {
         for doubtful in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let mut proof = None;
-            let (mut app, card, source) = resuming_as(directory.path(), |session| {
+            let (mut app, card, source) = resuming_as(directory.path(), |_, session| {
                 proof = session.proof.take();
                 let environment = &mut session.launch.recipe.environment;
                 environment.insert("HOME".into(), "/home/fixture".into());
@@ -669,25 +669,21 @@ mod tests {
         for waiting in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let mut proof = None;
-            let (mut app, card, target, _) = saved_as(directory.path(), |session| {
+            let (mut app, card, target, source) = saved_as(directory.path(), |app, session| {
                 proof = session.proof.take();
-                let environment = &mut session.launch.recipe.environment;
-                environment.insert("HOME".into(), "/home/fixture".into());
+                let recipe = &mut session.launch.recipe;
+                recipe
+                    .environment
+                    .insert("HOME".into(), "/home/fixture".into());
+                let own = app.account_ui.add_managed_fixture(Provider::Claude, 107);
+                bind_chat_account(recipe, &app.known_account(&own).unwrap()).unwrap();
             });
             if waiting {
                 app.chat_runtime_mut(target)
                     .unwrap()
                     .hold_followup("And then this".into());
             }
-            let own = app.account_ui.add_managed_fixture(Provider::Claude, 107);
             let chosen = app.account_ui.add_managed_fixture(Provider::Claude, 108);
-            let mut source = chat_runtime(&app, card).session.clone();
-            bind_chat_account(&mut source.launch.recipe, &app.known_account(&own).unwrap())
-                .unwrap();
-            app.chat_runtime_mut(target).unwrap().session = source.clone();
-            app.install_chat_session(card, source.clone());
-            app.persist();
-            flush_session(&app);
             let name = app
                 .chat_account_name(Provider::Claude, &source.launch.recipe)
                 .expect("a known account")
