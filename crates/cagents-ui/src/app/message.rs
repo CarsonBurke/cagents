@@ -726,6 +726,8 @@ pub enum Message {
     TrustWorktreeSetup,
     /// Opens the worktree that has the dialog's branch already.
     OpenExistingWorktree(PathBuf),
+    /// Starts the chat's branch, which no longer exists, again.
+    RestartWorktreeBranch,
     WorktreeSetupTrusted {
         dialog: uuid::Uuid,
         fingerprint: String,

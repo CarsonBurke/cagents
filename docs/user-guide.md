@@ -2429,6 +2429,10 @@ last ran, no longer exists or is checked out in another worktree. On another
 device it can't tell whether the branch has changed. If you cancel, the chat isn't
 resumed.
 
+When the branch no longer exists, as after its pull request was merged, press
+**Start again and resume** to start it from the default branch. The chat's own
+commits aren't in it unless the merge brought them there.
+
 A worktree isn't made again while the folder that held it is missing too, unless
 it was inside the project, as its disk may not be connected. Nor is it while Git's
 record of it still holds work, such as staged changes. The message says what to do.
