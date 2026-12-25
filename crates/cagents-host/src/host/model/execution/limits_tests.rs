@@ -1205,6 +1205,17 @@ fn a_run_an_update_stopped_goes_on_though_its_provider_exits() {
     assert!(registry.agent_run_resumes_after_update(run).unwrap());
 }
 
+fn stop_kept(registry: &Registry, run: RunId) -> u8 {
+    registry
+        .db
+        .query_row(
+            "SELECT stop_asked FROM agent_runs WHERE id = ?1",
+            [run.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 /// An older daemon kept no stop and no permission mode, so what was under way
 /// there doesn't go on by itself. What starts afterwards does.
 #[test]
@@ -1221,11 +1232,62 @@ fn a_run_from_before_stops_were_kept_does_not_go_on_after_a_cut() {
         ..spawn
     };
     let (later, _source) = agent_in_a_turn(&mut registry, &other);
+    assert_eq!(stop_kept(&registry, run), STOP_NOT_KNOWN);
+    assert_eq!(stop_kept(&registry, later.run.id), 0);
     registry.interrupt_unproven_agent_runs(6).unwrap();
     let ended = registry.agent_run(run).unwrap();
     assert_eq!(ended.state, State::Interrupted);
     assert!(!registry.agent_run_was_cut_off(run).unwrap());
     assert!(registry.agent_run_was_cut_off(later.run.id).unwrap());
+}
+
+/// A Stop, or a provider that refuses one, settles what wasn't known.
+#[test]
+fn a_run_from_before_stops_were_kept_can_be_asked_to_stop() {
+    for asked in [true, false] {
+        let (mut registry, directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        drop(registry);
+        let path = directory.path().join("model.sqlite3");
+        crate::host::model::schema::downgrade(&path, 65).unwrap();
+        let mut registry = Registry::at(&path).unwrap();
+        let chat = chat(&registry, run);
+        registry.ask_agent_to_stop(chat, asked).unwrap();
+        assert_eq!(stop_kept(&registry, run), u8::from(asked));
+    }
+}
+
+/// Nobody is known to have stopped it, so it ends as its provider did.
+#[test]
+fn a_run_from_before_stops_were_kept_is_not_taken_for_a_stopped_one() {
+    for (stopping, state, result, said) in [
+        (
+            false,
+            State::Failed,
+            crashed(),
+            crashed().diagnostic.unwrap(),
+        ),
+        (
+            true,
+            State::Cancelled,
+            ResultSummary::default(),
+            super::super::STOPPED_WITH_DAEMON.to_owned(),
+        ),
+    ] {
+        let (mut registry, directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        drop(registry);
+        let path = directory.path().join("model.sqlite3");
+        crate::host::model::schema::downgrade(&path, 65).unwrap();
+        let mut registry = Registry::at(&path).unwrap();
+        if stopping {
+            registry.set_stopping();
+        }
+        report(&mut registry, run, state, result, 6);
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, state);
+        assert_eq!(ended.result.diagnostic, Some(said));
+    }
 }
 
 /// An older daemon would send a cut off run on as one a limit stopped.

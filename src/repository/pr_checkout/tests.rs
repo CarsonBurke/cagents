@@ -2263,6 +2263,39 @@ fn unsupported_native_transaction_refuses_before_any_checkout_effect() {
     );
 }
 
+/// Maintenance goes on in the background after the fetch that started it, and
+/// would hold the lease that says whether the checkout is over.
+#[test]
+fn updating_a_checkout_starts_no_maintenance() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::updating_a_checkout_starts_no_maintenance"
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let new = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
+    let plan = fixture.prepare(&fixture.request(new.clone()));
+    let fetches = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&fetches);
+    fixture.intercept(move |command| {
+        if command.arguments.iter().any(|argument| argument == "fetch") {
+            seen.lock().unwrap().push(command.arguments.clone());
+        }
+    });
+    assert_eq!(fixture.apply(&plan).unwrap().head(), &new);
+    let fetches = fetches.lock().unwrap();
+    assert!(!fetches.is_empty());
+    for fetch in fetches.iter() {
+        assert!(
+            fetch
+                .iter()
+                .any(|argument| argument == "--no-auto-maintenance"),
+            "{fetch:?}"
+        );
+    }
+}
+
 #[test]
 fn detached_policy_descendant_keeps_operation_running_and_protected_through_cancellation() {
     if isolated_fixture_case(concat!(
@@ -3370,6 +3403,58 @@ fn new_pr_creation_refuses_remote_advance_before_any_worktree_effect() {
                 .unwrap()[0]
                 .state,
             WorktreeOperationState::NotCreated
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn new_pr_creation_follows_a_rewritten_branch() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::new_pr_creation_follows_a_rewritten_branch"
+    )) {
+        return;
+    }
+    for track in [true, false] {
+        let fixture = Fixture::new(false);
+        run_git(&fixture.root, &["fetch", "origin"]);
+        assert_eq!(
+            git_text(&fixture.root, &["rev-parse", "origin/feature"]),
+            fixture.original.as_str()
+        );
+        let producer = fixture.temporary.path().join("producer");
+        run_git(
+            fixture.temporary.path(),
+            &[
+                "clone",
+                fixture.bare.to_str().unwrap(),
+                producer.to_str().unwrap(),
+            ],
+        );
+        run_git(&producer, &["commit", "--amend", "-qm", "rewritten"]);
+        run_git(&producer, &["push", "--force"]);
+        let head = git_text(&producer, &["rev-parse", "HEAD"]);
+        assert_ne!(head, fixture.original.as_str());
+
+        let (mut request, _, store) = creation_request(&fixture, track);
+        if !track {
+            request.base = BaseRevision::object_id(&head).unwrap();
+        }
+        let consent = PrWorktreeCreationConsent::new(
+            GitHubRepoKey::new("fixture.invalid", None, "owner", "repo").unwrap(),
+            ValidatedBranchName::parse("feature").unwrap(),
+            Oid::parse_object(head.clone()).unwrap(),
+            "origin".into(),
+            track,
+        )
+        .unwrap();
+        let report = create_reviewed(&fixture, &request, &consent, &store);
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        assert_eq!(git_text(&request.destination, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            git_text(&fixture.root, &["rev-parse", "feature"]),
+            fixture.original.as_str()
         );
     }
 }
