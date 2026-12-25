@@ -91,7 +91,8 @@ pub struct ProjectAnswer {
     /// The project, as the settings keep it.
     pub project: String,
     pub name: String,
-    pub trusted: bool,
+    /// `None` where the person hasn't answered and trusting isn't automatic.
+    pub trusted: Option<bool>,
     /// The folder around it that is off, and it with that.
     pub off_with: Option<String>,
 }
@@ -127,6 +128,8 @@ pub struct UpdateFace {
     pub stands: String,
     /// The version to go on to.
     pub offer: Option<String>,
+    /// The label of the button that looks for one, where nothing else does.
+    pub check: Option<&'static str>,
     /// The version to go back to.
     pub back: Option<String>,
     /// The address of its release notes.
@@ -632,14 +635,11 @@ fn trust_settings<'a>(
         .keywords("trust folder workspace MCP hooks security trust_projects_in_chats"),
     ];
     if !answers.is_empty() {
-        let switches = answers.iter().map(|answer| project_switch(answer, true));
         settings.push(
             setting_field(
                 "Trusted projects",
                 "New chats leave out what a project you turn off brings, even if you trusted it in the agent. Muse, Antigravity and Oh My Pi can still run some of it.",
-                widget::column::with_children(switches)
-                    .spacing(space::S)
-                    .into(),
+                project_rows(answers, true),
             )
             .stacked()
             .keywords("trust project_trust"),
@@ -648,11 +648,59 @@ fn trust_settings<'a>(
     settings
 }
 
-/// Whether chats trust a project, and the folder it is off with. Turning it on
-/// there answers for this one alone.
-fn project_switch<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Action> {
+/// The projects answered for one by one. While they aren't `enabled`, a change
+/// waits for the device they are on.
+fn project_rows<'a>(answers: &[ProjectAnswer], enabled: bool) -> Element<'a, Action> {
+    let rows = answers.iter().map(|answer| {
+        // A button pressed with the keyboard hands it to the switch that
+        // takes its place.
+        interaction::region_focus_fallback(
+            project_answer(answer, enabled),
+            interaction::Watch::Leaving,
+            project_switch(&answer.project),
+        )
+    });
+    widget::column::with_children(rows).spacing(space::S).into()
+}
+
+/// The switch of a project the settings list.
+fn project_switch(project: &str) -> widget::Id {
+    widget::Id::new(format!("settings.trust.{project}"))
+}
+
+/// A project's switch, or both answers where the person gave none: a switch
+/// would show it as off, while Claude Code runs what it doesn't hold back.
+fn project_answer<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Action> {
     let project = answer.project.clone();
-    let toggle = ui_controls::field::toggle(answer.trusted)
+    let Some(trusted) = answer.trusted else {
+        let choose = |label: &'static str, trusted| -> Element<'a, Action> {
+            ui_controls::button::secondary(label)
+                .name(format!("{label} {}", answer.name))
+                .on_press_maybe(enabled.then(|| Action::TrustProject {
+                    project: project.clone(),
+                    trusted,
+                }))
+                // Until the device answers and the switch is there.
+                .focus_stop(true)
+                .into()
+        };
+        return ui_controls::labeled_controls(
+            widget::column::with_children(vec![
+                design::body(answer.name.clone()).into(),
+                design::caption(
+                    "Not answered. Claude Code still runs its hooks, variables, helpers and most MCP servers.",
+                )
+                .into(),
+            ]),
+            [choose("Trust", true), choose("Turn off", false)],
+        )
+        .min_label(PROJECT_LABEL_MIN_WIDTH)
+        .spacing(space::S)
+        .label_gap(space::S)
+        .into();
+    };
+    let toggle = ui_controls::field::toggle(trusted)
+        .id(project_switch(&answer.project))
         .label(answer.name.clone())
         .spacing(space::M)
         .width(Length::Fill)
@@ -665,9 +713,7 @@ fn project_switch<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Acti
     };
     widget::column::with_children(vec![
         toggle.into(),
-        design::caption(format!("Off with {folder}"))
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .into(),
+        design::caption(format!("Off with {folder}")).into(),
     ])
     .width(Length::Fill)
     .into()
@@ -1001,6 +1047,12 @@ fn settings_category_controls<'a>(
                     .width(Length::Fill)
                     .into(),
             ];
+            let check_button = |label: &'static str| -> Element<'a, Action> {
+                ui_controls::button::secondary(label)
+                    .id(widget::Id::new("settings.updates.check"))
+                    .on_press_maybe(updates.can_check.then_some(Action::CheckForUpdates))
+                    .into()
+            };
             let installer = updates
                 .installer
                 .as_ref()
@@ -1015,6 +1067,7 @@ fn settings_category_controls<'a>(
                             .into(),
                     );
                 }
+                update_row.extend(face.check.map(check_button));
             } else if let Some((url, _)) = installer {
                 update_row.push(release_notes_button(url));
                 update_row.push(
@@ -1046,16 +1099,7 @@ fn settings_category_controls<'a>(
                             .into(),
                     );
                 }
-                if let Some(label) = updates.check_label {
-                    update_row.push(
-                        ui_controls::button::secondary(label)
-                            .id(widget::Id::new("settings.updates.check"))
-                            .on_press_maybe(
-                                updates.can_check.then_some(Action::CheckForUpdates),
-                            )
-                            .into(),
-                    );
-                }
+                update_row.extend(updates.check_label.map(check_button));
             }
             let version = design::body(version);
             let version: Element<'a, Action> = match updates.face.as_ref().and_then(|face| face.back.as_ref()) {
@@ -1124,7 +1168,7 @@ fn settings_category_controls<'a>(
             fields.push(
                 toggle(
                     SettingsField::CheckForUpdates,
-                    "When cagents starts, every six hours, and when you open this page.",
+                    "cagents looks in the background. A new version starts only when you ask for it, here or on a linked computer.",
                     draft.check_for_updates,
                 )
                 .keywords("automatic checks check_for_updates"),
@@ -2046,6 +2090,9 @@ const RAIL_WIDTH: f32 = 46.0 * design::GRID_UNIT;
 /// keys move beneath it: room for a short name, such as "Close pane", or about
 /// half of a long one on each of two lines.
 const SHORTCUT_LABEL_MIN_WIDTH: f32 = 120.0;
+/// The narrowest an unanswered project's name and caption become beside its
+/// answers before those move beneath them.
+const PROJECT_LABEL_MIN_WIDTH: f32 = 200.0;
 
 /// The settings pane's body. Its layout follows the card's width, which the
 /// user sets per card, not the window's.
@@ -3687,7 +3734,7 @@ mod keyboard_table_tests {
                 projects: vec![ProjectAnswer {
                     project: "/work/example".into(),
                     name: "example".into(),
-                    trusted: true,
+                    trusted: Some(true),
                     off_with: None,
                 }],
                 saving,
@@ -3734,8 +3781,8 @@ mod keyboard_table_tests {
         };
         let projects = || {
             vec![
-                project("inner", false, Some("/work")),
-                project("kept", true, None),
+                project("inner", Some(false), Some("/work")),
+                project("kept", Some(true), None),
             ]
         };
         let draft = SettingsDraft::from_settings(&AppSettings::default());
@@ -3763,6 +3810,45 @@ mod keyboard_table_tests {
                     controls
                         .iter()
                         .any(|control| control.name == name && control.enabled),
+                    "{name}: {controls:#?}"
+                );
+            }
+        }
+    }
+
+    /// A project nobody answered for on the device says so there too, and is
+    /// neither on nor off. Its answers wait while the device takes a change.
+    #[test]
+    fn a_devices_project_without_an_answer_is_neither_on_nor_off() {
+        for saving in [false, true] {
+            let group = || {
+                device_trust(DeviceAnswers::Known {
+                    automatic: false,
+                    projects: vec![ProjectAnswer {
+                        project: "/work/example".into(),
+                        name: "example".into(),
+                        trusted: None,
+                        off_with: None,
+                    }],
+                    saving,
+                    automatic_error: None,
+                    projects_error: None,
+                })
+            };
+            let texts = laid_out_group(group()).1;
+            assert!(
+                texts
+                    .iter()
+                    .any(|(text, _)| text.starts_with("Not answered.")),
+                "{texts:?}"
+            );
+            let controls = announced_in(group().view("Projects", "").unwrap());
+            for name in ["Trust example", "Turn off example"] {
+                assert_eq!(
+                    controls
+                        .iter()
+                        .any(|control| control.name == name && control.enabled),
+                    !saving,
                     "{name}: {controls:#?}"
                 );
             }
@@ -3834,6 +3920,70 @@ mod keyboard_table_tests {
         };
         assert!(!labels(None));
         assert!(labels(Some("On this computer.".into())));
+    }
+
+    /// A switch can't tell a project that is off from one nobody answered for,
+    /// whose hooks still run.
+    #[test]
+    fn a_project_without_an_answer_offers_both_and_one_with_an_answer_a_switch() {
+        const NOT_ANSWERED: &str = "Not answered. Claude Code still runs its hooks, variables, helpers and most MCP servers.";
+        let row = |trusted, width| {
+            use iced::advanced::{Layout, layout, mouse, widget::Tree};
+            let renderer = ui_controls::accessibility_probe::headless_renderer();
+            let answer = ProjectAnswer {
+                project: "/work/example/.git".into(),
+                name: "example".into(),
+                trusted,
+                off_with: None,
+            };
+            let mut element = project_answer(&answer, true);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 600.0)),
+            );
+            let mut found = Focusables::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let names: Vec<_> = nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+                .collect();
+            (found, names)
+        };
+        for width in [240.0, 640.0] {
+            let (found, names) = row(None, width);
+            assert!(
+                found.1.iter().any(|(text, _)| text == NOT_ANSWERED),
+                "{:?}",
+                found.1
+            );
+            assert_eq!(found.0.len(), 2, "both answers take the keyboard");
+            for bounds in &found.0 {
+                assert!(
+                    bounds.x >= 0.0 && bounds.x + bounds.width <= width + 0.1,
+                    "{bounds:?} at {width}"
+                );
+            }
+            for name in ["Trust example", "Turn off example"] {
+                assert!(names.iter().any(|found| found == name), "{names:?}");
+            }
+            for trusted in [true, false] {
+                let (found, names) = row(Some(trusted), width);
+                assert_eq!(found.0.len(), 1, "one switch");
+                assert!(!found.1.iter().any(|(text, _)| text == NOT_ANSWERED));
+                assert_eq!(names, ["example"]);
+            }
+        }
     }
 
     /// While the sidebar's checkouts experiment is off, Settings offers
@@ -5810,7 +5960,7 @@ mod keyboard_table_tests {
             vec![ProjectAnswer {
                 project: "/work/example".into(),
                 name: "example".into(),
-                trusted: false,
+                trusted: Some(false),
                 off_with: None,
             }]
         };
@@ -5820,12 +5970,15 @@ mod keyboard_table_tests {
             Trust::Here(projects()).settings(&draft),
         ))
         .1;
-        assert!(
-            here.iter().any(|(text, _)| text.contains(
-                "unless you already trusted the project in the agent. In a terminal, the agent asks you itself."
-            )),
-            "{here:?}"
-        );
+        for said in [
+            "unless you already trusted the project in the agent.",
+            "In a terminal, the agent asks you itself.",
+        ] {
+            assert!(
+                here.iter().any(|(text, _)| text.contains(said)),
+                "{said:?} in {here:?}"
+            );
+        }
         assert!(
             here.iter()
                 .any(|(text, _)| text.contains("even if you trusted it in the agent.")),
@@ -5846,12 +5999,15 @@ mod keyboard_table_tests {
             projects_error: None,
         }))
         .1;
-        assert!(
-            remote.iter().any(|(text, _)| text.contains(
-                "unless you already trusted the project in the agent. In a terminal, the agent asks you itself."
-            )),
-            "{remote:?}"
-        );
+        for said in [
+            "unless you already trusted the project in the agent.",
+            "In a terminal, the agent asks you itself.",
+        ] {
+            assert!(
+                remote.iter().any(|(text, _)| text.contains(said)),
+                "{said:?} in {remote:?}"
+            );
+        }
         assert!(
             remote.iter().any(|(text, _)| text.contains(
                 "New chats on amd leave out what a project you turn off brings, even if you trusted it in the agent."

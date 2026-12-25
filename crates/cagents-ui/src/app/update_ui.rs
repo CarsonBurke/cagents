@@ -37,6 +37,8 @@ pub(super) struct State {
     /// Whether this window runs from an installation tree, the only place an
     /// install can leave it behind.
     watch_installation: bool,
+    /// Whether the service on this computer gets new versions itself.
+    service_gets_versions: bool,
     discovery_watch: usize,
     discovery_watch_failed: bool,
     #[cfg(feature = "development")]
@@ -898,6 +900,7 @@ impl State {
     pub(super) fn new() -> Self {
         Self {
             watch_installation: crate::update::runs_from_installation(),
+            service_gets_versions: face::service_gets_versions(),
             #[cfg(feature = "development")]
             watch_review_fixture: crate::update::progress::Changes::has_review_fixture(),
             ..Self::default()
@@ -1422,7 +1425,8 @@ impl Cagents {
         self.update_ui.face.is_shown()
             || self.update_ui.updating()
             || self.update_ui.superseded.is_some()
-            || matches!(self.update_ui.result, Some(UpdateState::Available { .. }))
+            || (!self.service_updates()
+                && matches!(self.update_ui.result, Some(UpdateState::Available { .. })))
     }
 
     pub(super) fn update_subscription(&self) -> Subscription<Message> {
@@ -1468,7 +1472,7 @@ impl Cagents {
             // Development instances can observe their read-only fixture but
             // have no installed release to check for.
             let installed = crate::instance::NAME != "development";
-            let release = if installed && self.settings.check_for_updates {
+            let release = if installed && self.checks_by_itself() {
                 iced::time::every(background_check_interval(self.update_ui.check_failures))
                     .map(|_| Message::UpdateUi(Action::Check))
             } else {
@@ -1487,7 +1491,7 @@ impl Cagents {
                 Subscription::none()
             };
             let about = if installed
-                && self.settings.check_for_updates
+                && self.checks_by_itself()
                 && self.refresh_ui.watching()
                 && self.about_visible()
             {
@@ -1511,7 +1515,7 @@ impl Cagents {
     /// Whether About coming into view should look for a release: automatic
     /// checks are on and the last attempt is over [`ABOUT_STALE`] old.
     fn about_check_due(&self) -> bool {
-        self.settings.check_for_updates
+        self.checks_by_itself()
             && self
                 .update_ui
                 .last_attempt
@@ -1854,7 +1858,9 @@ impl Cagents {
                 "A newer build is installed; reopen windows to use it".to_owned(),
                 Some(Message::UpdateUi(Action::Restart)),
             )
-        } else if let Some(UpdateState::Available { release }) = &state.result {
+        } else if let Some(UpdateState::Available { release }) = &state.result
+            && !self.service_updates()
+        {
             (
                 Icon::Update,
                 format!(
@@ -2045,6 +2051,7 @@ impl Cagents {
             Some("Try again")
         };
         UpdateSummary {
+            face: self.face_summary(&status, check_label),
             status,
             failed,
             noticed,
@@ -2057,7 +2064,6 @@ impl Cagents {
             available,
             installer,
             detail,
-            face: self.face_summary(),
         }
     }
 
@@ -2172,7 +2178,7 @@ impl Cagents {
     fn apply_update_action(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Check => {
-                if !self.settings.check_for_updates {
+                if !self.checks_by_itself() {
                     return Task::none();
                 }
                 self.start_update_check(CheckOrigin::Background)
@@ -2268,6 +2274,12 @@ impl Cagents {
                 Task::none()
             }
             Action::Apply => {
+                if self.service_updates()
+                    && let Some(UpdateState::Available { release }) = &self.update_ui.result
+                {
+                    let version = release.version.clone();
+                    return self.press_update(Button::Updating { version });
+                }
                 if self.update_ui.updating() || self.window_update_blocker().is_some() {
                     return Task::none();
                 }

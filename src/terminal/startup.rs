@@ -25,6 +25,11 @@ use super::ipc::{
 };
 
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a daemon launched here may take while it lives. That it ended is
+/// noticed at once, so this only bounds one that never serves. The first start
+/// on a computer creates every store and writes each through to the disk,
+/// which has taken 30 seconds on a busy one.
+pub(crate) const LAUNCHED_DAEMON_TIMEOUT: Duration = Duration::from_secs(120);
 const DAEMON_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// How long a listener that closes connections unanswered is looked at again.
 /// A killed daemon's descriptors close within moments of each other.
@@ -423,6 +428,7 @@ fn ensure_daemon_ready_at(
             #[cfg(not(target_os = "macos"))]
             let timeout = crate::upgrade::handoff::startup_timeout();
             let timeout = timeout.map_err(HostedTerminalStartError::HostStartup)?;
+            let timeout = launched_daemon_timeout(timeout, start_can_go_back(&current_exe)?);
             start_and_verify_daemon_at(socket, timeout, daemon, scoped, |scoped| {
                 spawn_daemon(daemon, application, scoped)
             })
@@ -458,11 +464,40 @@ fn ensure_daemon_ready_at(
 /// beside it. That one need not be selected yet, and whoever ordered it judges
 /// how the start went.
 fn start_is_ordered() -> Result<bool, HostedTerminalStartError> {
+    Ok(start_is_an_updates()?
+        || std::env::var_os(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV).is_some())
+}
+
+/// Whether an installer or an update runs this program, under its own fence.
+fn start_is_an_updates() -> Result<bool, HostedTerminalStartError> {
     let leased = crate::daemon::lease_handoff::has_inherited_lease()
         .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?;
-    Ok(leased
-        || crate::instance::has_inherited_fence()
-        || std::env::var_os(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV).is_some())
+    Ok(leased || crate::instance::has_inherited_fence())
+}
+
+/// Whether an update goes back to another version when this program's daemon
+/// doesn't serve in time. A first installation has none to go back to.
+fn start_can_go_back(current_exe: &Path) -> Result<bool, HostedTerminalStartError> {
+    Ok(start_is_an_updates()? && has_a_way_back(current_exe))
+}
+
+fn has_a_way_back(current_exe: &Path) -> bool {
+    crate::install::Install::of(current_exe)
+        .and_then(|(installation, asking)| installation.before(&asking))
+        // Whoever holds the fence knows more than an installation that can't
+        // be read.
+        .map_or(true, |before| before.is_some())
+}
+
+/// The time a daemon launched here has to serve, given what it has to
+/// restore. An update that can go back keeps to that, as nothing serves until
+/// it has.
+fn launched_daemon_timeout(restoring: Duration, can_go_back: bool) -> Duration {
+    if can_go_back {
+        restoring
+    } else {
+        restoring.max(LAUNCHED_DAEMON_TIMEOUT)
+    }
 }
 
 /// The daemons that may start here, best first: the installation's selected

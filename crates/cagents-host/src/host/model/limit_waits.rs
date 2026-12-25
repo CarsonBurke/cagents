@@ -38,8 +38,29 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
              PRIMARY KEY(lineage, account)
          ) STRICT;",
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    // A chat never registered as a session is its own lineage.
+    tx.execute(
+        "INSERT INTO chat_owed_modes(conversation, mode)
+         SELECT ?1 || lineage, '' FROM (
+             SELECT lineage FROM session_lineages
+             UNION SELECT resource FROM panes
+                 WHERE kind = 'chat' AND resource IS NOT NULL
+                   AND resource NOT IN (SELECT session_id FROM session_lineages)
+             UNION SELECT session_id FROM agents
+                 WHERE session_id IS NOT NULL
+                   AND session_id NOT IN (SELECT session_id FROM session_lineages)
+         )",
+        [EARLIER],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
+
+/// Rows of `chat_owed_modes` that name no mode are no conversation's. Each
+/// names, after this, the lineage of a chat from an earlier version, which
+/// kept no permission mode, until it is known which one it has.
+const EARLIER: &str = "earlier:";
 
 /// An older daemon carries nothing on by itself, so the waits end.
 pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
@@ -110,12 +131,49 @@ pub(in crate::host) struct LimitWait {
     pub mode_chosen: bool,
     /// The agent's run that goes on with it.
     pub run: Option<RunId>,
+    /// Whether its project chose that account, while the account was last
+    /// listed. Removing the account clears that choice, and work held to it
+    /// goes to no other by itself. An older daemon didn't save this.
+    #[serde(default)]
+    pub project_chose: bool,
     /// None until a look found no account with room. Until then the
     /// conversation is about to go on, and nobody is told that it waits.
     pub waits_for: Option<WaitsFor>,
     /// Set for an automation's run, which waits as long as it takes.
     #[serde(default)]
     pub automation: Option<AutomationWait>,
+    /// What it is still to be told of its last move. An older daemon ignores
+    /// this, and asks it to go on without.
+    #[serde(default)]
+    pub unsaid: Option<Unsaid>,
+}
+
+/// What the prompt says of where a conversation went on and why, until it is
+/// sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::host) struct Unsaid {
+    /// The account it moved to. Under any other, the prompt isn't true.
+    pub account: AccountId,
+    pub moved: Moved,
+    /// What it is asked, for the reason it moved.
+    pub why: String,
+    /// How many commands in the background the move ended.
+    pub ended: usize,
+}
+
+/// A move, as its reader is told of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::host) struct Moved {
+    /// The reader's names for the account it moved to and the one it left.
+    pub to: Option<String>,
+    pub from: Option<String>,
+    /// Why it left that one.
+    pub left: Cause,
+    /// When that one is back, where that is known.
+    pub back_ms: Option<u64>,
+    /// Whether it left that one because the person archived it.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 /// What an automation's run waits for, which can be more than usage.
@@ -124,6 +182,10 @@ pub(in crate::host) struct AutomationWait {
     pub cause: Cause,
     /// When a provider without capacity, or out of reach, is asked again.
     pub again_ms: Option<u64>,
+    /// Whether each use of its account might be billed when the run went
+    /// there. `None` where nothing said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed: Option<bool>,
 }
 
 impl LimitWait {
@@ -147,9 +209,24 @@ impl LimitWait {
             kept,
             mode_chosen: false,
             run,
+            project_chose: false,
             waits_for: None,
             automation: None,
+            unsaid: None,
         }
+    }
+
+    /// What it is still to be told of its move to `account`, if it just moved
+    /// there.
+    pub(in crate::host) fn unsaid_on(&self, account: Option<&AccountId>) -> Option<&Unsaid> {
+        self.unsaid
+            .as_ref()
+            .filter(|unsaid| Some(&unsaid.account) == account)
+    }
+
+    /// Whether it is to go on and no window says that it will.
+    pub(in crate::host) fn unannounced(&self) -> bool {
+        self.phase == WaitPhase::Waiting && self.waits_for.is_none() && self.automation.is_none()
     }
 
     /// Whether usage is what it waits for.
@@ -315,7 +392,7 @@ impl Registry {
     /// has with its provider.
     pub(in crate::host) fn owed_modes(&self) -> Result<BTreeMap<String, String>, String> {
         self.db
-            .prepare_cached("SELECT conversation, mode FROM chat_owed_modes")
+            .prepare_cached("SELECT conversation, mode FROM chat_owed_modes WHERE mode <> ''")
             .map_err(sql)?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .and_then(Iterator::collect)
@@ -331,7 +408,8 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        tx.execute("DELETE FROM chat_owed_modes", []).map_err(sql)?;
+        tx.execute("DELETE FROM chat_owed_modes WHERE mode <> ''", [])
+            .map_err(sql)?;
         for (conversation, mode) in modes {
             tx.execute(
                 "INSERT INTO chat_owed_modes(conversation, mode) VALUES (?1, ?2)",
@@ -340,6 +418,43 @@ impl Registry {
             .map_err(sql)?;
         }
         tx.commit().map_err(sql)
+    }
+
+    /// Whether `chat` is from an earlier version, and nothing was known of its
+    /// permission mode since.
+    pub(in crate::host) fn has_earlier_mode(&self, chat: TerminalId) -> Result<bool, String> {
+        let row = self.earlier_mode_row(chat)?;
+        self.db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM chat_owed_modes WHERE conversation = ?1)")
+            .and_then(|mut statement| statement.query_row([row], |row| row.get(0)))
+            .map_err(sql)
+    }
+
+    /// It is known from here on which permission mode `chat` has.
+    pub(in crate::host) fn settle_earlier_mode(&mut self, chat: TerminalId) -> Result<(), String> {
+        // Nearly every chat was settled long ago, and a look writes nothing.
+        if self.has_earlier_mode(chat)? {
+            self.db
+                .execute(
+                    "DELETE FROM chat_owed_modes WHERE conversation = ?1",
+                    [self.earlier_mode_row(chat)?],
+                )
+                .map_err(sql)?;
+        }
+        Ok(())
+    }
+
+    /// As the update finds `chat`.
+    #[cfg(test)]
+    pub(in crate::host) fn begin_as_earlier_mode(&mut self, chat: TerminalId) {
+        let row = self.earlier_mode_row(chat).unwrap();
+        let insert = "INSERT INTO chat_owed_modes(conversation, mode) VALUES (?1, '')";
+        self.db.execute(insert, [row]).unwrap();
+    }
+
+    fn earlier_mode_row(&self, chat: TerminalId) -> Result<String, String> {
+        let lineage = self.session_lineage(chat)?.unwrap_or(Lineage(chat));
+        Ok(format!("{EARLIER}{lineage}"))
     }
 
     /// The accounts the conversation left that are not back at `now_ms`.

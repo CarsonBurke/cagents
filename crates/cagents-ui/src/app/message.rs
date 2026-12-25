@@ -369,6 +369,9 @@ pub enum Message {
     /// The traffic lights' extent in points, or `None` if AppKit drew none.
     #[cfg(target_os = "macos")]
     WindowControlsMeasured(Option<sidebar::WindowControls>),
+    /// AppKit asked the application to terminate and routed the request here.
+    #[cfg(target_os = "macos")]
+    MacOsQuitRequested,
     StartupReported(Result<(), String>),
     VerifyStartupPanes,
     StartupStateInspected(startup_gate::Inspection),
@@ -517,6 +520,9 @@ pub enum Message {
         window: window::Id,
         position: iced::Point,
     },
+    /// The window manager changed a window state (such as maximized or full
+    /// screen) without necessarily resizing it, as on X11 `_NET_WM_STATE`.
+    WindowStateChanged(window::Id),
     WindowEdgeState {
         window: window::Id,
         fill: window_lifecycle::WindowFill,
@@ -528,6 +534,8 @@ pub enum Message {
         fill: window_lifecycle::WindowFill,
         /// The size the window had when it was asked.
         asked_at: Option<iced::Size>,
+        /// Which `query_window_filled` request this answers.
+        generation: u64,
     },
     ActivateUi {
         token: Option<String>,
@@ -888,11 +896,12 @@ pub enum Message {
         action: pull_request_review::Action,
     },
     /// Whose work the pull request an agent is asked about on `card` is, the
-    /// session that has it now first.
+    /// session that has it now first, and its checked-out worktree when known.
     AgentAsked {
         card: CardId,
         ask: Box<pull_request_review::AgentAsk>,
         workers: Vec<TerminalId>,
+        worktree: Option<PathBuf>,
     },
     /// The same for `quote`, lines of that pull request selected on `card`
     /// while the keyboard was in `focused`.
@@ -902,6 +911,7 @@ pub enum Message {
         quote: String,
         target: Box<pull_request_review::ReviewTarget>,
         workers: Vec<TerminalId>,
+        worktree: Option<PathBuf>,
     },
     /// The same for `quote`, lines of a comparison in `worktree` shown on
     /// `card`: whose work that worktree's branch is.
@@ -988,6 +998,8 @@ pub enum Message {
     LanguageServersReaped,
     /// The exit stopped waiting for outstanding daemon replies.
     ExitDaemonRequestsTimedOut,
+    /// Exit cleanup and the post-close flush grace period have finished.
+    FinishApplicationExit,
     RetrySessionSave,
     RetrySharedViewSeeds,
     SessionRecovery(session_recovery::Action),

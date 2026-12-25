@@ -2118,6 +2118,22 @@ fn codex_pane_allocation_preserves_external_endpoints_and_resume_identity() {
 }
 
 #[test]
+fn only_a_goal_command_that_starts_nothing_leaves_codex_at_rest() {
+    for text in ["/goal", "/goal pause", " /GOAL  Clear "] {
+        assert!(super::rests_codex_goal(text), "{text}");
+    }
+    for text in [
+        "/goal resume",
+        "/goal pause it",
+        "/goals",
+        "/ goal",
+        "goal pause",
+    ] {
+        assert!(!super::rests_codex_goal(text), "{text}");
+    }
+}
+
+#[test]
 fn displayed_field_keys_prefer_unique_short_labels_and_fall_back_to_ids() {
     let field = |id: &str, label: &str| Field {
         id: id.into(),

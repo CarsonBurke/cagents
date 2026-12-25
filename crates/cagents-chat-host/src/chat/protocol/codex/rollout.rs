@@ -933,7 +933,7 @@ fn push_explicit(ids: &mut Vec<IdHint>, hint: IdHint) -> bool {
     true
 }
 
-fn read_record(
+pub(super) fn read_record(
     reader: &mut impl BufRead,
     limit: u64,
     head: &mut Vec<u8>,
@@ -1135,7 +1135,7 @@ fn line_id(line: usize) -> String {
     format!("line-{line}")
 }
 
-fn open(path: &Path) -> Result<(File, Metadata), String> {
+pub(super) fn open(path: &Path) -> Result<(File, Metadata), String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     crate::secure_file::reject_symlink_components(path).map_err(|error| error.to_string())?;
     let file = std::fs::OpenOptions::new()

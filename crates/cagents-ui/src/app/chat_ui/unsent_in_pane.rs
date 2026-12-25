@@ -88,6 +88,8 @@ impl State {
         self.drafts
             .keys()
             .chain(self.draft_attachments.keys())
+            .chain(self.draft_deliveries.keys())
+            .chain(self.sending_on_close.keys())
             .chain(self.draft_models.keys())
             .chain(self.held_for_start.keys())
             .chain(self.held_for_update.keys())
@@ -169,6 +171,22 @@ impl Cagents {
             waiting: SavedQueue::default(),
         };
         for runtime in self.chats_of(card) {
+            if session.is_none() {
+                // A chat parked behind its terminal keeps what it sent, waited
+                // for or held for an update with the closed chat made for that
+                // terminal, not on the terminal pane itself.
+                let holds = self.update_holds_turns(runtime.session.id);
+                let (text, attachments) = runtime.persistent_draft_without_update_held(holds);
+                if runtime
+                    .pending_draft_delivery(&text, &attachments)
+                    .is_none()
+                    && runtime.draft_in_doubt().is_none()
+                {
+                    unsent.text = text;
+                    unsent.attachments = attachments;
+                }
+                continue;
+            }
             if let Some(model) = runtime.draft_model() {
                 unsent.model = Some(model);
             } else if !runtime.session.is_unstarted() {
@@ -210,6 +228,14 @@ impl Cagents {
             for runtime in self.chats_of(card) {
                 runtime.save_returning(&mut unsent.waiting);
             }
+        } else if !self.chat_has_parked_runtime(card) {
+            // A chat that came back from its terminal just before a kill opens
+            // as that terminal until the store hears otherwise; keep the queue
+            // carried for it until the pane settles as a terminal or a chat.
+            unsent.waiting = chats.waiting.get(&card).cloned().unwrap_or_default();
+            if unsent.waiting.restored.is_none() {
+                unsent.waiting.restored = chats.restored_queues.get(&card).cloned();
+            }
         }
         unsent
     }
@@ -245,10 +271,11 @@ impl Cagents {
 
     /// Whether `card` has something that its chat's device hasn't received.
     pub(in crate::app) fn pane_owes_device(&self, card: CardId) -> bool {
-        self.chat_ui.unsent_attachments.contains_key(&card)
-            || self
-                .chats_of(card)
-                .any(|runtime| runtime.attachment_inserts.owes_device())
+        !self.kept_attachments_for_terminal(card)
+            && (self.chat_ui.unsent_attachments.contains_key(&card)
+                || self
+                    .chats_of(card)
+                    .any(|runtime| runtime.attachment_inserts.owes_device()))
     }
 
     /// Every pane with a chat open or parked, or with something held for the
@@ -276,7 +303,12 @@ impl Cagents {
         shown.chain(parked).chain(held).map(|card| {
             let mut mark = DefaultHasher::new();
             self.card_state(card)
-                .is_some_and(|state| state.existence.is_open())
+                .map(|state| {
+                    (
+                        state.existence.is_open(),
+                        matches!(state.kind, CardKind::Chat(_)),
+                    )
+                })
                 .hash(&mut mark);
             self.chat_ui.mark_held(card, &mut mark);
             for runtime in self.chats_of(card) {

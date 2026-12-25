@@ -105,7 +105,8 @@ pub(crate) use session_launch::{
 };
 #[cfg(feature = "host")]
 pub use session_launch::{
-    antigravity_account_settings, claude_own_default_mode, managed_claude_attribution,
+    antigravity_account_settings, claude_environment_names_mode, claude_own_default_mode,
+    managed_claude_attribution,
 };
 #[cfg(any(feature = "host", feature = "ui"))]
 pub use session_launch::{
@@ -158,6 +159,20 @@ pub fn is_sandbox_request_id(request_id: &str) -> bool {
 /// authorizing it.
 pub fn declines(action: &str) -> bool {
     matches!(action, "deny" | "decline" | "reject" | "cancel" | "abort")
+}
+
+/// Whether `text` is Codex's `/goal` command and leaves no goal to work on:
+/// one that pauses, clears or only shows it.
+pub fn rests_codex_goal(text: &str) -> bool {
+    text.trim().strip_prefix('/').is_some_and(|command| {
+        let (name, rest) = command
+            .split_once(char::is_whitespace)
+            .unwrap_or((command, ""));
+        name.eq_ignore_ascii_case("goal")
+            && ["", "pause", "clear"]
+                .iter()
+                .any(|rests| rest.trim().eq_ignore_ascii_case(rests))
+    })
 }
 
 /// Whether a provider-level failure requires the reader to renew the login.
@@ -370,7 +385,7 @@ use launch::*;
 pub use launch::{
     ANTIGRAVITY_BYPASS, Launch, acp_permission_mode, apply_acp_permission_mode,
     apply_claude_permission_mode, apply_native_permission_mode, apply_terminal_permission_mode,
-    clear_claude_permission_mode,
+    clear_claude_mode_options, clear_claude_permission_mode,
 };
 
 /// What a card is asking the daemon to do with a conversation.
@@ -1558,6 +1573,48 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_returned_drafts"
     )]
     pub returned_draft: Option<String>,
+    /// The permission mode chosen for what comes next, while a turn runs or
+    /// could still begin in `permission_mode`, which the provider can't change
+    /// under it. `None` once it is in force.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_next_permission_mode"
+    )]
+    pub next_permission_mode: Option<String>,
+    /// The permission mode asked for last, where the provider answered that it
+    /// doesn't take it. `None` once one is asked for again, or shows. An
+    /// answer that only holds for now isn't told here.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_next_permission_mode"
+    )]
+    pub refused_permission_mode: Option<String>,
+    /// What the conversation's next process has to finish if this one ends now,
+    /// in the words of the provider's own adapter, which reads it back. Empty
+    /// once nothing is left, and `None` where this process never spoke of it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_next_permission_mode"
+    )]
+    pub left_to_do: Option<String>,
+    /// The fork the provider made last of this conversation, told before
+    /// `forked` names it and again with that. `None` as well where this process
+    /// doesn't tell.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_next_permission_mode"
+    )]
+    pub fork_made: Option<ForkMade>,
+}
+
+impl Snapshot {
+    /// The permission mode the conversation goes on in: the one chosen for its
+    /// next turn, or the one in force.
+    pub fn permission_mode_ahead(&self) -> Option<&str> {
+        self.next_permission_mode
+            .as_deref()
+            .or(self.permission_mode.as_deref())
+    }
 }
 
 impl Serialize for Snapshot {
@@ -1570,39 +1627,42 @@ impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
             ACP_REASONING_OBSERVATIONS, BACKGROUND_WORK, COMPACTION_STATUS, HISTORY_EXTENTS,
-            PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION, RETURNED_DRAFTS, SCHEDULES,
-            SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
+            NEXT_PERMISSION_MODE, PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION,
+            RETURNED_DRAFTS, SCHEDULES, SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 14));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 13));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 12));
         }
         if decoding_before(SCHEDULES) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 11));
         }
         if decoding_before(PROVIDER_PARKING) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
         }
         if decoding_before(READER_STOP_ATTRIBUTION) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
         }
         if decoding_before(COMPACTION_STATUS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
         }
         if decoding_before(PLAN_TURN) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
         }
         if decoding_before(BACKGROUND_WORK) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
         }
         if decoding_before(RETURNED_DRAFTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 1));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+        }
+        if decoding_before(NEXT_PERMISSION_MODE) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         Self::deserialize(deserializer)
     }
@@ -1764,6 +1824,21 @@ pub fn exited_queue_fingerprint<'a>(ids: impl IntoIterator<Item = &'a str>) -> [
         hash.update(id.as_bytes());
     }
     hash.finalize().into()
+}
+
+/// A fork, and what its own process has to put right before anything begins
+/// there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkMade {
+    /// Its conversation's ID.
+    pub id: String,
+    /// The permission mode it is to have, which is the one chosen last in the
+    /// chat it was made from. `None` where that has none with a name.
+    pub permission_mode: Option<String>,
+    /// Whether the provider has taken that mode for it.
+    pub confirmed: bool,
+    /// What its process has to finish, as [`Snapshot::left_to_do`] tells it.
+    pub left_to_do: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4850,6 +4925,14 @@ pub enum Event {
     },
     Capabilities(Capabilities),
     PermissionMode(Option<String>),
+    /// The permission mode that follows the one in force; see
+    /// [`Snapshot::next_permission_mode`].
+    NextPermissionMode(Option<String>),
+    /// The provider doesn't take the permission mode it was asked for last; see
+    /// [`Snapshot::refused_permission_mode`].
+    PermissionModeRefused(String),
+    /// What the next process has to finish; see [`Snapshot::left_to_do`].
+    LeftToDo(String),
     PermissionSettings(PermissionSettings),
     PermissionDenied(PermissionDenial),
     PermissionDenialDismissed {
@@ -5033,6 +5116,8 @@ pub enum Event {
     HistoryRecovered,
     InterruptMode(String),
     BranchPoints(Vec<BranchPoint>),
+    /// What is known of a fork before it opens; see [`Snapshot::fork_made`].
+    ForkMade(ForkMade),
     Forked(String),
     /// How the provider addresses a subagent, which it says only once the
     /// agent has started.

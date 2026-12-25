@@ -1699,6 +1699,7 @@ impl Cagents {
             .filter(|(card, _)| !self.kept_attachments_for_terminal(**card))
             .filter_map(|(card, runtime)| Some((*card, runtime.owed_to_device()?)));
         let without_runtime = (chats.unsent_attachments.iter())
+            .filter(|(card, _)| !self.kept_attachments_for_terminal(**card))
             .chain(&chats.kept_attachments)
             .map(|(card, unsent)| (*card, unsent.owed()));
         (shown.chain(parked).chain(without_runtime))
@@ -1707,7 +1708,7 @@ impl Cagents {
 
     /// Whether `card` is a terminal and what its chat's device hasn't received
     /// is kept with the closed chat made for that.
-    fn kept_attachments_for_terminal(&self, card: CardId) -> bool {
+    pub(super) fn kept_attachments_for_terminal(&self, card: CardId) -> bool {
         let Some(CardKind::Terminal(terminal)) = self.card_state(card).map(|state| &state.kind)
         else {
             return false;
@@ -2458,7 +2459,8 @@ impl Cagents {
                     );
                     return Task::batch([settled, refusal]);
                 }
-                let queues_locally = runtime.holds_composer_prompt(mode, held_for_update);
+                let queues_locally = runtime.holds_composer_prompt(mode, held_for_update)
+                    || (mode == PromptMode::Queue && runtime.sends_by_reconnecting());
                 let turn_changed = match mode {
                     PromptMode::Steer => {
                         steer_turn != Some(runtime.snapshot.turn_generation)

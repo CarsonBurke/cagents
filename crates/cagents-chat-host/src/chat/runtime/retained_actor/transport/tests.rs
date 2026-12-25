@@ -5148,20 +5148,15 @@ fn a_helper_from_before_courier_steers_reads_every_courier_input_it_is_sent() {
         InputPayload::IdlePrompt { steer: true, .. }
     ));
 
-    // And a helper that predates the field is never asked to steer.
+    // And a helper that predates either field is never asked to steer, nor
+    // taken for one whose turns take messages.
     let mut resident = serde_json::to_value(RemoteActor::fixture().state().as_ref()).unwrap();
-    assert!(
-        resident
-            .as_object_mut()
-            .unwrap()
-            .remove("steers_courier")
-            .is_some()
-    );
-    assert!(
-        !serde_json::from_value::<Resident>(resident)
-            .unwrap()
-            .steers_courier
-    );
+    for field in ["steers_courier", "takes_courier_steers"] {
+        let known = resident.as_object_mut().unwrap().remove(field);
+        assert!(known.is_some(), "{field}");
+    }
+    let older = serde_json::from_value::<Resident>(resident).unwrap();
+    assert!(!older.steers_courier && !older.takes_courier_steers);
 }
 
 /// The helper sends how its provider reads each pending request, so a
