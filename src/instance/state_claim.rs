@@ -85,6 +85,16 @@ pub enum Claimant {
     Window,
 }
 
+/// What is wrong with a record that can't be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecordFault {
+    /// Its bytes are no record, and nobody held it: moving it away helps.
+    Damaged(PathBuf),
+    /// It is there but can't be opened, so somebody may hold it. Moving it
+    /// would let a second daemon or window in beside them.
+    Unopened(PathBuf),
+}
+
 /// The state is in use by a daemon or window that another runtime directory
 /// serves.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -94,6 +104,7 @@ pub struct StateInUse {
     runtime: Option<PathBuf>,
     foreign_host: Option<String>,
     unreadable: bool,
+    record_fault: Option<RecordFault>,
     storage_unavailable: bool,
     disk_full: bool,
 }
@@ -138,10 +149,51 @@ impl std::fmt::Display for StateInUse {
             return formatter.write_str(crate::terminal_ipc::DISK_FULL);
         }
         if self.unreadable {
-            return write!(
+            write!(
                 formatter,
                 "The ownership record for {resource} is unreadable. cagents could not verify that the saved data is free."
-            );
+            )?;
+            match &self.record_fault {
+                // Nothing here can tell whether a cagents still relies on the
+                // record, so the warning comes before the way out.
+                Some(RecordFault::Damaged(record)) => {
+                    let (relying, loss, stop) = match self.claimant {
+                        Claimant::Daemon | Claimant::Maintenance => (
+                            "cagents may be running",
+                            "two copies can overwrite each other's chats",
+                            "close every cagents window, stop the background service with `cagents \
+                             daemon stop` and let any update finish",
+                        ),
+                        // It guards one window's layout, which the background
+                        // service and the chats it runs don't touch.
+                        Claimant::Window => (
+                            "a cagents window may be open",
+                            "two copies of one window can overwrite each other's saved layout",
+                            "close every cagents window and let any update finish",
+                        ),
+                    };
+                    write!(
+                        formatter,
+                        " The record is {}. Leave it there while {relying}: without it, {loss}. First \
+                         {stop}, also in other login sessions and on other computers that share this \
+                         folder. Then move that file to another folder and start cagents again. The \
+                         file holds none of your chats, drafts or settings.",
+                        record.display()
+                    )?;
+                    if self.claimant == Claimant::Window {
+                        write!(formatter, " Running chats can go on meanwhile.")?;
+                    }
+                }
+                Some(RecordFault::Unopened(record)) => write!(
+                    formatter,
+                    " cagents could not open {} to see whether it is in use. Check that it is a \
+                     regular file that belongs to you and that only you can read and write it, \
+                     then start cagents again.",
+                    record.display()
+                )?,
+                None => {}
+            }
+            return Ok(());
         }
         if let Some(host) = &self.foreign_host {
             return write!(
@@ -427,7 +479,7 @@ fn verified_unreadable(path: &Path) -> io::Result<Option<StateInUse>> {
     let file = match open_claim(path, false) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Ok(Some(unreadable(Claimant::Daemon))),
+        Err(_) => return Ok(Some(unopened_record(path, Claimant::Daemon))),
     };
     let lock = match owned_file_lock(file, libc::LOCK_SH | libc::LOCK_NB) {
         Ok(lock) => lock,
@@ -437,7 +489,8 @@ fn verified_unreadable(path: &Path) -> io::Result<Option<StateInUse>> {
     match same_named_claim(path, &lock) {
         Ok(false) => Ok(None),
         Ok(true) if read(&lock).is_ok() => Ok(None),
-        _ => Ok(Some(unreadable(Claimant::Daemon))),
+        Ok(true) => Ok(Some(damaged_record(path, Claimant::Daemon))),
+        Err(_) => Ok(Some(unreadable(Claimant::Daemon))),
     }
 }
 
@@ -445,6 +498,27 @@ fn unreadable(claimant: Claimant) -> StateInUse {
     let mut reason = refusal(claimant, None, false);
     reason.unreadable = true;
     reason
+}
+
+/// The record at `path` itself is damaged. Only for a caller that got a lock on
+/// it, which shows that nobody holds it.
+fn damaged_record(path: &Path, claimant: Claimant) -> StateInUse {
+    StateInUse {
+        record_fault: Some(RecordFault::Damaged(path.to_owned())),
+        ..unreadable(claimant)
+    }
+}
+
+/// The record at `path` could not be opened. When not even its name can be
+/// looked up, its folder is at fault rather than the record.
+fn unopened_record(path: &Path, claimant: Claimant) -> StateInUse {
+    match fs::symlink_metadata(path) {
+        Ok(_) => StateInUse {
+            record_fault: Some(RecordFault::Unopened(path.to_owned())),
+            ..unreadable(claimant)
+        },
+        Err(_) => unreadable(claimant),
+    }
 }
 
 fn storage_unavailable(claimant: Claimant, cause: &io::Error) -> io::Error {
@@ -567,6 +641,7 @@ fn acquire_with(
 ) -> io::Result<StateClaim> {
     let started = std::time::Instant::now();
     let unreadable = || io::Error::other(unreadable(claimant));
+    let damaged_record = || io::Error::other(damaged_record(path, claimant));
     loop {
         let file = match open_claim(path, true) {
             Ok(file) => file,
@@ -593,7 +668,7 @@ fn acquire_with(
                     }
                 }
             }
-            Err(_) => return Err(unreadable()),
+            Err(_) => return Err(io::Error::other(unopened_record(path, claimant))),
         };
         let found = match owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB) {
             Ok(mut lock) => {
@@ -607,8 +682,8 @@ fn acquire_with(
                 }
                 // The last holder may have released the claim but left the
                 // runtime lease in use by an updater or store maintenance.
-                let bytes = read_record_bytes(&lock).map_err(|_| unreadable())?;
-                let last = decode_record(&bytes).map_err(|_| unreadable())?;
+                let bytes = read_record_bytes(&lock).map_err(|_| damaged_record())?;
+                let last = decode_record(&bytes).map_err(|_| damaged_record())?;
                 if allow_takeover && last.guard != ours.guard && taken_within(&last.guard, HANDOFF)
                 {
                     let foreign = other_boot(&last, ours.boot.as_deref());
@@ -698,6 +773,7 @@ fn refusal(claimant: Claimant, record: Option<&Record>, foreign: bool) -> StateI
                 .unwrap_or_else(|| "another machine".to_owned())
         }),
         unreadable: false,
+        record_fault: None,
         storage_unavailable: false,
         disk_full: false,
     }
@@ -801,7 +877,47 @@ fn write(file: &mut File, record: &Record) -> io::Result<()> {
         ));
     }
     file.write_all_at(&bytes, 0)?;
-    file.set_len(bytes.len() as u64)
+    file.set_len(bytes.len() as u64)?;
+    flush(file)
+}
+
+/// Put a record on the disk. A new claim is flushed before it is named:
+/// otherwise a power cut can keep the name and lose the bytes, and nobody may
+/// take over an empty record.
+fn flush(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    ON_FLUSH.with_borrow(|observe| {
+        if let Some(observe) = observe {
+            observe(file);
+        }
+    });
+    match file.sync_all() {
+        // Some network filesystems can't flush, notably with macOS's
+        // F_FULLFSYNC. That is no reason to keep cagents from starting.
+        Err(error)
+            if error.raw_os_error().is_some_and(|code| {
+                [
+                    libc::EINVAL,
+                    libc::ENOSYS,
+                    libc::ENOTSUP,
+                    libc::ENOTTY,
+                    libc::EOPNOTSUPP,
+                ]
+                .contains(&code)
+            }) =>
+        {
+            tracing::debug!(%error, "this filesystem can't flush a saved-data claim");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Sees each record this thread's claims are about to flush.
+    static ON_FLUSH: std::cell::RefCell<Option<Box<dyn Fn(&File)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1093,6 +1209,122 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_record_is_named_with_a_safe_way_out() {
+        let claims = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new();
+        let _lease = runtime.hold();
+        let daemon = claims.path().join(DAEMON_CLAIM);
+        let window = claims.path().join("window.primary.lock");
+        // What a power cut left behind.
+        for path in [&daemon, &window] {
+            drop(owned_lock(path, libc::LOCK_EX).unwrap());
+        }
+        let claim_daemon =
+            || claim_daemon_state_in(claims.path(), &runtime.lock, None, Claimant::Daemon);
+        let claim_window = || claim_window_state_in(claims.path(), "primary", &runtime.lock);
+        for (refusal, path) in [
+            (refusal_of(claim_daemon()), &daemon),
+            (
+                served_elsewhere(&daemon, &runtime.lock).unwrap().unwrap(),
+                &daemon,
+            ),
+            (refusal_of(claim_window()), &window),
+        ] {
+            let message = refusal.to_string();
+            assert!(message.contains(path.to_str().unwrap()), "{message}");
+            let stop = message.find("First close every cagents window").unwrap();
+            assert!(stop < message.find("Then move").unwrap(), "{message}");
+            // Stopping the service ends running chats, and a window's record
+            // guards only its layout.
+            let window = refusal.claimant == Claimant::Window;
+            assert_eq!(message.contains("daemon stop"), !window, "{message}");
+            assert_eq!(message.contains("saved layout. "), window, "{message}");
+        }
+
+        // Following it opens the saved work again.
+        for path in [&daemon, &window] {
+            fs::rename(path, path.with_extension("moved")).unwrap();
+        }
+        drop(claim_daemon().unwrap());
+        drop(claim_window().unwrap());
+
+        // Somebody holds the record: nobody is told to move it.
+        fs::write(&daemon, b"").unwrap();
+        let _holder = owned_lock(&daemon, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        assert_eq!(served_elsewhere(&daemon, &runtime.lock).unwrap(), None);
+        let held = refusal_of(acquire(
+            &daemon,
+            record(&runtime.lock, None).unwrap(),
+            Claimant::Daemon,
+            Duration::ZERO,
+        ));
+        assert_eq!(held.record_fault, None);
+    }
+
+    #[test]
+    fn a_held_record_that_cannot_be_opened_is_never_offered_for_moving() {
+        let claims = tempfile::tempdir().unwrap();
+        let (serving, other) = (Runtime::new(), Runtime::new());
+        let _lease = serving.hold();
+        let _claim =
+            claim_daemon_state_in(claims.path(), &serving.lock, None, Claimant::Daemon).unwrap();
+        let _other_lease = other.hold();
+        let path = claims.path().join(DAEMON_CLAIM);
+        let refusals = || {
+            [
+                served_elsewhere(&path, &other.lock).unwrap().unwrap(),
+                refusal_of(claim_daemon_state_in(
+                    claims.path(),
+                    &other.lock,
+                    None,
+                    Claimant::Daemon,
+                )),
+            ]
+        };
+
+        // As a restore or a recursive chmod leaves it.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        for refusal in refusals() {
+            let message = refusal.to_string();
+            assert!(message.contains(path.to_str().unwrap()), "{message}");
+            assert!(message.contains("only you can read and write"), "{message}");
+            assert!(!message.contains("move"), "{message}");
+        }
+
+        // Following it finds the daemon that has the data.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        for refusal in refusals() {
+            assert!(refusal.served_elsewhere());
+            assert_eq!(refusal.pid(), Some(process::id()));
+        }
+    }
+
+    #[test]
+    fn a_folder_at_fault_is_not_reported_as_a_bad_record() {
+        let data = tempfile::tempdir().unwrap();
+        let claims = data.path().join(CLAIMS_DIRECTORY);
+        fs::write(&claims, "a file where the folder belongs").unwrap();
+        let runtime = Runtime::new();
+        let _lease = runtime.hold();
+        let path = claims.join(DAEMON_CLAIM);
+        for refusal in [
+            // A window and a launcher look here before anything prepares the
+            // folder.
+            served_elsewhere(&path, &runtime.lock).unwrap().unwrap(),
+            refusal_of(acquire(
+                &path,
+                record(&runtime.lock, None).unwrap(),
+                Claimant::Daemon,
+                Duration::ZERO,
+            )),
+        ] {
+            assert!(!refusal.served_elsewhere());
+            let message = refusal.to_string();
+            assert!(!message.contains(DAEMON_CLAIM), "{message}");
+        }
+    }
+
+    #[test]
     fn a_persistent_empty_claim_refuses_a_different_runtime() {
         let claims = tempfile::tempdir().unwrap();
         let (last, next) = (Runtime::new(), Runtime::new());
@@ -1205,6 +1437,40 @@ mod tests {
         );
         assert_eq!(read_path(&claim).unwrap(), Some(claim_record.clone()));
         acquire(&claim, claim_record, Claimant::Daemon, Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn a_claim_is_flushed_before_it_is_named_and_after_each_rewrite() {
+        let claims = tempfile::tempdir().unwrap();
+        let path = claims.path().join(DAEMON_CLAIM);
+        let runtime = Runtime::new();
+        let _lease = runtime.hold();
+        let flushed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        ON_FLUSH.set(Some(Box::new({
+            let flushed = flushed.clone();
+            move |file: &File| {
+                let record = read(file).expect("a whole record is flushed");
+                flushed
+                    .borrow_mut()
+                    .push((path.exists(), record.host_session.unwrap()));
+            }
+        })));
+        for session in ["first", "second"] {
+            drop(
+                claim_daemon_state_in(
+                    claims.path(),
+                    &runtime.lock,
+                    Some(session),
+                    Claimant::Daemon,
+                )
+                .unwrap(),
+            );
+        }
+        ON_FLUSH.set(None);
+        assert_eq!(
+            *flushed.borrow(),
+            [(false, "first".to_owned()), (true, "second".to_owned())]
+        );
     }
 
     #[test]

@@ -143,10 +143,15 @@ would have started such a daemon shows that error instead. An update keeps the
 claim for its successor without handing over another descriptor: the updater
 holds the outgoing daemon's lease, and the successor inherits it. A daemon that
 can't take the claim for any other reason, such as a read-only data directory,
-starts without it and logs a warning. A window
-claims its own saved window the same way, so a window in another session cannot
-open it twice; a new window there takes the next free one. Closed fresh device
-windows can be [archived during offline maintenance](persistence.md#retiring-closed-device-windows).
+starts without it and logs a warning. When the record itself is damaged,
+nobody can tell whether the saved data is free, so cagents refuses to start and
+names the file. Move that file away only once no window, background service or
+update is running on this data in any session; the next start writes a new one.
+For a window's own record it is enough that no window or update is running. A
+record that can't be opened may still be held: restore its owner and mode
+(`0600`) instead of moving it. A window claims its own saved window the same
+way, so a window in another session cannot open it twice; a new window there
+takes the next free one. Closed fresh device windows can be [archived during offline maintenance](persistence.md#retiring-closed-device-windows).
 
 Each window holds an exclusive slot lease and its own session database, and a
 shared compatibility fence excludes older single-window UIs. Startup rejects an
@@ -877,6 +882,10 @@ that predate the declaration. An update that takes the fence while a window
 is waiting therefore still opens the update progress window. A standalone
 editor does not wait: while a daemon is starting it opens without its folders
 and says they cannot be opened safely yet.
+
+The other way round, a window that is still opening shares the fence until it
+has its lease. A starting daemon waits up to five seconds for such windows, and
+ends at once when an update or another admission holds the fence.
 
 An incompatible window, or an older window without this capability, refuses
 startup before socket or daemon state changes. Close that window through the
