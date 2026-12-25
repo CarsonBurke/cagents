@@ -92,6 +92,9 @@ pub(super) enum NoticeKey {
     WorktreeDelete(crate::model::WorktreeId),
     /// Fetching into this exact worktree identity.
     GitFetch(ActiveWorktreeKey),
+    /// Staging or unstaging in this exact worktree identity, which worked.
+    /// The next one withdraws it, so that its own result is announced too.
+    GitIndex(ActiveWorktreeKey),
     /// Pulling into this exact worktree identity.
     GitPull(ActiveWorktreeKey),
     /// Returning this chat to a terminal, or saving that it did.

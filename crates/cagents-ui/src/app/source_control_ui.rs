@@ -482,7 +482,21 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         };
         let kind = mutation.queue.behind.unwrap_or(mutation.kind);
-        let fetched = kind == MutationKind::Fetch && report.is_none();
+        // What it changed may be out of sight, or nothing at all.
+        let done = match kind {
+            _ if report.is_some() => None,
+            MutationKind::Fetch => Some("Fetched the remote’s commits"),
+            MutationKind::Commit if committed => Some("Committed your changes"),
+            MutationKind::Push => Some("Pushed your branch"),
+            _ => None,
+        };
+        // Of several clicked in turn, the last.
+        let indexed = match mutation.kind {
+            _ if report.is_some() || mutation.queue.questioned => None,
+            MutationKind::Stage => Some("Staged the changes"),
+            MutationKind::Unstage => Some("Unstaged the changes"),
+            _ => None,
+        };
         // Otherwise "Cancelling…" would end as if it had been cancelled.
         let outran_cancel = match kind {
             _ if report.is_some() || !mutation.cancellation.is_cancelled() => None,
@@ -578,14 +592,15 @@ impl Cagents {
             // captured here, so the other Git actions keep their notices.
             self.resolve_notice(notice_key);
         }
-        if fetched {
-            // It may have found nothing, and then nothing else would change.
-            self.status = Some(TransientNotice::success(
-                Raised::Asked,
-                "Fetched the remote’s commits",
-            ));
-        } else if let Some(notice) = outran_cancel {
+        if let Some(notice) = outran_cancel {
             self.status = Some(TransientNotice::warning(Raised::Asked, notice));
+        } else if let Some(done) = done {
+            self.status = Some(TransientNotice::success(Raised::Asked, done));
+        } else if let Some(indexed) = indexed {
+            self.status = Some(
+                TransientNotice::success(Raised::Asked, indexed)
+                    .with_key(NoticeKey::GitIndex(key.clone())),
+            );
         }
         // Navigation does not cancel Git. Only this exact completion
         // releases the worktree, then the index is read afresh.

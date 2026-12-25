@@ -102,7 +102,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::CancelDiscard
         | SidebarAction::DismissDiscardUndo { .. }
         | SidebarAction::CancelGitConfirmation
-        | SidebarAction::CancelPublish
+        | SidebarAction::CancelPublish { .. }
         // Source control asks the device's Git through the device's daemon,
         // and a change opens in an editor pane on the device's checkout, so
         // the Changes panel works as a local one does.

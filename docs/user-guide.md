@@ -398,6 +398,11 @@ Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
 remembers the order and which sections are expanded.
 
+Opened beside a pane with **Alt+I**, the inspector leaves you typing where you
+were. Press **Tab** next to go into it. A terminal keeps **Tab** for its program,
+and so does an editor that indents with it. **Escape** goes back to the pane and
+leaves the inspector open; **Alt+I** closes it and goes back too.
+
 Drag the inspector's edge to change its width, or double-click it for the default.
 Drag it well past its narrowest to close it. While the edge has focus, the
 left and right arrow keys move it. In a pane too narrow to show both, the inspector
@@ -462,12 +467,18 @@ the first one there is to review.
 What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
 you were on, and the next file is still the one that followed it, also when you
-come back to it with **Back**. If the commit is amended or rebased, the diff goes
-on to the new one, and if it is undone, back to the staged or unstaged change. It
-says **Not on this branch** while the branch that's checked out doesn't have the
-commit, as after a switch to another one or while a rebase waits for a conflict
-to be resolved. A file opened from **Branch** goes on to the branch's new commits.
-If the change is discarded, the pane says **No changes left**.
+come back to it with **Back**. To unstage it, open the file from **Staged**. If the
+commit is amended or rebased, the diff goes on to the new one, and if it is undone,
+back to the staged or unstaged change. It says **Not on this branch** while the
+branch that's checked out doesn't have the commit, as after a switch to another one
+or while a rebase waits for a conflict to be resolved. A file opened from
+**Branch** goes on to the branch's new commits. If the change is discarded, the
+pane says **No changes left**.
+
+To stage, unstage or revert one change of a file from the keyboard, move the
+caret to it and open the diff's menu with the Menu key or **Shift+F10**. For
+some of its lines, select them and press **Space** or **Delete**. The caret then
+moves on to the next change.
 
 The Source control, Files and Search views:
 
@@ -602,6 +613,8 @@ or submit a review until GitHub answers again.
   previous change, and past a file's last or first change to the file after or
   before it. A comment you are still writing stays with its file, and **Go to it**
   beneath the files leads back.
+- In the list, the up and down arrow keys move between files. **Enter** opens one
+  and goes to its diff, and **Escape** there comes back to its row.
 - The file toolbar switches between tree and flat lists, hides viewed files,
   and jumps to the next unviewed file. Each file shows its comments and
   unresolved discussions.
@@ -621,7 +634,10 @@ the review control.
 Comment where the feedback belongs:
 
 - **A line:** click a diff line number. Shift-click another line on the same
-  side to select an inclusive range.
+  side to select an inclusive range. From the keyboard, move the caret to the
+  line, or select several with **Shift** and the arrow keys, then choose
+  **Comment on this line** or **Comment on selected lines** in the diff's menu,
+  which the Menu key or **Shift+F10** opens.
 - **A file:** use the comment button in the file toolbar. The discussion opens
   above the file's first diff row.
 - **The pull request:** open **Review** under the title and write a comment
@@ -1999,7 +2015,8 @@ the moment an alert is sent can lose or repeat it.
   the selected lines; in the staged comparison it unstages them. **Revert**, or
   **Delete**, takes only those changes out of the file, and Undo brings them
   back. In a split diff a row counts with both its lines. A new or deleted file
-  is staged whole.
+  is staged whole. **Stage this change** and **Revert this change** take the
+  whole change that the lines are part of.
 - **Ask about these lines** puts the selected lines, and where they
   are, in the message box of a chat: the one whose change you are looking at, else one
   known to have worked on that branch or pull request, else one you used in the same

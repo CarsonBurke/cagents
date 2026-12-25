@@ -10856,6 +10856,26 @@ mod repository_clone_navigation {
         .expect("actual clone file worker and application callbacks finish");
     }
 
+    /// Runs `task` on `card`'s runtime alone, without what the application
+    /// does after each of its updates.
+    async fn settle_runtime(app: &mut Cagents, card: CardId, task: iced::Task<RepositoryAction>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut pending = VecDeque::from([task]);
+            while let Some(task) = pending.pop_front() {
+                let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                    continue;
+                };
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(action) = action {
+                        pending.push_back(repository_runtime_mut(app, card).update(action));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the pane's reads finish");
+    }
+
     /// Binds the sidebar to the fixture worktree, as selecting it does.
     fn bind_sidebar(app: &mut Cagents, fixture: &Fixture, card: CardId) -> ActiveWorktreeKey {
         let project = runtime(app, card).descriptor.project;
@@ -11227,6 +11247,10 @@ mod repository_clone_navigation {
         let action = app.diff_review(card, &chords).action.unwrap();
         assert_eq!(action.label, "Stage file");
         assert!(action.message.is_none());
+        assert_eq!(
+            action.disabled_reason.as_deref(),
+            Some("These changes are staged now. To unstage them, open the file from Staged")
+        );
         let task = app.update(Message::ReviewFinishFile { card });
         settle(&mut app, task).await;
         assert_eq!(
@@ -11628,6 +11652,33 @@ mod repository_clone_navigation {
         assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
         assert!(app.input_focus.reviewed.is_none(), "it returns once");
 
+        // Its change is discarded: with the keyboard in it that is back on
+        // the row, once Git has said so, and from anywhere else it stays
+        // where it is.
+        for held in [false, true] {
+            let task = app.update(open("current.txt"));
+            settle(&mut app, task).await;
+            if held {
+                repository_widget::test_support::hold_diff_keyboard(runtime(&app, card));
+            }
+            git(&fixture, &["checkout", "--", "current.txt"]);
+            let refresh = repository_runtime_mut(&mut app, card).refresh_after_mutation(card);
+            settle_runtime(&mut app, card, refresh).await;
+            assert!(runtime(&app, card).diff_focus_target(card).is_none());
+            let offer = app.settle_diff_keyboard();
+            assert_eq!(iced::runtime::task::into_stream(offer).is_some(), held);
+            assert!(app.input_focus.reviewed.is_some());
+            if held {
+                let finished = |card| Message::BranchUi(branch_ui::Action::DiffFinished(card));
+                drop(app.update(finished(None)));
+                assert!(app.input_focus.reviewed.is_some(), "it is elsewhere");
+                let task = app.update(finished(Some(card)));
+                assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
+                assert!(app.input_focus.reviewed.is_none());
+            }
+            std::fs::write(fixture.root.join("current.txt"), "changed\n").unwrap();
+        }
+
         let task = app.update(open("current.txt"));
         settle(&mut app, task).await;
         stage("current.txt");
@@ -11649,6 +11700,23 @@ mod repository_clone_navigation {
             focused_file(&app, task),
             row("other.txt", ChangeArea::Staged)
         );
+
+        // Staged while the keyboard is in its text, the change is still on
+        // screen to read, so the keyboard stays.
+        std::fs::write(fixture.root.join("current.txt"), "again\n").unwrap();
+        read(&mut app);
+        let task = app.update(open("current.txt"));
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+        assert!(app.input_focus.reviewed.is_some());
+        repository_widget::test_support::hold_diff_keyboard(repository_runtime_mut(&mut app, card));
+        stage("current.txt");
+        read(&mut app);
+        let refresh = repository_runtime_mut(&mut app, card).refresh_after_mutation(card);
+        settle(&mut app, repository_task(refresh)).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::HeadToIndex);
+        assert!(runtime(&app, card).diff_focus_target(card).is_some());
+        assert!(app.input_focus.reviewed.is_some(), "it stays in the text");
     }
 
     /// A search of the worktree's files from a pane's inspector, a match gone
@@ -15135,11 +15203,12 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
     source_control_mutated(&mut app, &key, retry, report, committed);
     assert!(!app.notices.has(notice_key));
     assert!(source_control(&app).error.is_none());
-    assert_eq!(app.notices.len(), 1);
-    assert_eq!(
-        app.notices.recent().next().unwrap().notice.message,
-        "Unrelated report"
-    );
+    let said: Vec<_> = app
+        .notices
+        .recent()
+        .map(|entry| entry.notice.message.clone())
+        .collect();
+    assert_eq!(said, ["Committed your changes", "Unrelated report"]);
 }
 
 #[test]
@@ -15177,6 +15246,11 @@ fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
         let id = app.begin_mutation(&key, *kind, None).unwrap();
         source_control_mutated(&mut app, &key, id, None, false);
         assert!(!app.notices.has(notice.clone()));
+        // The panel may have nothing left to show for a push.
+        if *kind == MutationKind::Push {
+            let said = &app.notices.recent().next().unwrap().notice;
+            assert_eq!(said.message, "Pushed your branch");
+        }
         for (_, _, later) in &kinds[position + 1..] {
             assert!(app.notices.has(later.clone()), "another action's stays");
         }
@@ -15418,10 +15492,11 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
                 .contains_key(&key.canonical_path)
         );
         assert!(source_control(&app).error.is_none());
-        assert_eq!(app.notices.len(), 1);
+        let said: Vec<_> = app.notices.recent().collect();
+        assert_eq!(said.len(), 2);
+        assert_eq!(said[0].notice.message, "Staged the changes");
         assert_eq!(
-            app.notices.recent().next().unwrap(),
-            &original,
+            said[1], &original,
             "Stage(B) success does not resolve Stage(A)'s failure or uncertainty"
         );
     }

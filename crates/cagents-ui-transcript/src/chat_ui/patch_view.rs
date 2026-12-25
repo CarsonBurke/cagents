@@ -785,6 +785,9 @@ impl PatchModel {
             | DiffTextCommand::RevertLines
             | DiffTextCommand::OpenInEditor
             | DiffTextCommand::AskAgent
+            | DiffTextCommand::Comment
+            | DiffTextCommand::StageChange
+            | DiffTextCommand::RevertChange
             | DiffTextCommand::SelectAll
             | DiffTextCommand::Find => None,
         }
@@ -1067,7 +1070,8 @@ impl PatchModel {
             DiffTextCommand::SelectAll,
             None,
         )]);
-        text_menu(groups, &|command| on_event(Event::Text(command)))
+        // Nothing here is staged or reverted.
+        text_menu(groups, false, &|command| on_event(Event::Text(command)))
     }
 }
 
