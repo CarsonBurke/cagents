@@ -3614,7 +3614,7 @@ impl Claude {
                     if self.can_recover_idle_prompt() {
                         if exact_command
                             || self.turn_start.is_confirmed()
-                            || matches!(self.interruption, Some(StopProgress::Accepted { .. }))
+                            || self.interruption == Some(StopProgress::Accepted)
                             || self.turn_prompt_received
                             || self
                                 .turn_prompt
