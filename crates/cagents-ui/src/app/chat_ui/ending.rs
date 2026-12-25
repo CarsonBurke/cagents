@@ -633,11 +633,14 @@ mod tests {
             distinct: true,
             sending: crate::model::MessageSending {
                 key,
-                service: Some(crate::model::HostSessionProof {
-                    host_session_id: "first-host".into(),
-                    boot_id: "first".into(),
-                    host_incarnation: "first-incarnation".into(),
-                }),
+                service: Some(
+                    crate::model::HostSessionProof {
+                        host_session_id: "first-host".into(),
+                        boot_id: "first".into(),
+                        host_incarnation: "first-incarnation".into(),
+                    }
+                    .into(),
+                ),
                 lost: false,
             },
             earlier: Vec::new(),
