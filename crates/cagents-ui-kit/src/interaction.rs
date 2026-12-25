@@ -79,6 +79,8 @@ pub use second_press::closes_whole;
 #[cfg(any(test, feature = "test-support"))]
 pub use second_press::outwait_double_click;
 mod keycap;
+#[cfg(any(test, feature = "test-support"))]
+pub use keycap::printed_here;
 pub use keycap::{
     CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height, spoken_chords,
 };

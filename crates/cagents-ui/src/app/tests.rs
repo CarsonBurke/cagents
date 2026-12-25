@@ -2302,6 +2302,15 @@ impl KeyPress {
     }
 }
 
+/// What the default chords for a pane's own commands, such as showing its
+/// inspector or going to the next change, are held with.
+pub(in crate::app) fn pane_command_modifiers() -> keyboard::Modifiers {
+    match settings::ShortcutPlatform::CURRENT {
+        settings::ShortcutPlatform::Linux => keyboard::Modifiers::ALT,
+        settings::ShortcutPlatform::MacOs => keyboard::Modifiers::LOGO | keyboard::Modifiers::ALT,
+    }
+}
+
 /// A headless `cosmic::Renderer`. With no graphics device it falls back
 /// to tiny-skia, which needs neither a device nor a surface.
 pub(super) fn headless_renderer() -> cosmic::Renderer {
@@ -8914,10 +8923,7 @@ fn the_inspector_shortcut_toggles_the_focused_pane_and_honors_bindings_and_modal
             .repeat(repeat)
             .event()
     };
-    let default = match settings::ShortcutPlatform::CURRENT {
-        settings::ShortcutPlatform::Linux => keyboard::Modifiers::ALT,
-        settings::ShortcutPlatform::MacOs => keyboard::Modifiers::LOGO | keyboard::Modifiers::ALT,
-    };
+    let default = pane_command_modifiers();
     for captured in [false, true] {
         for custom in [false, true] {
             let mut app = context_inspector_test_app(true);
@@ -12147,7 +12153,7 @@ mod repository_clone_navigation {
 
         let press = |character: &str, repeat: bool| {
             KeyPress::character(character)
-                .modifiers(keyboard::Modifiers::ALT)
+                .modifiers(pane_command_modifiers())
                 .repeat(repeat)
                 .message(false)
         };
@@ -12857,7 +12863,7 @@ mod repository_clone_navigation {
         std::fs::write(fixture.root.join("new.txt"), "new\n").unwrap();
         read(&mut app);
         let mut chord = KeyPress::character("S")
-            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
+            .modifiers(keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT);
         chord.repeat = true;
         let task = app.update(chord.message(false));
         finish(&mut app, task).await;
