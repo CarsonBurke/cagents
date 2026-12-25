@@ -125,11 +125,13 @@ impl<E: ProcessExecutor> GitHubService<E> {
     /// signed in to it and, when it is, its sidebar's pull requests with
     /// their checks. A `revalidate` read, which a refresh makes, reuses what
     /// the last one resolved, and keeps its listing when GitHub says, for
-    /// free, that nothing changed.
+    /// free, that nothing changed. Failing pull requests from `checked_out`
+    /// branches have their checks read before others.
     pub fn read_repository(
         &self,
         checkout: &Path,
         remotes: &[crate::git::RemoteRecord],
+        checked_out: &[&str],
         revalidate: bool,
         cancellation: &CancellationToken,
     ) -> RepositoryRead {
@@ -149,8 +151,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 let (_, authenticated) = resolved.insert((key.clone(), false));
                 let validator = match self.sidebar_probe(&key, reuse, cancellation) {
                     // The probe was answered as this account, so it is signed in.
-                    SidebarProbe::Unchanged(listed) => {
+                    SidebarProbe::Unchanged(mut listed) => {
                         *authenticated = true;
+                        self.refresh_listed_checks(
+                            &key,
+                            &mut listed.pull_requests,
+                            checked_out,
+                            REFRESH_CHECKS_WAIT,
+                            cancellation,
+                        );
                         return Ok(GitHubAvailability::ready(key, listed));
                     }
                     SidebarProbe::Read(validator) => validator,
@@ -170,6 +179,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     &key,
                     validator,
                     SIDEBAR_PULL_REQUEST_LIMIT,
+                    checked_out,
                     cancellation,
                 ) {
                     Ok(listed) => return Ok(GitHubAvailability::ready(key, listed)),
@@ -496,7 +506,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
     /// read it. A pull request's `updatedAt` moves with pushes, reviews,
     /// review requests, comments, edits, merges and closes, but not with its
     /// checks, so a listing whose checks are settling is read again anyway,
-    /// as is one `RELIST_AFTER` old. Without `reuse` the listing is read
+    /// as is one `RELIST_AFTER` old, or one whose passing checks another read
+    /// has since found otherwise. Without `reuse` the listing is read
     /// regardless, and the probe supplies the validator the next compares
     /// with.
     pub fn sidebar_probe(
@@ -564,15 +575,17 @@ impl<E: ProcessExecutor> GitHubService<E> {
             REFUSED_FOR,
             cancellation,
         ) {
-            ProbeOutcome::NotModified(state) => match current {
-                Some(mut listed) => {
-                    if let Some(read) = &mut listed.read {
-                        read.at_unix_ms = read.at_unix_ms.max(unix_ms());
+            ProbeOutcome::NotModified(state) => {
+                match current.filter(|listed| !passing_checks_changed(&key, listed)) {
+                    Some(mut listed) => {
+                        if let Some(read) = &mut listed.read {
+                            read.at_unix_ms = read.at_unix_ms.max(unix_ms());
+                        }
+                        return SidebarProbe::Unchanged(listed);
                     }
-                    return SidebarProbe::Unchanged(listed);
+                    None => (state.into_etag(), true),
                 }
-                None => (state.into_etag(), true),
-            },
+            }
             ProbeOutcome::Modified {
                 state, signed_in, ..
             } => (state.into_etag(), signed_in),
@@ -593,12 +606,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
         })
     }
 
-    /// The open page and recent history, kept with `validator`.
+    /// The open page and recent history, kept with `validator`. See
+    /// [`Self::read_repository`] for `checked_out`.
     pub fn sidebar_listing(
         &self,
         repository: &GitHubRepoKey,
         validator: SidebarValidator,
         limit: u16,
+        checked_out: &[&str],
         cancellation: &CancellationToken,
     ) -> Result<SidebarListing, GitHubError> {
         let at = Instant::now();
@@ -609,9 +624,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let settling = checks_settling(&pull_requests);
         // An open row GitHub calls failing has its checks listed, in a short
         // read of their own, since that can be over one a later run replaced.
-        self.list_failing_checks(
+        self.list_failing_checks_first(
             repository,
             &mut pull_requests,
+            checked_out,
             REFRESH_CHECKS_WAIT,
             cancellation,
         );
@@ -669,7 +685,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 now_unix,
                 REPOSITORY_FOR.as_secs(),
             );
-            super::record_discovered_pull_requests(repository, pull_requests.iter(), cancellation);
+            super::record_discovered_pull_requests(
+                repository,
+                pull_requests.iter(),
+                at_unix_ms / 1000,
+                cancellation,
+            );
         }
         Ok(SidebarListing {
             pull_requests,
@@ -719,6 +740,52 @@ impl<E: ProcessExecutor> GitHubService<E> {
     }
 }
 
+/// Whether another read, such as a page's or the daemon's, has since found
+/// checks that `listed` shows as passed running or failed, as when they are
+/// run again. [`GitHubService::refresh_listed_checks`] reads those it lists
+/// one by one.
+fn passing_checks_changed(key: &ListingKey, listed: &SidebarListing) -> bool {
+    use crate::work::CheckOutcome;
+    let (Some(credential), Some(read), Some(root)) =
+        (key.0.as_deref(), listed.read, polling::shared_root())
+    else {
+        return false;
+    };
+    let shared = listed
+        .pull_requests
+        .iter()
+        .filter(|row| {
+            row.state.0 == "OPEN"
+                && row.checks_read_at.is_none()
+                && row.check_outcome() == Some(CheckOutcome::Passing)
+        })
+        .filter_map(|row| {
+            Some(repo_cache::branch_head_fingerprint(
+                credential,
+                &key.1,
+                &row.head_repository_key()?,
+                &row.head_ref_name,
+                &row.head_ref_oid,
+            ))
+        })
+        .collect::<Vec<_>>();
+    repo_cache::lookup_branch_heads(&root, &shared, polling::now())
+        .into_iter()
+        .flatten()
+        .filter(|since| since.recorded_at.saturating_mul(1000) > read.at_unix_ms)
+        .filter_map(|since| since.pull_request)
+        .any(|row| {
+            // GitHub's verdict can pass over a check that failed.
+            row.status_check_state
+                .as_ref()
+                .is_none_or(|verdict| verdict.0 != "SUCCESS")
+                && matches!(
+                    row.check_outcome(),
+                    Some(CheckOutcome::Pending | CheckOutcome::Failing | CheckOutcome::Cancelled)
+                )
+        })
+}
+
 /// The repository's most recently updated issue or pull request, whose
 /// validator moves with a change to any of them.
 pub(super) fn unix_ms() -> u64 {
@@ -756,6 +823,9 @@ mod tests {
         owner: &'static str,
         etag: Mutex<&'static str>,
         checks: Mutex<&'static str>,
+        /// What GitHub says of merging once the cancelled check's later run
+        /// passed. `None` while that still runs.
+        rerun: Mutex<Option<&'static str>>,
         /// How the probe fails, if it does: a status line.
         fails: Mutex<Option<&'static str>>,
         resolution_error: Mutex<Option<&'static str>>,
@@ -775,6 +845,7 @@ mod tests {
                 owner,
                 etag: Mutex::new("W/\"1\""),
                 checks: Mutex::new("SUCCESS"),
+                rerun: Mutex::default(),
                 fails: Mutex::default(),
                 resolution_error: Mutex::default(),
                 rate_limit: Mutex::new(5000),
@@ -835,7 +906,8 @@ mod tests {
                 .any(|argument| argument.starts_with("query=query CagentsNumbered("))
             {
                 self.calls.lock().unwrap().push("checks");
-                // A cancelled check whose replacement is still running.
+                // A cancelled check and its replacement.
+                let rerun = *self.rerun.lock().unwrap();
                 let run = |status: &str, conclusion: Option<&str>, minute: u8| {
                     serde_json::json!({
                         "__typename": "CheckRun", "name": "test", "status": status,
@@ -854,14 +926,17 @@ mod tests {
                     "updatedAt": "2026-01-01T00:00:00Z",
                     "url": format!("https://github.com/{}/repo/pull/1", self.owner),
                     "headRepository": {"name": "repo", "owner": {"login": self.owner}},
-                    "mergeStateStatus": "UNSTABLE",
+                    "mergeStateStatus": rerun.unwrap_or("UNSTABLE"),
                     "commits": {"nodes": [{"commit": {"statusCheckRollup": {
                         "state": "FAILURE",
                         "contexts": {
                             "totalCount": 2,
                             "nodes": [
                                 run("COMPLETED", Some("CANCELLED"), 1),
-                                run("IN_PROGRESS", None, 2),
+                                match rerun {
+                                    Some(_) => run("COMPLETED", Some("SUCCESS"), 2),
+                                    None => run("IN_PROGRESS", None, 2),
+                                },
                             ],
                             "pageInfo": {"hasNextPage": false, "endCursor": null},
                         },
@@ -920,7 +995,7 @@ mod tests {
             let listed = match service.sidebar_probe(&repository, reuse, &cancellation) {
                 SidebarProbe::Unchanged(listed) => listed,
                 SidebarProbe::Read(validator) => service
-                    .sidebar_listing(&repository, validator, 50, &cancellation)
+                    .sidebar_listing(&repository, validator, 50, &[], &cancellation)
                     .unwrap(),
             };
             assert_eq!(listed.pull_requests.len(), 1);
@@ -976,7 +1051,7 @@ mod tests {
             answered: true,
         };
         service
-            .sidebar_listing(&repository, validator, 50, &cancellation)
+            .sidebar_listing(&repository, validator, 50, &[], &cancellation)
             .unwrap();
         assert!(!lock(&LISTINGS).read.contains_key(&other));
     }
@@ -995,7 +1070,7 @@ mod tests {
             let listed = match service.sidebar_probe(&repository, reuse, &cancellation) {
                 SidebarProbe::Unchanged(listed) => listed,
                 SidebarProbe::Read(validator) => service
-                    .sidebar_listing(&repository, validator, 50, &cancellation)
+                    .sidebar_listing(&repository, validator, 50, &[], &cancellation)
                     .unwrap(),
             };
             assert_eq!(
@@ -1026,6 +1101,7 @@ mod tests {
             let read = service.read_repository(
                 Path::new("/sidebar-sign-in/checkout"),
                 &remotes,
+                &[],
                 false,
                 &cancellation,
             );
@@ -1088,6 +1164,7 @@ mod tests {
         let before = GitHubService::new("gh", Forge::owned_by("sidebar-renamed")).read_repository(
             checkout,
             &remotes,
+            &[],
             false,
             &cancellation,
         );
@@ -1099,7 +1176,7 @@ mod tests {
         let forge = Forge::owned_by("sidebar-moved");
         let service = GitHubService::new("gh", Arc::new(Renamed(forge.clone())));
         let refresh = || {
-            let read = service.read_repository(checkout, &remotes, true, &cancellation);
+            let read = service.read_repository(checkout, &remotes, &[], true, &cancellation);
             assert!(
                 matches!(read.availability, GitHubAvailability::Ready { .. }),
                 "{:?}",
@@ -1336,6 +1413,132 @@ mod tests {
         );
     }
 
+    /// GitHub dates no change when a pull request that passed comes to wait
+    /// for a required check, which its page shows once it lists them again.
+    #[test]
+    fn an_unchanged_listing_shows_what_its_checks_come_to_since() {
+        use crate::work::CheckOutcome;
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gh-cache");
+        let _restore = Restore(polling::set_test_shared_root(Some(root.clone())));
+
+        let forge = Forge::owned_by("kept-listing");
+        *forge.checks.lock().unwrap() = "FAILURE";
+        *forge.rerun.lock().unwrap() = Some("CLEAN");
+        let service = GitHubService::new("gh", forge.clone());
+        let remotes = [crate::git::RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some("https://github.com/kept-listing/repo.git".into()),
+            push_url: None,
+            gh_resolved: None,
+        }];
+        let read = |revalidate| {
+            let read = service.read_repository(
+                Path::new("/kept-listing/checkout"),
+                &remotes,
+                &["b"],
+                revalidate,
+                &CancellationToken::new(),
+            );
+            let GitHubAvailability::Ready { pull_requests, .. } = read.availability else {
+                panic!("{:?}", read.availability);
+            };
+            let calls = std::mem::take(&mut *forge.calls.lock().unwrap());
+            (pull_requests[0].0.check_outcome().unwrap(), calls)
+        };
+        assert_eq!(
+            read(false),
+            (
+                CheckOutcome::Passing,
+                vec!["resolve", "probe", "listing", "checks"]
+            )
+        );
+        *forge.rerun.lock().unwrap() = Some("BLOCKED");
+        // Only just listed, they aren't asked for again yet.
+        assert_eq!(read(true), (CheckOutcome::Passing, vec!["probe"]));
+        let path = root.join("numbered-items.json");
+        let mut cache: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for entry in cache["entries"].as_object_mut().unwrap().values_mut() {
+            entry["recorded_at"] = (polling::now() - 150).into();
+        }
+        std::fs::write(&path, cache.to_string()).unwrap();
+        assert_eq!(read(true), (CheckOutcome::Pending, vec!["probe", "checks"]));
+        assert_eq!(read(true), (CheckOutcome::Pending, vec!["probe"]));
+    }
+
+    /// GitHub blocks a pull request while a required check runs again, and
+    /// dates no change. Once its page has shown the check as pending, the
+    /// sidebar doesn't keep showing that it passed.
+    #[test]
+    fn an_unchanged_listing_is_read_again_once_a_page_shows_its_checks_running() {
+        use crate::work::CheckOutcome;
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _restore = Restore(polling::set_test_shared_root(Some(
+            dir.path().join("gh-cache"),
+        )));
+
+        let forge = Forge::owned_by("rerun-listing");
+        let service = GitHubService::new("gh", forge.clone());
+        let repository = GitHubRepoKey::new("github.com", None, "rerun-listing", "repo").unwrap();
+        let cancellation = CancellationToken::new();
+        let remotes = [crate::git::RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some("https://github.com/rerun-listing/repo.git".into()),
+            push_url: None,
+            gh_resolved: None,
+        }];
+        let read = |revalidate| {
+            let read = service.read_repository(
+                Path::new("/rerun-listing/checkout"),
+                &remotes,
+                &["b"],
+                revalidate,
+                &cancellation,
+            );
+            let GitHubAvailability::Ready { pull_requests, .. } = read.availability else {
+                panic!("{:?}", read.availability);
+            };
+            let calls = std::mem::take(&mut *forge.calls.lock().unwrap());
+            (pull_requests[0].0.clone(), calls)
+        };
+        let (listed, calls) = read(false);
+        assert_eq!(calls, ["resolve", "probe", "listing"]);
+        assert_eq!(listed.check_outcome(), Some(CheckOutcome::Passing));
+        assert_eq!(read(true).1, ["probe"]);
+
+        *forge.checks.lock().unwrap() = "PENDING";
+        let mut paged = listed;
+        paged.status_check_rollup = Some(
+            serde_json::from_value(serde_json::json!([
+                {"__typename": "StatusContext", "context": "All checks", "state": "PENDING"},
+            ]))
+            .unwrap(),
+        );
+        // Asked for in a later second than the listing was.
+        crate::github::record_discovered_pull_requests(
+            &repository,
+            [&paged],
+            polling::now() + 1,
+            &cancellation,
+        );
+        let (listed, calls) = read(true);
+        assert_eq!(calls, ["probe", "listing"]);
+        assert_eq!(listed.check_outcome(), Some(CheckOutcome::Pending));
+    }
+
     #[test]
     fn cross_process_sidebar_listing_cache_revalidates_with_304_without_graphql() {
         let dir = tempfile::tempdir().unwrap();
@@ -1360,7 +1563,7 @@ mod tests {
         }];
 
         // First window fetches resolution, probe, and GraphQL listing.
-        let first = service.read_repository(checkout, &remotes, false, &cancellation);
+        let first = service.read_repository(checkout, &remotes, &[], false, &cancellation);
         assert!(matches!(
             first.availability,
             GitHubAvailability::Ready { .. }
@@ -1378,7 +1581,7 @@ mod tests {
 
         // Second window reuses cached resolution and revalidates via free 304
         // Not Modified probe — zero GraphQL `resolve` or `listing` calls!
-        let second = service.read_repository(checkout, &remotes, true, &cancellation);
+        let second = service.read_repository(checkout, &remotes, &[], true, &cancellation);
         assert!(matches!(
             second.availability,
             GitHubAvailability::Ready { .. }
