@@ -1364,10 +1364,17 @@ impl From<CompactionOutcome> for CompactionState {
 /// outcome must never be assigned to the agent's currently active run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Update {
-    Started { provider_key: String },
+    Started {
+        provider_key: String,
+    },
     Waiting,
     Resumed,
-    Finished { state: State, result: ResultSummary },
+    /// Every version of cagents keeps this name and `result`'s: a daemon that
+    /// can't read the rest still learns from them that the run ended.
+    Finished {
+        state: State,
+        result: ResultSummary,
+    },
 }
 
 /// Adapter-local evidence. Settlement freezes the result before a deferred

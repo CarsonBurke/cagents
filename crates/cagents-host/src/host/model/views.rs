@@ -6,6 +6,7 @@ use crate::workspace_model::{
 
 pub(in crate::host::model) mod bindings;
 mod compaction;
+pub(super) use compaction::names_directory;
 mod foreign_proof;
 mod resumed_pane;
 pub(super) use resumed_pane::migrate_chat_pane_successions;
@@ -1306,7 +1307,7 @@ impl Registry {
         &self,
         candidates: &std::collections::BTreeSet<crate::model::TerminalId>,
     ) -> Result<std::collections::BTreeSet<crate::model::TerminalId>, String> {
-        terminal_retention::pinned_terminals(&self.db, candidates)
+        terminal_retention::pinned_terminals(&self.db, &self.validated_schema_cookie, candidates)
     }
 
     #[cfg(test)]

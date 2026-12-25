@@ -106,12 +106,20 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    then push the tag to start the release workflow. It leaves
                    the signed release as a draft. Run again after rehearse
                    VERSION --from-draft passes on HOST to publish the draft
-                   and land the next version's pull request. --yes skips
-                   typing the version (docs/releasing.md#signing-in-github-actions).
+                   as a prerelease, which only those who name the version
+                   get. --yes skips typing the version
+                   (docs/releasing.md#signing-in-github-actions).
   publish VERSION  Verify the signed bundle, then push its tag and publish it
-                   on GitHub, after you confirm by typing the version. Then
-                   open and land the pull request that starts the next patch
-                   version on main. Run again after a failure, it resumes.
+                   on GitHub as a prerelease, after you confirm by typing the
+                   version. Run again after a failure, it resumes.
+  offer VERSION --canaries FILE [--yes] [--build-host HOST]
+                   Offer the prerelease VERSION to everybody, once FILE says
+                   that a Linux computer and a Mac updated to it and on from
+                   it (docs/releasing.md#canaries): verify every asset
+                   again, make it the latest release, then open and land the
+                   pull request that starts the next patch version on main.
+                   Run again after a failure, it resumes. --yes skips typing
+                   the version.
 
 Sign between cut or build and feed or publish, with your own key:
   ssh-keygen -Y sign -n cagents-release -f KEY BUNDLE/release-metadata.json
@@ -143,16 +151,18 @@ FROM_DRAFT=false
 HARNESS_COMMIT=
 ACTIONS=false
 YES=false
+CANARIES=
 MACOS_FLAG=false
 DRY_RUN=false
 while (($#)); do
     case $1 in
-        --notes|--build-host|--macos-host|--android-assets|--feed|--commit|--key|--harness|--harness-commit)
+        --notes|--build-host|--macos-host|--android-assets|--feed|--commit|--key|--harness|--harness-commit|--canaries)
             (($# >= 2)) && [[ -n $2 ]] || fail "$1 requires a value"
             case $1 in
                 --notes) NOTES=$2 ;; --build-host) BUILD_HOST=$2 ;; --macos-host) MACOS_HOST=$2; MACOS_FLAG=true ;;
                 --android-assets) ANDROID_ASSETS=$2 ;; --feed) FEED=$2 ;;
                 --commit) COMMIT=$2 ;; --key) KEY=$2 ;; --harness|--harness-commit) HARNESS_COMMIT=$2 ;;
+                --canaries) CANARIES=$2 ;;
             esac
             shift 2
             ;;
@@ -170,7 +180,8 @@ done
 [[ $COMMAND == cut || ( -z $KEY && $WAIT == false ) ]] \
     || fail '--key and --wait are for cut'
 [[ $ACTIONS == false || $COMMAND == cut || $COMMAND == publish ]] || fail '--actions is for cut and publish'
-[[ $YES == false || $COMMAND == publish ]] || fail '--yes is for publish'
+[[ $YES == false || $COMMAND == publish || $COMMAND == offer ]] || fail '--yes is for publish and offer'
+[[ -z $CANARIES || $COMMAND == offer ]] || fail '--canaries is for offer'
 [[ $ACTIONS == false || -z $KEY ]] || fail '--actions signs in GitHub Actions; drop --key'
 [[ $DRY_RUN == false || ( $COMMAND == cut && $ACTIONS == false && -z $KEY ) ]] \
     || fail '--dry-run is for local cuts without --key'
@@ -257,18 +268,22 @@ add_android() {
 
 # Add to DIRECTORY, which holds every other asset, what installed builds
 # update from: the list of each archive's files and their compressed pieces,
-# which every release has from 0.2.20 on.
-add_file_lists() {
-    local directory=$1 archive
-    local -a archives=() source=(--source-commit "$2" --protocol "$3")
+# which every release has from 0.2.20 on. Its own source's scripts make them,
+# as they do in Actions, and check them again on publication.
+add_file_lists() (
+    directory=$1 archive='' scripts=''
+    archives=() source=(--source-commit "$2" --protocol "$3")
     [[ $(printf '%s\n%s\n' "$VERSION" 0.2.20 | sort -V | head -n1) == 0.2.20 ]] || return 0
     for archive in "$directory/cagents-$VERSION-"{x86_64-unknown-linux-gnu,aarch64-apple-darwin}.tar.gz; do
         [[ ! -f $archive ]] || archives+=("$archive")
     done
     printf 'Compressing the files of %s for updates, which takes minutes.\n' "$VERSION"
-    "$ROOT_DIR/scripts/release-files" make "${source[@]}" --output "$directory" "${archives[@]}"
-    "$ROOT_DIR/scripts/release-files" check "${source[@]}" --files "$directory" "${archives[@]}"
-}
+    scripts=$(mktemp -d "${TMPDIR:-/var/tmp}/cagents-release-scripts.XXXXXX")
+    trap 'rm -rf -- "$scripts"' EXIT
+    repository_git archive "$2" scripts | tar -xf - -C "$scripts" || fail "cannot read the scripts of $2"
+    "$scripts/scripts/release-files" make "${source[@]}" --output "$directory" "${archives[@]}" || exit 1
+    "$scripts/scripts/release-files" check "${source[@]}" --files "$directory" "${archives[@]}"
+)
 
 build() {
     local commit relative remote_output bundle protocol
@@ -758,8 +773,8 @@ newest_qualified_actions() {
     local qualified_rows=$1 status=$2 released=$3
     local sha has_macos version behind
     local best_both='' fewest_both='' best_linux='' fewest_linux=''
-    while IFS=$'\t' read -r sha has_macos; do
-        [[ $sha =~ ^[0-9a-f]{40}$ ]] || continue
+    while IFS=$'\t' read -r sha has_macos _; do
+        [[ $sha =~ ^[0-9a-f]{40}$ && ( $has_macos == true || $has_macos == false ) ]] || continue
         repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
         jq -e --arg sha "$sha" '.verdicts[$sha] == true' <<< "$status" >/dev/null || continue
         version=$(version_at "$sha" 2>/dev/null) || continue
@@ -782,6 +797,19 @@ newest_qualified_actions() {
     else
         return 1
     fi
+}
+
+# The commits newer than CHOSEN, or all when it is empty, that Actions built but
+# did not qualify, with what each lacks.
+print_unqualified() {
+    local qualified_rows=$1 chosen=$2 sha state reason
+    while IFS=$'\t' read -r sha state reason; do
+        [[ $state == unchecked ]] || continue
+        repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
+        if [[ -z $chosen ]] || ! repository_git merge-base --is-ancestor "$sha" "$chosen"; then
+            printf 'GitHub Actions has not qualified %s: %s.\n' "${sha:0:12}" "$reason"
+        fi
+    done <<< "$qualified_rows"
 }
 
 # A pinned bundle is kept from eviction while it is chosen and copied.
@@ -847,7 +875,10 @@ cut_release() {
     tip=$MAIN
     if [[ $ACTIONS == true && -z $COMMIT && $WAIT == false ]]; then
         qualified_rows=$(CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
-            "$ROOT_DIR/scripts/release-actions" qualified-commits 2>/dev/null || :)
+            "$ROOT_DIR/scripts/release-actions" qualified-commits) || {
+            printf 'release: cannot tell what GitHub Actions has qualified; going on with the bundles on %s.\n' "$BUILD_HOST" >&2
+            qualified_rows=
+        }
         while IFS=$'\t' read -r sha _; do
             [[ $sha =~ ^[0-9a-f]{40}$ ]] || continue
             qualified_shas+=("$sha")
@@ -887,6 +918,7 @@ cut_release() {
     else
         sha=
     fi
+    print_unqualified "$qualified_rows" "$sha"
     if [[ $WAIT == false && -z $COMMIT && -n $sha && $behind -gt 0 ]]; then
         printf 'The newest bundle with passing tests, %s, is %s commit(s) behind main (%s):\n' \
             "${sha:0:12}" "$behind" "${tip:0:12}"
@@ -972,6 +1004,10 @@ cut_release() {
             || [[ $(repository_git rev-parse "refs/tags/$TAG^{commit}") == "$sha" ]] || fail "cannot tag $sha as $TAG"
         printf '\nTagged %s at %s for GitHub Actions to qualify and sign. Its notes will be:\n\n' "$TAG" "$sha"
         cut_notes "$sha" "$tags" | sed 's/^/  /'
+        if [[ $qualified_selected == false ]] \
+            && ! CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY "$ROOT_DIR/scripts/release-actions" require-checked-files "$sha"; then
+            printf 'scripts/release publish pushes %s only after that.\n' "$TAG" >&2
+        fi
         printf '\nPush it, which has the release workflow leave a signed draft; rehearse that draft; then publish it:\n  scripts/release publish %s --actions\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
             "$VERSION" "$VERSION" "$VERSION"
         return
@@ -1052,7 +1088,7 @@ cut_release() {
 }
 
 # The pull request that starts the next patch version on main, as `release
-# publish` opens and lands it after each release. Running it again resumes:
+# offer` opens and lands it after each release. Running it again resumes:
 # it lands the pull request already open, or opens it afresh.
 # Rebuilds BRANCH in WORKTREE as main plus the bump to NEXT, and pushes it,
 # which also updates its open pull request. The bump is mechanical, so
@@ -1099,9 +1135,9 @@ start_next_version() {
         # Anything left of an earlier attempt that opened nothing is rebuilt.
         bump_branch "$next" "$branch" "$worktree"
         body=$(printf '%s\n' \
-            "$TAG is published, so main now declares the next patch version, $next. Release bundles are prebuilt from main commits with the version those commits declare, so until this lands every main commit declares the already-tagged $VERSION and gets no usable bundle." \
+            "$TAG is offered to everybody, so main now declares the next patch version, $next. Release bundles are prebuilt from main commits with the version those commits declare, so until this lands every main commit declares the already-tagged $VERSION and gets no usable bundle." \
             "" \
-            "This is the change \`scripts/release bump $next\` makes: the five product manifests and the workspace's own \`Cargo.lock\` entries. \`release publish\` opens and lands this pull request after each release.")
+            "This is the change \`scripts/release bump $next\` makes: the five product manifests and the workspace's own \`Cargo.lock\` entries. \`release offer\` opens and lands this pull request after each release.")
         number=$(gh pr create -R "$GITHUB_REPOSITORY" --base main --head "$branch" \
             --title "chore(release): start $next after $TAG" --body "$body" | sed -n 's#.*/pull/\([0-9]*\)$#\1#p') \
             || fail "cannot open the pull request from $branch"
@@ -1117,7 +1153,7 @@ start_next_version() {
         "$ROOT_DIR/scripts/land-pr" "$number" -R "$GITHUB_REPOSITORY" || status=$?
     fi
     ((status == 0)) \
-        || fail "#$number, which starts $next, did not land; run scripts/release publish $VERSION again once it can"
+        || fail "#$number, which starts $next, did not land; run scripts/release offer $VERSION again once it can"
     [[ ! -d $worktree ]] || repository_git worktree remove --force "$worktree"
 }
 
@@ -1187,7 +1223,7 @@ rehearse() {
         fi
         state=$(release_state) || exit 1
         case $state in
-            published) fail "$TAG is published already; there is no draft to rehearse" ;;
+            published|prerelease) fail "$TAG is published already; there is no draft to rehearse" ;;
             none) fail "$TAG has no draft release to rehearse; publish $VERSION --actions pushes its tag, and the release workflow leaves the draft" ;;
         esac
         reason=$(draft_not_ready)
@@ -1210,8 +1246,8 @@ rehearse() {
         sha=$(jq -er .source_commit "$bundle/release-metadata.json") || fail "$bundle names no source commit"
     fi
     harness_sha=${HARNESS_COMMIT:-$sha}
-    previous=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName) \
-        || fail 'cannot read the newest published release'
+    # A prerelease is offered to nobody yet, so it isn't what people update from.
+    previous=$(latest_release) || exit 1
     previous=${previous#v}
     [[ $previous =~ $VERSION_PATTERN && $previous != "$VERSION" \
         && $(printf '%s\n%s\n' "$previous" "$VERSION" | sort -V | tail -n1) == "$VERSION" ]] \
@@ -1466,13 +1502,13 @@ record_fw16_tests() {
 # Records the admitted tag's test verdict before pushing it to start the
 # workflow. A later invocation publishes the rehearsed draft.
 publish_in_actions() {
-    local tag_object sha answer state admitted variables pushed status=0
+    local tag_object sha answer state admitted variables pushed reason status=0
     local -x GIT_NO_REPLACE_OBJECTS=1
     tag_object=$(repository_git rev-parse --verify --quiet "refs/tags/$TAG") \
         || fail "tag $TAG does not exist here; make it with scripts/release cut --actions"
     sha=$(repository_git rev-parse --verify "$tag_object^{commit}") || fail "$TAG does not tag a commit"
     state=$(release_state) || exit 1
-    if [[ $state == published ]]; then
+    if [[ $state == published || $state == prerelease ]]; then
         printf '%s is published already.\n' "$TAG"
         return
     fi
@@ -1488,11 +1524,14 @@ publish_in_actions() {
         CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
             "$ROOT_DIR/scripts/release-actions" require-tests "$sha" || status=$?
         if ((status == 0)); then
-            printf '%s is pushed and has no draft yet; the release workflow is building it, or failed:\n' "$TAG" >&2
-            printf '  https://github.com/%s/actions/workflows/release.yml\n' "$GITHUB_REPOSITORY" >&2
-            return 1
+            reason=$(draft_not_ready)
+            fail "$TAG is pushed and has no draft yet: ${reason:-its workflow run succeeded but left none}"
         fi
         ((status == 3)) || fail "cannot verify the fw16 test status for $TAG on origin"
+    else
+        CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
+            "$ROOT_DIR/scripts/release-actions" require-checked-files "$sha" \
+            || fail "$TAG would use up its version if its files then failed; nothing is pushed"
     fi
     # A pushed tag cannot be moved or deleted, so ask first what the
     # workflow's admission will: a refused tag would leave its version used.
@@ -1526,9 +1565,22 @@ publish_in_actions() {
     repository_git push --quiet origin "$tag_object:refs/tags/$TAG" || fail "cannot push $TAG to origin"
     printf 'Pushed %s. The release workflow qualifies the Linux and Apple Silicon packages for the tag and leaves a signed draft:\n' "$TAG"
     printf '  https://github.com/%s/actions/workflows/release.yml\n' "$GITHUB_REPOSITORY"
-    printf 'Then rehearse its update, and publish it:\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
+    printf 'Then rehearse its update, and publish it as a prerelease:\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
         "$VERSION" "$VERSION"
     return 1
+}
+
+# The record of the last rehearsal of VERSION that passed on the build host:
+# for a draft, the digest of the metadata it updated to and what it updated
+# from, then the harness it used.
+rehearsal_record() {
+    on_host "$VERSION" <<'HOST'
+head -n3 ~/.cache/cagents-release-rehearsal/passed-"$2".txt 2>/dev/null || :
+HOST
+}
+
+rehearsed_metadata() {
+    sed -n '1s/^Rehearsed metadata: sha256 \([0-9a-f]\{64\}\)$/\1/p' <<< "$1"
 }
 
 # Publishes the draft the release workflow left, once a rehearsal of its
@@ -1539,11 +1591,8 @@ publish_draft() {
     local record digest from latest answer reason tag_sha=$1 harness_sha=$1 harness_line
     reason=$(draft_not_ready)
     [[ -z $reason ]] || fail "$reason"
-    record=$(on_host "$VERSION" <<'HOST'
-head -n3 ~/.cache/cagents-release-rehearsal/passed-"$2".txt 2>/dev/null || :
-HOST
-    ) || fail "cannot read the rehearsal of $VERSION on $BUILD_HOST"
-    digest=$(sed -n '1s/^Rehearsed metadata: sha256 \([0-9a-f]\{64\}\)$/\1/p' <<< "$record")
+    record=$(rehearsal_record) || fail "cannot read the rehearsal of $VERSION on $BUILD_HOST"
+    digest=$(rehearsed_metadata "$record")
     from=$(sed -n '2s/^Rehearsed from: \(.*\)$/\1/p' <<< "$record")
     [[ -n $digest && -n $from ]] \
         || fail "no rehearsal of $TAG's draft has passed on $BUILD_HOST, so it is not published; rehearse it: scripts/release rehearse $VERSION --from-draft"
@@ -1556,13 +1605,12 @@ HOST
         require_draft_harness_on_main "$tag_sha" "$harness_sha" 'Rehearsed harness'
     fi
     # The update rehearsed is from what every installed cagents runs now.
-    latest=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName) \
-        || fail 'cannot read the newest published release'
+    latest=$(latest_release) || exit 1
     [[ ${latest#v} == "$from" ]] \
         || fail "$TAG's draft was rehearsed updating from $from, but the newest published release is now ${latest#v}; rehearse it again: scripts/release rehearse $VERSION --from-draft"
     printf 'Rehearsal used harness %s.\n' "$harness_sha"
     if [[ $YES == false ]]; then
-        printf 'Publishing %s makes its rehearsed draft the update every installed cagents offers.\n' "$TAG"
+        printf 'Publishing %s makes its rehearsed draft a prerelease and uses up the version. It is offered to nobody yet.\n' "$TAG"
         read -r -p "Type $VERSION to publish: " answer
         [[ $answer == "$VERSION" ]] || fail 'not published'
     fi
@@ -1571,13 +1619,86 @@ HOST
         || fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION --actions again"
 }
 
-# TAG's release on GitHub: published, draft or none. A failure to read it
-# other than its absence stops.
+# A published release is a prerelease until its canaries have run it: what is
+# left to do, with the file that says so to fill in.
+print_canary_steps() {
+    local digest
+    digest=$(offered_metadata) || exit 1
+    cat <<EOF
+$TAG is a prerelease on GitHub. Only those who name its version get it.
+Update fw16 and a Mac to it by naming it, then on from it to a made-up next
+version (docs/releasing.md#canaries). Write down what happened, with "passed"
+for each that worked, in a file:
+
+{
+  "version": "$VERSION",
+  "metadata_sha256": "$digest",
+  "canaries": [
+    {"platform": "x86_64-unknown-linux-gnu", "to_this": "not run", "from_this": "not run"},
+    {"platform": "aarch64-apple-darwin", "to_this": "not run", "from_this": "not run"}
+  ]
+}
+
+Then offer it to everybody:
+  scripts/release offer $VERSION --canaries FILE
+EOF
+}
+
+# The digest of the metadata VERSION was published with: the rehearsed draft's,
+# or for a release cut here its signed bundle's.
+offered_metadata() {
+    local record digest bundle=$BUNDLES/$VERSION
+    record=$(rehearsal_record) || fail "cannot read the rehearsal of $VERSION on $BUILD_HOST"
+    digest=$(rehearsed_metadata "$record")
+    if [[ -z $digest && -f $bundle/release-metadata.json.sig ]]; then
+        digest=$(sha256sum < "$bundle/release-metadata.json") && digest=${digest%% *}
+    fi
+    [[ -n $digest ]] || fail "neither a rehearsal of $TAG's draft on $BUILD_HOST nor a signed bundle in $bundle says which build was published. If the record was lost, and FILE has the metadata_sha256 that publish printed: scripts/publish-release --version $VERSION --offer METADATA_SHA256 --canaries FILE, then scripts/release offer $VERSION"
+    printf '%s' "$digest"
+}
+
+# Ends the trial of a prerelease whose canaries passed: every installed cagents
+# offers it from then on, and main takes the next version.
+offer_release() {
+    local state digest answer latest
+    state=$(release_state) || exit 1
+    case $state in
+        none|draft) fail "$TAG is not published yet; publish it first, and update the canaries to it" ;;
+        prerelease)
+            [[ -n $CANARIES ]] || fail "offer needs what the canaries of $VERSION showed: --canaries FILE; scripts/release publish $VERSION prints the file to fill in"
+            digest=$(offered_metadata) || exit 1
+            if [[ $YES == false ]]; then
+                printf 'Offering %s makes it the update every installed cagents offers.\n' "$TAG"
+                read -r -p "Type $VERSION to offer it to everybody: " answer
+                [[ $answer == "$VERSION" ]] || fail 'not offered'
+            fi
+            "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --offer "$digest" --canaries "$CANARIES" \
+                || fail "$TAG is not offered to everybody; once the cause is fixed, run scripts/release offer $VERSION again"
+            ;;
+        published) printf '%s is no prerelease any more.\n' "$TAG" ;;
+    esac
+    # Main's next version is for a release everybody is offered: cut off after
+    # it was, this goes on from here, but never for one that was withdrawn.
+    latest=$(latest_release) || exit 1
+    [[ $latest == "$TAG" ]] \
+        || fail "the latest release is $latest, not $TAG; if $TAG was not withdrawn, run this again"
+    start_next_version
+}
+
+# The release every installed cagents offers, which is never a prerelease.
+latest_release() {
+    gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName \
+        || fail 'cannot read the latest release'
+}
+
+# TAG's release on GitHub: published, prerelease, draft or none. A failure to
+# read it other than its absence stops.
 release_state() {
     local state error
     error=$(mktemp "${TMPDIR:-/tmp}/cagents-release-view.XXXXXX")
-    if state=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>"$error"); then
-        case $state in false) echo published ;; true) echo draft ;; *) echo none ;; esac
+    if state=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+            --jq 'if .isDraft then "draft" elif .isPrerelease then "prerelease" else "published" end' 2>"$error"); then
+        printf '%s\n' "$state"
     elif grep -qi 'not found' "$error"; then
         echo none
     else
@@ -1589,11 +1710,12 @@ release_state() {
 }
 
 # Why TAG's draft is not ready yet, if it is not: the release workflow run of
-# the tag must have finished and succeeded, or (when macOS runner capacity
-# cancelled the primary job and the fallback finished the release) its publish
-# job must have completed and succeeded with no failed jobs.
+# the tag must have finished and succeeded. A run in which GitHub had no runner
+# for a Mac job never succeeds, even once the fallback finished the release; the
+# job itself is cancelled, not failed, so such a run counts when its publish job
+# succeeded and none failed.
 draft_not_ready() {
-    local runs run_id status conclusion url jobs
+    local runs run_id status conclusion url jobs ended
     runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch "$TAG" --event push --limit 1 \
         --json databaseId,status,conclusion,url) || { printf 'cannot read the release workflow run of %s' "$TAG"; return; }
     run_id=$(jq -r '.[0].databaseId // ""' <<< "$runs")
@@ -1604,19 +1726,22 @@ draft_not_ready() {
         printf 'no release workflow run of %s is found, so its draft was not left by the workflow' "$TAG"
     elif [[ $status != completed ]]; then
         printf 'the release workflow run of %s is still %s: its draft is not finished yet (%s)' "$TAG" "$status" "$url"
-    elif [[ $conclusion == cancelled && $run_id =~ ^[1-9][0-9]*$ ]]; then
-        if jobs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 2>/dev/null) \
-            && jq -e '
+    elif [[ $conclusion != success ]]; then
+        jobs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 2>/dev/null) || jobs=
+        if jq -e '
                 ([.jobs[] | select(.name == "Leave the release as a draft" and .status == "completed" and .conclusion == "success")] | length == 1)
                 and ([.jobs[] | select(.conclusion == "failure")] | length == 0)
             ' <<< "$jobs" >/dev/null 2>&1; then
             return 0
         fi
-        printf 'the release workflow run of %s ended %s, so its draft may be incomplete or unverified; rerun its failed jobs (%s)' \
-            "$TAG" "$conclusion" "$url"
-    elif [[ $conclusion != success ]]; then
-        printf 'the release workflow run of %s ended %s, so its draft may be incomplete or unverified; rerun its failed jobs (%s)' \
-            "$TAG" "$conclusion" "$url"
+        # A cancelled job without a step, in a run nobody cancelled, never had a runner.
+        ended=$(jq -r --arg run "$conclusion" '
+            [.jobs[] | select(.conclusion | IN("failure", "cancelled", "timed_out"))
+                | "\"\(.name)\" " + if $run == "failure" and .conclusion == "cancelled" and (.steps // [] | length) == 0
+                    then "got no runner" else "ended \(.conclusion)" end]
+            | if length == 0 then "" else " (\(join(", ")))" end' <<< "$jobs" 2>/dev/null) || ended=
+        printf 'the release workflow run of %s ended %s%s, so its draft is missing, or may be incomplete or unverified; rerun its failed jobs: gh run rerun %s --failed -R %s (%s)' \
+            "$TAG" "$conclusion" "$ended" "$run_id" "$GITHUB_REPOSITORY" "$url"
     fi
 }
 
@@ -1651,7 +1776,7 @@ signed_bundle() {
 
 # bump only edits this checkout's manifests and feed only reads a signed
 # bundle; every other command acts on the release with this checkout's tooling.
-case $COMMAND in cut|build|prepare-macos|rehearse|publish) require_current_tooling ;; esac
+case $COMMAND in cut|build|prepare-macos|rehearse|publish|offer) require_current_tooling ;; esac
 
 case $COMMAND in
     bump) bump ;;
@@ -1665,26 +1790,32 @@ case $COMMAND in
         ;;
     publish)
         if [[ $ACTIONS == true ]]; then
-            # The next version starts once the release is published.
             publish_in_actions || exit 1
-            start_next_version
-            exit 0
-        fi
-        bundle=$(signed_bundle)
-        # Run again after a failure, it resumes past what is done.
-        if [[ $(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null) == false ]]; then
-            printf '%s is published already.\n' "$TAG"
         else
-            printf 'Publishing %s makes it the update every installed cagents offers.\n' "$TAG"
-            read -r -p "Type $VERSION to publish: " answer
-            [[ $answer == "$VERSION" ]] || fail 'not published'
-            # It verifies the signature, checksums, archives and a smoke
-            # install, and only then pushes the tag and uploads.
-            summaries_arguments
-            "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --dist "$bundle" --push-tag --summaries "$SUMMARIES_FILE" \
-                || fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION again"
+            bundle=$(signed_bundle)
+            state=$(release_state) || exit 1
+            # Run again after a failure, it resumes past what is done.
+            if [[ $state == published || $state == prerelease ]]; then
+                printf '%s is published already.\n' "$TAG"
+            else
+                printf 'Publishing %s makes it a prerelease and uses up the version. It is offered to nobody yet.\n' "$TAG"
+                read -r -p "Type $VERSION to publish: " answer
+                [[ $answer == "$VERSION" ]] || fail 'not published'
+                # It verifies the signature, checksums, archives and a smoke
+                # install, and only then pushes the tag and uploads.
+                summaries_arguments
+                "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --dist "$bundle" --push-tag --summaries "$SUMMARIES_FILE" \
+                    || fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION again"
+            fi
         fi
-        start_next_version
+        state=$(release_state) || exit 1
+        if [[ $state == published ]]; then
+            printf 'It is no prerelease any more. If main still declares %s, scripts/release offer %s starts the next version.\n' \
+                "$VERSION" "$VERSION"
+        else
+            print_canary_steps
+        fi
         ;;
+    offer) offer_release ;;
     *) fail "unknown command: $COMMAND (see --help)" ;;
 esac

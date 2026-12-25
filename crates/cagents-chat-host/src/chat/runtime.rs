@@ -50,8 +50,8 @@ mod local_handle;
 mod process;
 pub(super) use execution::STDERR_KEPT;
 use process::{
-    ChildGuard, DetachedDecision, QueuedPromptWrite, QueuedWrite, REMAINING_OUTPUT_WAIT,
-    limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
+    ChildGuard, DetachedDecision, FlushedCommand, QueuedPromptWrite, QueuedWrite,
+    REMAINING_OUTPUT_WAIT, limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
 };
 mod projection;
 mod request_ids;

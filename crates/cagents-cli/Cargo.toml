@@ -46,6 +46,9 @@ unicode-properties = { version = "0.1.4", default-features = false, features = [
 unicode-width.workspace = true
 uuid = { workspace = true, features = ["serde", "v4"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+cagents-window-keeper = { path = "../cagents-window-keeper" }
+
 [dev-dependencies]
 cagents = { path = "../..", default-features = false, features = ["test-support"] }
 ed25519-dalek.workspace = true
