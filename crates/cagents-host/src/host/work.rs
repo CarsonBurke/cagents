@@ -552,6 +552,17 @@ impl Tracked {
                             && worktree.branch.as_deref() == Some(identity.as_str())
                     });
                 }
+                // One of several pull requests from branches of one name,
+                // whose names can't have a colon.
+                if let Some((name, number)) = branch.split_once(':')
+                    && !name.is_empty()
+                {
+                    return self.snapshot.as_ref().is_none_or(|snapshot| {
+                        snapshot.pull_requests.iter().any(|listed| {
+                            listed.number.to_string() == number && listed.state.0 == "OPEN"
+                        })
+                    });
+                }
                 let pull_requests = self
                     .snapshot
                     .iter()
@@ -601,6 +612,9 @@ struct Shared {
     tickets: BTreeMap<String, store::Ticket>,
     /// Why Linear cannot be asked about tickets cards still want.
     linear_unavailable: Option<String>,
+    /// A person refreshed the board, so tickets that couldn't be read are
+    /// tried again.
+    refresh_tickets: bool,
     stale_after_days: u16,
     /// When a CLI request last read the board. Tickets are resolved only
     /// while the board is read; a watched conversation reads its project's
@@ -1437,6 +1451,7 @@ impl Handle {
             in_use: Arc::default(),
             tickets: BTreeMap::new(),
             linear_unavailable: None,
+            refresh_tickets: false,
             stale_after_days,
             board_read_at: None,
             watching: false,
@@ -1513,6 +1528,11 @@ impl Handle {
                 Some((repository, (at, snapshot)))
             })
             .collect()
+    }
+
+    /// Has tickets that couldn't be read tried again while the board is read.
+    pub(super) fn retry_tickets(&self) {
+        self.shared().refresh_tickets = true;
     }
 
     pub(super) fn process(&self, host: &SharedHost, request: Request) -> Result<Response, String> {
@@ -2465,12 +2485,19 @@ impl Handle {
         // Tickets are resolved only while someone reads the board, so the
         // daemon never reaches for Linear credentials unattended.
         let wanted = {
-            let shared = self.shared();
-            shared
-                .board_being_read()
-                .then(|| (shared.wanted_tickets(), shared.tickets.clone()))
+            let mut shared = self.shared();
+            shared.board_being_read().then(|| {
+                (
+                    shared.wanted_tickets(),
+                    shared.tickets.clone(),
+                    std::mem::take(&mut shared.refresh_tickets),
+                )
+            })
         };
-        if let Some((wanted, shown)) = wanted {
+        if let Some((wanted, shown, refresh)) = wanted {
+            if refresh {
+                tickets.ask_again();
+            }
             let round = tickets::resolve(&wanted, &shown, tickets, &self.0.cancellation);
             for (reference, ticket) in &round.resolved {
                 self.store(|store| store.save_ticket(reference, ticket));
