@@ -617,13 +617,14 @@ const SUCCESSOR_PATIENCE: Duration = Duration::from_secs(10);
 
 fn wait_for_daemon_admission<T>(
     mut acquire: impl FnMut() -> io::Result<T>,
-    is_successor: bool,
+    waits_for_updates: bool,
     patience: Duration,
     mut may_wait: impl FnMut() -> bool,
 ) -> io::Result<T> {
     // A starting daemon, a worktree removal, or a starting window can hold the
     // launch fence briefly before the daemon lease is taken. Wait those out
-    // instead of exiting early, while failing at once when an update holds it.
+    // instead of exiting early. Only a daemon whose supervisor would start it
+    // again waits for an update too; the others fail at once.
     let deadline = Instant::now() + patience;
     loop {
         match acquire() {
@@ -631,7 +632,7 @@ fn wait_for_daemon_admission<T>(
                 if error.kind() == io::ErrorKind::WouldBlock
                     && Instant::now() < deadline
                     && !daemon::termination_requested()
-                    && (is_successor
+                    && (waits_for_updates
                         || (!crate::instance::is_update_in_progress(&error) && may_wait())) =>
             {
                 thread::sleep(Duration::from_millis(20));
@@ -661,7 +662,11 @@ pub unsafe fn prepare_daemon_admission(
     };
     let admission = wait_for_daemon_admission(
         acquire,
-        supervision.successor().is_some(),
+        // An update that ended the supervisor with the daemon before this one
+        // waits for the place this one has.
+        supervision
+            .successor()
+            .is_some_and(supervisor::Successor::has_supervisor),
         SUCCESSOR_PATIENCE,
         crate::instance::admission_may_wait_for_fence,
     )?;
