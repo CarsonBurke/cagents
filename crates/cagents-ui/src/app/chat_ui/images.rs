@@ -69,7 +69,12 @@ pub(in crate::app) enum External {
 }
 
 impl Cagents {
-    pub(in crate::app) fn open_image_externally(&mut self, external: External) -> Task<Message> {
+    /// Opens `external`, shown in the pane `asker`, in another app.
+    pub(in crate::app) fn open_image_externally(
+        &mut self,
+        external: External,
+        asker: Option<CardId>,
+    ) -> Task<Message> {
         match external {
             External::Url(url) => {
                 let path = (url.scheme() == "file")
@@ -91,7 +96,7 @@ impl Cagents {
                     }
                 })
             }
-            External::Device(path) => self.open_device_file_in_system(path),
+            External::Device(path) => self.open_device_file_in_system(path, asker),
             External::Stored { reference, remote } => {
                 self.open_stored_image_in_system(reference, remote)
             }
@@ -2442,6 +2447,16 @@ pub enum ViewerHost {
     Dialog,
 }
 
+impl ViewerHost {
+    /// The pane the viewer is open in.
+    pub(super) fn card(self) -> Option<CardId> {
+        match self {
+            Self::Pane(target) => Some(target.card),
+            Self::Dialog => None,
+        }
+    }
+}
+
 /// What in a pane's image viewer has the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewerFocus {
@@ -2710,7 +2725,7 @@ impl Cagents {
             // externally.
             Action::ImageExternal(host) => {
                 Some(match self.image_viewer(host).and_then(Gallery::external) {
-                    Some(external) => self.open_image_externally(external),
+                    Some(external) => self.open_image_externally(external, host.card()),
                     None => Task::none(),
                 })
             }

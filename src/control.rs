@@ -1002,6 +1002,18 @@ impl ControlClient {
             .map_err(ControlError::Configure)
     }
 
+    /// Closes this connection when `cancel` is cancelled, for as long as the
+    /// answer is held: the wait here ends, and the daemon learns that nobody
+    /// waits any more.
+    #[cfg(feature = "ui")]
+    pub(crate) fn hang_up_on<'token>(
+        &self,
+        cancel: &'token crate::process::CancellationToken,
+    ) -> Result<crate::process::CancellationWaker<'token>, ControlError> {
+        let connection = self.stream.try_clone().map_err(ControlError::Configure)?;
+        Ok(cancel.hang_up(connection))
+    }
+
     /// Subscribes this connection to the device's load and returns the latest
     /// reading, if one was taken yet, with the revision later readings from
     /// [`Self::next_device_stats`] supersede.

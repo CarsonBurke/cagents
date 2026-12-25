@@ -777,8 +777,7 @@ impl ControlClient {
         deadline: Instant,
         cancel: &crate::process::CancellationToken,
     ) -> Result<Option<R::Reply>, ControlError> {
-        let connection = self.stream.try_clone().map_err(ControlError::Configure)?;
-        let _hang_up = cancel.hang_up(connection);
+        let _hang_up = self.hang_up_on(cancel)?;
         self.request_named_until(request, deadline)
     }
 

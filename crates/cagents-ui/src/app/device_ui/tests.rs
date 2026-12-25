@@ -4606,6 +4606,57 @@ fn a_failed_copy_withdraws_its_progress_from_the_window() {
     );
 }
 
+/// The process waits for a copy's read of the device, which can take half an
+/// hour for a large file, so closing the pane it was opened from ends that one
+/// and leaving the window ends them all.
+#[test]
+fn a_copy_ends_with_the_pane_that_asked_and_with_the_window() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.open_utility_card(CardKind::Automations));
+    let first = app.workspace.focused().unwrap();
+    drop(app.open_utility_card(CardKind::Work));
+    let second = app.workspace.focused().unwrap();
+    assert_ne!(first, second);
+    for (path, askers) in [
+        ("/remote/first.mkv", vec![first]),
+        ("/remote/both.mkv", vec![first, second]),
+        ("/remote/second.mkv", vec![second]),
+    ] {
+        for asker in askers {
+            drop(app.open_device_file_in_system(path.into(), Some(asker)));
+        }
+    }
+    let opened = |app: &Cagents, name: &str| {
+        let (id, open) = app
+            .external_opens
+            .device_file_opens
+            .iter()
+            .find(|(_, open)| open.source.path().ends_with(name))
+            .unwrap();
+        (*id, open.fetch.token())
+    };
+    let (closed, closed_read) = opened(&app, "first.mkv");
+    let (_, shared_read) = opened(&app, "both.mkv");
+    let (_, other_read) = opened(&app, "second.mkv");
+    let refresh = app.external_opens.copy_refreshes.token();
+
+    drop(app.update(Message::CloseCard(first)));
+    drop(app.update(Message::CommitClose(first)));
+    assert!(app.card_state(first).is_none());
+    assert!(closed_read.is_cancelled());
+    assert!(
+        !app.external_opens.device_file_opens.contains_key(&closed)
+            && !app.notices.has(NoticeKey::DeviceFileOpen(closed)),
+        "nothing says it is still on its way"
+    );
+    assert!(!shared_read.is_cancelled(), "the other pane asked too");
+    assert!(!other_read.is_cancelled() && !refresh.is_cancelled());
+
+    drop(app.close_application(None));
+    assert!(shared_read.is_cancelled() && other_read.is_cancelled());
+    assert!(refresh.is_cancelled());
+}
+
 fn fail_device_save(app: &mut Cagents, message: &str, outcome_unknown: bool) {
     drop(app.update_device(Action::SaveFailed {
         generation: app.device_ui.generation,

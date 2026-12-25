@@ -2779,6 +2779,15 @@ impl ReadConnection {
         .map_err(read_failure)
     }
 
+    /// Closes this connection when `cancel` is cancelled, for as long as the
+    /// answer is held, which ends a read under way and refuses the next.
+    fn hang_up_on<'token>(
+        &self,
+        cancel: &'token crate::process::CancellationToken,
+    ) -> Result<crate::process::CancellationWaker<'token>, ReadFailure> {
+        self.client.hang_up_on(cancel).map_err(read_failure)
+    }
+
     /// The protocol of the daemon answering, for a reader that asks an
     /// older one in the form it understands.
     pub fn protocol(&self) -> u16 {

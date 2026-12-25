@@ -508,12 +508,20 @@ fn send(copy: &Path, record: &Record, content: &Content, progress: impl FnMut(u6
 /// copy still holds `chosen_against`, then records it as the copy's base. The
 /// copy is replaced first: a record ahead of its copy would send the edit it
 /// still holds over the version the person chose to keep.
-fn keep_device(copy: &Path, mut record: Record, chosen_against: Option<&Content>) -> Replaced {
+///
+/// `cancel` ends reading a version that isn't text, and leaves the copy as
+/// it is.
+fn keep_device(
+    copy: &Path,
+    mut record: Record,
+    chosen_against: Option<&Content>,
+    cancel: &CancellationToken,
+) -> Replaced {
     let holds = |held: &Content| Some(held) == chosen_against;
     let replaced = match &record.base.content {
         Content::Text(text) => copy_edits::replace_holding(copy, text.as_bytes(), holds)
             .map_err(|error| error.to_string()),
-        Content::File(_) => match fetch_device_version(&record) {
+        Content::File(_) => match fetch_device_version(&record, cancel) {
             Ok((fetched, base)) => {
                 record.base = base;
                 let replaced = copy_edits::replace_holding_with(copy, &fetched, holds)
@@ -543,9 +551,12 @@ fn keep_device(copy: &Path, mut record: Record, chosen_against: Option<&Content>
 /// Fetches the device file `record` names, which only its digest is known of,
 /// and the version that is: what the device holds now, which may be newer
 /// than the one the person chose to keep.
-fn fetch_device_version(record: &Record) -> Result<(PathBuf, Base), String> {
+fn fetch_device_version(
+    record: &Record,
+    cancel: &CancellationToken,
+) -> Result<(PathBuf, Base), String> {
     use crate::device_service::{copy_edits::Observed, file_download, request_observed};
-    let fetched = file_download::fetch(&record.root, &record.path, |_, _| {})?;
+    let fetched = file_download::fetch(&record.root, &record.path, cancel, |_, _| {})?;
     let base = match (
         Content::read(&fetched),
         request_observed(&record.root, &record.path),
@@ -1388,11 +1399,12 @@ impl Cagents {
         let chosen_against = copy.local.content().cloned();
         let path = copy.copy.clone();
         let hold = Arc::clone(&copy.hold);
+        let cancel = self.external_opens.copy_refreshes.token();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let _hold = hold;
-                    keep_device(&path, record, chosen_against.as_ref())
+                    keep_device(&path, record, chosen_against.as_ref(), &cancel)
                 })
                 .await
                 .unwrap_or_else(|error| Replaced::Failed(error.to_string()))

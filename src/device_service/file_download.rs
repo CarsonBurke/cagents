@@ -873,22 +873,17 @@ fn fetch_with(
 /// read-only copy in this computer's cache, for the system's opener, and
 /// answers the copy's path, or why there is none in words for the person
 /// opening it. `received` hears the bytes held of how many after each part.
+/// `cancel` ends the wait for a part, however long the device needs for it.
 #[cfg(feature = "ui")]
 pub fn fetch(
     root: &std::path::Path,
     path: &std::path::Path,
+    cancel: &crate::process::CancellationToken,
     received: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
-    use super::ReadFailure;
     let name = display_name(path);
     let directory = local_directory()?;
-    let failure = |failure: ReadFailure| match failure {
-        ReadFailure::Disconnected { device, .. } => format!(
-            "Lost the connection to {device} while opening {name}. Open it again once {device} is back."
-        ),
-        ReadFailure::Failed(message) => message,
-    };
-    let mut connection = super::ReadConnection::open(
+    let connection = super::ReadConnection::open(
         crate::terminal_ipc::FILE_DOWNLOAD_PROTOCOL,
         |device| {
             let (device, command) = match device {
@@ -900,10 +895,40 @@ pub fn fetch(
             )
         },
     )
-    .map_err(failure)?;
-    fetch_with(&directory, root, path, received, |operation| {
-        connection.request(operation).map_err(failure)
+    .map_err(|failure| fetch_failure(failure, &name))?;
+    fetch_over(connection, &directory, root, path, cancel, received)
+}
+
+/// [`fetch`] over an open `connection`, into `directory`.
+#[cfg(feature = "ui")]
+pub(super) fn fetch_over(
+    mut connection: super::ReadConnection,
+    directory: &std::path::Path,
+    root: &std::path::Path,
+    path: &std::path::Path,
+    cancel: &crate::process::CancellationToken,
+    received: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    let name = display_name(path);
+    let _hang_up = connection
+        .hang_up_on(cancel)
+        .map_err(|failure| fetch_failure(failure, &name))?;
+    fetch_with(directory, root, path, received, |operation| {
+        connection
+            .request(operation)
+            .map_err(|failure| fetch_failure(failure, &name))
     })
+}
+
+/// Why the device didn't send `name`, in words for the person opening it.
+#[cfg(feature = "ui")]
+fn fetch_failure(failure: super::ReadFailure, name: &str) -> String {
+    match failure {
+        super::ReadFailure::Disconnected { device, .. } => format!(
+            "Lost the connection to {device} while opening {name}. Open it again once {device} is back."
+        ),
+        super::ReadFailure::Failed(message) => message,
+    }
 }
 
 #[cfg(all(test, feature = "host"))]

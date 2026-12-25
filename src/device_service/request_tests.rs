@@ -312,6 +312,48 @@ fn later_history_requests_use_the_deadline_of_the_same_connection() {
     finished(worker);
 }
 
+/// A device reads a whole file before it sends the first part. Cancelling
+/// closes the connection that waits for it at once: the peer sees it close.
+#[cfg(feature = "ui")]
+#[test]
+fn a_cancelled_file_copy_hangs_up_while_the_device_reads_the_file() {
+    use super::{ReadConnection, file_download};
+
+    let cancel = crate::process::CancellationToken::new();
+    let asked = cancel.clone();
+    let (directory, socket, worker) = server(move |peer| {
+        let auth = authenticate(peer, &Authority::default());
+        accepted(peer, &auth);
+        let first: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert!(matches!(
+            &first.request,
+            ClientRequest::DeviceOperation { operation: Operation::ReadFilePart(part) }
+                if part.offset == 0
+        ));
+        // Keep this connection open without answering the first part.
+        asked.cancel();
+    });
+    let connection = ReadConnection::open_socket_until(
+        &socket,
+        Authority::default(),
+        PROTOCOL_VERSION,
+        |_| panic!("the private peer sends files"),
+        Instant::now() + Duration::from_secs(60),
+    )
+    .unwrap();
+    let cache = directory.path().join("cache");
+    file_download::fetch_over(
+        connection,
+        &cache,
+        "/".as_ref(),
+        "/device/video.mkv".as_ref(),
+        &cancel,
+        |_, _| panic!("no part arrived"),
+    )
+    .unwrap_err();
+    finished(worker);
+}
+
 #[cfg(feature = "ui")]
 fn mention_file_request() -> String {
     serde_json::to_string(&crate::repository::RepositoryRequest::MentionFiles {
