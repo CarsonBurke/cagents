@@ -1055,12 +1055,23 @@ fn widening_session_during_pane_inspection_returns_to_review_naming_the_session(
     assert_eq!(confirmed.daemon.unwrap().sessions.len(), 2);
 }
 
+/// When the background service of [`update_reviewed_again`] runs. It always
+/// does once windows are being saved.
+#[derive(Clone, Copy, Debug)]
+enum Service {
+    Throughout,
+    /// Not yet at the first review.
+    StartsLate,
+    /// Gone from the moment the update was told to wait.
+    Restarts,
+}
+
 /// An update whose chat starts working while its windows are being saved, and
-/// finishes once the update waits for it. `served` is whether its background
-/// service already ran at the first review.
+/// finishes once the update waits for it. A file named `replaced` gives the
+/// chat another owner, which renews the review shown.
 fn update_reviewed_again(
     state: &Path,
-    served: bool,
+    service: Service,
 ) -> (
     UpdateJob,
     std::thread::JoinHandle<(Result<impact::Preview, UpdateError>, usize)>,
@@ -1082,6 +1093,7 @@ fn update_reviewed_again(
     };
     write_job(state, &initial).unwrap();
     let chat = crate::model::TerminalId::new();
+    let replaced = state.join("replaced");
     let preview = move |policy: impact::Policy, served: bool, working: bool| impact::Preview {
         from_version: "0.2.15".into(),
         windows: 1,
@@ -1094,7 +1106,7 @@ fn update_reviewed_again(
             protocol: 210,
             digest: "digest".into(),
         },
-        replaces_daemon: true,
+        replaces_daemon: served,
         daemon: served.then(|| impact::DaemonImpact {
             policy,
             capability: crate::terminal_ipc::ShutdownCapability {
@@ -1111,7 +1123,7 @@ fn update_reviewed_again(
                 id: chat,
                 kind: impact::SessionKind::NativeChat,
                 title: "Alpha research".into(),
-                identity: "alpha".into(),
+                identity: if replaced.exists() { "beta" } else { "alpha" }.into(),
                 disposition: match (working, policy) {
                     (false, _) => impact::Disposition::Resumes,
                     (true, impact::Policy::WhenIdle) => impact::Disposition::WaitsForIdle,
@@ -1141,11 +1153,12 @@ fn update_reviewed_again(
                 {
                     working.set(false);
                 }
-                Ok(preview(
-                    policy,
-                    served || state.join("attempted").exists(),
-                    working.get(),
-                ))
+                let served = match service {
+                    Service::Throughout => true,
+                    Service::StartsLate => false,
+                    Service::Restarts => policy == impact::Policy::Interrupt,
+                } || state.join("attempted").exists();
+                Ok(preview(policy, served, working.get()))
             },
             |_, job, confirmed, _drain| {
                 attempts += 1;
@@ -1181,7 +1194,7 @@ fn update_reviewed_again(
 #[test]
 fn a_renewed_review_keeps_the_choice_to_wait() {
     let state = tempfile::tempdir().unwrap();
-    let (job, worker) = update_reviewed_again(state.path(), true);
+    let (job, worker) = update_reviewed_again(state.path(), Service::Throughout);
     let review = |seen: &[String]| {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1230,6 +1243,8 @@ fn an_unattended_wait_never_confirms_an_interruption() {
         state: PathBuf,
         output: Vec<u8>,
         confirmed: Vec<Option<impact::Policy>>,
+        /// Renew the review just before the first choice to wait reaches it.
+        renews: bool,
         deadline: Instant,
     }
     impl Write for Terminal {
@@ -1251,6 +1266,20 @@ fn an_unattended_wait_never_confirms_an_interruption() {
             nonce: &str,
             choice: UpdateChoice,
         ) -> Result<(), UpdateError> {
+            if matches!(choice, UpdateChoice::Policy(_)) && std::mem::take(&mut self.renews) {
+                fs::write(self.state.join("replaced"), b"")?;
+                while self
+                    .status()?
+                    .unwrap()
+                    .active_confirmation()
+                    .is_some_and(|confirmation| confirmation.nonce == nonce)
+                {
+                    self.pause(self.deadline);
+                }
+                let refused = confirmation::decide_at(&self.state, job, nonce, choice);
+                assert!(matches!(refused, Err(UpdateError::DecisionExpired)));
+                return refused;
+            }
             if matches!(choice, UpdateChoice::Confirm) {
                 let shown = self.status()?.unwrap();
                 let confirmation = shown.active_confirmation().unwrap();
@@ -1283,14 +1312,21 @@ fn an_unattended_wait_never_confirms_an_interruption() {
         }
     }
     // Without a background service the first review has no turns to treat
-    // either way; the choice still holds for the one that finds it running.
-    for served in [true, false] {
+    // either way, nor has one it left; the choice still holds for the review
+    // that finds it running, and for one that replaced the review it answered.
+    for (service, renews) in [
+        (Service::Throughout, false),
+        (Service::StartsLate, false),
+        (Service::Restarts, false),
+        (Service::Throughout, true),
+    ] {
         let state = tempfile::tempdir().unwrap();
-        let (job, worker) = update_reviewed_again(state.path(), served);
+        let (job, worker) = update_reviewed_again(state.path(), service);
         let mut terminal = Terminal {
             state: state.path().to_path_buf(),
             output: Vec::new(),
             confirmed: Vec::new(),
+            renews,
             deadline: Instant::now() + Duration::from_secs(10),
         };
         drive_terminal_review_with(job, true, impact::Policy::WhenIdle, &mut terminal).unwrap();
@@ -1300,10 +1336,10 @@ fn an_unattended_wait_never_confirms_an_interruption() {
         assert_eq!(
             terminal.confirmed,
             [
-                served.then_some(impact::Policy::WhenIdle),
+                matches!(service, Service::Throughout).then_some(impact::Policy::WhenIdle),
                 Some(impact::Policy::WhenIdle)
             ],
-            "{}",
+            "{service:?}, renewed: {renews}: {}",
             String::from_utf8_lossy(&terminal.output)
         );
     }

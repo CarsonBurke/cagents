@@ -887,7 +887,12 @@ pub(super) fn confirm_and_inspect_panes<O, I, T>(
             terminal,
             chosen,
             review_notice.take(),
-            |policy| observe_review(observer, policy, &inspection),
+            |policy| {
+                // The service may be gone from the review that is confirmed,
+                // so its preview need not say.
+                chosen = policy;
+                observe_review(observer, policy, &inspection)
+            },
         )?;
         let (latest, next_inspection, prepared) =
             prepare_and_inspect(observer, job, &confirmed, drain)?;
@@ -901,9 +906,6 @@ pub(super) fn confirm_and_inspect_panes<O, I, T>(
             drop(prepared);
             windows::forget_slots(state, job);
             inspection = next_inspection;
-            if let Some(daemon) = &confirmed.daemon {
-                chosen = daemon.policy;
-            }
             review_notice = Some(format!(
                 "Chats or terminals changed during pane inspection; review the update again: {gap}"
             ));

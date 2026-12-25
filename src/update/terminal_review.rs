@@ -284,8 +284,8 @@ pub(super) fn drive_terminal_review_with(
     policy: impact::Policy,
     terminal: &mut impl TerminalReview,
 ) -> Result<UpdateJob, UpdateError> {
-    // The policy asked for, until the first review that shows which it uses.
-    // One without a background service to replace shows none.
+    // The policy asked for, until a review uses it or takes it as an answer.
+    // One without a background service to replace does neither.
     let mut choose_policy = Some(policy);
     let mut submitted = std::collections::BTreeSet::new();
     let mut waiting = None;
@@ -358,7 +358,12 @@ pub(super) fn drive_terminal_review_with(
             }
         } else if let Some(confirmation) = job.active_confirmation() {
             if job.phase == UpdatePhase::WaitingForIdle {
-                if confirmation.preview.daemon.is_some() {
+                if confirmation
+                    .preview
+                    .daemon
+                    .as_ref()
+                    .is_some_and(|daemon| Some(daemon.policy) == choose_policy)
+                {
                     choose_policy = None;
                 }
                 let labels = confirmation.preview.waiting_for_idle();
@@ -373,15 +378,21 @@ pub(super) fn drive_terminal_review_with(
             if let Some(policy) = choose_policy
                 && confirmation.stop.is_none()
                 && let Some(daemon) = &confirmation.preview.daemon
+                && !submitted.contains(&confirmation.nonce)
             {
-                choose_policy = None;
-                if daemon.policy != policy {
-                    submit_current_choice(
+                if daemon.policy == policy {
+                    choose_policy = None;
+                } else {
+                    // A review renewed meanwhile refuses this answer, and the
+                    // one that replaces it still has to be told.
+                    if submit_current_choice(
                         terminal,
                         &job.id,
                         &confirmation.nonce,
                         UpdateChoice::Policy(policy),
-                    )?;
+                    )? {
+                        choose_policy = None;
+                    }
                     submitted.insert(confirmation.nonce.clone());
                     continue;
                 }
