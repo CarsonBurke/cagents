@@ -709,3 +709,36 @@ fn a_linked_computers_lists_keep_one_pace_and_their_failures_are_told_once() {
     assert!(!peers.listing_began_failing(peer, true));
     assert_eq!(peers.take_listing_turn(peer, now, pace), Ok(()));
 }
+
+#[test]
+fn a_peer_without_a_readable_label_is_named_another_computer() {
+    let (_directory, path) = store();
+    let peer = uuid::Uuid::new_v4();
+
+    // Missing trust store and unknown peer both fall back to "another computer".
+    assert_eq!(computer_at(&path, peer), ANOTHER_COMPUTER);
+
+    for blank in ["", "   ", "; []"] {
+        process_at(
+            &path,
+            Request::RegisterPeer {
+                peer,
+                label: blank.into(),
+                key: key(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(computer_at(&path, peer), ANOTHER_COMPUTER, "{blank:?}");
+    }
+
+    register(&path, peer, key(1));
+    assert_eq!(computer_at(&path, peer), "laptop");
+
+    process_at(&path, Request::ForgetPeer { peer }).unwrap();
+    assert_eq!(computer_at(&path, peer), ANOTHER_COMPUTER);
+
+    // An unreadable or corrupt trust store also falls back rather than failing.
+    register(&path, peer, key(1));
+    std::fs::write(&path, "{not json").unwrap();
+    assert_eq!(computer_at(&path, peer), ANOTHER_COMPUTER);
+}
