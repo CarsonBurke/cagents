@@ -893,6 +893,11 @@ impl Cagents {
                     } else {
                         Task::none()
                     },
+                    if disconnected {
+                        Task::none()
+                    } else {
+                        self.resume_find_after_retarget(target)
+                    },
                     usage,
                     limits,
                     opening_name,

@@ -157,7 +157,7 @@ impl Helped {
             owned_codex_listener: None,
             native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
         };
-        Self::attached(host, source, tempfile::tempdir().unwrap(), |_| {})
+        Self::attached(host, source, tempfile::tempdir().unwrap(), false, |_| {})
     }
 
     /// What `host` knows of the chat once it is attached to a helper that
@@ -166,6 +166,7 @@ impl Helped {
         host: SharedHost,
         source: Session,
         directory: tempfile::TempDir,
+        reattached: bool,
         already: impl FnOnce(&mut Script),
     ) -> Self {
         let (weak, id) = (Arc::downgrade(&host), source.id);
@@ -180,7 +181,11 @@ impl Helped {
         host.services().set_unfinished(Some(unfinished.clone()));
         let instance = handle.actor_identity().unwrap().instance;
         completion_wake_record(&host, id, instance, handle.clone(), source.launch.clone());
-        host.lock().unwrap().chat_added(id);
+        if reattached {
+            host.lock().unwrap().chat_reattached(id);
+        } else {
+            host.lock().unwrap().chat_added(id);
+        }
         Self {
             host,
             source,
@@ -210,7 +215,7 @@ impl Helped {
         self.unfinished.exiting();
         drop(self.writer.take());
         self.source.proof = Some(host.lock().unwrap().proof().clone());
-        let next = Self::attached(host, self.source, self.directory, already);
+        let next = Self::attached(host, self.source, self.directory, true, already);
         crate::host::unfinished::restored(&next.host);
         next
     }
@@ -497,6 +502,228 @@ fn a_run_that_ended_between_daemons_is_told_by_its_helper() {
         }),
         crashed(None)
     );
+}
+
+/// A chat stopped before a daemon restart stays stopping for that exact turn
+/// while its helper winds down or after it exited, without swallowing failures
+/// from refused stops or later unstopped turns on a halted chat.
+#[test]
+fn a_stopped_chat_stays_stopping_and_unfailed_across_a_daemon_restart() {
+    use crate::host::unfinished::{self, Who, tests::on_disk};
+
+    let stopped_before_restart = |commands: &[&str]| {
+        let chat = Helped::new();
+        chat.reports(|script| {
+            script.activity = Some(ActivityState::Working);
+            script.busy = true;
+            script.turn = 4;
+            script.background_commands = commands.iter().map(|&c| c.to_owned()).collect();
+        });
+        unfinished::interrupted(&chat.host, chat.source.id, Who::Person);
+        unfinished::stopping(&chat.host, Some(chat.source.id), &chat.handle, || Ok(())).unwrap();
+        assert_eq!(chat.standing(), Standing::Stopping);
+        chat
+    };
+
+    // Still winding down on reattach: initialized as stopping, nothing on disk,
+    // turn failure suppressed, and exit leaves nothing crashed.
+    let chat = stopped_before_restart(&[]).restarts(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 4;
+    });
+    assert_eq!(chat.standing(), Standing::Stopping);
+    assert_eq!(chat.left(), []);
+    chat.unfinished.keep();
+    assert_eq!(
+        on_disk(&chat.directory.path().join("chats.sqlite3"), "unfinished"),
+        0
+    );
+    unfinished::failed(&chat.host, &chat.source);
+    assert_eq!(chat.left(), []);
+    chat.reports(|script| {
+        script.worked_at_exit = Some(true);
+        script.exited = true;
+    });
+    assert_eq!(chat.left(), []);
+
+    // Already idle on reattach: late turn failure of turn 4 is suppressed, a
+    // next turn starting `Working` before `turn_started(5)` is not marked
+    // stopping, and turn 5 can fail.
+    let chat = stopped_before_restart(&[]).restarts(|script| {
+        script.activity = Some(ActivityState::Idle);
+        script.turn = 4;
+    });
+    unfinished::failed(&chat.host, &chat.source);
+    assert_eq!(chat.left(), []);
+    unfinished::turn_started(&chat.host, chat.source.id, 5);
+    unfinished::failed(&chat.host, &chat.source);
+    assert_eq!(chat.left(), [("failed".to_owned(), None)]);
+
+    let chat = stopped_before_restart(&[]).restarts(|script| {
+        script.activity = Some(ActivityState::Idle);
+        script.turn = 4;
+    });
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+    });
+    chat.reports(|script| {
+        script.worked_at_exit = Some(true);
+        script.exited = true;
+    });
+    assert_eq!(chat.left(), crashed(None));
+
+    // Exited before reattach with a background command still running: marked
+    // cut off for the command, not crashed for the stopped turn.
+    let chat = stopped_before_restart(&["Run host tests"]).restarts(|script| {
+        script.turn = 4;
+        script.worked_at_exit = Some(true);
+        script.background_commands = vec!["Run host tests".into()];
+        script.exited = true;
+    });
+    assert_eq!(
+        chat.left(),
+        [(
+            "cut off".to_owned(),
+            Some("1 command was still running: Run host tests".to_owned()),
+        )]
+    );
+
+    // Exited before reattach after its background command finished: nothing lost.
+    let chat = stopped_before_restart(&["Run host tests"]).restarts(|script| {
+        script.turn = 4;
+        script.worked_at_exit = Some(true);
+        script.exited = true;
+    });
+    assert_eq!(chat.left(), []);
+
+    // A later unstopped turn already running on reattach clears `stopped` even
+    // while `halted` stands, so its crash still reports.
+    let chat = stopped_before_restart(&[]).restarts(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 5;
+    });
+    assert_eq!(chat.standing(), Standing::Working);
+    chat.reports(|script| {
+        script.worked_at_exit = Some(true);
+        script.exited = true;
+    });
+    assert_eq!(chat.left(), crashed(None));
+
+    // A refused Stop rolls back `stopped` even while `halted` stands, so a
+    // failure after restart still shows.
+    let chat = Helped::new();
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 4;
+    });
+    unfinished::interrupted(&chat.host, chat.source.id, Who::Person);
+    let refused = Err(chat::runtime::Rejection::Refused("unavailable".into()));
+    assert_eq!(
+        unfinished::stopping(&chat.host, Some(chat.source.id), &chat.handle, || {
+            refused.clone()
+        }),
+        refused
+    );
+    let chat = chat.restarts(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 4;
+    });
+    assert_eq!(chat.standing(), Standing::Working);
+    unfinished::failed(&chat.host, &chat.source);
+    assert_eq!(chat.left(), [("failed".to_owned(), None)]);
+
+    // Live upgrade confirms exit and removes chat records during shutdown:
+    // `stopped` survives and keeps the reattached turn stopping.
+    let chat = stopped_before_restart(&[]);
+    chat.unfinished.exit_confirmed();
+    chat.host.lock().unwrap().remove_chat(chat.source.id);
+    let chat = chat.restarts(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 4;
+    });
+    assert_eq!(chat.standing(), Standing::Stopping);
+    unfinished::failed(&chat.host, &chat.source);
+    assert_eq!(chat.left(), []);
+
+    // Reattached while activity is still Unknown: a later Working update keeps
+    // `stopping = true`, so exiting while winding down is not marked crashed.
+    let chat = stopped_before_restart(&[]).restarts(|script| {
+        script.activity = Some(ActivityState::Unknown);
+        script.turn = 4;
+    });
+    assert_eq!(chat.left(), []);
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+    });
+    assert_eq!(chat.standing(), Standing::Stopping);
+    chat.reports(|script| {
+        script.worked_at_exit = Some(true);
+        script.exited = true;
+    });
+    assert_eq!(chat.left(), []);
+
+    // Fresh replacement at turn 0 clears a prior turn-0 stop instead of
+    // colliding with it.
+    let fixture = Fixture::at_work();
+    unfinished::stopping(&fixture.host, Some(fixture.id), &fixture.handle, || Ok(())).unwrap();
+    fixture.host.lock().unwrap().chat_added(fixture.id);
+    let session = fixture.host.lock().unwrap().chats[&fixture.id].session();
+    unfinished::failed(&fixture.host, &session);
+    assert_eq!(fixture.left(), [(fixture.id, "failed".to_owned())]);
+    fixture.handle.close().unwrap();
+
+    // Adopted local provider (such as Codex) resets turns on reconnect;
+    // `chat_reattached` rebases the stored stopped turn onto the new handle.
+    let fixture = Fixture::at_work();
+    let session = fixture.host.lock().unwrap().chats[&fixture.id].session();
+    assert!(fixture.unfinished.stop(fixture.id, 3));
+    fixture.host.lock().unwrap().chat_reattached(fixture.id);
+    assert_eq!(
+        fixture.unfinished.known()[&fixture.id].stopped,
+        Some(fixture.handle.turn_generation())
+    );
+    unfinished::failed(&fixture.host, &session);
+    assert_eq!(fixture.left(), []);
+    unfinished::turn_started(
+        &fixture.host,
+        fixture.id,
+        fixture.handle.turn_generation() + 1,
+    );
+    unfinished::failed(&fixture.host, &session);
+    assert_eq!(fixture.left(), [(fixture.id, "failed".to_owned())]);
+    fixture.handle.close().unwrap();
+
+    // Adopted local provider reattached while already Idle clears `stopped`,
+    // so a subsequent failure without `turn_started` is reported.
+    let directory = tempfile::tempdir().unwrap();
+    let host = completion_wake_host();
+    let (unfinished, _writer) = Unfinished::at(&directory.path().join("chats.sqlite3")).unwrap();
+    host.services().set_unfinished(Some(unfinished.clone()));
+    let id = TerminalId::new();
+    let (handle, launch) = direct_completion_actor("exec /bin/cat", directory.path(), |_| {});
+    let session = completion_wake_record(&host, id, uuid::Uuid::new_v4(), handle.clone(), launch);
+    assert_eq!(handle.activity(), ActivityState::Idle);
+    unfinished::activity(&host, &session, ActivityState::Working);
+    assert!(unfinished.stop(id, 3));
+    host.lock().unwrap().chat_reattached(id);
+    assert!(!unfinished.known().contains_key(&id));
+    unfinished::failed(&host, &session);
+    assert_eq!(
+        unfinished
+            .chats(&host)
+            .into_iter()
+            .map(|chat| (chat.session, chat.fact.words))
+            .collect::<Vec<_>>(),
+        [(id, "failed".to_owned())]
+    );
+    handle.close().unwrap();
 }
 
 /// A new conversation is named after it starts, and is known by that name

@@ -50,7 +50,7 @@ use crate::{
     chat::{
         self, Command,
         draft_permission::{PermissionPreview, recipe_permission_mode},
-        permission_mode::{self, skips_approvals, spec_mode},
+        permission_mode::{self, same_mode, skips_approvals},
         runtime,
     },
     host::{
@@ -59,6 +59,7 @@ use crate::{
             Cause, HeldRun, KeptSettings as Kept, LimitWait, Moved, Registry, Unsaid, WaitPhase,
             WaitsFor,
         },
+        parting,
         state::LinedUp,
         unfinished::{self, Who},
     },
@@ -3216,9 +3217,10 @@ impl<'a> Attempt<'a> {
             // An interrupt between the look above and the prompt reached the
             // process before there was a turn to interrupt.
             if self.ended() {
-                handle
-                    .try_command(Command::Interrupt)
-                    .map_err(String::from)?;
+                unfinished::stopping(self.host, Some(started.id), &handle, || {
+                    handle.try_command(Command::Interrupt)
+                })
+                .map_err(String::from)?;
             }
             Ok(After::Asked)
         })
@@ -4561,12 +4563,6 @@ impl Place {
     }
 }
 
-/// Whether both names mean the same permission mode of `provider`.
-fn same_mode(provider: Provider, one: &str, other: &str) -> bool {
-    let means = |mode| permission_mode::meaning(provider, spec_mode(provider, mode));
-    means(one) == means(other)
-}
-
 /// Whether `mode` is known to allow less than what `launched` says a process
 /// starts in. Where that names no mode, the provider's own settings decide,
 /// which can allow anything, so a mode counts that does nothing unasked.
@@ -4849,6 +4845,8 @@ pub(super) fn narrower_mode(
 /// back only until `until`. A process that was ready just before that had no
 /// time to answer, so nothing is let go of there yet. Where the mode changes
 /// meanwhile, as one the process doesn't take can, there is time for the other.
+/// What a client sends comes back at the [last moment](parting::is_last_moment)
+/// of this daemon.
 pub(super) fn restored(
     host: &SharedHost,
     chat: TerminalId,
@@ -4864,6 +4862,9 @@ pub(super) fn restored(
     while !handle.is_completed()
         && let Some(mode) = owed_mode_before(host, chat, handle, joins_turn)
     {
+        if parting::is_last_moment(host) {
+            return Err(runtime::Rejection::Refused(STILL_STARTING.into()));
+        }
         let ready = handle.is_ready();
         if ready {
             ready_since.get_or_insert_with(Instant::now);
@@ -4954,11 +4955,14 @@ fn lets_go(host: &SharedHost, chat: TerminalId, handle: &runtime::Handle) -> boo
 /// Waits, for at most [`STARTING`], while `chat` is still to be given its
 /// permission mode by a process that isn't ready to take one, before something
 /// is sent there. The caller holds no gate, but its connection carries the
-/// chat's Stop and approvals too, which come after this.
+/// chat's Stop and approvals too, which come after this. Once the gate is
+/// closed the caller goes there at once, so that its client still hears that
+/// nothing was sent, and asks the next daemon.
 pub(in crate::host) fn started(host: &SharedHost, chat: TerminalId) {
     let until = Instant::now() + STARTING;
     while Instant::now() < until
         && !host.shutting_down()
+        && !host.control_gate().is_closed()
         && let Some(handle) = host.chat_presentation().handle(chat)
         && !handle.is_ready()
         && !handle.is_completed()
@@ -6073,6 +6077,42 @@ pub(in crate::host) fn owe_ended_modes(
     if noted && let Err(error) = owed_modes::save(host) {
         tracing::warn!(%error, "cannot save the permission modes of chats whose provider ended");
     }
+}
+
+/// Owes each conversation of a service that an update killed the permission
+/// mode it `had` there. Nothing opened any of them yet.
+#[cfg(target_os = "linux")]
+pub(in crate::host) fn owe_modes_had(
+    host: &SharedHost,
+    had: &[crate::update::EndedMode],
+) -> Result<(), String> {
+    let modes = host.services().owed_modes();
+    let until = now();
+    let mut known = Vec::new();
+    for ended in had.iter().filter(|ended| changes_modes(ended.provider)) {
+        let unnamed = ended.chat.to_string();
+        let conversation = ended.conversation.as_ref().unwrap_or(&unnamed);
+        let Some(held) = modes.hold(conversation, CONFIRM) else {
+            tracing::warn!(chat = %ended.chat, "a chat may not have the permission mode it had before the update");
+            continue;
+        };
+        // One that is kept already was noted later.
+        let is_kept = |name: &str| modes.kept(name).is_some();
+        if !ended.as_launched && !is_kept(conversation) && !is_kept(&unnamed) {
+            held.owe(Some(&ended.mode));
+        }
+        // What its provider's record names is older.
+        modes.knows(conversation, until);
+        known.push(ended.chat);
+    }
+    if known.is_empty() {
+        return Ok(());
+    }
+    owed_modes::save(host)?;
+    for chat in known {
+        settle_earlier_mode(host, chat);
+    }
+    Ok(())
 }
 
 /// The computer ends this daemon and the agents with it, as when it shuts

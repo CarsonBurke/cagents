@@ -1052,6 +1052,9 @@ fn open(
                 // verified; it cannot autostart another one on a lost socket.
                 let socket = cagents::terminal_ipc::daemon_socket_path()?;
                 cagents::control::ControlClient::connect(&socket)?;
+            } else if takes_over {
+                // The earlier program's window is still on the screen.
+                cagents::terminal::ensure_daemon_ready()?;
             } else {
                 with_wait_notice(
                     StartupWaitKind::Daemon,

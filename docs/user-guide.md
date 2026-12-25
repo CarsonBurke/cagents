@@ -1602,6 +1602,13 @@ name is at the top of its form instead. Left empty, the name is made from how
 the instructions begin. These settings open by themselves when one of them was
 chosen or still has to be.
 
+If cagents can't tell whether a save went through, the form stays open with what
+you wrote. Choose **Save** again: an automation that was already made is not made
+a second time, unless the background service is still an older version. If it was
+removed in the meantime, the form says so, and saving once more adds it as a new
+one. An automation you open from a chat while another is being saved or changed
+opens once that is done.
+
 The account starts as **Auto**: cagents picks each run's account by the usage
 each has left. Your default account, if you set one, comes first until it is out
 of usage or signed out. If an account is set for the project, every new chat
@@ -1717,6 +1724,12 @@ something stops it before it is done, it ends there instead of waiting, even if 
 have resumed the automation by then. A run you start with
 **Run now…** while the automation is paused still goes on after its wait,
 also when you enable the automation meanwhile.
+
+If the waiting run was cut off in the middle of its work, such as by a restart, it
+may have left something half done. Pausing the automation then ends that run with an
+uncertain outcome, and the automation can't be enabled again until you have ended
+the run's agent. One that answers permission prompts, or works through the steward
+queue, can.
 
 ### Keep one chat across runs
 
