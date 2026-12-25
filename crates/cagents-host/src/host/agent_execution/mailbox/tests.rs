@@ -58,6 +58,16 @@ fn an_agent_name_matching_another_lineages_id_prefix_is_refused() {
         "{error}"
     );
     assert_eq!(resolve("fade0000-0000").unwrap(), Some(Lineage(original)));
+    // One nothing runs or shows any more still says which conversation it was.
+    let replaced: TerminalId = "0dd00000-0000-4000-8000-000000000001".parse().unwrap();
+    drop(store.succeed(replaced, id, None, |_| false).unwrap());
+    let resolve = |handle: &str| super::resolve(&store, &[], &Lineage, &Origin::User, handle);
+    assert_eq!(resolve(&replaced.to_string()).unwrap(), None);
+    for handle in [replaced.to_string().as_str(), "0DD00000"] {
+        assert_eq!(earlier(&store, handle).unwrap(), Some(Lineage(original)));
+    }
+    assert_eq!(earlier(&store, "0dd0").unwrap(), None);
+    assert_eq!(earlier(&store, "not an ID").unwrap(), None);
     assert_eq!(
         resolve(&other.id.to_string()).unwrap(),
         Some(Lineage(original))
@@ -1457,26 +1467,32 @@ fn a_running_turn_its_agent_takes_messages_into_has_them_steered_in() {
 }
 
 /// What cagents itself says is never put into a running turn, alone or with
-/// a message that is.
+/// a message that is, and holds back no message written after it.
 #[test]
 fn a_message_from_cagents_waits_for_the_turn_to_end() {
+    for older in [false, true] {
+        a_message_from_cagents_waits(older);
+    }
+}
+
+fn a_message_from_cagents_waits(older: bool) {
     let mut fixture = Delivering::new(&["First"]);
     let _chats = fixture.records_chats();
     let told = Message {
         id: MessageId::new(),
         from: Party::cagents(),
         body: "Pull request #7 conflicts with main".into(),
-        created_ms: fixture.messages[0].created_ms + 1,
+        created_ms: if older {
+            fixture.messages[0].created_ms - 1
+        } else {
+            fixture.messages[0].created_ms + 1
+        },
         ..fixture.messages[0].clone()
     };
     let registry = fixture.registry.clone();
     // Kept once, however often it is posted again after a restart.
     for _ in 0..2 {
-        registry
-            .lock()
-            .unwrap()
-            .keep_relayed_message(&told)
-            .unwrap();
+        registry.lock().unwrap().keep_message_once(&told).unwrap();
     }
     let state = || {
         registry
@@ -1532,7 +1548,7 @@ fn a_stopped_conversation_hears_nothing_from_cagents() {
             ..fixture.messages[0].clone()
         };
         let mut registry = fixture.registry.lock().unwrap();
-        registry.keep_relayed_message(&message).unwrap();
+        registry.keep_message_once(&message).unwrap();
         message.id
     };
     let state = |id| {
@@ -1568,7 +1584,7 @@ fn what_cagents_says_goes_in_a_prompt_of_its_own() {
     };
     {
         let mut registry = fixture.registry.lock().unwrap();
-        registry.keep_relayed_message(&message).unwrap();
+        registry.keep_message_once(&message).unwrap();
     }
     fixture.pass();
     fixture.assert_batch();
@@ -1916,6 +1932,58 @@ fn an_accepted_handover_does_not_wait_for_the_registry_lock() {
         .unwrap();
     fixture.courier.retry_claim_settlements(due);
     assert_eq!(fixture.courier.deferred_deadline(due), None);
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .recover_conversation_claims(uuid::Uuid::new_v4())
+        .unwrap();
+    assert_eq!(fixture.states(), fixture.all(State::Delivered));
+}
+
+#[test]
+fn a_courier_that_stops_settles_what_a_conversation_took() {
+    assert_settled_at_the_end(|fixture| {
+        fixture.courier.0.state.lock().unwrap().stopped = true;
+    });
+}
+
+#[test]
+fn a_courier_whose_host_is_gone_settles_what_a_conversation_took() {
+    assert_settled_at_the_end(|fixture| {
+        fixture.host = crate::host::service::test_host();
+        assert!(fixture.courier.0.host.upgrade().is_none());
+    });
+}
+
+/// The courier saves what a conversation took also where `end` ends it before
+/// storage that was busy is asked again.
+fn assert_settled_at_the_end(end: impl FnOnce(&mut Delivering)) {
+    let mut fixture = Delivering::new(&["Accepted"]);
+    let now = super::super::now();
+    let claim = fixture
+        .registry
+        .lock()
+        .unwrap()
+        .deliver_messages(
+            &[fixture.messages[0].id],
+            fixture.session,
+            now,
+            fixture.courier.0.claim_epoch,
+        )
+        .unwrap();
+    let settlement = ClaimSettlement {
+        claim,
+        outcome: ClaimOutcome::KeepDelivered,
+    };
+    fixture
+        .courier
+        .queue_claim_retries([settlement], true, now + 60_000);
+    end(&mut fixture);
+    fixture.courier.run_with(
+        || Ok(()),
+        |_| panic!("a courier that ended delivers nothing"),
+    );
     fixture
         .registry
         .lock()
@@ -2494,6 +2562,13 @@ fn a_sender_learns_how_its_message_reached_the_conversation() {
         crate::control::transcript_output::receipt_recipient_label(&unlisted.sent, None),
         unlisted.sent.message.to.label()
     );
+    // Asked about again once it was read, or once its conversation closed.
+    let mut later = steered;
+    later.taken = None;
+    later.sent.reach = Reach::Offline;
+    assert_eq!(said(&later), Arrival::Prompted);
+    later.sent.message.state = State::Read;
+    assert_eq!(said(&later), Arrival::Read);
 }
 
 /// What `cagents send` tells the sender of `message` when `hand_now`
@@ -2819,7 +2894,7 @@ fn mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays() {
             session: None,
             title: None,
             device: None,
-            relayed: None,
+            id: None,
         };
         let outgoing = Outgoing {
             to: To::Sender(asked.id.to_string()),

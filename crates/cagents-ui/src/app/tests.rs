@@ -1745,6 +1745,16 @@ fn an_update_waits_for_automation_and_command_drafts() {
         answer.contains("automation has unsaved changes"),
         "{answer}"
     );
+    // The update asks twice a second; the window says it once.
+    let answer = prepare(&mut app).expect("the update hears it again");
+    assert!(answer.starts_with("error:"), "{answer}");
+    let waiting = app
+        .notices
+        .recent()
+        .filter(|entry| entry.notice.key == Some(NoticeKey::UpdateWaiting))
+        .map(|entry| entry.repeats)
+        .collect::<Vec<_>>();
+    assert_eq!(waiting, [1]);
     assert!(app.automation_ui.discard_draft_before_close());
 
     let pane = |action| Message::Commands(command_ui::Action::Pane(action));
@@ -5849,7 +5859,7 @@ fn submitted_pull_request(app: &mut Cagents) -> PullRequestDialog {
 }
 
 /// The current submission of `dialog` completing with `result`.
-fn pull_request_completion(
+pub(super) fn pull_request_completion(
     app: &Cagents,
     dialog: &PullRequestDialog,
     result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
@@ -5861,7 +5871,7 @@ fn pull_request_completion(
     }
 }
 
-fn pull_request_test_dialog() -> PullRequestDialog {
+pub(super) fn pull_request_test_dialog() -> PullRequestDialog {
     PullRequestDialog {
         project_id: ProjectId::new(),
         repository: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
@@ -5878,7 +5888,7 @@ fn pull_request_test_dialog() -> PullRequestDialog {
     }
 }
 
-fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
+pub(super) fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
     app.repository_load.github_availability.insert(
         dialog.project_id,
         GitHubAvailability::Ready {
@@ -10359,6 +10369,56 @@ fn a_focused_terminal_keeps_shell_keys_as_the_setting_says() {
             .event();
         assert_eq!(app.offered_global_shortcut(&press), Some(runs));
     }
+}
+
+/// A shell that ends takes its chords with it only a moment later or once
+/// something is pressed: Ctrl+W typed for it closes no pane, and Ctrl+P opens
+/// no saved commands for the Enter that follows to run.
+#[test]
+fn a_terminal_that_has_just_ended_keeps_the_keys_its_shell_had() {
+    use keyboard::{Modifiers, key::Named};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.set_residency(card, Residency::Hot);
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    let press = |app: &mut Cagents, key: KeyPress| drop(app.update(key.message(false)));
+    let control = |character| KeyPress::character(character).modifiers(Modifiers::CTRL);
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(!app.shell_just_ended());
+
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!("a terminal");
+    };
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(app.shell_just_ended());
+    let until = app.ended_shell_until();
+    for character in ["w", "p"] {
+        press(&mut app, control(character));
+        assert!(!app.pane_close_owned(card), "Ctrl+{character}");
+        assert!(!app.palette.is_open(), "Ctrl+{character}");
+    }
+    assert_eq!(
+        app.ended_shell_until(),
+        until,
+        "pressing again doesn't put off the close"
+    );
+
+    drop(app.update(Message::Landing(keyboard_focus::LandingEvent::Pressed)));
+    assert!(!app.shell_just_ended());
+    press(&mut app, control("p"));
+    assert!(app.palette.is_open(), "it is the window's again");
 }
 
 #[test]
@@ -16096,16 +16156,48 @@ impl<'a> Keyboard<'a> {
         (messages, heard)
     }
 
-    /// Clicks `control`.
-    pub(super) fn click(&mut self, control: &widget::Id) {
-        use cosmic::iced::mouse;
+    fn center_of(&mut self, control: &widget::Id) -> iced::Point {
         let mut bounds = FocusableBounds(HashMap::new());
         self.window(|ui, renderer| ui.operate(renderer, &mut bounds));
-        let at = bounds
+        bounds
             .0
             .get(&control.to_string())
             .unwrap_or_else(|| panic!("{control} is in the window"))
-            .center();
+            .center()
+    }
+
+    /// Drags `control` right by `by`, doing `held` before letting go.
+    pub(super) fn drag(&mut self, control: &widget::Id, by: f32, held: impl FnOnce(&mut Self)) {
+        use cosmic::iced::mouse;
+        let at = self.center_of(control);
+        let to = iced::Point::new(at.x + by, at.y);
+        for (event, at) in [
+            (mouse::Event::CursorMoved { position: at }, at),
+            (mouse::Event::ButtonPressed(mouse::Button::Left), at),
+            (mouse::Event::CursorMoved { position: to }, to),
+        ] {
+            self.point(event, at);
+        }
+        held(self);
+        self.point(mouse::Event::ButtonReleased(mouse::Button::Left), to);
+    }
+
+    /// Delivers `event` with the pointer at `at`, and applies what comes of it.
+    fn point(&mut self, event: iced::mouse::Event, at: iced::Point) {
+        let (messages, _) = self.events(
+            &[iced::Event::Mouse(event)],
+            iced::mouse::Cursor::Available(at),
+        );
+        for message in messages {
+            self.update(message);
+        }
+    }
+
+    /// Clicks `control`.
+    pub(super) fn click(&mut self, control: &widget::Id) {
+        use cosmic::iced::mouse;
+        let at = self.center_of(control);
+        let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[
                 iced::Event::Mouse(mouse::Event::CursorMoved { position: at }),
@@ -16114,7 +16206,9 @@ impl<'a> Keyboard<'a> {
             ],
             mouse::Cursor::Available(at),
         );
-        for message in messages {
+        // The window hears of a press as well while the keyboard waits.
+        let heard = landing.then_some(Message::Landing(keyboard_focus::LandingEvent::Pressed));
+        for message in messages.into_iter().chain(heard) {
             self.update(message);
         }
     }
@@ -19968,6 +20062,7 @@ fn closing_a_chain_of_pages_steps_back_to_where_it_began() {
             drop(app.update(Message::CommitClose(page)));
             assert!(!app.card_state(page).unwrap().existence.is_open());
             assert_eq!(app.workspace.focused(), Some(back));
+            assert!(!app.has_landing(), "the next chord closes the next one");
         }
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), ids);
     }

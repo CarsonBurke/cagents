@@ -801,6 +801,33 @@ fn transcript_readers_are_not_conversation_survivors() {
             format!("node\0/pkg/@anthropic-ai/claude-code/cli.js\0-r\0{id}\0"),
             Some(SurvivorLink::Conversation),
         ),
+        (
+            "/home/user/npm/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            format!("claude\0--resume\0{id}\0"),
+            Some(SurvivorLink::Conversation),
+        ),
+        // An npm update moves the package aside before deleting it.
+        (
+            "/home/user/npm/lib/node_modules/@anthropic-ai/.claude-code-G1K15LAC/bin/claude.exe (deleted)",
+            format!("claude\0--resume\0{id}\0"),
+            Some(SurvivorLink::Conversation),
+        ),
+        // Another chat's Claude, one that names none, and other programs.
+        (
+            "/home/user/npm/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            "claude\0--resume\x0012345678-1234-4234-8234-123456789def\0".to_owned(),
+            None,
+        ),
+        (
+            "/home/user/npm/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            "claude\0".to_owned(),
+            None,
+        ),
+        (
+            "/home/user/npm/lib/node_modules/@example/claude-code/bin/claude.exe",
+            format!("claude\0--resume\0{id}\0"),
+            None,
+        ),
     ] {
         symlink(executable, process.join("exe")).unwrap();
         fs::write(process.join("cmdline"), &argv).unwrap();

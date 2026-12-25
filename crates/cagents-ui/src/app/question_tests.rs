@@ -397,23 +397,6 @@ fn discard_unsent_message() -> Opened {
     )
 }
 
-fn discard_unsent_attachments() -> Opened {
-    let mut app = tests::context_inspector_test_app(false);
-    let card = chat_ui::tests::live_chat_for_provider(
-        &mut app,
-        crate::agent::Provider::Claude,
-        Some("unsent-attachments"),
-    );
-    app.leave_attachment_unsent(card);
-    let opening = app.update(Message::CloseCard(card));
-    opened(
-        app,
-        opening,
-        id("dialog.chat-close.cancel"),
-        id("dialog.chat-close.confirm"),
-    )
-}
-
 fn reset_settings() -> Opened {
     let mut app = tests::context_inspector_test_app(true);
     let opening = app.update(Message::ResetSettings);
@@ -605,7 +588,6 @@ fn open(question: Question) -> Opened {
         Question::SwitchWorkingChat => switch_working_chat(),
         Question::StopSendingFirstMessage => stop_first_message(),
         Question::DiscardUnsentMessage => discard_unsent_message(),
-        Question::DiscardUnsentAttachments => discard_unsent_attachments(),
         Question::CloseActiveTerminal => terminal_close(terminal_close::CloseOutcome::Active),
         Question::LeaveTerminalProcessesRunning => terminal_close(
             terminal_close::CloseOutcome::Kept(daemon_recovery::KeptPane {
@@ -1311,12 +1293,11 @@ fn only_skippable_questions_are_routine() {
     for question in [
         Question::StopSendingFirstMessage,
         Question::DiscardUnsentMessage,
-        Question::DiscardUnsentAttachments,
     ] {
         assert_eq!(
             question.consequence(),
             Consequence::Unexpected,
-            "{question:?} loses something nothing brings back"
+            "{question:?} loses a message nothing brings back"
         );
     }
 }

@@ -96,7 +96,15 @@ fn asked(questions: &[Question<'_>]) -> Option<String> {
         .rfind('?')
         .map(|end| {
             let before = &first[..end];
-            let start = before.rfind(['.', '!', '?', '\n']).map_or(0, |at| at + 1);
+            // A mark inside a word, as in a file name, ends no sentence.
+            let start = before
+                .char_indices()
+                .rfind(|&(at, mark)| {
+                    mark == '\n'
+                        || matches!(mark, '.' | '!' | '?')
+                            && before[at + 1..].starts_with(char::is_whitespace)
+                })
+                .map_or(0, |(at, _)| at + 1);
             first[start..=end].trim()
         })
         .filter(|asking| !asking.is_empty())
@@ -1007,6 +1015,16 @@ mod tests {
                     {"question":"Which symbols first?","options":[]},
                     {"question":"How far back?","options":[]}]}),
                 "Asked “Where should I get them from?” (+2 more)",
+            ),
+            (
+                "AskUserQuestion",
+                json!({"questions":[{"question":"Should I delete src/app.rs?","options":[]}]}),
+                "Asked “Should I delete src/app.rs?”",
+            ),
+            (
+                "AskUserQuestion",
+                json!({"questions":[{"question":"Tests pass. Bump to 1.2?","options":[]}]}),
+                "Asked “Bump to 1.2?”",
             ),
             ("ask_question", json!({}), "Asked a question"),
             (

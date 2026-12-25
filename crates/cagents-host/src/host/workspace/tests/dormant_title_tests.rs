@@ -224,6 +224,49 @@ fn a_dormant_conversation_names_its_unnamed_channel_at_start() {
     );
 }
 
+/// A title the store was too busy to take is offered again, not forgotten.
+#[test]
+fn a_title_a_busy_store_refused_names_its_channel_once_it_is_free() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    fn refuse(_: i32) -> bool {
+        REFUSED.store(true, Ordering::Release);
+        false
+    }
+
+    let workspace = Workspace::new();
+    let id = workspace.channel(
+        "",
+        Manual,
+        vec![workspace.chat("Fix the flaky parser test")],
+    );
+    writer(&workspace.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .set_busy_handler_for_test(Some(refuse))
+        .unwrap();
+    let other =
+        rusqlite::Connection::open(workspace.directory.path().join("model.sqlite3")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    titles::install(&workspace.host);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !REFUSED.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the titler never tried");
+        thread::sleep(Duration::from_millis(5));
+    }
+    other.execute_batch("ROLLBACK").unwrap();
+    while workspace.name(id).0.is_empty() {
+        assert!(Instant::now() < deadline, "the title was forgotten");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        workspace.name(id),
+        ("Fix the flaky parser test".into(), Prompt)
+    );
+}
+
 /// A pane that kept only its provider's placeholder names the channel from its
 /// transcript's opening task instead, read without reviving the chat.
 #[test]

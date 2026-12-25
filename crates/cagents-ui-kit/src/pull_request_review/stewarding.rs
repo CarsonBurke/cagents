@@ -9,7 +9,7 @@ use crate::{
         steward::{Entry, Queue, Request},
     },
     interaction::tooltip,
-    steward_ui,
+    steward_ui::{self, Landing},
 };
 
 impl State {
@@ -74,8 +74,13 @@ impl State {
         Some((queue, queue.of(&self.queue_item()?)?))
     }
 
-    fn is_merged(&self) -> Option<bool> {
-        Some(self.target.as_ref()?.pull_request.state.0 == "MERGED")
+    fn landing(&self) -> Option<Landing> {
+        let state = &self.target.as_ref()?.pull_request.state;
+        Some(if state.0 == "MERGED" {
+            Landing::Merged
+        } else {
+            Landing::NotMerged
+        })
     }
 
     /// Whether there is something to do with it in the queue: while it is
@@ -99,9 +104,9 @@ impl State {
     /// Its state in the queue, under what else is known of it.
     pub(super) fn steward_note(&self) -> Option<Element<'_, Action>> {
         let (queue, entry) = self.stewarded()?;
-        let merged = self.is_merged();
+        let landing = self.landing();
         // A note the state needs is said here, where there is room for it.
-        let state = steward_ui::state_text(steward_ui::line(queue, entry, merged), entry, merged);
+        let state = steward_ui::state_text(steward_ui::line(queue, entry, landing), entry, landing);
         Some(match &entry.note {
             Some(note) => widget::column::with_children(vec![
                 state,
