@@ -16954,6 +16954,85 @@ fn more_names_how_a_diffs_lines_are_drawn() {
     assert!(focuses(task, &toolbar_overflow_id(card)));
 }
 
+/// Without edits to discard, the first command is muted. The arrows stay on
+/// the ones that can run, where the focus shows.
+#[test]
+fn the_arrows_pass_over_a_command_that_cant_run() {
+    use cosmic::iced::{
+        Event, Rectangle, Size,
+        advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            widget::{Operation, Tree, operation},
+        },
+        keyboard::{self, key::Named},
+    };
+    let card = CardId::new();
+    let runtime = RepositoryRuntime::shown_diff_fixture(card);
+    assert!(!runtime.can_discard_edits());
+    let mut menu = super::view::overflow_commands(super::view::file_commands(card, &runtime, true));
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(menu.as_widget());
+    let bounds = Rectangle::with_size(Size::new(400.0, 600.0));
+    let node = menu.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, bounds.size()),
+    );
+    // Tab reaches only what can run, so it finds the first such command.
+    let mut step: Option<Box<dyn Operation>> = Some(Box::new(operation::focusable::focus_next()));
+    while let Some(mut operation) = step.take() {
+        menu.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, operation.as_mut());
+        if let operation::Outcome::Chain(next) = operation.finish() {
+            step = Some(next);
+        }
+    }
+    let mut stops = Vec::new();
+    for key in [
+        None,
+        Some(Named::ArrowUp),
+        Some(Named::ArrowDown),
+        Some(Named::Home),
+    ] {
+        if let Some(key) = key {
+            menu.as_widget_mut().update(
+                &mut tree,
+                &Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key),
+                    modified_key: keyboard::Key::Named(key),
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &bounds,
+            );
+        }
+        let mut find = operation::focusable::find_focused();
+        menu.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::black_box(&mut find),
+        );
+        let operation::Outcome::Some(focused) = find.finish() else {
+            panic!("{key:?} left nothing focused");
+        };
+        stops.push(focused);
+    }
+    assert_eq!(stops[0], stops[1], "Up");
+    assert_ne!(stops[0], stops[2], "Down");
+    assert_eq!(stops[0], stops[3], "Home");
+}
+
 /// Runs a measurement as the pane does, without a runtime to run its task.
 fn wrap_diff_at(runtime: &mut RepositoryRuntime, card: CardId, available: f32) {
     assert!(runtime.needs_diff_wrap(available));

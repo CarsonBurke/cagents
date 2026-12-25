@@ -651,12 +651,14 @@ fn file_chrome<'a, M: Clone + 'a>(
         controls.push(crate::ui_controls::scrolling_popover(
             more,
             runtime.toolbar_overflow_open.then(|| {
-                widget::container(crate::ui_controls::popover_scroll(
-                    widget::column::with_children(overflow)
-                        .spacing(crate::design::TOOLBAR_GROUP_SPACING),
-                    widget::Id::new(format!("repository.{card}.toolbar-overflow-scroll")),
-                    OVERFLOW_MAX_HEIGHT,
-                    crate::ui_controls::SCROLLING_FRAME,
+                widget::container(crate::interaction::reveal_focus(
+                    crate::ui_controls::popover_scroll(
+                        widget::column::with_children(overflow)
+                            .spacing(crate::design::TOOLBAR_GROUP_SPACING),
+                        widget::Id::new(format!("repository.{card}.toolbar-overflow-scroll")),
+                        OVERFLOW_MAX_HEIGHT,
+                        crate::ui_controls::SCROLLING_FRAME,
+                    ),
                 ))
                 .id(toolbar_overflow_content_id(card))
                 .into()
@@ -723,6 +725,19 @@ const OVERFLOW_COMMAND_WIDTH: f32 = crate::design::GRID_UNIT * 56.0;
 /// How tall the toolbar's overflow grows before it scrolls.
 const OVERFLOW_MAX_HEIGHT: f32 = 440.0;
 
+/// A row of the toolbar's overflow. The arrow keys pass over one that can't
+/// run, which would take the focus without showing it.
+fn overflow_row<'a>(
+    row: impl Into<Element<'a, RepositoryAction>>,
+    enabled: bool,
+) -> Element<'a, RepositoryAction> {
+    if enabled {
+        crate::interaction::keyboard_list_row(row)
+    } else {
+        row.into()
+    }
+}
+
 /// A command in the toolbar's overflow, by name; muted while it can't run.
 fn overflow_command<'a>(
     icon: impl Into<widget::icon::Handle>,
@@ -731,10 +746,11 @@ fn overflow_command<'a>(
     enabled: bool,
     action: RepositoryAction,
 ) -> Element<'a, RepositoryAction> {
-    crate::interaction::keyboard_list_row(
+    overflow_row(
         crate::ui_controls::popover_item(icon, title, description, action.clone())
             .on_press_maybe(enabled.then_some(action))
             .width(Length::Fixed(OVERFLOW_COMMAND_WIDTH)),
+        enabled,
     )
 }
 
@@ -3050,12 +3066,15 @@ fn diff_reading_choices<'a>(
                   chosen: bool,
                   action: RepositoryAction|
      -> Element<'a, RepositoryAction> {
-        crate::interaction::keyboard_list_row(crate::interaction::pressed(
-            crate::ui_controls::popover_choice(icon, title, "", chosen, action.clone())
-                .on_press_maybe(enabled.then_some(action))
-                .width(Length::Fixed(OVERFLOW_COMMAND_WIDTH)),
-            chosen,
-        ))
+        overflow_row(
+            crate::interaction::pressed(
+                crate::ui_controls::popover_choice(icon, title, "", chosen, action.clone())
+                    .on_press_maybe(enabled.then_some(action))
+                    .width(Length::Fixed(OVERFLOW_COMMAND_WIDTH)),
+                chosen,
+            ),
+            enabled,
+        )
     };
     [
         choice(
