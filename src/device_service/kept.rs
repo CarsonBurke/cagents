@@ -374,10 +374,11 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub(super) fn new(client: ControlClient, place: Option<Place>) -> Self {
+    /// On a connection that isn't kept.
+    pub(super) fn new(client: ControlClient) -> Self {
         Self {
             client: Some(client),
-            place,
+            place: None,
             unproven: false,
             reads_only: false,
         }
@@ -390,7 +391,7 @@ impl Reader {
         connect: impl FnOnce() -> Result<ControlClient, E>,
     ) -> Result<Self, E> {
         let Some(kept) = kept else {
-            return connect().map(|client| Self::new(client, None));
+            return connect().map(Self::new);
         };
         let (place, lent) = kept.lend();
         let unproven = lent.is_some();

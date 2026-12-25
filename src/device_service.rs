@@ -2861,7 +2861,7 @@ impl ReadConnection {
     /// On a connection made for these reads, closed after them.
     fn made(client: crate::control::ControlClient, deadline: Option<std::time::Instant>) -> Self {
         Self {
-            reader: kept::Reader::new(client, None),
+            reader: kept::Reader::new(client),
             deadline,
         }
     }
