@@ -1265,28 +1265,105 @@ impl Runtime {
             && !self.is_recalling(&message.id)
     }
 
+    /// The messages asked back or removed whose answer is still to come.
+    pub(super) fn awaited_recalls(&self) -> impl Iterator<Item = &Recall> {
+        self.recalling.iter().filter(|recall| !recall.doubtful)
+    }
+
+    pub(super) fn awaits_recall(&self) -> bool {
+        self.awaited_recalls().next().is_some()
+    }
+
+    /// Whether the text of a message asked back may still be about to return,
+    /// which only this window can take.
+    pub(super) fn text_returning(&self) -> bool {
+        self.recalling
+            .iter()
+            .any(|recall| recall.returns && recall.asked.elapsed() < RECALL_WAIT)
+    }
+
     pub(in crate::app) fn is_recalling(&self, id: &str) -> bool {
-        self.recalling.iter().any(|recall| recall.message.id == id)
+        self.awaited_recalls().any(|recall| recall.message.id == id)
+    }
+
+    /// Answers a request to let go of the queued message `id` that failed
+    /// with `error`. What the provider has said of the message by now goes
+    /// first, as this answer can overtake it. A refusal leaves the message
+    /// waiting. A lost answer or connection says nothing of it, nor does a
+    /// refusal after one: the provider may have let go of it all the same,
+    /// and its text exists nowhere else then.
+    pub(super) fn recall_failed(&mut self, id: &str, error: &str) {
+        self.settle_recalls(&self.latest_snapshot());
+        let Some(index) = self
+            .recalling
+            .iter()
+            .position(|recall| recall.message.id == id)
+        else {
+            return;
+        };
+        let label = self.session.launch.provider.label();
+        let connected = self.handle().is_some_and(|handle| handle.is_connected());
+        let recall = &mut self.recalling[index];
+        let note = if !connected || recall.again || chat::failure::unacknowledged(error) {
+            recall.doubtful = true;
+            recall.unanswered(label)
+        } else {
+            // One no longer listed was settled above.
+            self.recalling
+                .remove(index)
+                .refused(label, true, Some(error))
+        };
+        self.note_waiting_message(note);
+        self.end_answered_batch();
+        let _ = self.present();
+    }
+
+    /// The connection that was to answer for these is gone. One to the same
+    /// daemon can still say what became of them.
+    pub(super) fn doubt_recalls(&mut self) {
+        for recall in &mut self.recalling {
+            recall.doubtful = true;
+        }
+    }
+
+    /// Nothing more will be said of these: the queue they wait in ended, and
+    /// `last` is all its provider said of them.
+    pub(super) fn end_recalls(&mut self, last: &Snapshot) {
+        self.settle_recalls(last);
+        if !self.recalling.is_empty() {
+            self.recalling.clear();
+            self.recall_batch = None;
+            self.drop_waiting_message_note();
+        }
     }
 
     /// Settles each message asked back or removed against what the provider
     /// now says. One the provider keeps is said at the composer, where it
     /// was asked for: the conversation itself did nothing wrong.
     pub(in crate::app) fn settle_recalls(&mut self, snapshot: &Snapshot) {
+        if self.recalling.is_empty() {
+            return;
+        }
         let label = self.session.launch.provider.label();
         let mut kept = None;
         for recall in std::mem::take(&mut self.recalling) {
             let id = &recall.message.id;
+            // Asked for again after a lost answer, a message can be answered
+            // twice: let go of, and then no longer there to let go of.
             let answer = snapshot
                 .queue_removals
                 .iter()
                 .filter(|removal| &removal.id == id)
                 .skip(recall.answered)
-                .last();
+                .max_by_key(|removal| removal.removed);
             let listed = snapshot
                 .queued_messages
                 .iter()
                 .any(|queued| &queued.id == id);
+            // What was said of not knowing gives way to knowing.
+            if recall.doubtful && (answer.is_some() || !listed) {
+                self.drop_waiting_message_note();
+            }
             match answer {
                 Some(removal) if removal.removed && !recall.returns => {}
                 Some(removal) if removal.removed => {
@@ -1324,8 +1401,16 @@ impl Runtime {
         if let Some(kept) = kept {
             self.note_waiting_message(kept);
         }
-        // Once every message of a batch has been answered, where the rest
-        // would go no longer matters.
+        self.end_answered_batch();
+        // Out of sight, the chat was followed for these.
+        if !self.awaits_recall() {
+            let _ = self.present();
+        }
+    }
+
+    /// Once every message of a batch has been answered, where the rest would
+    /// go no longer matters.
+    fn end_answered_batch(&mut self) {
         if let Some(batch) = &self.recall_batch
             && !self
                 .recalling
@@ -1349,7 +1434,7 @@ impl Runtime {
     /// Whether Ctrl+Up is the queue's: anything waits or is coming back, so
     /// a press either takes them back or says why it can't.
     pub(in crate::app) fn take_back_all_answers(&self) -> bool {
-        !self.recalling.is_empty()
+        self.awaits_recall()
             || !self.followups.is_empty()
             || self
                 .snapshot
@@ -1367,9 +1452,9 @@ impl Runtime {
             .iter()
             .filter(|message| !self.queue_taken_back(&message.id))
             .collect();
-        if self.recalling.iter().any(|recall| recall.returns) {
+        if self.awaited_recalls().any(|recall| recall.returns) {
             "Those messages are already on their way back to the composer.".into()
-        } else if !self.recalling.is_empty() {
+        } else if self.awaits_recall() {
             "Those messages are being removed from the queue, so they can't be taken back.".into()
         } else if !waiting.is_empty() && self.provider_stopped() {
             format!("{label} isn't running, so the queued messages can't be taken back now.")

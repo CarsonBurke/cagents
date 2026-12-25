@@ -3104,7 +3104,7 @@ impl Cagents {
                     if named {
                         runtime.handoff_blocker().map(Cow::Borrowed)
                     } else {
-                        runtime.transition_blocker().map(Cow::Borrowed)
+                        runtime.local_return_blocker().map(Cow::Borrowed)
                     }
                 }
                 _ => None,
@@ -3567,9 +3567,12 @@ impl Cagents {
             return Task::none();
         };
         let snapshot = match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime)) if session.launch.provider == Provider::Muse => {
+            Some(CardRuntime::Chat(runtime))
+                if matches!(session.launch.provider, Provider::Muse | Provider::Codex) =>
+            {
                 // The displayed mode can still be the draft preview. The
-                // recorded recipe carries explicit choices until Muse reports.
+                // recorded recipe carries explicit choices until the provider
+                // reports.
                 runtime.handle().map(|handle| handle.snapshot())
             }
             Some(CardRuntime::Chat(runtime)) => Some(runtime.snapshot.clone()),
