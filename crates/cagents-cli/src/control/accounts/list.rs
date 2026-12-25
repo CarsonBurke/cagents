@@ -78,11 +78,17 @@ fn entry<'a>(account: &'a AccountInfo, report: &'a Report, limited: Option<Provi
             .and_then(|usage| usage.rate_limit_tier.as_deref())
             .filter(|tier| !tier.trim().is_empty()),
         status: usage.map(|usage| super::super::fields::word(usage.status)),
-        left: account.tightest().map(|window| Left {
-            window: &window.window.label,
-            left_percent: cagents::account::percent_left(window.window.used),
-            resets_at: window.window.resets_at,
-        }),
+        left: {
+            let summary = account.summary();
+            (!summary.limited_beyond)
+                .then_some(summary.lead)
+                .flatten()
+                .map(|window| Left {
+                    window: &window.label,
+                    left_percent: cagents::account::percent_left(window.used),
+                    resets_at: window.resets_at,
+                })
+        },
         observed_at: usage.map(|usage| usage.observed_at),
         stale: usage.is_some() && account.stale,
     }
@@ -109,10 +115,10 @@ pub(super) fn output(report: &Report, limited: Option<Provider>, ids: bool) -> C
         .zip(&accounts)
         .map(|(info, account)| {
             let (mut left, resets) = super::super::sessions::allowance(
-                info.tightest(),
-                &info.remaining,
+                info.summary(),
                 info.standing(),
                 report.sampled_at,
+                true,
             );
             if account.left.is_some() && account.stale {
                 left.push_str(" (stale)");
@@ -589,21 +595,29 @@ mod tests {
             pool("Gemini · Weekly", 73 * HOUR),
             pool("Others · Weekly", 49 * HOUR),
         ];
-        for (windows, allowed, left, resets) in [
+        for (windows, allowed, left, resets, expect_back) in [
             (
                 vec![session(1.0, 2 * HOUR), weekly(1.0)],
                 None,
                 "0% of Weekly",
                 "in 3 days",
+                true,
             ),
-            (pools, None, "0% of Others · Weekly", "in 2 days"),
+            (pools, None, "0% of Weekly", "in 3 days", false),
             // Refused a minute ago, after its session reset.
-            (vec![session(0.9, -HOUR), weekly(0.5)], None, "limited", "-"),
+            (
+                vec![session(0.9, -HOUR), weekly(0.5)],
+                None,
+                "limited",
+                "-",
+                false,
+            ),
             (
                 vec![session(1.0, -HOUR), weekly(0.5)],
                 Some(false),
-                "0% of Session",
-                "-",
+                "50% of Weekly; Session: out",
+                "in 3 days",
+                false,
             ),
         ] {
             let mut usage = UsageSnapshot::state(UsageStatus::Limited, "", now - 60_000);
@@ -630,13 +644,108 @@ mod tests {
                 let info = super::super::human(&report, false, None, None, None);
                 assert!(info.contains("% left; reset 1 hr ago ("), "{info}");
             }
-            if let Some(back_at) = back_at {
+            if expect_back && let Some(back_at) = back_at {
                 assert_eq!(
                     listed.data["accounts"][0]["left"]["resets_at"],
                     back_at / 1_000
                 );
             }
         }
+    }
+
+    /// Antigravity accounts lead with the Gemini week and append the 5-hour
+    /// limit only when it is next to its end or used up, never because the
+    /// third-party pool ran out.
+    #[test]
+    fn account_list_leads_with_antigravity_gemini_week_and_warns_only_on_critical_5h() {
+        use cagents::account::{UsageSnapshot, UsageStatus, UsageWindow, WindowKind};
+        const HOUR: i64 = 3_600;
+        let now_secs = 1_800_000_000;
+        let now = now_secs as u64 * 1_000;
+        let agy = |pool: &str, bucket: &str, period: &str, used: f32, span: u64, resets_in: i64| {
+            UsageWindow {
+                key: format!("agy:{pool}:{bucket}"),
+                kind: WindowKind::Scoped,
+                label: format!("{pool} · {period}"),
+                used,
+                resets_at: Some(now_secs + resets_in),
+                span_secs: Some(span),
+                binding: false,
+            }
+        };
+        let make = |id: &str, g_week: f32, g_5h: f32, tp_week: f32| {
+            let mut usage = UsageSnapshot::state(UsageStatus::Warning, "", now - 60_000);
+            usage.detail = None;
+            usage.windows = vec![
+                agy(
+                    "Gemini Models",
+                    "gemini-5h",
+                    "5-hour",
+                    g_5h,
+                    5 * 3_600,
+                    55 * 60,
+                ),
+                agy(
+                    "Gemini Models",
+                    "gemini-weekly",
+                    "Weekly",
+                    g_week,
+                    7 * 86_400,
+                    6 * 24 * HOUR,
+                ),
+                agy(
+                    "Claude and GPT models",
+                    "3p-weekly",
+                    "Weekly",
+                    tp_week,
+                    7 * 86_400,
+                    6 * 24 * HOUR,
+                ),
+            ];
+            let mut info = AccountInfo {
+                provider: Provider::Antigravity,
+                ..super::super::account_info(id)
+            };
+            info.set_usage(usage, now);
+            info
+        };
+        let report = Report {
+            sampled_at: now,
+            caller: None,
+            accounts: vec![
+                make("agy/system", 0.69, 0.20, 1.0),
+                make("agy/11111111-1111-4111-8111-111111111111", 0.46, 0.94, 0.50),
+                make("agy/22222222-2222-4222-8222-222222222222", 0.52, 1.0, 0.20),
+            ],
+            diagnostics: vec![],
+        };
+        let listed = output(&report, None, false);
+        let rows: Vec<&str> = listed.human.lines().collect();
+        let cells = |row: &str| -> Vec<String> {
+            row.split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(cells(rows[1])[cells(rows[1]).len() - 2], "31% of Weekly");
+        assert!(
+            cells(rows[2])[cells(rows[2]).len() - 2]
+                .starts_with("54% of Weekly; 5-hour: 6% left (in 55 min)"),
+            "{}",
+            rows[2]
+        );
+        assert!(
+            cells(rows[3])[cells(rows[3]).len() - 2]
+                .starts_with("48% of Weekly; 5-hour: out (in 55 min)"),
+            "{}",
+            rows[3]
+        );
+        assert_eq!(
+            listed.data["accounts"][0]["left"]["window"],
+            "Gemini Models · Weekly"
+        );
+        assert_eq!(listed.data["accounts"][0]["left"]["left_percent"], 31);
     }
 
     /// The question an agent asks of `account list`: which plan is each

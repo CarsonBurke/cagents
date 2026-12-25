@@ -22,6 +22,7 @@ pub struct ListRow<'a, Message> {
     icon: Option<Element<'a, Message>>,
     label: Element<'a, Message>,
     caption: Option<Element<'a, Message>>,
+    title_trailing: Vec<Element<'a, Message>>,
     trailing: Vec<Element<'a, Message>>,
     marks: Option<Element<'a, Message>>,
     actions: Option<(
@@ -51,6 +52,7 @@ pub fn list_row<'a, Message: Clone + 'a>(
         description: None,
         label: row_label(label),
         caption: None,
+        title_trailing: Vec::new(),
         trailing: Vec::new(),
         marks: None,
         actions: None,
@@ -126,6 +128,13 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
                 .into(),
         );
         self.height = list::TWO_LINE_HEIGHT;
+        self
+    }
+
+    /// Adds an element at the trailing end of the label (first) line so the
+    /// caption below keeps the full row width.
+    pub fn title_trailing(mut self, element: impl Into<Element<'a, Message>>) -> Self {
+        self.title_trailing.push(element.into());
         self
     }
 
@@ -247,11 +256,23 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
                     .into(),
             );
         }
+        let label = if self.title_trailing.is_empty() {
+            self.label
+        } else {
+            let mut line = Vec::with_capacity(1 + self.title_trailing.len());
+            line.push(self.label);
+            line.extend(self.title_trailing);
+            widget::row::with_children(line)
+                .spacing(list::GAP)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into()
+        };
         let text = match self.caption {
-            Some(caption) => widget::column::with_children(vec![self.label, caption])
+            Some(caption) => widget::column::with_children(vec![label, caption])
                 .width(Length::Fill)
                 .into(),
-            None => self.label,
+            None => label,
         };
         let flush_actions = self.actions.is_some() && self.trailing.is_empty();
         let text = if self.marks.is_some() || self.actions.is_some() {

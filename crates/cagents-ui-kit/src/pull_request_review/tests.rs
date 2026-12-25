@@ -2462,8 +2462,8 @@ fn a_pull_request_opened_by_number_has_the_pane_while_it_is_looked_up() {
         element_texts(state.summary(false)),
         ["Loading pull request"]
     );
-    let close = press_named(|| state.header(false, false), "Close review").unwrap();
-    assert!(matches!(close.as_slice(), [Action::Close]), "{close:?}");
+    let back = press_named(|| state.header(false, false), "Back to pull requests").unwrap();
+    assert!(matches!(back.as_slice(), [Action::Close]), "{back:?}");
 
     let asked = state.generation;
     drop(state.update(Action::OpenNumber(35)));
@@ -5199,4 +5199,46 @@ fn escape_clears_pull_request_browser_search_when_non_empty_and_propagates_when_
             "modal_open Escape should propagate: {messages:?}"
         );
     }
+}
+
+#[test]
+fn file_list_singularizes_one_unloaded_viewed_state() {
+    let (mut state, _) = state();
+    open_with(
+        &mut state,
+        loaded(
+            vec![
+                entry("src/a.rs", ChangeKind::Modified),
+                entry("src/b.rs", ChangeKind::Modified),
+            ],
+            vec![remote_file("src/a.rs", true), remote_file("src/b.rs", true)],
+        ),
+    );
+    let chords = crate::shortcut_hints::EditorChords::default();
+
+    state.files[0].sync = ViewedSync::Unknown;
+    let one = element_texts(state.file_list(
+        false,
+        crate::repository_widget::CommentRoom::Shown,
+        &chords,
+    ));
+    assert!(
+        one.iter().any(|text| text == "1 viewed state not loaded"),
+        "{one:?}"
+    );
+    assert!(
+        !one.iter().any(|text| text.contains("1 viewed states")),
+        "{one:?}"
+    );
+
+    state.files[1].sync = ViewedSync::Unknown;
+    let two = element_texts(state.file_list(
+        false,
+        crate::repository_widget::CommentRoom::Shown,
+        &chords,
+    ));
+    assert!(
+        two.iter().any(|text| text == "2 viewed states not loaded"),
+        "{two:?}"
+    );
 }

@@ -2015,6 +2015,10 @@ struct LineState {
     /// A version that was excused from doubt, so a put-off retry still marks it
     /// as tried again rather than looping forever.
     excused: Option<PathBuf>,
+    /// The last program whose replacement was explicitly put off before hand-off
+    /// (for example because an installer held the launch fence), so the try
+    /// counter does not charge put-offs.
+    put_off: Option<PathBuf>,
     /// Asked for while this daemon is on trial. Its turn comes once this one is
     /// healthy.
     after_trial: Option<PathBuf>,
@@ -2108,6 +2112,7 @@ impl LineState {
     fn want(&mut self, replace: Replace) {
         self.after_trial = None;
         self.keep_after_trial = false;
+        self.put_off = None;
         if !self.supervised {
             self.unfit = Some(Unfit {
                 program: replace.program,
@@ -2190,6 +2195,21 @@ impl Line {
         }
     }
 
+    /// Whether [`Self::replace`] would accept `program` right now without
+    /// mutating state.
+    pub(crate) fn can_replace(&self, program: &Path) -> Result<(), CantReplace> {
+        let state = self.lock();
+        if !state.supervised {
+            return Err(CantReplace::Unsupervised);
+        }
+        if let Some(underway) = state.underway()
+            && !same_program(underway, program)
+        {
+            return Err(CantReplace::Underway);
+        }
+        Ok(())
+    }
+
     /// Has `program` take this daemon's place, which goes on serving until
     /// that one is ready. A daemon on trial has to be healthy first. Between
     /// two supervisors, the next one is told.
@@ -2256,6 +2276,30 @@ impl Line {
     /// another is asked for.
     pub(crate) fn unfit(&self) -> Option<Unfit> {
         self.lock().unfit.clone()
+    }
+
+    /// The program currently in doubt, if this daemon returned to verify
+    /// whether missing work was its own fault.
+    pub(crate) fn doubted_program(&self) -> Option<PathBuf> {
+        self.lock()
+            .doubted
+            .as_ref()
+            .map(|unfit| unfit.program.clone())
+    }
+
+    /// Whether `program` was already excused in this daemon run, so a `put_off`
+    /// retry does not count a second automatic try.
+    pub(crate) fn is_excused(&self, program: &Path) -> bool {
+        self.lock()
+            .excused
+            .as_deref()
+            .is_some_and(|excused| same_program(excused, program))
+    }
+
+    /// Returns and clears the program whose replacement was last put off before
+    /// hand-off, if any.
+    pub(crate) fn take_put_off(&self) -> Option<PathBuf> {
+        self.lock().put_off.take()
     }
 
     /// How this daemon does while it is on trial.
@@ -2480,6 +2524,7 @@ impl Line {
         if let Some(Replace { program, .. }) = state.wanted.take() {
             tracing::warn!(program = %program.display(), %reason, "another version doesn't take this daemon's place");
             state.excused = None;
+            state.put_off = None;
             state.unfit = Some(Unfit { program, reason });
         }
     }
@@ -2487,7 +2532,10 @@ impl Line {
     /// Forgets the program that was to take this daemon's place. Whoever still
     /// wants it asks again.
     fn put_off(&self) {
-        self.change().wanted = None;
+        let mut state = self.change();
+        if let Some(Replace { program, .. }) = state.wanted.take() {
+            state.put_off = Some(program);
+        }
     }
 }
 
@@ -2517,6 +2565,22 @@ impl Line {
 
     pub(crate) fn keep_requested(&self) -> bool {
         self.lock().keep_after_trial
+    }
+
+    /// Simulates the supervisor putting off the pending replacement.
+    pub(crate) fn is_put_off(&self) {
+        self.put_off();
+    }
+
+    /// Clears the pending replacement without marking it put off, simulating a
+    /// daemon restart that lost the in-memory replacement attempt.
+    pub(crate) fn clear_wanted_for_test(&self) {
+        self.change().wanted = None;
+    }
+
+    /// Marks `program` as excused in this daemon for tests.
+    pub(crate) fn is_excused_for_test(&self, program: PathBuf) {
+        self.change().excused = Some(program);
     }
 }
 

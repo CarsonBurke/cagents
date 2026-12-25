@@ -55,6 +55,16 @@ const JOINS: Duration = Duration::from_secs(10 * 60);
 const TOGETHER: Duration = Duration::from_secs(10 * 60);
 /// How long somebody who presses waits to hear what the newest version is.
 const LOOKING: Duration = Duration::from_secs(30);
+/// How many times a computer tries to switch to a version for one press
+/// (initial press plus up to two automatic retries) before stopping until a
+/// person presses again.
+pub(super) const MAX_SWITCH_TRIES: u32 = 3;
+
+pub(super) fn too_many_tries(version: &str) -> String {
+    format!(
+        "It didn't finish taking over after {MAX_SWITCH_TRIES} tries. Run `cagents update {version}` to try again, or wait for a newer version."
+    )
+}
 
 const ISNT_STARTED: &str = "This version isn't the one that starts on this computer, so no other \
                             can follow it";
@@ -177,6 +187,10 @@ struct Network {
     seeded_returned: bool,
     /// The wish for which a version was last asked for.
     asked: Option<Wanted>,
+    /// The tree for which this daemon already recorded an automatic switch try.
+    /// Put-offs undo the persisted increment so a blocked update never exhausts
+    /// the cap, retrying the uncount if the install lock is momentarily busy.
+    counted_try: Option<CountedTry>,
     /// The version that is ready here, since when, and whether it is offered.
     ready: Option<(String, Instant, bool)>,
     /// Why this version couldn't be replaced when that was last tried.
@@ -225,6 +239,7 @@ impl Network {
             seeded_unfit: None,
             seeded_returned: false,
             asked: None,
+            counted_try: None,
             ready: None,
             refused: None,
             trouble: Arc::default(),
@@ -375,7 +390,14 @@ impl Network {
                 .filter(|before| before != self.running.version());
         }
 
-        let next = self.next();
+        if let Some(program) = line.take_put_off()
+            && let Some(tree) = self.tree(&program)
+        {
+            self.mark_uncount(&tree);
+        }
+        self.flush_uncount();
+
+        let mut next = self.next();
         if ready && !selected && settled && coming.is_none() && on_trial {
             let wants_later = self
                 .install
@@ -389,7 +411,12 @@ impl Network {
         }
         if ready && selected && settled && coming.is_none() {
             self.follow(next.as_deref(), now);
-            self.go_on(host);
+            if let Some(exhausted) = self.go_on(host) {
+                next = self.next();
+                if news.went_back.is_none() {
+                    news.went_back = Some(exhausted);
+                }
+            }
         } else {
             self.refused = None;
         }
@@ -400,7 +427,11 @@ impl Network {
             .map(|tree| tree.version().to_owned());
         let again = match startup {
             StartupState::Restoring { .. } => SHORT_TICK,
-            _ if self.refused.as_ref().is_some_and(|refused| refused.retry) => HELD_UP_TICK,
+            _ if self.refused.as_ref().is_some_and(|refused| refused.retry)
+                || matches!(self.counted_try, Some(CountedTry::Uncount(_))) =>
+            {
+                HELD_UP_TICK
+            }
             StartupState::Ready | StartupState::Retained { .. } => TICK,
         };
         let state = self.install.state();
@@ -482,6 +513,11 @@ impl Network {
                 network::press(install, &lock, running, version, &press, named, agent)
             })
             .map_err(|error| error.to_string())?;
+        // A new press starts its own try budget (unless an agent press left an
+        // existing wanted entry untouched).
+        if state.wanted.as_ref().is_none_or(|wanted| wanted.tries == 0) {
+            self.counted_try = None;
+        }
         let wanted = state.wanted.map(|wanted| wanted.version);
         Ok(wanted.filter(|wanted| later(wanted, self.running.version())))
     }
@@ -646,8 +682,118 @@ impl Network {
         }
     }
 
+    /// Marks the active counted try for `tree` to be undone (or clears it if it
+    /// did not increment `wanted.tries` on disk).
+    fn mark_uncount(&mut self, tree: &Tree) {
+        let Some(current) = self.counted_try.take() else {
+            return;
+        };
+        match current {
+            CountedTry::Active { name, incremented } if name == tree.name() => {
+                if incremented {
+                    self.counted_try = Some(CountedTry::Uncount(tree.clone()));
+                }
+            }
+            other => self.counted_try = Some(other),
+        }
+    }
+
+    /// Completes any pending put-off uncount on disk. Keeps retrying on
+    /// `Error::Busy` so a concurrent installer lock never drops the uncount.
+    fn flush_uncount(&mut self) {
+        let Some(CountedTry::Uncount(tree)) = &self.counted_try else {
+            return;
+        };
+        let tree = tree.clone();
+        match self
+            .install
+            .lock()
+            .and_then(|lock| self.install.uncount_try(&lock, &tree))
+        {
+            Ok(()) => self.counted_try = None,
+            Err(crate::install::Error::Busy) => {}
+            Err(error) => {
+                tracing::warn!(%error, version = tree.version(), "can't uncount a put-off switch try");
+                self.counted_try = None;
+            }
+        }
+    }
+
+    /// Records one automatic switch attempt for `tree` on disk so that any
+    /// unexpected loop across restarts stops after [`MAX_SWITCH_TRIES`].
+    fn record_try(&mut self, host: &SharedHost, tree: &Tree) -> TryOutcome {
+        match &self.counted_try {
+            Some(CountedTry::Active { name, .. }) if name == tree.name() => {
+                return TryOutcome::Allowed;
+            }
+            Some(CountedTry::Uncount(pending)) if pending.name() == tree.name() => {
+                // The prior put-off try is still counted on disk (install lock
+                // was busy when we tried to uncount); reuse it without counting
+                // a second try.
+                self.counted_try = Some(CountedTry::Active {
+                    name: tree.name().to_owned(),
+                    incremented: true,
+                });
+                return TryOutcome::Allowed;
+            }
+            _ => {}
+        }
+        if host
+            .services()
+            .supervisor()
+            .is_excused(&tree.program("cagentsd"))
+        {
+            self.counted_try = Some(CountedTry::Active {
+                name: tree.name().to_owned(),
+                incremented: false,
+            });
+            return TryOutcome::Allowed;
+        }
+        let seen_tries = self
+            .install
+            .state()
+            .wanted
+            .as_ref()
+            .filter(|wanted| !later(&wanted.version, tree.version()))
+            .map(|wanted| wanted.tries);
+        let Some(seen_tries) = seen_tries else {
+            return TryOutcome::Allowed;
+        };
+        let reason = too_many_tries(tree.version());
+        match self.install.lock().and_then(|lock| {
+            self.install
+                .count_try(&lock, tree, MAX_SWITCH_TRIES, Some(&reason))
+        }) {
+            Ok(true) => {
+                self.counted_try = Some(CountedTry::Active {
+                    name: tree.name().to_owned(),
+                    incremented: true,
+                });
+                TryOutcome::Allowed
+            }
+            Ok(false) => TryOutcome::Exhausted,
+            Err(crate::install::Error::Busy) => TryOutcome::Busy,
+            Err(error) => {
+                tracing::warn!(%error, version = tree.version(), "can't write down that this version is being tried");
+                if seen_tries >= MAX_SWITCH_TRIES {
+                    TryOutcome::Exhausted
+                } else if seen_tries == 0 {
+                    // Nothing on disk stops a healthy first switch on a full disk.
+                    self.counted_try = Some(CountedTry::Active {
+                        name: tree.name().to_owned(),
+                        incremented: false,
+                    });
+                    TryOutcome::Allowed
+                } else {
+                    TryOutcome::Busy
+                }
+            }
+        }
+    }
+
     /// Goes on to the version that somebody wants here, or gets it ready.
-    fn go_on(&mut self, host: &SharedHost) {
+    /// Returns a [`WentBack`] notice if automatic retries were exhausted.
+    fn go_on(&mut self, host: &SharedHost) -> Option<WentBack> {
         let refused = match network::own(&self.install, &self.running) {
             Ok(Own::Nothing) => None,
             Ok(Own::Prepare(_)) => {
@@ -662,26 +808,66 @@ impl Network {
                 }
                 None
             }
-            Ok(Own::Update(tree)) => match any_version::update(host, Some(tree.root())) {
-                Ok(()) => {
-                    tracing::info!(version = tree.version(), "another version takes over");
-                    // It may fail for the same reason as the last time.
-                    self.unfit = None;
-                    None
-                }
-                Err(refused) => {
+            Ok(Own::Update(tree)) => {
+                // Check synchronous blockers (installer holding the launch
+                // fence, startup/shutdown, incompatible windows) before
+                // counting a try so a put-off update never spends a try.
+                if let Err(refused) = any_version::can_update(host, Some(tree.root())) {
                     if self.refused.as_ref() != Some(&refused) {
                         tracing::info!(why = refused.why, "another version can't take over yet");
                     }
                     Some(refused)
+                } else {
+                    match self.record_try(host, &tree) {
+                        TryOutcome::Allowed => match any_version::update(host, Some(tree.root())) {
+                            Ok(()) => {
+                                tracing::info!(
+                                    version = tree.version(),
+                                    "another version takes over"
+                                );
+                                // It may fail for the same reason as the last time.
+                                self.unfit = None;
+                                None
+                            }
+                            Err(refused) => {
+                                self.mark_uncount(&tree);
+                                self.flush_uncount();
+                                if self.refused.as_ref() != Some(&refused) {
+                                    tracing::info!(
+                                        why = refused.why,
+                                        "another version can't take over yet"
+                                    );
+                                }
+                                Some(refused)
+                            }
+                        },
+                        TryOutcome::Busy => Some(Refused {
+                            why: "another update operation is busy".into(),
+                            retry: true,
+                            reason: None,
+                        }),
+                        TryOutcome::Exhausted => {
+                            tracing::warn!(
+                                version = tree.version(),
+                                "stopping automatic retries after too many tries"
+                            );
+                            self.counted_try = None;
+                            self.refused = None;
+                            return Some(WentBack {
+                                version: tree.version().to_owned(),
+                                reason: too_many_tries(tree.version()),
+                            });
+                        }
+                    }
                 }
-            },
+            }
             Err(error) => {
                 tracing::warn!(%error, "can't tell what is wanted here");
                 None
             }
         };
         self.refused = refused;
+        None
     }
 
     /// Has the linked computers get ready, and go on once this version has
@@ -761,6 +947,17 @@ struct News {
     /// The version this one took over from.
     updated: Option<String>,
     went_back: Option<WentBack>,
+}
+
+enum TryOutcome {
+    Allowed,
+    Busy,
+    Exhausted,
+}
+
+enum CountedTry {
+    Active { name: String, incremented: bool },
+    Uncount(Tree),
 }
 
 /// How it is with this computer.

@@ -4,6 +4,24 @@ use super::*;
 use cosmic::app::Task;
 use cosmic::iced::window;
 
+/// Brings `window`, the application's main one, forward without a Wayland
+/// activation token.
+pub(super) fn raise_window_direct<M: Send + 'static>(window: window::Id) -> Task<M> {
+    #[cfg(target_os = "macos")]
+    {
+        // `winit-appkit`'s `focus_window` is a no-op while the application is
+        // hidden (`Cmd+H`). Present through AppKit so unhiding, deminiaturizing,
+        // ordering front, and activating all happen together.
+        macos_window::present(window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        iced::window::minimize(window, false)
+            .chain(iced::window::gain_focus(window))
+            .map(cosmic::Action::App)
+    }
+}
+
 /// Brings `window`, the application's main one, forward.
 pub(super) fn raise_window<M: Send + 'static>(
     window: window::Id,
@@ -18,9 +36,7 @@ pub(super) fn raise_window<M: Send + 'static>(
             token.unwrap_or_default(),
         )))
     } else {
-        iced::window::minimize(window, false)
-            .chain(iced::window::gain_focus(window))
-            .map(cosmic::Action::App)
+        raise_window_direct(window)
     }
 }
 
@@ -444,6 +460,10 @@ impl WindowGeometry {
     }
 
     fn keep_free_size(&mut self) {
+        self.keep_free_size_with(cfg!(target_os = "macos"));
+    }
+
+    fn keep_free_size_with(&mut self, keep_position_while_filled: bool) {
         if !self.is_filled() {
             if let Some(size) = self.size_there {
                 self.free_size = Some(size);
@@ -453,11 +473,17 @@ impl WindowGeometry {
             {
                 self.position = Some(position);
             }
-        } else if let (Some(position), Some(size)) = (self.position_there, self.size_there) {
+        } else if let Some(position) = self.position_there {
             self.position_filled = true;
-            if self
-                .position
-                .is_none_or(|saved| !iced::Rectangle::new(position, size).contains(saved))
+            // On macOS, native full screen places the window at (0, 0) behind
+            // the menu bar. Saving that origin would reopen the next normal
+            // window under the menu bar instead of its pre-fullscreen spot (or
+            // AppKit's default placement).
+            if !keep_position_while_filled
+                && let Some(size) = self.size_there
+                && self
+                    .position
+                    .is_none_or(|saved| !iced::Rectangle::new(position, size).contains(saved))
             {
                 self.position = Some(position);
             }
@@ -2198,6 +2224,69 @@ mod exit_state_tests {
         assert_eq!(geom.edge_inset(1.0), 0.0);
         assert_eq!(geom.content_width(1.0), geom.width);
     }
+
+    #[test]
+    fn macos_fullscreen_preserves_free_position_and_avoids_menu_bar_origin() {
+        use cosmic::iced::{Point, Size};
+
+        let fullscreen = super::WindowFill {
+            maximized: false,
+            fullscreen: true,
+        };
+
+        // Never dragged before entering native full screen: position stays
+        // `None` instead of being overwritten with the (0, 0) menu-bar origin.
+        let mut geom = super::WindowGeometry {
+            size_there: Some(Size::new(1_728.0, 1_117.0)),
+            position_there: Some(Point::new(0.0, 0.0)),
+            fill: fullscreen,
+            fill_answered: true,
+            ..super::WindowGeometry::default()
+        };
+        geom.keep_free_size_with(true);
+        assert_eq!(geom.frame().position(), None);
+        assert!(geom.position_filled);
+
+        // Leaving full screen before a restored move arrives still keeps `None`.
+        geom.fill = super::WindowFill::default();
+        geom.keep_free_size_with(true);
+        assert_eq!(geom.frame().position(), None);
+
+        // A pre-fullscreen position outside the fullscreen monitor is preserved
+        // rather than replaced with (0, 0).
+        let saved = Point::new(2_000.0, 120.0);
+        let mut moved = super::WindowGeometry {
+            size_there: Some(Size::new(1_200.0, 800.0)),
+            position_there: Some(saved),
+            fill_answered: true,
+            ..super::WindowGeometry::default()
+        };
+        moved.keep_free_size_with(true);
+        assert_eq!(moved.frame().position(), Some(saved));
+
+        moved.size_there = Some(Size::new(1_728.0, 1_117.0));
+        moved.position_there = Some(Point::new(0.0, 0.0));
+        moved.position_filled = false;
+        moved.fill = fullscreen;
+        moved.keep_free_size_with(true);
+        assert_eq!(moved.frame().position(), Some(saved));
+        assert!(moved.position_filled);
+
+        // Non-macOS still tracks moving a filled window onto another monitor.
+        let mut x11 = super::WindowGeometry {
+            size_there: Some(Size::new(1_200.0, 800.0)),
+            position_there: Some(Point::new(300.0, 80.0)),
+            fill_answered: true,
+            ..super::WindowGeometry::default()
+        };
+        x11.keep_free_size_with(false);
+        x11.size_there = Some(Size::new(1_920.0, 1_080.0));
+        x11.position_there = Some(Point::new(1_920.0, 0.0));
+        x11.position_filled = false;
+        x11.fill = fullscreen;
+        x11.keep_free_size_with(false);
+        assert_eq!(x11.frame().position(), Some(Point::new(1_920.0, 0.0)));
+    }
 }
 
 #[cfg(test)]
@@ -2273,5 +2362,30 @@ mod window_move_tests {
             step
         });
         assert_eq!(settled(moves.boxed()).collect::<Vec<_>>().await, [9, 19]);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_raise_tests {
+    use super::*;
+    use iced::{
+        futures::StreamExt,
+        runtime::{Action, window::Action as WindowAction},
+    };
+
+    #[test]
+    fn raise_window_presents_through_appkit_on_macos() {
+        let window = window::Id::RESERVED;
+        for task in [
+            raise_window::<Message>(window, None, None),
+            raise_window_direct::<Message>(window),
+        ] {
+            let mut stream = iced::runtime::task::into_stream(task).expect("non-empty task");
+            let first = iced::futures::executor::block_on(stream.next());
+            assert!(matches!(
+                first,
+                Some(Action::Window(WindowAction::RunWithHandle(id, _))) if id == window
+            ));
+        }
     }
 }

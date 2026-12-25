@@ -258,6 +258,10 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+# Starts in another one, as settings above its launch can have it.
+if [ -e "$HOME/../starts-in-mode" ]; then
+  confirmed="{\"current_permission_mode\":\"$(cat "$HOME/../starts-in-mode")\"}"
+fi
 if [ -e "$HOME/../runtime-settings" ]; then
   confirmed='{"current_permission_mode":"manual","model":"launch-model","models":[{"value":"updated-model","supportedEffortLevels":["high"]}],"fast_mode_state":"off"}'
 fi
@@ -11970,6 +11974,25 @@ fn agent_taking_messages(host: &SharedHost, mut request: Submit, root: &Path) ->
         || handle.courier_entry() == Some(chat::runtime::CourierEntry::Steer),
         "the turn never took messages",
     );
+    eventually(
+        || {
+            status(host, &Authority::default(), accepted.agent.id)
+                .unwrap()
+                .1
+                .state
+                == State::Running
+        },
+        "the run never entered Running",
+    );
+    eventually(
+        || {
+            handle
+                .snapshot(None)
+                .is_some_and(|s| s.usage.input_tokens > 0)
+        },
+        "the turn's message_start never projected",
+    );
+    handle.command(chat::Command::LoadLater).unwrap();
     accepted
 }
 
@@ -12013,9 +12036,9 @@ fn a_message_reaches_an_agent_at_work_in_its_running_turn() {
     }
     let (host, request, path) = fixture();
     let root = path.parent().unwrap();
-    let courier = mailbox::Courier::start(&host).unwrap();
     let first = agent_taking_messages(&host, request, root);
     let agent = first.agent.id;
+    let courier = mailbox::Courier::start(&host).unwrap();
     // The turn's start wakes the courier too, which could take the message
     // before its sender does.
     courier.wake_and_wait_for_scan();
@@ -12170,7 +12193,6 @@ fn a_message_the_turn_ended_before_leaves_the_run_its_own_answer() {
     let (host, request, path) = fixture();
     let root = path.parent().unwrap();
     std::fs::write(root.join("takes-steers"), "").unwrap();
-    let courier = mailbox::Courier::start(&host).unwrap();
     let first = busy_agent(&host, request, root);
     let agent = first.agent.id;
     let handle = chat_handle(&host, agent);
@@ -12178,6 +12200,13 @@ fn a_message_the_turn_ended_before_leaves_the_run_its_own_answer() {
         || handle.courier_entry() == Some(chat::runtime::CourierEntry::Steer),
         "the turn never took messages",
     );
+    eventually(
+        || status(&host, &Authority::default(), agent).unwrap().1.state == State::Running,
+        "the run never entered Running",
+    );
+    handle.command(chat::Command::LoadLater).unwrap();
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
     let handed = deliver(&host, agent.to_string(), "After all, stop");
     assert_eq!(handed.agent, None, "{handed:?}");
     assert_eq!(handed.delivery.taken, Some(Taken::NextStep), "{handed:?}");
@@ -14922,6 +14951,139 @@ fn a_message_an_update_stopped_before_it_was_sent_arrives_after_a_restart() {
     courier.wake_and_wait_for_scan();
     assert_eq!(provider_order(root), [7], "it arrived once");
     drop(courier);
+}
+
+/// A message left pending behind a steerable running turn when an update stops
+/// that turn stays pending across the stop, and reaches the provider once when
+/// the next service resumes the turn and drains the mailbox.
+#[test]
+fn a_pending_message_behind_an_update_stopped_turn_arrives_once_from_the_next_service() {
+    use crate::agent_execution::mailbox::State as Delivery;
+    if isolated(
+        "a_pending_message_behind_an_update_stopped_turn_arrives_once_from_the_next_service",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let first = agent_taking_messages(&host, request, root);
+    let agent = first.agent.id;
+    let chat = chat_of(&host, agent);
+    let body = "QUEUE_ORDER_7 still pending at the update stop";
+    let handed = deliver(&host, agent.to_string(), body);
+    let message = handed.delivery.sent.message.id;
+    assert_eq!(
+        handed.agent, None,
+        "waits for the turn, not queued as a run: {handed:?}"
+    );
+    assert_eq!(
+        handed.delivery.taken, None,
+        "not yet taken into the turn: {handed:?}"
+    );
+    assert_eq!(message_state(&host, message), Delivery::Pending);
+    assert!(steered(root).is_empty());
+    assert_eq!(prompts(root), 1);
+
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+    let store = registry(&host).unwrap();
+    eventually(
+        || {
+            store
+                .lock()
+                .unwrap()
+                .agent_run_resumes_after_update(first.run.id)
+                .unwrap()
+        },
+        "the stopped run did not go back to carry on",
+    );
+    assert_eq!(
+        store.lock().unwrap().agent_run(first.run.id).unwrap().state,
+        State::Accepted
+    );
+    assert_eq!(message_state(&host, message), Delivery::Pending);
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .unfinished_agent_runs(agent)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(steered(root).is_empty());
+    assert_eq!(prompts(root), 1);
+
+    // Local-transport Claude fixtures run without the retained actor broker
+    // that saves the provider's confirmed conversation ID in production; save
+    // it on the agent and write Claude's history file before shutdown, as
+    // `resume::run_and_stop` does.
+    let (named, _) = confirmed_conversation(&host, &path, &first);
+    let saved = HostedSession::Chat(resume::session_of(&host, agent));
+    store
+        .lock()
+        .unwrap()
+        .bind_agent(agent, Some(&saved), HostedSession::Chat(named))
+        .unwrap();
+
+    super::super::finish_chat_shutdown(&host).unwrap();
+    drop(store);
+    drop(host);
+    drop(drain);
+
+    let (next, _, _) = fixture_after_a_restart();
+    registry(&next)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .interrupt_unproven_agent_runs(now())
+        .unwrap();
+    let courier = mailbox::Courier::start_with_update_fence(&next).unwrap();
+    assert_eq!(settled(&next, first.run.id).state, State::Succeeded);
+    eventually(
+        || message_state(&next, message) == Delivery::Delivered,
+        "the pending message never arrived after the restart",
+    );
+    assert_eq!(
+        settled(&next, latest_run(&next, agent)).state,
+        State::Succeeded
+    );
+    let handle = chat_handle(&next, agent);
+    eventually(
+        || prompts(root) >= 3 && provider_order(root).len() >= 2 && handle.is_idle(),
+        "the resumed conversation never finished the pending message",
+    );
+    courier.wake_and_wait_for_scan();
+
+    let user_frames: Vec<String> = std::fs::read_to_string(root.join("user-frames"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let steered_frames = steered(root);
+    let received = user_frames
+        .iter()
+        .chain(&steered_frames)
+        .filter(|frame| frame.contains("still pending at the update stop"))
+        .count();
+    assert_eq!(
+        received, 1,
+        "provider received the pending message {received} times: user={user_frames:?} steered={steered_frames:?}"
+    );
+    assert_eq!(provider_order(root), [0, 7]);
+    assert_eq!(prompts(root), 3);
+    assert!(steered_frames.is_empty(), "{steered_frames:?}");
+
+    drop(courier);
+    super::super::finish_chat_shutdown(&next).unwrap();
 }
 
 /// The daemon is lost after the update's stop ended the run, while the

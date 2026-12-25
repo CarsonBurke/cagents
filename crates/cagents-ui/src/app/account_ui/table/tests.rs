@@ -154,16 +154,16 @@ fn a_narrowing_list_drops_the_least_useful_columns_then_stacks() {
         }
     }
     assert_eq!(dropped, Column::DROP_ORDER.to_vec());
-    // The session and week stay, on narrower meters, before they stack.
+    // The week and session stay, on narrower meters, before they stack.
     let narrow = layout(640.0);
-    assert_eq!(narrow.columns, [Column::Session, Column::Weekly]);
+    assert_eq!(narrow.columns, [Column::Weekly, Column::Session]);
     assert_eq!(narrow.meter, NARROW_METER_WIDTH);
     assert!(!narrow.stacked);
     // A narrower meter has no room for when its window resets beside when
     // it runs out.
     assert!(narrow.tight_meters());
     let stacked = layout(520.0);
-    assert_eq!(stacked.columns, [Column::Session, Column::Weekly]);
+    assert_eq!(stacked.columns, [Column::Weekly, Column::Session]);
     assert!(stacked.stacked && !stacked.compact_toolbar);
     assert!(layout(400.0).compact_toolbar);
 }
@@ -380,10 +380,10 @@ fn model_pools_are_lines_of_their_own_in_the_session_and_week_columns() {
     assert_eq!(used("Claude and GPT models", true), Some(0.86));
     assert_eq!(used("Claude and GPT models", false), None);
     // No "Model week" column of a pool's figures: they are the pools'
-    // own, under their names.
+    // own, under their names, with Week first.
     assert_eq!(
         shown_columns(&state, &[Provider::Antigravity]),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     // A warning from the other pool is not Gemini's.
     let gemini = &snapshot.windows[0];
@@ -415,41 +415,83 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
     // 80% of the week left is not running low because the session is.
     assert_eq!(account.usage_tone(week, 1_000), ChipTone::Current);
 
-    // Without a forecast, the session warns with its reset beside a glyph,
-    // which a screen reader hears in words; the week does nothing of the
-    // kind.
-    let session_meter = |window: &UsageWindow, narrow: bool| {
+    // Without a forecast, a non-lead shorter limit does not get a "Running
+    // low" badge or accessible label even at 5% left; it only colours its own
+    // countdown words. A leading window (such as the week when low, or a
+    // session-only account) carries "Running low" and its reset beside a glyph.
+    let window_meter = |acc: &AccountState, window: &UsageWindow, narrow: bool| {
         meter(
             Ok(window),
             None,
             None,
             1_000,
             AccountUsageDisplay::Left,
-            Some(&account),
+            Some(acc),
             false,
             narrow,
         )
     };
-    let label = |window| {
-        accessible(session_meter(window, false), iced::Size::new(240.0, 60.0))
-            .into_iter()
-            .map(|(label, _, _)| label)
-            .collect::<Vec<_>>()
-            .join("\n")
+    let label = |acc: &AccountState, window| {
+        accessible(
+            window_meter(acc, window, false),
+            iced::Size::new(240.0, 60.0),
+        )
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect::<Vec<_>>()
+        .join("\n")
     };
-    assert!(label(session).contains("Running low"), "{}", label(session));
-    assert!(!label(week).contains("Running low"), "{}", label(week));
-    let countdown = reset_countdown(session, 1_000).unwrap();
+    assert!(
+        !label(&account, session).contains("Running low"),
+        "{}",
+        label(&account, session)
+    );
+    assert!(
+        !label(&account, week).contains("Running low"),
+        "{}",
+        label(&account, week)
+    );
+    let session_countdown = reset_countdown(session, 1_000).unwrap();
+    let texts = rendered_texts(window_meter(&account, session, false), METER_WIDTH);
+    assert!(texts.contains(&session_countdown), "{texts:?}");
+    assert!(
+        !texts.iter().any(|text| text.starts_with("resets ")),
+        "shorter limit does not show a Running low warning badge: {texts:?}"
+    );
+
+    // When the leading window itself (here, the week) is low, it warns with
+    // its reset beside a glyph, which a screen reader hears as "Running low".
+    let mut low_week = account_with(Provider::Codex, 11, Some((0.2, resets_at)));
+    {
+        let snapshot = low_week.usage_for_test().snapshot.as_mut().unwrap();
+        snapshot.status = UsageStatus::Warning;
+        snapshot.windows.push(UsageWindow {
+            key: "week".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Week".into(),
+            used: 0.95,
+            resets_at: Some(resets_at + 86_400),
+            span_secs: None,
+            binding: false,
+        });
+    }
+    let lead_week = &figures(&low_week).unwrap().windows[1];
+    assert!(
+        label(&low_week, lead_week).contains("Running low"),
+        "{}",
+        label(&low_week, lead_week)
+    );
+    let countdown = reset_countdown(lead_week, 1_000).unwrap();
     let unscheduled = UsageWindow {
         resets_at: None,
-        ..session.clone()
+        ..lead_week.clone()
     };
     let passed = UsageWindow {
         resets_at: Some(0),
-        ..session.clone()
+        ..lead_week.clone()
     };
     for narrow in [false, true] {
-        let texts = rendered_texts(session_meter(session, narrow), METER_WIDTH);
+        let texts = rendered_texts(window_meter(&low_week, lead_week, narrow), METER_WIDTH);
         let warns = if narrow {
             countdown.clone()
         } else {
@@ -461,10 +503,10 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
             "{narrow}: {texts:?}"
         );
         // A reading may still carry a reset that has passed.
-        let texts = rendered_texts(session_meter(&passed, narrow), METER_WIDTH);
+        let texts = rendered_texts(window_meter(&low_week, &passed, narrow), METER_WIDTH);
         assert!(texts.contains(&"reset".to_owned()), "{narrow}: {texts:?}");
         // With no reset to give, the word stands in for it.
-        let texts = rendered_texts(session_meter(&unscheduled, narrow), METER_WIDTH);
+        let texts = rendered_texts(window_meter(&low_week, &unscheduled, narrow), METER_WIDTH);
         assert!(texts.contains(&"low".to_owned()), "{narrow}: {texts:?}");
     }
 
@@ -504,11 +546,11 @@ fn columns_no_listed_account_reports_are_left_out() {
         ..State::default()
     };
     let providers = [Provider::Claude, Provider::Codex];
-    // With no figures anywhere, the session and week keep their room
+    // With no figures anywhere, the week and session keep their room
     // for what each row says in their place.
     assert_eq!(
         shown_columns(&state, &providers),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     state.accounts.insert(0, weekly);
     // No session, model window or extra usage anywhere.
@@ -520,7 +562,7 @@ fn columns_no_listed_account_reports_are_left_out() {
         .push(account_with(Provider::Codex, 3, Some((0.1, 900))));
     assert_eq!(
         shown_columns(&state, &providers),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     // An account the pane does not list does not keep a column.
     state.accounts[2] = AccountState::new(Account::system(Provider::Codex));
@@ -535,7 +577,7 @@ fn a_missing_figure_says_why() {
     let id = Account::system(Provider::Claude).id();
     app.account_ui.set_session_usage_fixture(&id, Some(0.4));
     let account = app.account_ui.account(&id).unwrap();
-    let columns = [Column::Session, Column::Weekly, Column::Credits];
+    let columns = [Column::Weekly, Column::Session, Column::Credits];
     let labels: Vec<String> = accessible(
         row(
             &app,
@@ -715,6 +757,98 @@ fn rows_sort_by_headroom_reset_or_name_with_unknowns_last() {
     // its address is known; the system account is named for its CLI.
     assert_eq!(keys(Sort::Name)[0], 1);
     assert_eq!(*keys(Sort::Name).last().unwrap(), 0);
+}
+
+#[test]
+fn session_out_account_keeps_its_week_bar_and_stays_in_week_order() {
+    let mut usable = account_with(Provider::Claude, 1, Some((0.2, 500)));
+    usable
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .windows
+        .push(UsageWindow {
+            key: "weekly".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Weekly".into(),
+            used: 0.52,
+            resets_at: Some(500_000),
+            span_secs: Some(7 * 86_400),
+            binding: false,
+        });
+    let mut session_out = account_with(Provider::Claude, 2, Some((1.0, 500)));
+    let snapshot = session_out.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.windows.push(UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.38,
+        resets_at: Some(500_000),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    });
+    snapshot.status = UsageStatus::Limited;
+
+    let mut state = State {
+        accounts: vec![session_out, usable],
+        now_ms: 1_000,
+        ..State::default()
+    };
+    // The shorter limit never moves an account: 62% week stays ahead of 48%
+    // week even while its session is out.
+    let sorted: Vec<u128> = rows(&state, Provider::Claude, Sort::Headroom)
+        .iter()
+        .map(|row| row.account.registry_key().unwrap().as_u128())
+        .collect();
+    assert_eq!(sorted, [2, 1]);
+    // Session-out account with 62% week left keeps its meter bars rather than
+    // collapsing into a single "Out of usage" problem banner.
+    assert!(problem(&state, &state.accounts[0], state.now_ms).is_none());
+    // Its session meter says "out · …" without a "Running low" badge or label.
+    let session_win = &figures(&state.accounts[0]).unwrap().windows[0];
+    let session_el = meter(
+        Ok(session_win),
+        None,
+        None,
+        state.now_ms,
+        AccountUsageDisplay::Left,
+        Some(&state.accounts[0]),
+        false,
+        false,
+    );
+    let labels = accessible(session_el, iced::Size::new(240.0, 60.0))
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!labels.contains("Running low"), "{labels}");
+
+    // When ordinary usage is still allowed, a 100% shorter limit does not say "out".
+    state.accounts[0]
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .ordinary_usage_allowed = Some(true);
+    let allowed_win = &figures(&state.accounts[0]).unwrap().windows[0];
+    let allowed_texts = rendered_texts(
+        meter(
+            Ok(allowed_win),
+            None,
+            None,
+            state.now_ms,
+            AccountUsageDisplay::Left,
+            Some(&state.accounts[0]),
+            false,
+            false,
+        ),
+        METER_WIDTH,
+    );
+    assert!(
+        !allowed_texts.iter().any(|text| text.starts_with("out")),
+        "{allowed_texts:?}"
+    );
 }
 
 #[test]
