@@ -11,7 +11,8 @@ use std::{
 };
 
 use cagents::control::{
-    ControlClient, ControlError, StartPolicy, connect_control_socket, daemon_autostart_disabled,
+    ControlClient, ControlError, StartPolicy, TAKEOVER, Unserved, connect_control_socket,
+    daemon_autostart_disabled,
     grammar::{standard_input, *},
     io_timeout, is_timeout_error, remote_display, spawn_ui_process, unexpected_response,
 };
@@ -401,7 +402,7 @@ fn connect_existing_daemon_client() -> Result<ControlClient, AppError> {
     let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
     existing_daemon_client(
         &socket,
-        ControlClient::connect(&socket),
+        ControlClient::connect_through_takeover(&socket, Unserved::IsAbsent, None),
         daemon_connection_error,
     )
 }
@@ -410,7 +411,7 @@ fn connect_existing_daemon_client() -> Result<ControlClient, AppError> {
 /// daemon that would not start or could not be reached.
 fn connect_ready_daemon_client() -> Result<ControlClient, AppError> {
     terminal::connect_ready_daemon()
-        .map(|ready| ready.client)
+        .map(|ready| ready.client.outlasting(&ready.socket))
         .map_err(|error| match error {
             terminal::HostedTerminalStartError::Connect(error) => {
                 AppError::new("daemon_connection", error)
@@ -2980,7 +2981,10 @@ fn terminal_output(
         }
         TerminalCommand::Snapshot { terminal_id } => {
             let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
-            let snapshot = client.snapshot(terminal_id).map_err(protocol_error)?;
+            let until = Some(Instant::now() + TAKEOVER);
+            let snapshot =
+                patience::patiently(&mut client, until, |client| client.snapshot(terminal_id))
+                    .map_err(protocol_error)?;
             let human = snapshot.text.clone();
             Ok(CommandOutput {
                 command: "terminal.snapshot",
@@ -3034,6 +3038,12 @@ fn protocol_error(mut error: ControlError) -> AppError {
     }
     if matches!(error, ControlError::UnsupportedVersion { .. }) {
         return daemon_connection_error(error);
+    }
+    if matches!(error, ControlError::Unacknowledged(_)) {
+        return AppError::new(
+            "connection",
+            format!("{error}, so this may have been done. Check before you run it again"),
+        );
     }
     let kind = if is_timeout_error(&error) {
         "timeout"
@@ -3138,8 +3148,7 @@ fn local_daemon_for_hosted_caller() -> Option<ControlClient> {
     if !cagents::daemon::HostLease::is_held(&paths).unwrap_or(false) {
         return None;
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    ControlClient::connect_before(&paths.socket, deadline).ok()
+    ControlClient::connect_through_takeover(&paths.socket, Unserved::IsAbsent, None).ok()
 }
 
 /// Asks the daemon whether the caller `client` connected as may change more
@@ -3203,7 +3212,8 @@ impl ServiceRequestContext {
             return control_daemon_client();
         }
         let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
-        ControlClient::connect(&socket).map_err(|error| AppError::new("daemon_connection", error))
+        ControlClient::connect_through_takeover(&socket, Unserved::MayReturn, None)
+            .map_err(|error| AppError::new("daemon_connection", error))
     }
 }
 
@@ -3222,11 +3232,16 @@ impl ProjectChannelContext {
     }
 
     fn connect(&self, mutation: bool) -> Result<ControlClient, AppError> {
+        let unserved = if self.authority.token().is_some() && mutation {
+            Unserved::MayReturn
+        } else {
+            Unserved::IsAbsent
+        };
         self.connect_with(
             mutation,
             || daemon_socket_path().map_err(|error| AppError::new("socket_path", error)),
             connect_ready_daemon_client,
-            ControlClient::connect,
+            |socket| ControlClient::connect_through_takeover(socket, unserved, None),
         )
     }
 

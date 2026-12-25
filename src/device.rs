@@ -3144,34 +3144,40 @@ pub fn serve_multiplexed() -> io::Result<()> {
 /// absent or between owners is a typed error the bridge reports as such.
 fn connect_bridged_daemon() -> io::Result<UnixStream> {
     let path = bridge_daemon_socket()?;
-    let stream = match crate::control::connect_control_socket(&path, Duration::from_secs(5)) {
-        Ok(stream) => stream,
-        Err(error)
-            if crate::control::daemon_autostart_disabled()
-                && matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-        {
-            if crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)? {
+    let until = Instant::now() + crate::control::TAKEOVER;
+    let mut pauses = crate::control::Pauses::begin();
+    loop {
+        match crate::control::connect_control_socket(&path, Duration::from_secs(5)) {
+            Err(error)
+                if crate::control::daemon_autostart_disabled()
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+            {
+                if !crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        DaemonNotRunning,
+                    ));
+                }
                 // Only a definitive answer can refine the legacy receipt.
                 // A daemon starting up may not have published its PID yet.
                 let reservation_only = crate::daemon::RuntimePaths::discover()
                     .and_then(|paths| crate::daemon::daemon_process_alive_at(&paths))
                     .is_ok_and(|present| !present);
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    DaemonTransitioning { reservation_only },
-                ));
+                // Whoever holds the lease is about to serve, or to end.
+                if reservation_only || Instant::now() >= until {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        DaemonTransitioning { reservation_only },
+                    ));
+                }
+                pauses.pause(until);
             }
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                DaemonNotRunning,
-            ));
+            connected => return connected,
         }
-        Err(error) => return Err(error),
-    };
-    Ok(stream)
+    }
 }
 
 fn relay_stdio(

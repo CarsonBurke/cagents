@@ -131,6 +131,23 @@ pub enum Request {
 }
 
 impl Request {
+    /// Whether asking twice does no more than asking once.
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::List { .. }
+                | Self::Show { .. }
+                | Self::History { .. }
+                | Self::ShowFiring { .. }
+                | Self::ShowRun { .. }
+                | Self::Proposal { .. }
+                | Self::PendingProposals { .. }
+                | Self::Audit { .. }
+                | Self::PromptAnswering
+                | Self::PromptDecisions { .. }
+        )
+    }
+
     pub fn definition_mut(&mut self) -> Option<&mut Definition> {
         match self {
             Self::Create { definition }

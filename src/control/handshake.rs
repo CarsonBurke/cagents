@@ -208,7 +208,7 @@ impl ControlClient {
 
     /// The primary's device, or any other device's bridge, gets the remote
     /// budget.
-    fn handshake_timeout(remote: bool) -> Duration {
+    pub(super) fn handshake_timeout(remote: bool) -> Duration {
         if remote || crate::device::is_remote() {
             REMOTE_HANDSHAKE_TIMEOUT
         } else {
@@ -355,6 +355,7 @@ impl ControlClient {
             terminal_streams: BTreeSet::new(),
             device_peer: None,
             attachment: None,
+            redial: None,
             #[cfg(feature = "ui")]
             given_up: None,
         })

@@ -619,6 +619,39 @@ fn a_start_during_the_last_moments_of_a_stop_launches_again() {
     assert_eq!(attempts, [true, true]);
 }
 
+/// One that is launched while another holds the lease could only exit.
+#[test]
+fn a_daemon_that_holds_the_lease_without_answering_is_waited_for() {
+    let long = Duration::from_secs(10);
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let lease = hold_startup_lease(&socket);
+    assert!(matches!(
+        outwait_lease_holder(&socket, Duration::from_millis(50)),
+        Err(HostedTerminalStartError::HostReadyTimeout { .. })
+    ));
+
+    // It was starting.
+    let binding = socket.clone();
+    let starting = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        let listener = crate::descriptor::bind(&binding).unwrap();
+        answer_ready_hello(&mut accept_connection(&listener));
+    });
+    let client = outwait_lease_holder(&socket, long).unwrap().unwrap();
+    assert_eq!(client.proof(), &proof("restored"));
+    starting.join().unwrap();
+    std::fs::remove_file(&socket).unwrap();
+
+    // It was ending.
+    let ending = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        drop(lease);
+    });
+    assert!(outwait_lease_holder(&socket, long).unwrap().is_none());
+    ending.join().unwrap();
+}
+
 #[test]
 fn a_daemon_that_fails_after_the_last_one_ended_is_launched_again_only_once() {
     let directory = tempfile::tempdir().unwrap();
