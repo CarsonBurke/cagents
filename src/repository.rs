@@ -66,6 +66,7 @@ pub use private_index::{IndexCopy, PrivateIndexes};
 mod stale_worktree_lock;
 #[cfg(feature = "ui")]
 pub use stale_worktree_lock::WorktreeLockStatus;
+mod stashed_work;
 mod worktree_setup_intent;
 pub use worktree_setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
 mod worktree_preview;
@@ -110,7 +111,7 @@ pub use request::{
     Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
     UNREADABLE_REQUEST, predates_request,
 };
-pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
+pub use review::{PictureBytes, PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
 mod pr_creation;
 #[cfg(any(test, feature = "test-support"))]

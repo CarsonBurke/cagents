@@ -1711,6 +1711,18 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         fetch: &PullRequestFetch,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestRange, RepositoryError> {
+        self.fetch_pull_request_range_within(worktree, fetch, None, cancellation)
+    }
+
+    /// [`Self::fetch_pull_request_range`], whose fetch may run for `limit`
+    /// rather than the usual time.
+    pub(super) fn fetch_pull_request_range_within(
+        &self,
+        worktree: &Path,
+        fetch: &PullRequestFetch,
+        limit: Option<Duration>,
+        cancellation: &CancellationToken,
+    ) -> Result<PullRequestRange, RepositoryError> {
         let remote = fetch.remote.as_str();
         let _remote = self.checked_remote(worktree, remote, cancellation)?;
         let (head_ref, base_ref) = pull_request_refs(fetch.number)?;
@@ -1725,7 +1737,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let _guard = PULL_REQUEST_FETCH_LOCKS.lock(&common_dir);
         let base_source = fetch.base_source();
         // `fetch_lacks` reads Git's refusals.
-        let command = self
+        let mut command = self
             .git_mutation(
                 worktree,
                 [
@@ -1742,6 +1754,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 ],
             )
             .env("LC_ALL", "C");
+        if let Some(limit) = limit {
+            command = command.timeout(limit);
+        }
         self.run_checked(&command, cancellation)
             .map_err(|failure| {
                 if fetch_lacks(&failure, &base_source) {

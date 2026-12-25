@@ -1556,7 +1556,9 @@ impl Runtime {
                 "Open Accounts",
                 Message::AccountUi(crate::app::account_ui::Action::OpenPane),
             ),
-            Replaced::Model { .. } => ("Change", action(Action::ModelPicker(target, true))),
+            Replaced::Model { .. } | Replaced::Effort { .. } => {
+                ("Change", action(Action::ModelPicker(target, true)))
+            }
             Replaced::Permission { used, .. } => (
                 if used.is_some() { "Change" } else { "Choose" },
                 action(Action::PermissionPicker(target, true)),

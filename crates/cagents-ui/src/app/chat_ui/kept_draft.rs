@@ -7,9 +7,8 @@
 //! conversation shows arrived.
 //!
 //! The window keeps this with its workspace, so it survives a restart, for
-//! the newest [`KeptChatDraft::LIMIT`] closed chats, for as long as
-//! [`KeptChatDraft::RETENTION_MS`]. Only what the reader confirmed a close
-//! discards is not kept.
+//! every closed chat, for as long as [`KeptChatDraft::RETENTION_MS`]. Only
+//! what the reader confirmed a close discards is not kept.
 use super::*;
 use crate::model::{ConfirmedQueueSource, KeptChatDraft, SentAfter};
 
@@ -1440,6 +1439,53 @@ mod tests {
         );
     }
 
+    /// Attachments the chat's computer didn't receive are held by this window
+    /// alone. A close says it discards them, and keeps the text around them.
+    #[test]
+    fn a_close_asks_before_discarding_attachments_a_device_did_not_receive() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("unsent"));
+        write(&mut app, card, "read this");
+        app.leave_attachment_unsent(card);
+        assert!(app.window_close_transient_blocker().is_some());
+        assert!(app.window_update_blocker().is_some());
+
+        drop(app.update(Message::CloseCard(card)));
+        assert!(app.chat_close_asked(card));
+        let text = dialog_text(&app);
+        assert!(
+            text.contains("discards the attachments its computer hasn't received"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Unsent and queued messages come back"),
+            "{text}"
+        );
+        drop(app.update(Message::CancelChatClose));
+        assert!(app.close_loses_attachments(card), "Keep open keeps them");
+
+        // A working chat's own question says so too.
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.busy = true;
+        handle.publish_snapshot_for_test(snapshot);
+        drop(app.update(Message::EndCard(card)));
+        let text = dialog_text(&app);
+        assert!(text.contains("It is still working"), "{text}");
+        assert!(
+            text.contains("Attachments its computer hasn't received are discarded."),
+            "{text}"
+        );
+        drop(app.update(Message::CancelChatClose));
+
+        // A pane that isn't live to say so holds the window all the same.
+        app.chat_forget(card);
+        app.cards.insert(card, CardRuntime::Loading);
+        assert!(app.close_loses_attachments(card));
+        assert!(app.window_close_transient_blocker().is_some());
+    }
+
     /// A message the reopened conversation's history shows arrived is not
     /// offered again.
     #[test]
@@ -2462,22 +2508,38 @@ mod tests {
     }
 
     #[test]
-    fn a_window_keeps_drafts_for_its_newest_recently_closed_chats() {
+    fn a_window_keeps_every_recent_draft_and_the_newest_receipts() {
         let now = KeptChatDraft::RETENTION_MS * 2;
+        let limit = KeptChatDraft::RECEIPT_LIMIT;
         let draft = |closed_at_unix_ms| KeptChatDraft {
             text: "draft".into(),
             closed_at_unix_ms,
             ..KeptChatDraft::default()
         };
-        let mut drafts = (0..KeptChatDraft::LIMIT + 3)
-            .map(|index| (CardId::new(), draft(now - index as i64)))
+        let receipt = |closed_at_unix_ms| KeptChatDraft {
+            restored_queue: Some(RestoredQueue {
+                source: TerminalId::new(),
+                ids: vec!["returned".into()],
+            }),
+            closed_at_unix_ms,
+            ..KeptChatDraft::default()
+        };
+        let mut drafts = (0..limit + 3)
+            .map(|index| now - index as i64)
+            .flat_map(|closed| [draft(closed), receipt(closed)])
+            .map(|kept| (CardId::new(), kept))
             .collect::<HashMap<_, _>>();
         drafts.insert(CardId::new(), KeptChatDraft::default());
         drafts.insert(CardId::new(), draft(now - KeptChatDraft::RETENTION_MS - 1));
         KeptChatDraft::retain_recent(&mut drafts, now);
-        assert_eq!(drafts.len(), KeptChatDraft::LIMIT);
-        assert!(drafts.values().all(|draft| {
-            draft.closed_at_unix_ms > now - KeptChatDraft::LIMIT as i64 && !draft.is_empty()
-        }));
+        let (receipts, written): (Vec<_>, Vec<_>) =
+            drafts.values().partition(|draft| draft.is_empty());
+        assert_eq!(written.len(), limit + 3, "text goes only by age");
+        assert_eq!(receipts.len(), limit);
+        assert!(
+            receipts
+                .iter()
+                .all(|receipt| receipt.closed_at_unix_ms > now - limit as i64)
+        );
     }
 }

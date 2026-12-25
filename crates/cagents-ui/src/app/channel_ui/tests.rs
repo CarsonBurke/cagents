@@ -794,12 +794,16 @@ fn chat_chrome_takes_its_channel_title_like_the_single_card_lookup() {
 }
 
 fn chat_session() -> crate::chat::Session {
+    chat_session_of(crate::agent::Provider::Omp)
+}
+
+fn chat_session_of(provider: crate::agent::Provider) -> crate::chat::Session {
     crate::chat::Session {
         native_continuity: Default::default(),
         owned_codex_listener: None,
         id: crate::model::TerminalId::new(),
         launch: crate::chat::Launch {
-            provider: crate::agent::Provider::Omp,
+            provider,
             recipe: crate::model::LaunchRecipe {
                 unset_environment: Default::default(),
                 program: "/bin/sh".into(),
@@ -977,9 +981,13 @@ fn a_channel_row_shows_its_live_agents_then_its_shells() {
     let durable = Arc::make_mut(&mut app.durable);
     let shell = durable.cards[0].id;
     let [idle, working, unstarted] = [CardId::new(), CardId::new(), CardId::new()];
-    for id in [idle, working, unstarted] {
+    for (id, provider) in [
+        (idle, Provider::Codex),
+        (working, Provider::Claude),
+        (unstarted, Provider::Claude),
+    ] {
         let mut chat = durable.cards[0].clone();
-        chat.kind = crate::model::CardKind::Chat(chat_session());
+        chat.kind = crate::model::CardKind::Chat(chat_session_of(provider));
         chat.id = id;
         durable.cards.push(chat);
     }
@@ -1094,7 +1102,7 @@ fn a_channel_row_is_led_by_its_leftmost_agent_pane() {
     agent_terminal.id = terminal_agent;
     durable.cards.push(agent_terminal);
     let mut claude = durable.cards[0].clone();
-    claude.kind = crate::model::CardKind::Chat(chat_session());
+    claude.kind = crate::model::CardKind::Chat(chat_session_of(Provider::Claude));
     claude.id = chat;
     durable.cards.push(claude);
     durable.channels.push(ProjectChannel {
@@ -1199,9 +1207,13 @@ fn a_channel_rows_tooltip_names_whom_its_badge_counts() {
     let durable = Arc::make_mut(&mut app.durable);
     let shell = durable.cards[0].id;
     let [claude, codex, ended] = [CardId::new(), CardId::new(), CardId::new()];
-    for id in [claude, codex, ended] {
+    for (id, provider) in [
+        (claude, Provider::Claude),
+        (codex, Provider::Codex),
+        (ended, Provider::Claude),
+    ] {
         let mut chat = durable.cards[0].clone();
-        chat.kind = crate::model::CardKind::Chat(chat_session());
+        chat.kind = crate::model::CardKind::Chat(chat_session_of(provider));
         chat.id = id;
         durable.cards.push(chat);
     }
@@ -2003,6 +2015,100 @@ fn deleting_a_channel_cancels_stuck_chat_starts_and_pending_admissions_immediate
     drop(app.handle_channel_ui(Action::SessionsClosed(doomed, operation, Ok(()))));
     assert!(app.channel_ui.failed.is_empty());
     assert!(!channel_exists(&app, doomed));
+}
+
+/// The reader wrote in a pane whose saved conversation was still connecting
+/// when they deleted its channel.
+#[test]
+fn deleting_a_channel_keeps_what_was_written_in_a_chat_still_connecting() {
+    for closes in [true, false] {
+        let (mut app, doomed, _survivor, card) = channel_with_a_conversation();
+        let session = super::close_tests::paired_source();
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(session.clone());
+        Arc::make_mut(&mut app.durable)
+            .chat_drafts
+            .insert(card, "Compare both parsers".into());
+        app.chat_ui = super::super::chat_ui::State::for_workspace(&app.durable);
+        drop(app.attach_shared_chat(card, session));
+        assert!(app.chat_start_in_flight(card));
+
+        drop(app.delete_channel(doomed));
+        assert!(!app.chat_start_in_flight(card));
+        let operation = app.channel_ui.close_operation(doomed);
+        let answer = if closes {
+            Ok(())
+        } else {
+            Err("The daemon did not answer".into())
+        };
+        drop(app.handle_channel_ui(Action::SessionsClosed(doomed, operation, answer)));
+        assert_eq!(channel_exists(&app, doomed), !closes);
+        let kept = app.durable.kept_chat_drafts.get(&card);
+        assert_eq!(
+            kept.map(|kept| kept.text.as_str()),
+            closes.then_some("Compare both parsers")
+        );
+        assert_eq!(
+            app.persistent_workspace()
+                .chat_drafts
+                .get(&card)
+                .map(String::as_str),
+            (!closes).then_some("Compare both parsers"),
+            "it stays in the pane of a channel that could not be deleted"
+        );
+    }
+}
+
+/// The service was still preparing a conversation being reopened with what
+/// its last pane had not sent.
+#[test]
+fn deleting_a_channel_keeps_the_draft_a_reopening_chat_was_bringing_back() {
+    for closes in [true, false] {
+        let (mut app, doomed, _survivor, beside) = channel_with_a_conversation();
+        let closed = CardId::new();
+        let card = app.place_reopening_beside(beside, closed, super::close_tests::paired_source());
+        assert!(app.reopen_preparing(card));
+        let channel = Arc::make_mut(&mut app.durable)
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == doomed)
+            .unwrap();
+        if !channel.cards.contains(&card) {
+            channel.cards.push(card);
+        }
+        Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+            closed,
+            crate::model::KeptChatDraft {
+                text: "Compare both parsers".into(),
+                closed_at_unix_ms: super::super::unix_millis(),
+                ..Default::default()
+            },
+        );
+
+        drop(app.delete_channel(doomed));
+        assert!(!app.reopen_pending(card));
+        let operation = app.channel_ui.close_operation(doomed);
+        let answer = if closes {
+            Ok(())
+        } else {
+            Err("The daemon did not answer".into())
+        };
+        drop(app.handle_channel_ui(Action::SessionsClosed(doomed, operation, answer)));
+        assert_eq!(channel_exists(&app, doomed), !closes);
+        let kept = &app.durable.kept_chat_drafts;
+        assert!(!kept.contains_key(&closed));
+        assert_eq!(
+            kept.get(&card).map(|kept| kept.text.as_str()),
+            closes.then_some("Compare both parsers")
+        );
+        assert_eq!(
+            app.persistent_workspace()
+                .chat_drafts
+                .get(&card)
+                .map(String::as_str),
+            (!closes).then_some("Compare both parsers"),
+            "it is in the pane of a channel that could not be deleted"
+        );
+    }
 }
 
 #[test]

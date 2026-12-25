@@ -1305,7 +1305,8 @@ impl Cagents {
     /// Finds the most specific listed worktree owning `full_path` and opens
     /// its native working-tree or branch diff pane beside `opener` when that
     /// file has a known diff in the worktree's source-control model. The diff
-    /// starts at `line` of the file, if there is one to go to.
+    /// starts at `line` of the file, if there is one to go to. Questions about
+    /// its lines go to `opener`, which reported changing the file.
     pub(in crate::app) fn try_open_worktree_diff(
         &mut self,
         opener: CardId,
@@ -1334,6 +1335,7 @@ impl Cagents {
             {
                 let (open, card) =
                     self.open_working_comparison(wt_key, repo_path.clone(), area, Some(opener));
+                self.note_reported_change(card);
                 if let Some(line) = line {
                     self.start_comparison_at(card, &repo_path, DiffStart::Line(line));
                 }
@@ -1352,12 +1354,24 @@ impl Cagents {
                 basis,
                 Some(opener),
             );
+            self.note_reported_change(card);
             if let Some(line) = line {
                 self.start_comparison_at(card, &repo_path, DiffStart::Line(line));
             }
             return Some(open);
         }
         None
+    }
+
+    /// Records that the chat the comparison in `card` was just opened from
+    /// reported changing its file.
+    fn note_reported_change(&mut self, card: Option<CardId>) {
+        if let Some(CardRuntime::Repository(runtime)) =
+            card.and_then(|card| self.cards.get_mut(&card))
+            && let Some(from) = &mut runtime.opened_from
+        {
+            from.reported = true;
+        }
     }
 
     /// Most specific listed worktree (`canonical_path` longest prefix) holding

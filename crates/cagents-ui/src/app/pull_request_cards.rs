@@ -230,8 +230,7 @@ impl Cagents {
 
     /// Opens the pull request after the one `card` shows, or the one before,
     /// in the list it was opened from: the candidates or the pane's own. The
-    /// pane's is covered meanwhile, so what keeps a step from going anywhere
-    /// is said here.
+    /// pane's is covered meanwhile, so where it ends is said here.
     pub(super) fn step_pull_request(&mut self, card: CardId, forward: bool) -> Task<Message> {
         use pull_request_review::{Action, Step};
         if let Some(stepped) = self.step_candidate(card, forward) {
@@ -248,19 +247,13 @@ impl Cagents {
             Step::Open(number) => self.handle_pull_request_review(card, Action::OpenNumber(number)),
             Step::More | Step::End | Step::Empty => Task::none(),
         };
-        let width = self.pull_request_card_width(card);
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return opened;
         };
         if let Step::Open(number) = step
             && !pane.review.is_on(number)
         {
-            // The pane says why above its files, unless they are hidden.
-            if review_files_collapsed(pane, width)
-                && let Some(notice) = pane.review.notice_text()
-            {
-                self.status = Some(TransientNotice::warning(Raised::Asked, notice));
-            }
+            // The pane says why.
             return opened;
         }
         let ahead = pane
@@ -350,6 +343,10 @@ impl Cagents {
     ) -> Task<Message> {
         let action = {
             let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+                // The pane closed before GitHub answered for marks made there.
+                if let Some(said) = action.refused_marks() {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, said));
+                }
                 return Task::none();
             };
             let Some(action) = pane.review.resolve_action(action, |number| {
@@ -440,7 +437,7 @@ impl Cagents {
         if let Some(ask) = applied.ask_agent {
             tasks.push(self.ask_agent_about(card, ask));
         }
-        if let Some(said) = applied.marks_refused {
+        if let Some(said) = applied.refused {
             self.status = Some(TransientNotice::warning(Raised::Asked, said));
         }
         if !observed_reads.is_empty() {
@@ -801,7 +798,8 @@ fn attends(action: &pull_request_review::Action) -> bool {
 }
 
 /// The picture a pull request's description shows, from the commit in the
-/// repository `checkout` is in. Called off the UI thread.
+/// repository `checkout` is in, on the device in a device window. Called off
+/// the UI thread.
 pub(super) fn read_picture(
     checkout: &Path,
     picture: &crate::chat_pictures::CommittedPicture,
@@ -814,12 +812,8 @@ pub(super) fn read_picture(
     /// Its own, so a description can't take the memory chats show pictures in.
     static BUDGET: std::sync::LazyLock<Budget> =
         std::sync::LazyLock::new(|| Budget::new(ENCODED, PIXELS));
-    // A device window's checkout is on the device.
-    if crate::device::is_remote() {
-        return None;
-    }
     let limit = crate::chat::MAX_INLINE_IMAGE_BYTES;
-    let bytes = picture.read(checkout, limit).ok()?;
+    let bytes = cagents_source_control::window_picture(checkout, picture, limit).ok()?;
     match decode_handle(&bytes, &BUDGET, Some(BOUND), limit, DecodeAdmission::Wait) {
         Loaded::Ready(handle) => Some(handle),
         Loaded::Unavailable | Loaded::Failed(_) | Loaded::Deferred(_) => None,
@@ -973,6 +967,31 @@ mod tests {
             "Reads it once.\n\n## Testing\n\nRan it. Twice.\n\n```sh\nmise run test\n```",
         );
         card
+    }
+
+    #[test]
+    fn marks_refused_after_the_pane_closed_are_said() {
+        use pull_request_review::ViewedOutcome;
+        let (mut app, _) = pull_request_test_app(&[7]);
+        let card = open_review(&mut app);
+        app.cards.remove(&card);
+        app.status = None;
+        let answered = |outcome| Message::PullRequestReview {
+            card,
+            action: Action::ViewedApplied {
+                sending: 1,
+                number: 7,
+                results: vec![(review::path("a.rs"), true, outcome)],
+            },
+        };
+        drop(app.update(answered(ViewedOutcome::Applied)));
+        assert!(app.status.is_none());
+        let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
+        drop(app.update(answered(refused)));
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some("Pull request #7: Could not mark a.rs as viewed. GitHub refused.")
+        );
     }
 
     /// The pull requests around the open one open from the keyboard.
@@ -1264,6 +1283,58 @@ mod tests {
         assert_eq!(app.focused_findable_repository_card(), None);
     }
 
+    /// The keys and the toolbar both go on from a file's last change to the next
+    /// file, and holding the key stops at the file's end.
+    #[test]
+    fn a_step_past_a_files_changes_goes_to_the_next_file_under_review() {
+        use super::super::tests::KeyPress;
+
+        let (mut app, _) = pull_request_test_app(&[7]);
+        let card = open_review(&mut app);
+        app.workspace.focus(card).unwrap();
+        let read = |app: &mut Cagents| {
+            let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+                panic!("a pull request pane");
+            };
+            repository_widget::test_support::finish_comparison(&mut open.runtime, "old\n", "new\n");
+        };
+        let press = |character: &str, repeat: bool| {
+            KeyPress::character(character)
+                .modifiers(keyboard::Modifiers::ALT)
+                .repeat(repeat)
+                .message(false)
+        };
+        let shown = |app: &Cagents| {
+            let path = pane(app, card).review.selected()?;
+            Some(path.display().into_owned())
+        };
+        let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
+        drop(app.update(Message::PullRequestReview { card, action }));
+        read(&mut app);
+        let button = |forward| {
+            Message::Repository(if forward {
+                RepositoryAction::NextChange { card }
+            } else {
+                RepositoryAction::PreviousChange { card }
+            })
+        };
+        for (message, shows) in [
+            (press("j", true), "a.rs"),
+            (press("j", false), "b.rs"),
+            (press("k", true), "b.rs"),
+            (press("k", false), "a.rs"),
+            (button(true), "b.rs"),
+            (button(false), "a.rs"),
+        ] {
+            let before = shown(&app);
+            drop(app.update(message));
+            assert_eq!(shown(&app).as_deref(), Some(shows));
+            if shown(&app) != before {
+                read(&mut app);
+            }
+        }
+    }
+
     /// What a refresh brings under a pane left open is read once the person
     /// does something there.
     #[test]
@@ -1319,6 +1390,40 @@ mod tests {
             generation: 1,
             outcome: Outcome::Unknown(String::new()),
         })));
+    }
+
+    /// What a review says is above what is on show while its files are
+    /// hidden, a file's changes included, and only once.
+    #[test]
+    fn a_review_says_what_it_has_to_with_its_files_hidden() {
+        for file in [None, Some("a.rs")] {
+            for collapsed in [true, false] {
+                let (mut app, _) = pull_request_test_app(&[7]);
+                let card = open_review(&mut app);
+                if let Some(file) = file {
+                    let action = Action::SelectFile(RepoPath::parse(file).unwrap());
+                    drop(app.update(Message::PullRequestReview { card, action }));
+                }
+                drop(app.update(Message::ReviewFilePanelToggle { card, collapsed }));
+                let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+                    panic!("a pull request pane");
+                };
+                pull_request_review::discussion_ui::test_support::unconfirm(&mut open.review);
+                let nodes = accessible_nodes(
+                    &mut app.pull_request_card_view(card, pane(&app, card)),
+                    &headless_renderer(),
+                    iced::Size::new(900.0, 900.0),
+                );
+                let answers = nodes
+                    .iter()
+                    .filter(|node| {
+                        node.node().role() == iced_accessibility::accesskit::Role::Button
+                            && node.node().label() == Some("It's there")
+                    })
+                    .count();
+                assert_eq!(answers, 1, "{file:?}, hidden: {collapsed}");
+            }
+        }
     }
 
     /// Beside its files a narrow card has no room to read, so they make way for

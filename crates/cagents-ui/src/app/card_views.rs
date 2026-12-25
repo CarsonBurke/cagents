@@ -129,6 +129,7 @@ impl Cagents {
             Some(crate::ui_controls::toolbar_actions(review_controls)),
             &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
             self.tab_focus(),
+            [false, true].map(|forward| review.goes_past_changes(&pane.runtime, forward)),
             Message::Repository,
         ) {
             main.push(toolbar);
@@ -154,13 +155,15 @@ impl Cagents {
         }
         main.push(design::horizontal_rule());
         let in_review = move |action| Message::PullRequestReview { card: id, action };
+        if collapsed && review.is_open() {
+            main.push(review.notice(modal_open).map(in_review));
+        }
         if let Some(opening) = review.opening_page(collapsed, modal_open) {
             main.push(opening.map(in_review));
         } else if review.shows_description() {
-            // Without the side panel, what it says about the review comes
-            // before the description.
+            // Without the side panel, the summary it holds comes before the
+            // description.
             let (above, page_width) = if collapsed {
-                main.push(review.notice(modal_open).map(in_review));
                 (Some(review.summary(modal_open)), width)
             } else {
                 (None, width - panel_width)
@@ -541,12 +544,7 @@ impl Cagents {
             widget::column::with_children(rows).into()
         });
 
-        // A card that kept model focus under an open dialog would take the
-        // typing aimed at the dialog and write it into a shell, which runs
-        // what it is given. An overlay inspector additionally hides the workspace, so
-        // that shell would not even be on screen.
-        let card_focused =
-            focused && self.refresh_ui.focused && !self.pane_content_inputs_blocked(id);
+        let card_focused = self.pane_takes_keys(id, focused);
         #[cfg(not(target_os = "linux"))]
         let browser_toolbar: Option<Element<'a, Message>> = browser_session.map(|session| {
             let agent_indicator = self.browser_agent_indicator(id, session.id);

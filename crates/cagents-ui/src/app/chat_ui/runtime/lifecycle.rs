@@ -143,6 +143,9 @@ impl Runtime {
             self.forget_local_presentations();
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
+        if changed && !visible {
+            self.find_navigation.reader_moved();
+        }
         if changed
             && !visible
             && let Some(last) = self.snapshot.items.last()
@@ -753,8 +756,13 @@ impl Runtime {
     /// Composer text, attached files, managed image receipts and the messages
     /// waiting for their turn are included in the workspace snapshot flushed
     /// before the window goes. An image whose
-    /// receipt is malformed, answers and in-flight work still need a live UI.
+    /// receipt is malformed, answers, in-flight work and what a device didn't
+    /// receive still need a live UI.
     pub(in crate::app) fn restart_blocker(&self) -> Option<&'static str> {
-        self.transition_blocker()
+        self.transition_blocker().or_else(|| {
+            self.attachment_inserts
+                .owes_device()
+                .then_some(attachment_inserts::UNSENT_BLOCKER)
+        })
     }
 }

@@ -17,11 +17,23 @@ impl State {
     /// Takes the steward queue as it is now, for a shell that carries out
     /// [`Effect::Steward`]; `None` hides all there is of it here.
     pub fn set_steward(&mut self, queue: steward_ui::Shared) {
+        let read = self.steward.is_some() && queue.is_some();
+        let was_there = self.stewarded().is_some();
         self.steward = queue;
+        // It was added or taken out since, so why that failed is no longer so.
+        if read
+            && self.stewarded().is_some() != was_there
+            && self.failed_press() == Some(&Pressed::Steward)
+        {
+            self.notice = None;
+        }
     }
 
     pub fn report_steward_error(&mut self, what: &str, error: &str) {
-        self.notice = Some(format!("{what} {}", design::failure_cause(error)));
+        self.keep_notice(
+            Pressed::Steward,
+            format!("{what} {}", design::failure_cause(error)),
+        );
     }
 
     fn queue_item(&self) -> Option<ItemRef> {
@@ -144,6 +156,22 @@ mod tests {
         drop(state.update(Action::Steward(mark.clone())));
         assert_eq!(state.steward_menu, None);
         assert_eq!(state.take_effects(), [Effect::Steward(mark)]);
+    }
+
+    /// Added elsewhere, or by the change whose answer was lost.
+    #[test]
+    fn why_it_was_not_added_goes_once_it_is_in_the_queue() {
+        let mut state = reviewing();
+        state.set_steward(Some(Arc::default()));
+        state.report_steward_error("It couldn’t be added.", "No answer.");
+        assert!(state.notice.is_some());
+        state.set_steward(Some(Arc::default()));
+        assert!(state.notice.is_some(), "it still isn't there");
+        let item = state.queue_item().unwrap();
+        state.set_steward(Some(Arc::new(Queue {
+            entries: vec![steward_ui::test_support::entry(item, Stage::Done)],
+        })));
+        assert_eq!(state.notice, None);
     }
 
     #[test]

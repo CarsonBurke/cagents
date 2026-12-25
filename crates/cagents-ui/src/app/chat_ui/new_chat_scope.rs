@@ -462,12 +462,14 @@ impl Cagents {
         runtime.draft_choice_refusal(what)
     }
 
-    /// Closes the choice and returns the keyboard to the composer.
+    /// Closes the choice and returns the keyboard to the composer, where the
+    /// key that chose, pressed twice, starts no chat.
     fn finish_scope_choice(&mut self, target: Target) -> Task<Message> {
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.close_scope_picker();
             runtime.picker_keyboard = false;
             runtime.picker_opener = None;
+            runtime.rest_composer_keys();
         }
         iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
             .map(cosmic::Action::App)
@@ -622,8 +624,10 @@ impl Cagents {
             runtime.replace_attachments(Vec::new());
         }
         let title = self.chrome_ui.user_titles.get(&source).cloned();
-        let opened =
-            self.insert_chat_card_with_lifetime(session, None, ephemeral, Some(source), title);
+        let (card, opened) =
+            self.insert_chat_card_as(session, None, ephemeral, Some(source), title, None, false);
+        // The key that chose the project, pressed twice, doesn't start it.
+        self.rest_composer_of(card);
         let closed = self.let_moved_chat_go(source);
         self.persist();
         Task::batch([closed, opened])
@@ -745,6 +749,7 @@ impl Cagents {
             None => return Task::none(),
         }
         runtime.drop_attempt_note();
+        runtime.rest_composer_keys();
         iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
             .map(cosmic::Action::App)
     }
