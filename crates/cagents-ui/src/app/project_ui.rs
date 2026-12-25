@@ -25,6 +25,9 @@ pub struct WorktreeRemovalCapture {
     cards: Vec<RemovalCard>,
     inventory: Option<u64>,
     device: Option<(String, String, String)>,
+    /// Whether this deletion has closed the worktree's language servers, so
+    /// that it waits for them once.
+    servers_stopped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -163,8 +166,8 @@ struct Deletion {
     failure: Option<Failure>,
 }
 
-#[derive(Debug)]
-struct HeldDeletion {
+#[derive(Debug, Clone)]
+pub struct HeldDeletion {
     registry: uuid::Uuid,
     started_at: Instant,
     target: Target,
@@ -525,6 +528,8 @@ pub enum Action {
     /// Keeps a worktree whose deletion failed; its row stops asking.
     DismissFailedDelete(WorktreeId),
     AwaitSessions(Target, Box<WorktreeRemovalCapture>),
+    /// The language servers of a worktree being deleted have stopped.
+    ServersStopped(Box<HeldDeletion>),
     Deleted {
         target: Target,
         capture: Box<WorktreeRemovalCapture>,
@@ -581,6 +586,7 @@ impl Cagents {
                 .get(&target.project)
                 .copied(),
             device: removal_device_key(),
+            servers_stopped: false,
         }
     }
 
@@ -1603,11 +1609,12 @@ impl Cagents {
                             deletion.failure = Some(failure);
                         }
                         self.sync_worktree_operation_rows();
-                        return Task::none();
+                        return self.reopen_worktree_documents(&target.path);
                     }
                     return self.run_worktree_deletion(target, capture);
                 }
             }
+            Action::ServersStopped(held) => return self.continue_worktree_deletion(*held),
             Action::EditorsLoaded(result) => match result {
                 Ok(editors) => {
                     let choices: Vec<_> =
@@ -2218,19 +2225,12 @@ impl Cagents {
                         } else {
                             Task::none()
                         };
-                        let mut tasks = vec![
+                        return Task::batch([
                             self.lifecycle_sweep(),
                             self.attach_next_restored_agent(),
                             refresh,
-                        ];
-                        // Its language servers closed for the deletion; an
-                        // editor still open wants its own back.
-                        for owner in &capture.cards {
-                            if self.lsp_document(owner.state.id).is_none() {
-                                tasks.push(self.resync_lsp_document(owner.state.id));
-                            }
-                        }
-                        return Task::batch(tasks);
+                            self.reopen_worktree_documents(&target.path),
+                        ]);
                     }
                     Ok(done) => {
                         self.forget_view_seed(&crate::workspace_model::views::Scope::Worktree {
@@ -2485,8 +2485,10 @@ impl Cagents {
     fn run_worktree_deletion(
         &mut self,
         target: Target,
-        capture: WorktreeRemovalCapture,
+        mut capture: WorktreeRemovalCapture,
     ) -> Task<Message> {
+        use cosmic::iced::futures::FutureExt;
+
         if self.workspace_write_held() {
             if let Some(id) = target.worktree
                 && let Some(deletion) = self.project_ui.deletions.get(&id)
@@ -2513,25 +2515,46 @@ impl Cagents {
                 Message::ProjectUi(Action::AwaitSessions(target, Box::new(capture)))
             });
         }
-        let Some(consent) = target
+        let Some((consent, started_at)) = target
             .worktree
             .and_then(|id| self.project_ui.deletions.get(&id))
-            .map(|deletion| deletion.consent.clone())
+            .map(|deletion| (deletion.consent.clone(), deletion.started_at))
         else {
             return Task::none();
         };
-        let subject = self.deletion_subject(&target);
         // This window's language servers run in the worktree, and the daemon
         // deletes nothing a program still runs in. It is asked once they have
         // stopped.
-        if capture.device == removal_device_key() {
-            let closed = self
-                .lsp_ui
-                .manager
-                .remove_captured_worktree(capture.lsp.clone());
-            self.clear_removed_lsp_documents(&closed);
+        if !capture.servers_stopped {
+            capture.servers_stopped = true;
+            if capture.device == removal_device_key() {
+                let closed = self
+                    .lsp_ui
+                    .manager
+                    .remove_captured_worktree(capture.lsp.clone());
+                self.clear_removed_lsp_documents(&closed);
+                // Its editors are still the ones captured.
+                for owner in &mut capture.cards {
+                    if owner.document.is_some_and(|doc| closed.contains(&doc)) {
+                        owner.document = None;
+                    }
+                }
+            }
+            let mut stopped = Box::pin(self.lsp_ui.manager.retired_servers_stopped());
+            if stopped.as_mut().now_or_never().is_none() {
+                let held = HeldDeletion {
+                    registry: self.workspace_model.identity,
+                    started_at,
+                    target,
+                    capture,
+                };
+                return cosmic::task::future(async move {
+                    stopped.await;
+                    Message::ProjectUi(Action::ServersStopped(Box::new(held)))
+                });
+            }
         }
-        let servers_stopped = self.lsp_ui.manager.retired_servers_stopped();
+        let subject = self.deletion_subject(&target);
         let store = self.session.as_ref().map(SessionRuntime::operation_store);
         cosmic::task::future(async move {
             let release = move |subject: &Subject, done: &Done| {
@@ -2554,10 +2577,7 @@ impl Cagents {
                 }
             };
             let result = match subject {
-                Some(subject) => {
-                    servers_stopped.await;
-                    worktree_deletion::deleted(subject, consent, release).await
-                }
+                Some(subject) => worktree_deletion::deleted(subject, consent, release).await,
                 None => Err(Failure::retry("The project is no longer open.")),
             };
             Message::ProjectUi(Action::Deleted {
@@ -2566,6 +2586,52 @@ impl Cagents {
                 result,
             })
         })
+    }
+
+    /// Goes on with a deletion whose language servers have stopped. If the
+    /// workspace began to reopen meanwhile, or already became another, the
+    /// deletion meets the checks of one held from the start.
+    fn continue_worktree_deletion(&mut self, held: HeldDeletion) -> Task<Message> {
+        let reopening = self.workspace_write_held();
+        let Some(id) = held.target.worktree else {
+            return Task::none();
+        };
+        let Some(deletion) = self.project_ui.deletions.get_mut(&id).filter(|deletion| {
+            deletion.failure.is_none() && deletion.started_at == held.started_at
+        }) else {
+            return Task::none();
+        };
+        if !reopening && held.registry == self.workspace_model.identity {
+            deletion.started_at = Instant::now();
+            return self.run_worktree_deletion(held.target, held.capture);
+        }
+        self.project_ui.held_worktree_deletions.insert(id, held);
+        if reopening {
+            Task::none()
+        } else {
+            self.resume_workspace_worktree_deletions()
+        }
+    }
+
+    /// Gives the editors in `worktree`, which wasn't deleted, their language
+    /// servers back: they closed for the deletion, and none opened during it.
+    fn reopen_worktree_documents(&mut self, worktree: &Path) -> Task<Message> {
+        let editors: Vec<_> = self
+            .durable
+            .cards
+            .iter()
+            .map(|card| card.id)
+            .filter(|card| {
+                matches!(self.cards.get(card), Some(CardRuntime::Repository(runtime))
+                    if runtime.descriptor.worktree.starts_with(worktree))
+                    && self.lsp_document(*card).is_none()
+            })
+            .collect();
+        Task::batch(
+            editors
+                .into_iter()
+                .map(|card| self.resync_lsp_document(card)),
+        )
     }
 
     pub(super) fn resume_workspace_worktree_deletions(&mut self) -> Task<Message> {
@@ -2612,6 +2678,7 @@ impl Cagents {
                 self.status = Some(deletion_notice(&held.target, &failure));
                 deletion.failure = Some(failure);
                 self.sync_worktree_operation_rows();
+                tasks.push(self.reopen_worktree_documents(&held.target.path));
                 continue;
             }
             deletion.started_at = Instant::now();
@@ -3682,6 +3749,7 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
         | Action::RetryDelete(_)
         | Action::DismissFailedDelete(_)
         | Action::AwaitSessions(..)
+        | Action::ServersStopped(_)
         | Action::Deleted { .. }
         | Action::DeletionChecked { .. }
         | Action::CheckDeletionAgain

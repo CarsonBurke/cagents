@@ -1686,48 +1686,153 @@ fn a_failed_deletion_gives_an_open_editor_its_language_server_back() {
     });
 }
 
-/// The daemon refuses to delete a worktree that a program still runs in, so
-/// the language server this window started there goes first.
-#[tokio::test]
-async fn a_deletion_is_asked_for_once_the_worktrees_language_server_has_stopped() {
-    use cosmic::iced::futures::StreamExt;
-
-    let (mut app, _root, target) = removal_lsp_app();
-    // It never closes its connection, so it goes on stopping for a while.
-    let (manager, server) = crate::lsp::test_support::progress_fixture().await;
-    app.lsp_ui.manager = manager;
-    let mut capture = app.capture_worktree_removal(&target);
-    capture.lsp = app
-        .lsp_ui
-        .manager
-        .capture_worktree_removal(server._root.path());
+/// Starts deleting `target`, as a confirmed deletion does. It is refused
+/// before any daemon is asked, which takes no time.
+fn begin_removal(app: &mut Cagents, target: &Target) {
     app.project_ui.deletions.insert(
         target.worktree.unwrap(),
         Deletion {
             started_at: Instant::now(),
             target: target.clone(),
-            // Refused before any daemon is asked, which takes no time.
             consent: Consent::Device(None),
             failure: None,
         },
     );
+}
 
-    let task = app.run_worktree_deletion(target, capture);
-    let stopped = app.lsp_ui.manager.retired_servers_stopped();
+/// An editor in a worktree being deleted, whose language server goes on
+/// stopping for a while: it never closes its connection.
+async fn removal_with_a_slow_server() -> (
+    Cagents,
+    (tempfile::TempDir, crate::lsp::test_support::ProgressFixture),
+    Target,
+    CardId,
+) {
+    let (mut app, root, mut target) = removal_lsp_app();
+    let (manager, server) = crate::lsp::test_support::progress_fixture().await;
+    app.lsp_ui.manager = manager;
+    target.path = server._root.path().to_owned();
+    app.sidebar_model
+        .projects
+        .iter_mut()
+        .flat_map(|project| &mut project.worktrees)
+        .find(|worktree| Some(worktree.id) == target.worktree)
+        .unwrap()
+        .path
+        .clone_from(&target.path);
+    std::fs::write(target.path.join("lib.rs"), "buffer\n").unwrap();
+    let card = removal_pane(&mut app, &target, false, "lib.rs");
+    assert!(app.lsp_document(card).is_some());
+    begin_removal(&mut app, &target);
+    (app, (root, server), target, card)
+}
+
+/// What the only step of `task` answers.
+async fn removal_answer(task: Task<Message>) -> Action {
+    use cosmic::iced::futures::StreamExt;
+
     let mut messages = iced::runtime::task::into_stream(task).expect("the deletion runs");
     let message = tokio::time::timeout(Duration::from_secs(30), messages.next())
         .await
         .expect("the deletion answers");
-    assert!(matches!(
-        message,
-        Some(iced::runtime::Action::Output(cosmic::Action::App(
-            Message::ProjectUi(Action::Deleted { result: Err(_), .. })
-        )))
-    ));
+    let Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ProjectUi(action)))) =
+        message
+    else {
+        panic!("the deletion answers its project");
+    };
+    action
+}
+
+/// The daemon refuses to delete a worktree that a program still runs in, so
+/// the language server this window started there goes first, and is waited
+/// for once.
+#[tokio::test]
+async fn a_deletion_is_asked_for_once_the_worktrees_language_server_has_stopped() {
+    let (mut app, _fixture, target, _card) = removal_with_a_slow_server().await;
+    let capture = app.capture_worktree_removal(&target);
+
+    let task = app.run_worktree_deletion(target, capture);
+    let stopped = app.lsp_ui.manager.retired_servers_stopped();
+    let answer = removal_answer(task).await;
+    assert!(matches!(answer, Action::ServersStopped(_)), "{answer:?}");
     tokio::time::timeout(Duration::ZERO, stopped)
         .await
         .expect("the server had stopped before the deletion was asked for");
+
+    let task = app.handle_project_action(answer);
+    let answer = removal_answer(task).await;
+    assert!(
+        matches!(answer, Action::Deleted { result: Err(_), .. }),
+        "{answer:?}"
+    );
     app.lsp_ui.manager.begin_shutdown().await;
+}
+
+/// A workspace that starts to reopen while the language server stops may come
+/// back with other projects or panes, so the deletion is held and checked.
+#[tokio::test]
+async fn a_workspace_that_reopens_while_a_server_stops_holds_the_deletion() {
+    for changed in [false, true] {
+        let (mut app, _fixture, target, card) = removal_with_a_slow_server().await;
+        // Without a session nothing can be saved, which blocks a deletion
+        // that nothing else refused first.
+        app.session = None;
+        let id = target.worktree.unwrap();
+        let capture = app.capture_worktree_removal(&target);
+        let task = app.run_worktree_deletion(target, capture);
+        app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+        let answer = removal_answer(task).await;
+        assert_eq!(app.handle_project_action(answer).units(), 0);
+        assert!(app.project_ui.held_worktree_deletions.contains_key(&id));
+        assert!(app.project_ui.is_deleting(id));
+
+        if changed {
+            app.workspace_model.identity = uuid::Uuid::new_v4();
+        }
+        app.set_workspace_reopening(None);
+        drop(app.resume_workspace_worktree_deletions());
+        let failure = app.project_ui.deletions[&id].failure.clone().unwrap();
+        assert_eq!(
+            failure.reconfirm, changed,
+            "the editor there is no new pane: {failure:?}"
+        );
+        assert!(
+            app.lsp_document(card).is_some(),
+            "the worktree stayed, so its editor has a document again"
+        );
+        app.lsp_ui.manager.begin_shutdown().await;
+    }
+}
+
+/// A server started during the deletion would run in the worktree, and have
+/// the deletion refused.
+#[test]
+fn a_file_opened_in_a_worktree_being_deleted_starts_no_language_server() {
+    removal_callback_test(|| {
+        let (mut app, _root, target) = removal_lsp_app();
+        let (card, doc) = removal_editor(&mut app, &target, false);
+        let capture = app.capture_worktree_removal(&target);
+        begin_removal(&mut app, &target);
+        drop(app.open_lsp_document(
+            card,
+            &target.path.join("other.rs"),
+            &target.path,
+            2,
+            &"other\n".into(),
+        ));
+        let opened = removal_pane(&mut app, &target, false, "lib.rs");
+        assert_eq!(app.lsp_ui.manager.status(doc), LspStatus::Disabled);
+        assert_eq!(app.lsp_document(card), None);
+        assert_eq!(app.lsp_document(opened), None);
+
+        drop(app.update(Message::ProjectUi(Action::Deleted {
+            target,
+            capture: Box::new(capture),
+            result: Err(Failure::retry("removal refused")),
+        })));
+        assert!(app.lsp_document(card).is_some());
+        assert!(app.lsp_document(opened).is_some());
+    });
 }
 
 /// A window with session storage and one project at `repository` whose
