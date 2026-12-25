@@ -1,19 +1,22 @@
 //! Connections to a device kept for its next reads.
 //!
 //! A question on a connection of its own costs four round trips to the
-//! device: opening it, the handshake, saying who asks, and the question. One
-//! kept from the read before costs only the last. A connection carries one
-//! read at a time, so reads made at once each have their own, and an answer
-//! can only be to the question its connection was lent for.
+//! device: opening it, the handshake, saying who asks, and the question. A
+//! read by the person leaves out the third (see [`Carries`]), and one on a
+//! connection kept from the read before costs only the last. A connection
+//! carries one read at a time, so reads made at once each have their own, and
+//! an answer can only be to the question its connection was lent for.
 //!
 //! Only a [`Read`] goes on a kept connection. One can die unnoticed while it
 //! is kept, and then the read is made again on a new connection, which must
 //! never happen to a change.
 
-use super::{GitOperation, Operation, Reply};
+use super::{GitOperation, Operation, Reply, editor};
+use crate::agent_execution::Authority;
 use crate::control::{ControlClient, ControlError, DEVICE_OPERATION_DEADLINE};
 use crate::process::clock::since_boot;
 use crate::repository::RepositoryRequest;
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -138,6 +141,31 @@ fn reads_repository(request: &RepositoryRequest) -> bool {
         | RepositoryRequest::Stash { .. }
         | RepositoryRequest::RestoreStash { .. }
         | RepositoryRequest::DropStash { .. } => false,
+    }
+}
+
+/// What a connection is made for, which decides whether it first says who
+/// asks. Only [`Reader`] makes one for [`Self::Reads`], and it sends nothing
+/// but reads on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Carries {
+    Reads,
+    /// A daemon about to stop holds the first request it gets. Holding the
+    /// question of who asks, rather than a change, lets a window that gives
+    /// up say truly that nothing was sent.
+    Anything,
+}
+
+impl Carries {
+    /// Whether the connection authenticates before its first question.
+    ///
+    /// `authority` without a token says only that no session asks. The daemon
+    /// records nothing from that: it judges the process at the other end, and
+    /// judges it again for each request, so a read is admitted or refused the
+    /// same without it. A token, even an empty one, is always presented, so
+    /// that a session is never taken for the person by leaving it out.
+    pub(super) fn says_who_asks(self, authority: &Authority) -> bool {
+        authority.token().is_some() || self == Self::Anything
     }
 }
 
@@ -359,8 +387,7 @@ impl Place {
     }
 }
 
-/// An authenticated connection for reads, kept for the next once dropped if
-/// it has a place.
+/// A connection for reads, kept for the next once dropped if it has a place.
 pub(super) struct Reader {
     /// `None` only as it is dropped.
     client: Option<ControlClient>,
@@ -369,12 +396,13 @@ pub(super) struct Reader {
     place: Option<Place>,
     /// It was kept, and nothing has been answered on it since.
     unproven: bool,
-    /// Its connection was made to be kept, or was kept: only reads go on it.
+    /// It was opened for reads, on a connection that may not have said who
+    /// asks: anything else has a new one that did.
     reads_only: bool,
 }
 
 impl Reader {
-    /// On a connection that isn't kept.
+    /// On an authenticated connection that isn't kept.
     pub(super) fn new(client: ControlClient) -> Self {
         Self {
             client: Some(client),
@@ -385,13 +413,13 @@ impl Reader {
     }
 
     /// A kept connection, or the one `connect` makes. Without `kept`, always
-    /// the latter, which isn't kept either.
+    /// the latter, for anything, which isn't kept either.
     pub(super) fn open<E>(
         kept: Option<Arc<Kept>>,
-        connect: impl FnOnce() -> Result<ControlClient, E>,
+        connect: impl FnOnce(Carries) -> Result<ControlClient, E>,
     ) -> Result<Self, E> {
         let Some(kept) = kept else {
-            return connect().map(Self::new);
+            return connect(Carries::Anything).map(Self::new);
         };
         let (place, lent) = kept.lend();
         let unproven = lent.is_some();
@@ -400,7 +428,7 @@ impl Reader {
                 client.expect_loss(true);
                 (client, place)
             }
-            None => (connect()?, place.answered_now()),
+            None => (connect(Carries::Reads)?, place.answered_now()),
         };
         Ok(Self {
             client: Some(client),
@@ -431,18 +459,14 @@ impl Reader {
         &mut self,
         operation: Operation,
         deadline: Option<Instant>,
-        connect: impl FnOnce() -> Result<ControlClient, E>,
+        connect: impl FnOnce(Carries) -> Result<ControlClient, E>,
         describe: impl FnOnce(ControlError) -> E,
     ) -> Result<Reply, E> {
         let limit = deadline.unwrap_or_else(|| Instant::now() + DEVICE_OPERATION_DEADLINE);
-        let send = |client: &mut ControlClient, operation| match deadline {
-            Some(deadline) => client.device_read_until(operation, deadline),
-            None => client.device_operation_until(operation, limit),
-        };
-        let place = self.place.take();
         let Some(Read(read)) = Read::of(&operation) else {
+            self.place = None;
             if self.reads_only {
-                self.client = Some(connect()?);
+                self.client = Some(connect(Carries::Anything)?);
                 self.unproven = false;
             }
             return match deadline {
@@ -451,13 +475,43 @@ impl Reader {
             }
             .map_err(describe);
         };
-        let mut result = send(self.client_mut(), read.clone());
+        let send = |client: &mut ControlClient| match deadline {
+            Some(deadline) => client.device_read_until(read.clone(), deadline),
+            None => client.device_operation_until(read.clone(), limit),
+        };
+        self.read(limit, send, connect, describe)
+    }
+
+    /// A file as the device's editor reads it, on the terms of a [`Read`].
+    pub(super) fn read_file<E>(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        connect: impl FnOnce(Carries) -> Result<ControlClient, E>,
+        describe: impl FnOnce(ControlError) -> E,
+    ) -> Result<editor::Loaded, E> {
+        let limit = Instant::now() + DEVICE_OPERATION_DEADLINE;
+        let send = |client: &mut ControlClient| super::editor_read_on(client, root, path, limit);
+        self.read(limit, send, connect, describe)
+    }
+
+    /// `send`, which changes nothing on the device, once more on a new
+    /// connection if a kept one turns out dead before `limit`.
+    fn read<T, E>(
+        &mut self,
+        limit: Instant,
+        send: impl Fn(&mut ControlClient) -> Result<T, ControlError>,
+        connect: impl FnOnce(Carries) -> Result<ControlClient, E>,
+        describe: impl FnOnce(ControlError) -> E,
+    ) -> Result<T, E> {
+        let place = self.place.take();
+        let mut result = send(self.client_mut());
         if std::mem::take(&mut self.unproven)
             && result.as_ref().is_err_and(died)
             && Instant::now() < limit
         {
-            self.client = Some(connect()?);
-            result = send(self.client_mut(), operation);
+            self.client = Some(connect(Carries::Reads)?);
+            result = send(self.client_mut());
         }
         if answered(&result) {
             self.client_mut().expect_loss(false);
@@ -486,7 +540,7 @@ fn died(error: &ControlError) -> bool {
 }
 
 /// Whether the device answered, if only with the operation's own refusal.
-fn answered(result: &Result<Reply, ControlError>) -> bool {
+fn answered<T>(result: &Result<T, ControlError>) -> bool {
     matches!(
         result,
         Ok(_)

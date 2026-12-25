@@ -270,12 +270,17 @@ that began before another session reached the device.
 
 A window keeps up to three connections to its device's background service for
 the next things it reads, such as a diff, a folder or a file, so each read
-after the first waits for one round trip rather than four. Reads made at once
+after the first waits for one round trip rather than three. Reads made at once
 each have a connection of their own. One unused for a minute is closed, and all
-unused ones are when the link to the device stops answering or ends. If one turns out to have died while the read has time left, the read is
-made once more on a new connection. A change always has a new connection and is
-never sent twice this way, and a window opened in an agent's session keeps
-none: it proves the session on each connection.
+unused ones are when the link to the device stops answering or ends. If one
+turns out to have died while the read has time left, the read is made once more
+on a new connection. A change always has a new connection and is never sent
+twice this way, and a window opened in an agent's session keeps none: it proves
+the session on each connection. The person's reads go without saying who asks,
+since the background service checks the process at the other end of the
+connection for each request whatever it says of itself. A change still says so
+first: a service about to stop holds the first request it gets, and a window
+that gives up while that one is held has not sent the change.
 
 A device whose cagents predates multiplexed sessions gets a stream per
 connection instead. The streams of one window or command share authenticated
