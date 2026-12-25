@@ -173,8 +173,8 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   for how a row says what its agents are doing.
   The All and Attention views keep separate scroll
   positions.
-- Right-click project or worktree rows for their actions. Icon tooltips appear
-  after 300 milliseconds.
+- Right-click a project or worktree row for its actions, or press the **Menu**
+  key or **Shift+F10** on it. Icon tooltips appear after 300 milliseconds.
 - Deleting a worktree first shows what it holds. Uncommitted changes, and commits
   on no branch, are saved in a snapshot. **Restore** in the notice afterwards
   brings them back, as does
@@ -1275,12 +1275,12 @@ marked **Current**. A row shows
 the branch or pull request, uncommitted changes and conflicts, commits ahead of
 and behind its upstream, the pull request's state, checks and review, and the
 chats and terminals working in it; pressing one of those goes to it. Clicking a
-row opens the checkout. Its menu, also on right-click, starts a thread or
-terminal there, copies the branch or path, creates a worktree from the branch,
-opens or creates its pull request, opens the folder or an editor, and deletes the
-worktree after the usual checks. A GitHub project's heading has a pull request
-button that lists its open pull requests, including those with no worktree,
-to review or check out. The project's own menu opens its folder,
+row opens the checkout. Its menu, also on right-click, the **Menu** key or
+**Shift+F10**, starts a thread or terminal there, copies the branch or path,
+creates a worktree from the branch, opens or creates its pull request, opens the
+folder or an editor, and deletes the worktree after the usual checks. A GitHub
+project's heading has a pull request button that lists its open pull requests,
+including those with no worktree, to review or check out. The project's own menu opens its folder,
 editors and GitHub repository, and removes the project; the folder button
 beside the view switch adds one. The filter matches projects, branches, pull
 request titles and worktrees being created, listing rows that spell the query

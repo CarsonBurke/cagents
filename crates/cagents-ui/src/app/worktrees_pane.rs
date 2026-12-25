@@ -23,6 +23,9 @@ impl Cagents {
             Effect::ReturnFocus(opener) => {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
+            Effect::EnterMenu(scope) => {
+                crate::ui_controls::enter_popover(scope).map(cosmic::Action::App)
+            }
             Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
             // The dismiss control leaves with the failure. This pane's row
             // takes the keyboard, not the sidebar's for the same worktree.
@@ -39,9 +42,9 @@ impl Cagents {
             Effect::Sidebar(action) => self.dispatch(Message::Sidebar(action)),
             Effect::FocusPane(card) => self.focus_attention_card(card),
             Effect::SavePullRequestFilter(filter) => {
-                self.refresh_worktrees_pane();
+                let listed = self.refresh_worktrees_pane();
                 self.settings.work_pull_request_filter = filter;
-                self.save_settings_task(false)
+                Task::batch([listed, self.save_settings_task(false)])
             }
             Effect::OpenCandidate(id) => self.open_candidates(Some(id)),
             Effect::DeletionReasonShown(worktree) => {
@@ -92,15 +95,30 @@ impl Cagents {
     /// each, while a Work pane shows them, on screen or not: a pane scrolled
     /// out of view or in another channel is still current when it returns.
     /// Without one this costs nothing.
-    pub(super) fn refresh_worktrees_pane(&mut self) {
+    ///
+    /// The task gives the keyboard to the row beside one that went with its
+    /// menu open, where the menu had it: not after a press of the pointer's,
+    /// nor in another pane, nor where something else has it by now.
+    pub(super) fn refresh_worktrees_pane(&mut self) -> Task<Message> {
         if !self.worktrees_pane_open() {
-            return;
+            return Task::none();
         }
         let revision = sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
-        self.worktrees_ui
+        let beside = self
+            .worktrees_ui
             .refresh(revision, &self.sidebar_model.projects);
         let agents = self.worktree_agents();
         self.worktrees_ui.set_agents(agents);
+        let in_front = self
+            .workspace
+            .focused()
+            .and_then(|card| self.card_state(card))
+            .is_some_and(|card| card.kind == CardKind::Work);
+        beside
+            .filter(|_| in_front && !crate::interaction::pointer_pressed_last())
+            .map_or_else(Task::none, |row| {
+                crate::ui_controls::keep_keyboard(row.clone(), row).map(cosmic::Action::App)
+            })
     }
 
     /// The checkout of the pane the user was last in. Not the sidebar's
@@ -575,6 +593,49 @@ mod tests {
             worktree_id,
         ));
         assert!(!crate::app::tests::task_focuses(dismiss(), &sidebar).0);
+    }
+
+    /// A worktree deleted while its menu, opened by key, has the keyboard
+    /// leaves it to the row beside.
+    #[test]
+    fn a_worktree_deleted_under_its_menu_leaves_the_keyboard_beside_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let project = ProjectId::new();
+        let [main, feature] = [WorktreeId::new(), WorktreeId::new()];
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "repo".into(),
+            "/repo".into(),
+            vec![
+                SidebarWorktree::from_durable(main, "/repo".into(), Some("main".into())),
+                SidebarWorktree::from_durable(
+                    feature,
+                    "/repo-feature".into(),
+                    Some("feature".into()),
+                ),
+            ],
+            vec![],
+        ));
+        drop(app.open_worktrees());
+        drop(app.project_workspace(false));
+        drop(
+            app.update(Message::WorktreesUi(Action::RowMenu(Menu::Worktree(
+                project, feature,
+            )))),
+        );
+        for listed in app.sidebar_model.projects.iter_mut() {
+            listed.worktrees.retain(|worktree| worktree.id != feature);
+        }
+        let row = Menu::Worktree(project, main).row_id();
+        let drawn = widget::button::custom(iced::widget::Space::new())
+            .id(row.clone())
+            .on_press(Message::WorktreesUi(Action::Menu(None)));
+        let task = app.refresh_worktrees_pane();
+        assert_eq!(
+            crate::app::tests::focused_element(drawn.into(), task),
+            Some(row)
+        );
     }
 
     #[test]

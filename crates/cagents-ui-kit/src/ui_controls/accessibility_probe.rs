@@ -80,6 +80,54 @@ pub fn headless_renderer_in(font: cosmic::iced::Font) -> cosmic::Renderer {
         .expect("create a headless renderer")
 }
 
+/// What the Menu key publishes in `element` while its control `focused` has
+/// the keyboard.
+pub fn press_menu_key<Message>(
+    mut element: Element<'_, Message>,
+    focused: cosmic::iced::advanced::widget::Id,
+) -> Vec<Message> {
+    use cosmic::iced::{
+        Event,
+        advanced::{Shell, clipboard, widget::operation},
+        keyboard::{self, Key, Location, Modifiers, key},
+    };
+    let renderer = headless_renderer();
+    let window = Rectangle::with_size(Size::new(600.0, 400.0));
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, window.size()),
+    );
+    element.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut operation::focusable::focus::<()>(focused),
+    );
+    let menu = Key::Named(key::Named::ContextMenu);
+    let mut published = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &Event::Keyboard(keyboard::Event::KeyPressed {
+            key: menu.clone(),
+            modified_key: menu,
+            physical_key: key::Physical::Code(key::Code::ContextMenu),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }),
+        Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut published),
+        &window,
+    );
+    published
+}
+
 /// The bounds of each focusable control in `element`, laid out `width`
 /// wide, whose id is one of `names`.
 pub fn focusable_bounds<Message>(
