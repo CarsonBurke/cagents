@@ -239,6 +239,7 @@ mod tests {
             visibility: Visibility::Headless,
             event: Some(event),
             builtin: None,
+            command: None,
         };
         let queue = When::StewardQueue {
             scope: PromptScope::Everywhere,

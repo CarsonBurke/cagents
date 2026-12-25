@@ -2336,6 +2336,7 @@ mod tests {
             said: None,
             stopped_by: None,
             agreed_command: None,
+            command: None,
         };
         let run_now = |firing: Firing| {
             response_output(
@@ -2573,6 +2574,7 @@ mod tests {
             visibility: Visibility::Headless,
             event: None,
             builtin: None,
+            command: None,
         };
         let next = Occurrence {
             due_ms: 120_000 + 7_200_000,
@@ -2722,6 +2724,7 @@ mod tests {
             said: None,
             stopped_by: None,
             agreed_command: None,
+            command: None,
         };
         let truncated_result = ResultSummary {
             text: "Summary...".into(),
@@ -3015,6 +3018,7 @@ mod tests {
             said: None,
             stopped_by: None,
             agreed_command: None,
+            command: None,
         };
         let mut detail = test_detail(firing, None);
         detail.definition = definition;
