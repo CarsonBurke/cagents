@@ -45,18 +45,53 @@ impl PriorOutput {
     }
 }
 
+/// The folder the shell of `session`, or of the terminal it takes the place
+/// of, was in last, as far as it said so and it can still be entered. `None`
+/// for a command or an agent, which runs again where it ran.
+pub(super) fn last_directory(session: &TerminalSession) -> Option<PathBuf> {
+    if !session.launch.is_interactive_shell() {
+        return None;
+    }
+    let own = session.transcript_path.as_deref()?;
+    let other = session
+        .predecessor
+        .map(|other| own.with_file_name(format!("{other}.log")));
+    std::iter::once(own.to_path_buf())
+        .chain(other)
+        .find_map(|path| reported_directory(&recorded(&path).ok()?.1))
+        // Looking inside takes the permission that entering it does.
+        .filter(|directory| directory.join(".").is_dir())
+}
+
+/// The last folder on this computer that `printed` says the shell went to.
+fn reported_directory(printed: &[u8]) -> Option<PathBuf> {
+    printed
+        .split(|&byte| byte == b'\x1b')
+        .rev()
+        .filter_map(|sequence| sequence.strip_prefix(b"]7;"))
+        .find_map(|report| {
+            let report = report.split(|&byte| byte == b'\x07').next()?;
+            working_directory_path(
+                std::str::from_utf8(report).ok()?,
+                crate::file_url::host_name,
+            )
+        })
+}
+
+/// The end of the transcript at `path`, and whether that lacks its start.
+fn recorded(path: &std::path::Path) -> std::io::Result<(bool, Vec<u8>)> {
+    let file = crate::secure_file::open_existing_private_file_readonly(path)?;
+    let length = file.metadata()?.len();
+    let start = length.saturating_sub(READ);
+    let mut end = vec![0; (length - start) as usize];
+    file.read_exact_at(&mut end, start)?;
+    Ok((start > 0, end))
+}
+
 /// The end of what the transcript at `path` says was printed on the primary
 /// screen; `None` if that is nothing.
 fn printed(path: &std::path::Path) -> Option<Vec<u8>> {
-    let read = || {
-        let file = crate::secure_file::open_existing_private_file_readonly(path)?;
-        let length = file.metadata()?.len();
-        let start = length.saturating_sub(READ);
-        let mut end = vec![0; (length - start) as usize];
-        file.read_exact_at(&mut end, start)?;
-        Ok::<_, std::io::Error>((start > 0, end))
-    };
-    match read() {
+    match recorded(path) {
         Ok((cut, printed)) => {
             let cut = cut || printed.starts_with(TRANSCRIPT_TRUNCATED_MARKER);
             let end = end_of(&on_primary_screen(&printed, cut), DRAWN);

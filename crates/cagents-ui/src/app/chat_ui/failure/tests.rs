@@ -168,10 +168,6 @@ fn a_provider_s_reason_is_one_bounded_line() {
 
 #[test]
 fn details_leave_out_the_summary_the_notice_already_shows() {
-    let reason = "Alternate account has divergent conversation history";
-    let refused = chat::failure::account_switch_refused(reason);
-    let meta = State::metadata(Provider::Codex, &refused, false, "").unwrap();
-    assert_eq!(beyond_summary(&refused, &meta.summary), reason);
     // A report that only begins with the summary's words, or has nothing
     // beyond it, is shown whole.
     for text in [
@@ -1436,8 +1432,8 @@ fn a_failed_agent_call_the_turn_carried_on_from_is_not_a_failed_turn() {
                 ),
             ],
         );
-        // The refused call also names an agent that never ran, failed
-        // with the refusal, as the session records it.
+        // The call can also have an agent listed as failed with the same
+        // words, as a session kept from an older version does.
         let ItemContent::Tool { output, .. } = &call.content else {
             unreachable!()
         };

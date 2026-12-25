@@ -186,6 +186,15 @@ pub const CONNECTION_LOST: &str = "The connection to this chat's agent was lost,
 /// The exact Oh My Pi request was refused before it accepted the prompt.
 pub const OMP_PROMPT_REFUSED: &str = "Oh My Pi refused the prompt.";
 
+/// A Stop made Oh My Pi drop the exact message before reading it.
+pub const OMP_PROMPT_STOPPED: &str = "The turn was stopped before Oh My Pi got this message.";
+
+/// Whether `reason` says Oh My Pi certainly doesn't have the message, so it
+/// goes back to whoever wrote it.
+pub fn omp_prompt_returned(reason: &str) -> bool {
+    reason.starts_with(OMP_PROMPT_REFUSED) || reason == OMP_PROMPT_STOPPED
+}
+
 /// Daemon refusals for cache reads when the requester's chat view changes.
 pub mod cache_read {
     pub const HIDDEN: &str = "Make the chat visible before reading its cached content";
@@ -249,17 +258,13 @@ pub fn answers_one_send(message: &str) -> bool {
 /// What a send's notice says when its automatic account switch was refused
 /// before anything changed for a reason of the daemon's own, such as another
 /// owner of the conversation or a history the other account can't take. The
-/// reason varies, so it follows in [`account_switch_refused`] and the notice
-/// keeps it under Details.
+/// reason varies, so it follows in [`account_switch_refused`].
 pub const ACCOUNT_SWITCH_REFUSED: &str = "Your message wasn't sent. This conversation's account can't be used right now, and cagents couldn't move the conversation to another account.";
 /// The daemon's refusal of an account switch asked for from a state the
 /// conversation has since moved on from. Nothing closed. What followed may be
 /// only the end of a turn's own reporting, such as its final usage, so whoever
 /// asked may look again and ask from what it finds.
 pub const ACCOUNT_SWITCH_OUTDATED: &str = "The conversation changed just before it could move to another account, so it was left as it was.";
-/// The next step under [`ACCOUNT_SWITCH_REFUSED`]: the message is still in the
-/// composer, and whether sending again can help depends on the reason.
-pub const ACCOUNT_SWITCH_REFUSED_ACTION: &str = "Check the details before sending again.";
 
 /// The report of a send whose automatic account switch was refused before
 /// anything changed, for the refusal's own `reason`.
@@ -595,7 +600,22 @@ impl<'a> Failure<'a> {
             "network is unreachable",
             "connection timed out",
             "websocket connection closed",
-        ]) {
+            // Claude Code's own words once it has stopped trying. Those that
+            // go on with a colon are about certificates, which no later
+            // attempt gets past, except for a network that wants a sign-in.
+            "unable to connect to api. ",
+            "unable to connect to api (",
+            "unable to connect to api: sign in to network",
+            "api error: connection error",
+            "api error: request timed out",
+            // Codex's.
+            "error sending request for url",
+            "stream closed before response.completed",
+        ]) || lower
+            .trim_end()
+            .trim_end_matches('.')
+            .ends_with("unable to connect to api")
+        {
             FailureKind::Connection
         } else if contains(&[
             "request was interrupted",
@@ -1414,7 +1434,7 @@ delivery_outcomes! {
     refused send RETIRING_INPUT: "Claude is still finishing earlier requests, so this was not sent.",
         "Try again in a moment.";
     /// An input too large for one protocol frame.
-    refused send OVERSIZED_INPUT: "This is too large to send to Claude, so it was not sent.",
+    refused send OVERSIZED_INPUT: "This is too large, so it was not sent.",
         "Shorten it or split it into smaller messages.";
     /// A request from a window the conversation stopped serving, as when it
     /// restarted and the window has not reconnected to the new one yet.
@@ -2102,6 +2122,46 @@ mod tests {
         assert!(failure.reset.is_none());
         assert_eq!(failure.details.len(), raw.len());
         assert!(failure.summary.len() < 256);
+    }
+
+    #[test]
+    fn a_provider_that_reaches_no_network_reads_as_a_lost_connection() {
+        for (provider, raw) in [
+            (Provider::Claude, "API Error: Unable to connect to API"),
+            (
+                Provider::Claude,
+                "API Error: Unable to connect to API (ConnectionRefused)",
+            ),
+            (
+                Provider::Claude,
+                "Unable to connect to API. Check your internet connection",
+            ),
+            (Provider::Claude, "API Error: Connection error."),
+            (Provider::Claude, "API Error: Request timed out."),
+            (
+                Provider::Codex,
+                "stream disconnected before completion: error sending request for url (https://example.com/responses)",
+            ),
+            (
+                Provider::Codex,
+                "stream disconnected before completion: stream closed before response.completed",
+            ),
+        ] {
+            let failure = Failure::parse(provider, raw).expect(raw);
+            assert_eq!(failure.kind, FailureKind::Connection, "{raw}");
+        }
+        // Trying again gets past no certificate.
+        assert!(
+            Failure::parse(
+                Provider::Claude,
+                "API Error: Unable to connect to API: SSL certificate has been revoked",
+            )
+            .is_none()
+        );
+        // Another program's words about another host.
+        assert!(
+            Failure::parse(Provider::Claude, "gh: unable to connect to api.example.com",).is_none()
+        );
     }
 
     #[test]
