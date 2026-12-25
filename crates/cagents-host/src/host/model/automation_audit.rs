@@ -159,7 +159,7 @@ fn current_start_problem(
     record
         .map(|record| {
             serde_json::from_str::<Firing>(&record)
-                .map(|firing| firing.stopped_by)
+                .map(|firing| firing.start_problem())
                 .map_err(|error| error.to_string())
         })
         .transpose()

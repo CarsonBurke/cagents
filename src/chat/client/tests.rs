@@ -5414,8 +5414,35 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
     handle.set_interest(true, true).unwrap();
     assert!(matches!(next(), Wake::Changed), "what it holds is shown");
     assert!(matches!(next(), Wake::Changed), "and then what it reads");
+    assert!(!handle.is_behind());
     drop(handle);
     worker.join().unwrap();
+}
+
+#[test]
+fn a_chat_shown_again_is_behind_until_a_read_is_answered_in_sight() {
+    let reads = Reads::new(
+        Arc::new(Publications::new(Snapshot::default())),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let visible = AtomicBool::new(false);
+    assert!(!reads.left_behind());
+    reads.fall_behind();
+    assert!(reads.left_behind(), "a read is to be made");
+    reads.mark_due();
+    assert!(!reads.left_behind(), "one is");
+    {
+        let mut state = reads.state();
+        state.due = false;
+        state.pending = Some(SentRead { id: 1, hidings: 0 });
+    }
+    assert!(!reads.left_behind(), "one is on its way");
+    assert!(!reads.catch_up(&visible), "answered out of sight");
+    assert!(reads.state().behind);
+    visible.store(true, Ordering::Release);
+    assert!(reads.catch_up(&visible));
+    assert!(!reads.state().behind);
+    assert!(!reads.catch_up(&visible), "it was already caught up");
 }
 
 #[test]
@@ -7949,6 +7976,7 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
         retry: false,
         known: None,
         words: false,
+        message: None,
     }
 }
 
@@ -8036,6 +8064,40 @@ fn attached_for_find(
 }
 
 #[test]
+fn a_message_too_large_to_send_is_refused_and_the_chat_goes_on() {
+    use crate::chat::{PromptMode, failure::delivery::OVERSIZED_INPUT};
+
+    let (client, peer) = attached_for_find(false, |server, codec| {
+        // Nothing of the large one came before it.
+        let next: ClientEnvelope = codec.read(server).unwrap().unwrap();
+        assert!(matches!(&next.request, ClientRequest::ChatCommand {
+            command: Command::Prompt { text, .. }, ..
+        } if text == "shorter"));
+        handoff_reply(
+            server,
+            codec,
+            Some(next.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            },
+        );
+    });
+    let send = |text: String| {
+        client.send(Command::Prompt {
+            text,
+            attachments: vec![],
+            mode: PromptMode::Send,
+        })
+    };
+    let refused = send("x".repeat(ipc::MAX_CLIENT_FRAME_BYTES));
+    assert_eq!(refused.unwrap_err(), OVERSIZED_INPUT);
+    assert!(client.is_connected());
+    send("shorter".into()).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
 fn find_is_answered_on_the_chats_own_connection() {
     use crate::chat::find::{Earlier, Found, Place};
     use ipc::named::{ChatFind, ChatFindReply, Frame, NamedEnvelope};
@@ -8096,9 +8158,9 @@ fn find_is_answered_on_the_chats_own_connection() {
     let request = find_request(&client);
     let first = client.ask_find(&request).unwrap().unwrap();
     let second = client.ask_find(&request).unwrap().unwrap();
-    assert_eq!(first.wait(), Ok(Some(found)));
+    assert_eq!(first.wait(FIND_TIMEOUT), Ok(Some(found)));
     assert_eq!(
-        second.wait(),
+        second.wait(FIND_TIMEOUT),
         Err("The transcript could not be read".to_owned())
     );
     assert!(client.inner.find_pending.lock().unwrap().is_empty());
@@ -8160,7 +8222,7 @@ fn a_search_asked_before_the_daemon_hears_the_chat_is_shown_goes_out_behind_that
     )
     .unwrap();
     assert_eq!(
-        asked.wait(),
+        asked.wait(FIND_TIMEOUT),
         Err("The transcript could not be read".to_owned())
     );
     assert!(client.inner.wire.lock().unwrap().waiting_finds.is_empty());
@@ -8535,6 +8597,45 @@ fn text_copy_expired_deadline_does_not_wait_for_writer_or_send_a_frame() {
     )
     .unwrap_err();
     assert!(error.contains("timed out"));
+}
+
+/// The daemon would read the next frame as the rest of one cut short.
+#[test]
+fn a_request_cut_short_by_a_full_socket_ends_the_connection() {
+    let (stream, mut server) = UnixStream::pair().unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let wire = Mutex::new(Wire {
+        stream,
+        codec: FrameCodec::new(ipc::MAX_CLIENT_FRAME_BYTES),
+        body_requested: Arc::new(AtomicBool::new(true)),
+        announced: false,
+        hidings: 0,
+        waiting_finds: Vec::new(),
+    });
+    let text = "x".repeat(ipc::MAX_CLIENT_FRAME_BYTES / 2);
+    let length = text.len();
+    transmit(
+        &wire,
+        &host_proof("cut-short"),
+        1,
+        ClientRequest::ChatCommand {
+            chat_id: TerminalId::new(),
+            command: Command::Prompt {
+                text,
+                attachments: vec![],
+                mode: super::super::PromptMode::Send,
+            },
+        },
+    )
+    .unwrap_err();
+    let mut sent = Vec::new();
+    io::Read::read_to_end(&mut server, &mut sent).expect("the connection ends");
+    assert!(!sent.is_empty() && sent.len() < length);
 }
 
 #[test]

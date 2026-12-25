@@ -2456,6 +2456,11 @@ impl Relabelled {
     }
 }
 
+/// How deep lists and quotes nest before what is inside is shown as it was
+/// typed. Drawing, measuring and dropping an item recurse into what it holds,
+/// and a message can nest as deep as it is long.
+const MAX_NESTING: usize = 32;
+
 fn parse_with<'a>(
     mut state: impl BorrowMut<State> + 'a,
     markdown: &'a str,
@@ -2501,6 +2506,9 @@ fn parse_with<'a>(
     // there, such as a `<br>` opening the item, would leave the bullet or the
     // quote bar beside an empty line, so it is dropped.
     let mut opening_line = false;
+    // How many blocks and spans are open within a list or quote past
+    // `MAX_NESTING`, which was shown whole when it opened.
+    let mut past_nesting = 0usize;
 
     let inherited: Arc<HashMap<ReferenceLabel, Reference>> = match origin {
         Some(origin) => Arc::new(
@@ -2599,6 +2607,40 @@ fn parse_with<'a>(
     let parser = parser.into_offset_iter();
 
     parser.filter_map(move |(event, source)| {
+        if past_nesting > 0 {
+            match event {
+                pulldown_cmark::Event::Start(_) => past_nesting += 1,
+                pulldown_cmark::Event::End(_) => past_nesting -= 1,
+                _ => {}
+            }
+            return None;
+        }
+        if stack.len() >= MAX_NESTING
+            && matches!(
+                event,
+                pulldown_cmark::Event::Start(
+                    pulldown_cmark::Tag::List(_) | pulldown_cmark::Tag::BlockQuote(_)
+                )
+            )
+        {
+            past_nesting = 1;
+            opening_line = false;
+            if !spans.is_empty() {
+                let _ = produce(
+                    state.borrow_mut(),
+                    &mut stack,
+                    Item::Paragraph(spans.finish(true)),
+                    source.clone(),
+                );
+            }
+            let typed = math_source(markdown[source.clone()].trim_end()).into_owned();
+            return produce(
+                state.borrow_mut(),
+                &mut stack,
+                Item::Paragraph(Text::literal(typed)),
+                source,
+            );
+        }
         // Anything else drawn or opened on the first line, or the end of the
         // item, quote or paragraph, leaves no empty line to avoid.
         if !matches!(
@@ -3188,7 +3230,7 @@ fn push_formula(
     }
 }
 
-/// `tex` as it was written, from math as [`super::markdown_source`] hands
+/// `tex` as it was written, from source as [`super::markdown_source`] hands
 /// it over: with the line ends of display math it put on one line back,
 /// and without the backslash it escapes each `<` outside code with, which
 /// math, read verbatim, would otherwise keep.

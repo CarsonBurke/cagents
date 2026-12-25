@@ -165,13 +165,15 @@ fn whole_application_popover_exports_current_discard_controls_and_cancel_reduces
             vec!["Cancel", "Discard"],
             "modal must not expose background controls"
         );
+        let question = format!(
+            "2 tracked paths will be restored from the index: modified-{round}, deleted-{round}"
+        );
         assert!(
             modal
                 .root()
                 .iter()
                 .chain(modal.children())
-                .any(|node| node.node().label()
-                    == Some("2 tracked paths will be restored from the index"))
+                .any(|node| node.node().label() == Some(question.as_str()))
         );
         assert_eq!(messages.len(), 1);
         let Message::Sidebar(SidebarAction::ConfirmDiscard {

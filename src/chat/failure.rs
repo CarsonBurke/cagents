@@ -407,6 +407,19 @@ fn stated_reason(lines: &[String]) -> Option<String> {
     })
 }
 
+/// Whether an agent's command line didn't know something it was started with:
+/// what cagents passes, when the agent is too old, or an option of the
+/// person's own.
+fn refuses_an_argument(line: &str) -> bool {
+    [
+        "error: unknown option",
+        "error: unexpected argument",
+        "error: unrecognized subcommand",
+    ]
+    .iter()
+    .any(|refusal| line.starts_with(refusal))
+}
+
 /// What a runtime exit report says happened to the provider, in words, with
 /// the reason it gave last, if it gave one. The signal itself stays in the
 /// details.
@@ -582,7 +595,22 @@ impl<'a> Failure<'a> {
             "network is unreachable",
             "connection timed out",
             "websocket connection closed",
-        ]) {
+            // Claude Code's own words once it has stopped trying. Those that
+            // go on with a colon are about certificates, which no later
+            // attempt gets past, except for a network that wants a sign-in.
+            "unable to connect to api. ",
+            "unable to connect to api (",
+            "unable to connect to api: sign in to network",
+            "api error: connection error",
+            "api error: request timed out",
+            // Codex's.
+            "error sending request for url",
+            "stream closed before response.completed",
+        ]) || lower
+            .trim_end()
+            .trim_end_matches('.')
+            .ends_with("unable to connect to api")
+        {
             FailureKind::Connection
         } else if contains(&[
             "request was interrupted",
@@ -671,7 +699,11 @@ impl<'a> Failure<'a> {
                 exit_summary(program, &signal, &last_words),
                 // The stopped chat's controls offer what fits, Resume or Try
                 // again, and the notice's details hold what it reported.
-                "",
+                if last_words.iter().any(|line| refuses_an_argument(line)) {
+                    "It may be too old for cagents, or was given an option it doesn't know. Update it or remove the option, then try again."
+                } else {
+                    ""
+                },
             ),
             (FailureKind::Unresponsive, _) => (
                 if timed_out == Some(true) {
@@ -1325,7 +1357,7 @@ delivery_outcomes! {
     refused send RETIRING_INPUT: "Claude is still finishing earlier requests, so this was not sent.",
         "Try again in a moment.";
     /// An input too large for one protocol frame.
-    refused send OVERSIZED_INPUT: "This is too large to send to Claude, so it was not sent.",
+    refused send OVERSIZED_INPUT: "This is too large, so it was not sent.",
         "Shorten it or split it into smaller messages.";
     /// A request from a window the conversation stopped serving, as when it
     /// restarted and the window has not reconnected to the new one yet.
@@ -1968,6 +2000,46 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_that_reaches_no_network_reads_as_a_lost_connection() {
+        for (provider, raw) in [
+            (Provider::Claude, "API Error: Unable to connect to API"),
+            (
+                Provider::Claude,
+                "API Error: Unable to connect to API (ConnectionRefused)",
+            ),
+            (
+                Provider::Claude,
+                "Unable to connect to API. Check your internet connection",
+            ),
+            (Provider::Claude, "API Error: Connection error."),
+            (Provider::Claude, "API Error: Request timed out."),
+            (
+                Provider::Codex,
+                "stream disconnected before completion: error sending request for url (https://example.com/responses)",
+            ),
+            (
+                Provider::Codex,
+                "stream disconnected before completion: stream closed before response.completed",
+            ),
+        ] {
+            let failure = Failure::parse(provider, raw).expect(raw);
+            assert_eq!(failure.kind, FailureKind::Connection, "{raw}");
+        }
+        // Trying again gets past no certificate.
+        assert!(
+            Failure::parse(
+                Provider::Claude,
+                "API Error: Unable to connect to API: SSL certificate has been revoked",
+            )
+            .is_none()
+        );
+        // Another program's words about another host.
+        assert!(
+            Failure::parse(Provider::Claude, "gh: unable to connect to api.example.com",).is_none()
+        );
+    }
+
+    #[test]
     fn structured_request_diagnostics_cannot_inject_failure_kind_or_reset() {
         for diagnostic in [
             "quota exceeded · resets 9:30pm",
@@ -2357,6 +2429,25 @@ mod tests {
             )
             .ends_with('.')
         );
+    }
+
+    #[test]
+    fn an_agent_that_refuses_an_argument_may_need_an_update() {
+        for (printed, dated) in [
+            ("error: unknown option '--thinking-display'", true),
+            (
+                "error: unexpected argument '--listen' found\n\nUsage: codex [OPTIONS]",
+                true,
+            ),
+            ("error: unrecognized subcommand 'app-server'", true),
+            ("error: no such model", false),
+        ] {
+            let report = format!("{PROVIDER_EXITED}exit status: 2{PRINTED_ERRORS}{printed}");
+            let failure = Failure::parse(Provider::Codex, &report).unwrap();
+            assert_eq!(failure.kind, FailureKind::Exited, "{report}");
+            assert_eq!(failure.action.contains("Update it"), dated, "{report}");
+            assert!(dated || failure.action.is_empty(), "{report}");
+        }
     }
 
     /// What the connection said as the agent ended isn't why it ended, and

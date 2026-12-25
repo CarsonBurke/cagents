@@ -197,6 +197,10 @@ pub struct Contributor {
 #[serde(rename_all = "snake_case")]
 pub enum Standing {
     Working,
+    /// At work still, on a turn it was told to stop.
+    Stopping,
+    /// Its provider has not come up yet.
+    Starting,
     /// Waiting for its user's answer.
     Waiting,
     /// It waits for something it started, and goes on after that.
@@ -206,6 +210,13 @@ pub enum Standing {
     /// Finished, with a turn scheduled to start by itself.
     Scheduled,
     Idle,
+    /// Its last run went wrong, and it was not tried again since.
+    Failed,
+    /// Its own program ended by itself, and it was not tried again since.
+    Crashed,
+    /// The machine or the background service stopped while it ran, and it was
+    /// not tried again since.
+    CutOff,
     /// Stopped by a usage limit.
     Limited,
     /// The agent has exited; its session can still be opened.
@@ -222,16 +233,26 @@ impl Standing {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Working => "working",
+            Self::Stopping => "stopping",
+            Self::Starting => "starting",
             Self::Waiting => "waiting",
             Self::Background => "background",
             Self::LeftRunning => "left running",
             Self::Scheduled => "scheduled",
             Self::Idle => "idle",
+            Self::Failed => "failed",
+            Self::Crashed => "crashed",
+            Self::CutOff => "cut off",
             Self::Limited => "limited",
             Self::Exited => "exited",
             Self::Closed => "closed",
             Self::Unknown => "unknown",
         }
+    }
+
+    /// Whether its agent is on a turn.
+    pub const fn at_work(self) -> bool {
+        matches!(self, Self::Working | Self::Stopping)
     }
 }
 
@@ -253,7 +274,7 @@ impl Contributor {
         if self.moved_on || matches!(self.state, Standing::Exited | Standing::Closed) {
             return Warmth::Cold;
         }
-        if self.state == Standing::Working {
+        if self.state.at_work() {
             return Warmth::Warm;
         }
         match self.cold_at_unix_ms() {
@@ -266,7 +287,7 @@ impl Contributor {
     /// When the cache likely expires. None when nothing is known of it, and
     /// while a turn runs, which keeps renewing it.
     pub fn cold_at_unix_ms(&self) -> Option<u64> {
-        (self.state != Standing::Working)
+        (!self.state.at_work())
             .then(|| self.cache.as_ref().map(PromptCache::expires_at))
             .flatten()
     }
@@ -307,6 +328,9 @@ mod tests {
         };
         for (state, takes_messages, early, late, without_cache) in [
             (Standing::Working, true, Warm, Warm, Warm),
+            (Standing::Stopping, true, Warm, Warm, Warm),
+            (Standing::Starting, true, Warm, Cold, Unknown),
+            (Standing::Crashed, true, Warm, Cold, Unknown),
             (Standing::Waiting, true, Warm, Cold, Unknown),
             (Standing::Background, true, Warm, Cold, Unknown),
             (Standing::LeftRunning, true, Warm, Cold, Unknown),

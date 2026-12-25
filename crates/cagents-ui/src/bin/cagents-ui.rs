@@ -31,14 +31,17 @@ enum StartupTrouble {
     OpenElsewhere,
     /// The disk had no room for what opening it writes.
     DiskFull,
+    /// An update stopped partway, and no daemon starts until it is abandoned.
+    UpdateInterrupted,
 }
 
 impl StartupTrouble {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Failed,
         Self::StillStarting,
         Self::OpenElsewhere,
         Self::DiskFull,
+        Self::UpdateInterrupted,
     ];
 
     fn of(error: &(dyn std::error::Error + 'static)) -> Self {
@@ -50,6 +53,13 @@ impl StartupTrouble {
             .is_some_and(cagents::instance::state_claim::StateInUse::served_elsewhere)
         {
             Self::OpenElsewhere
+        } else if std::iter::successors(Some(error), |&error| error.source()).any(|error| {
+            matches!(
+                error.downcast_ref(),
+                Some(cagents::terminal::HostedTerminalStartError::UpdateInterrupted)
+            )
+        }) {
+            Self::UpdateInterrupted
         } else if cagents::instance::is_daemon_still_starting(error) {
             Self::StillStarting
         } else {
@@ -64,6 +74,15 @@ impl StartupTrouble {
             Self::StillStarting => "--still-starting",
             Self::OpenElsewhere => "--open-elsewhere",
             Self::DiskFull => "--disk-full",
+            Self::UpdateInterrupted => "--update-interrupted",
+        }
+    }
+
+    /// What the dialog's main button does about it.
+    fn action(self) -> &'static str {
+        match self {
+            Self::UpdateInterrupted => "Open cagents",
+            _ => "Retry",
         }
     }
 
@@ -74,8 +93,8 @@ impl StartupTrouble {
                 "cagents could not start",
                 message.to_owned(),
                 vec![
-                    "This may be temporary. Retry starts cagents again; Close leaves no window open.",
-                    "Run `cagents diagnostics` to inspect retained private startup evidence.",
+                    "Retry starts cagents again. Close leaves no window open.",
+                    "If it keeps happening, report it with this message and what cagents diagnostics prints in a terminal. That includes your home folder's path, but no project names or chats.",
                 ],
             ),
             Self::StillStarting => (
@@ -93,6 +112,13 @@ impl StartupTrouble {
                 cagents::terminal_ipc::DISK_FULL.to_owned(),
                 vec![
                     "Your projects, chats and drafts are kept, and open again once there is space.",
+                ],
+            ),
+            Self::UpdateInterrupted => (
+                "An update was interrupted",
+                "cagents or this computer stopped while an update was reopening your chats. Your projects and chats are kept.".to_owned(),
+                vec![
+                    "Open cagents starts without reopening them for you. Open a chat to continue it. Terminals that were running may need to be started again.",
                 ],
             ),
         }
@@ -734,6 +760,9 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     let slot = scoped_slot.as_deref();
     if let (Some(device), Some(slot)) = (cagents::device::selected(), slot) {
         let _ = DEVICE_WINDOW.set((device.name.clone(), slot.to_owned()));
+        if let Err(error) = cagents::instance::mark_window_opening(slot) {
+            tracing::warn!(%error, slot, "could not mark this window's saved state as in use");
+        }
     }
     prepare_device(caller_reports_startup_failure)?;
     if !first_frame_probe
@@ -823,6 +852,10 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 })
                 .ok()
         };
+        #[cfg(feature = "development")]
+        if let Err(error) = cagents_ui_kit::window_system::lose_graphics_on_signal() {
+            tracing::warn!(%error, "SIGUSR2 won't take the graphics device away");
+        }
         let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe)?;
         cagents_ui_kit::ui_trace::startup("workspace read");
         Ok((lease, (listener, activation_rx), restored, termination))
@@ -946,7 +979,7 @@ struct StartupError {
     core: Core,
     message: String,
     trouble: StartupTrouble,
-    /// Why the last retry could not even start the launcher, shown in place
+    /// Why the last press could not even start the launcher, shown in place
     /// of a dialog that silently did nothing.
     retry_failure: Option<String>,
 }
@@ -993,13 +1026,22 @@ impl cosmic::Application for StartupError {
     fn update(&mut self, message: StartupErrorMessage) -> cosmic::app::Task<StartupErrorMessage> {
         match message {
             StartupErrorMessage::Close => iced::exit().map(cosmic::Action::App),
-            StartupErrorMessage::Retry => match relaunch() {
-                Ok(()) => iced::exit().map(cosmic::Action::App),
-                Err(error) => {
-                    self.retry_failure = Some(error);
-                    cosmic::app::Task::none()
+            StartupErrorMessage::Retry => {
+                let started = if self.trouble == StartupTrouble::UpdateInterrupted {
+                    cagents::upgrade::abandon_interrupted().and_then(|()| {
+                        relaunch().map_err(|error| format!("cagents could not be opened: {error}"))
+                    })
+                } else {
+                    relaunch().map_err(|error| format!("Retry failed: {error}"))
+                };
+                match started {
+                    Ok(()) => iced::exit().map(cosmic::Action::App),
+                    Err(error) => {
+                        self.retry_failure = Some(error);
+                        cosmic::app::Task::none()
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -1015,11 +1057,11 @@ impl cosmic::Application for StartupError {
                 .map(|line| cagents_ui_kit::design::body(line).into()),
         );
         if let Some(failure) = &self.retry_failure {
-            rows.push(cagents_ui_kit::design::body(format!("Retry failed: {failure}")).into());
+            rows.push(cagents_ui_kit::design::body(failure.as_str()).into());
         }
         rows.push(
             cosmic::widget::row::with_children(vec![
-                cagents_ui::ui_controls::button::primary("Retry")
+                cagents_ui::ui_controls::button::primary(self.trouble.action())
                     .on_press(StartupErrorMessage::Retry)
                     .into(),
                 cagents_ui::ui_controls::button::secondary("Close")
@@ -1204,11 +1246,16 @@ fn run_startup_error_dialog(
 ) -> Result<(), Box<dyn std::error::Error>> {
     type Shell = Cosmic<StartupError>;
     let message = message.to_owned();
+    // Room for what "Open cagents" says when it refuses.
+    let height = match trouble {
+        StartupTrouble::UpdateInterrupted => 360.0,
+        _ => 280.0,
+    };
     cosmic::icon_theme::set_default(cosmic::config::icon_theme());
     iced::daemon(
         move || {
             let (window, open) = iced::window::open(iced::window::Settings {
-                size: iced::Size::new(620.0, 280.0),
+                size: iced::Size::new(620.0, height),
                 exit_on_close_request: false,
                 // The startup task runs alongside window creation. Supply the
                 // icon here so no update can be dropped before the window opens.
@@ -1372,6 +1419,16 @@ mod startup_trouble_tests {
         }
         let error: Box<dyn std::error::Error> = "no such file".into();
         assert_eq!(StartupTrouble::of(error.as_ref()), StartupTrouble::Failed);
+    }
+
+    #[test]
+    fn an_interrupted_update_offers_to_open_without_it() {
+        let error: Box<dyn std::error::Error> =
+            cagents::terminal::HostedTerminalStartError::UpdateInterrupted.into();
+        let trouble = StartupTrouble::of(error.as_ref());
+        assert_eq!(trouble, StartupTrouble::UpdateInterrupted);
+        assert_eq!(trouble.action(), "Open cagents");
+        assert_eq!(StartupTrouble::Failed.action(), "Retry");
     }
 
     #[test]

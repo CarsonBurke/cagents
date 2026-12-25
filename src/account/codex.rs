@@ -17,6 +17,10 @@ use super::{
     span_label, status_for,
 };
 
+/// Why a check failed when Codex gave no reason: that it did is all this
+/// says.
+pub const USAGE_UNREAD: &str = "Codex could not read usage just now";
+
 /// The bucket `rateLimits` describes when it does not name one.
 const DEFAULT_LIMIT_ID: &str = "codex";
 /// JSON-RPC's code for a method the server does not have.
@@ -206,7 +210,7 @@ pub(super) fn probe_rate_limits(
         && snapshot.status != UsageStatus::Limited
         && !ordinary_quota
     {
-        Err("Codex could not read usage just now")
+        Err(USAGE_UNREAD)
     } else {
         Ok(snapshot)
     }

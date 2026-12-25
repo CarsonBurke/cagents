@@ -432,12 +432,7 @@ mod steward {
         let mut queue = Queue::new(1);
         queue
             .registry
-            .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(
-                crate::agent_execution::concurrency::Limits {
-                    per_caller: 0,
-                    total: 0,
-                },
-            ));
+            .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(0));
         queue.mark(&["a", "b"], Mode::Soft);
         let claim = queue.take();
         assert!(claim.accepted.is_none() && claim.firing.awaits_start());
@@ -604,12 +599,7 @@ mod steward {
 
         queue
             .registry
-            .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(
-                crate::agent_execution::concurrency::Limits {
-                    per_caller: 0,
-                    total: 0,
-                },
-            ));
+            .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(0));
         let third = queue.take();
         assert!(third.accepted.is_none());
         queue
