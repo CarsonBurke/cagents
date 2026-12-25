@@ -67,9 +67,36 @@ cagents mobile remove PHONE
 
 Removing a phone also removes it from the devices it was let in on
 [from here](#other-computers). One that can't be reached is named, and the
-desktop asks it again until it has, or the person has it forget the device. A
+desktop asks it again every few minutes while it is open, until it has or the
+person has it forget the device. A
 device the phone was also paired with separately keeps it, and is named too.
-Allowing a phone less here doesn't change what it may do on those devices.
+Allowing a phone less here doesn't change what it may do on those devices until
+it is let in on them from here again, which allows it there just what it may do
+here by then. If a device can't be reached for that, the desktop says that the
+phone may still do there what it could before, and goes on asking the device to
+allow no more than the phone may do here. It never lets the phone in or allows
+it more by itself: once the device answers that the phone may do less there, the
+person is shown what that is, and can allow the rest.
+
+Pairing a phone here again asks about every saved device once more, and says
+which of them let it in now, or may because they haven't answered yet. Only
+those are ticked at first, except any that is already to remove the phone; a
+phone paired for the first time finds every device ticked. Those the person
+doesn't choose this time are asked to remove the phone, as when it is removed
+here, and are named until they have. If that can't be saved, the phone isn't
+paired.
+
+A device does whatever takes something from a phone, however late it is asked.
+It names what a phone may do there at present by a random token, new after each
+request and each removal there, and lets a phone in or allows it more only for a
+request with that token. Asked about a phone it has named none for, it answers
+with one and lets nothing in; the computer then asks once more with it, as part
+of the same choice by the person, and never when it asks again by itself. So
+removing the phone on either computer ends whatever was asked for it before. A
+device whose cagents is older than this is named until it is updated, and can
+only be asked to remove a phone. A computer whose cagents is older can let a
+phone in on a device until that names a token for the phone; after that, it can
+only take away.
 
 A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
 to its `hello`, and the bridge exits. So does one whose line in
@@ -386,14 +413,15 @@ Detail requests return one page in the request's `ok` reply.
 | `notifications.watch` | | Sends `notifications` now and whenever they change. |
 | `notifications.unwatch` | | Stops those events. |
 | `notification.acknowledge` | `id` | Dismisses a notification everywhere. |
-| `conversation.watch` | `session` | Sends a reset `conversation`, then its changes. Watching again restarts it. |
+| `conversation.watch` | `session`, `returning` | Sends a reset `conversation`, then its changes. Watching again restarts it. `returning` says that the person comes back to the conversation they had open. See [Earlier and newer messages](#earlier-and-newer-messages). |
 | `conversation.unwatch` | `session` | Stops following it. |
 | `terminal.watch` | `session` | Follows a listed terminal agent's live screen. Starting a watch replaces the previous terminal watch on this connection. |
 | `terminal.unwatch` | `session` | Stops following that terminal if it is the current watch. |
 | `terminal.history` | `session`, `above` | Reads the watched terminal's newest rows or, with `above`, those above a page read before. See [What is above the screen](#what-is-above-the-screen). |
 | `conversation.read_checkpoint` | `session` | Captures attention for the current watch and sends a fresh `conversation` reset with its checkpoint. Commands on the watch can continue. |
 | `conversation.read` | `session`, `checkpoint` | Acknowledges attention after the phone displays the conversation. The checkpoint comes from its reset or a refresh on that watch. Older presentations and background watches leave attention unread. |
-| `conversation.load_earlier` | `session` | Extends the window to older items. |
+| `conversation.load_earlier` | `session` | Extends the window to older items, when `has_earlier` is set. Fails when the computer can't read them. See [Earlier and newer messages](#earlier-and-newer-messages). |
+| `conversation.latest` | `session`, `following` | Shows the newest items again, when `has_later` is set. See [Earlier and newer messages](#earlier-and-newer-messages). |
 | `conversation.send` | `session`, `text`, `mode` | Sends a message. `mode` is `send` (default), `steer` (into the running turn) or `queue` (after it). |
 | `conversation.output` | `session`, `item`, `cursor` | Reads saved command or tool output. |
 | `conversation.diff` | `session`, `item`, `path`, `cursor` | Reads the conversation's saved patches for a file listed in that edit item. |
@@ -412,7 +440,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.send_files` | `session`, `text`, `mode`, `images`, `files` | Sends 1 to 5 staged files, and up to 5 PNGs as `conversation.send_images` takes them, with a message when the conversation has `can_attach_image` set. |
 | `message.outcome` | `key`, `service` | Asks what became of a message sent with that `key`. Needs `message_keys`. See [Messages whose answer was lost](#messages-whose-answer-was-lost). |
 | `conversation.compact` | `session` | Summarises the history to free context. |
-| `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request. |
+| `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request by the `id` the conversation shows it with. A request the agent changes, or asks again after a restart, gets a new `id`; an answer to the old one is `not_found` and answers nothing. |
 | `notifications.register` | `phone`, `endpoint`, `p256dh`, `auth`, `signature` | Wakes this phone through its push service. See [Push wake](#push-wake). |
 | `notifications.unregister` | `phone`, `signature` | Stops waking this phone. |
 | `request.answer` | `session`, `token`, `action`, `answers`, `note` | Answers a waiting session's `request` by its `token`, without watching. |
@@ -440,8 +468,9 @@ Detail requests return one page in the request's `ok` reply.
 | `limit.read` | `session` | Answers with `limit`: how a conversation that ran out of usage goes on. Without it, the conversation doesn't wait for usage. |
 | `limit.change` | `session`, `change` | Has it go on now (`start`), stay stopped (`stop`) or go on by itself again (`again`), and answers with its `limit` as it then is. |
 
-The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
-the composing ops after `interrupt`, need the conversation to be watched.
+The `conversation.load_earlier`, `latest`, `send`, `interrupt` and `answer`
+ops, and the composing ops after `interrupt`, need the conversation to be
+watched.
 Several conversations can be watched at once.
 A watched conversation counts as being looked at, so the computer keeps its
 history current; unwatch it when the app goes to the background.
@@ -779,6 +808,38 @@ was clipped. File changes carry paths and line counts. A changed file's
 directory where they lie in it, without `.` or repeated separators, so one
 file is always named the same way; a path outside it is sent as written.
 
+#### Earlier and newer messages
+
+A watch starts with a conversation's newest items, whatever the computer's own
+windows show. While `state` has `has_earlier`, `conversation.load_earlier` adds
+older ones, and what was loaded stays. It is answered once they are there, or
+with an error when they can't be read or take longer than 30 seconds. Those
+that come after that still show. `loading_earlier` is set meanwhile.
+
+The window holds about a thousand items. Once it is full, newer items are left
+out: loading earlier ones moves it back, and items that arrive don't push out
+the first ones it shows. `state` then has `has_later`, and the last item in
+`order` is a `system` text item with the ID `cagents:newer-messages` that says
+so. A client can show a button there instead. `conversation.latest` goes back to
+the newest items, and so does sending a message while `has_later` is set.
+
+A message sent from a full window, or its answer, can be what is left out. A
+client whose person is at the end when `has_later` appears, as after sending,
+asks for the newest items itself, with `following` set to true. That is answered
+`ok` and changes nothing where others read the same window or the conversation
+ended.
+
+The computer keeps the loaded items of the last few conversations a connection
+watched. A client that watches one again passes `returning`: true when the
+person comes back to a conversation they had open, such as from the background,
+which goes on where it was; false when they open it, which starts at the
+newest items. A new connection starts at the newest items either way.
+
+A conversation that ended, or whose idle provider the computer stopped, keeps
+the items that were loaded. One whose provider process an older cagents started
+has a single window that all its readers share, so loading earlier items or the
+newest ones moves it for all of them.
+
 #### Steps as the desktop names them
 
 With `step_titles`, every item but `text` and `delivery` carries a `step`:
@@ -895,14 +956,17 @@ catalog changes. Keep the last one a watch sent:
   models keep the current level by sending it, if the new model offers it.
 - `permission_modes` lists the modes in the provider's order, named and
   described as the desktop names them. `state.permission_mode` is the
-  current one, when the provider has said.
+  one chosen last, when the provider has said.
 - `state.fast_mode` is present when the provider has a fast mode. Its `state`
   is `off`, `on` or `cooldown`, which means on but resting after heavy use.
   While `disabled_reason` is present, it can only be turned off; the reason
   is written for the person, such as "Fast mode is disabled by the
   organization."
-- Codex takes a permission mode only between turns, so it refuses one chosen
-  during a turn.
+- A Codex turn keeps the permission mode it began in. One chosen meanwhile
+  counts from the next turn, and is refused where it allows more than the turn
+  has. `state.permission_mode` names it at once, and the `description` of the
+  mode the turn keeps says that it is in force until the turn ends. Choosing
+  that one again takes the choice back.
 - With `slash_commands`, `commands` are the provider's own, named without
   their `/`, and `conversation.send` resolves a message as the desktop
   composer resolves a draft. Sent with mode `send`, a message that is `/`, a
@@ -1419,9 +1483,9 @@ choose for the agent, as the desktop's new conversation offers it:
 
 | Field | Meaning |
 | --- | --- |
-| `models` | The models it lists, as a conversation's catalog has them: `id`, `label`, and `reasoning`, the efforts the model takes. `default_reasoning` is the effort it uses when none is chosen. Absent while the computer doesn't know the list, which it learns as the provider runs; `model` is then the only one to offer beside the provider's default. |
+| `models` | The models it lists, as a conversation's catalog has them: `id`, `label`, and `reasoning`, the efforts the model takes. `default_reasoning` is the effort it uses when none is chosen. Absent while the computer doesn't know the list, which it learns as the provider runs; `model` is then the only one to offer beside the provider's default. Where accounts are chosen automatically, it also has the models only another account lists, while that one is known to have usage left and the start would go to it; not for Antigravity. |
 | `default_model` | The `id` in `models` of the one the provider uses when none is chosen. Claude lists its own default as a model called `default`, and its settings can start it on another: this is then that one, or absent when `models` doesn't have it. |
-| `accounts` | The person's accounts with the provider, when it has more than one to choose from. Each has an `id`, a `label` (the name the person gave it, else the address it is signed in as), and, when known, its `plan` and an `allowance`: the `label` of the limit nearest to stopping it, `left_percent`, and `resets_at` in milliseconds. `limited` says it can't take work until a limit resets and `signed_out` that it needs signing in on the computer; the person may still choose either. |
+| `accounts` | The person's accounts with the provider, when it has more than one to choose from. Each has an `id`, a `label` (the name the person gave it, else the address it is signed in as), and, when known, its `plan` and an `allowance`: the `label` of the limit nearest to stopping it, or that a `limited` account waits for, `left_percent`, and `resets_at` in milliseconds. `limited` says it can't take work until a limit resets and `signed_out` that it needs signing in on the computer; the person may still choose either. |
 | `default_account` | The `id` in `accounts` of the one the agent runs and stays on when `session.start` names none: the one the person chose for the project. Absent when the computer picks one as the agent starts; it may then move a Claude or Codex agent to another between turns. |
 | `preferred_account` | When `default_account` is absent, the `id` in `accounts` of the one the computer picks while that account is signed in and has usage left: the person's default for the provider. Absent when they have none and the computer compares the accounts. |
 
@@ -1456,10 +1520,19 @@ worktree does, in the project's managed worktree folder (`.worktrees` in its
 main checkout) under the branch's name with each `/` as `-`. The branch
 can't start with `-`, and its folder name is at most 80 letters, digits,
 dots, hyphens and underscores. If the project already has a worktree on
-that branch, it answers with that one, so repeating a request whose answer
-was lost is safe. Git may still refuse a name, or a branch that already
+that branch, with its files written, it answers with that one, so repeating a
+request whose answer was lost is safe. It first waits for a request that is
+still making or setting up a worktree there. A branch without a worktree that
+stands at the main checkout's commit, as one that was stopped leaves, is used
+as it is. Git may still refuse a name, or any other branch that already
 exists, with `bad_request`. A repository with no main checkout, such as a
 bare one, can't have one made from the phone.
+
+The files that the project's [worktree setup](worktree-setup.md) copies are
+copied before the answer, even if a hook of the repository failed or was
+stopped. Its commands are not run, as they need a terminal, and the answer
+doesn't say so. A copy that fails or takes too long leaves the worktree
+without those files and isn't an error.
 
 `channel.create` adds a channel whose `channel` ID the phone chooses, a
 random UUID: repeating the request with the same ID and `worktree` changes
@@ -1570,6 +1643,21 @@ that the computer hasn't read all its histories yet, as just after it
 started, so asking again may find more or change the order; it reads for a
 while before it answers, so a client can ask again at once.
 
+`unsearched` says that the search didn't look through everything that was said,
+so a conversation that matches may be missing. It is absent when the search
+did, without `query`, and from an older computer:
+
+| `unsearched` | Meaning |
+| --- | --- |
+| `reading` | Much of what was said is still to be read for the first time, which can take many minutes. |
+| `latest` | Only the latest is still to be read, which takes a moment. |
+| `partly` | Some of it couldn't be read or searched. |
+| `failed` | None of it could be searched. |
+
+Treat a value you don't know as `partly`. Each passes, so ask again while the
+person looks at the results, but unlike for `reading` above, wait between: a few
+seconds at first and longer after that, or about a minute for `partly`.
+
 The computer runs one of a phone's searches at a time. Of those that wait for
 it only the newest runs, so a client can search as the person types; the ones
 it replaced are `unavailable`.
@@ -1650,7 +1738,7 @@ sign-ins aren't listed. Each account has:
 | `detail` | Why it is `unavailable`, or `limited` without a limit of its own, to show the person. |
 | `back_at` | When a `limited` account can take work again, when known. |
 | `observed_at` | When it was last read. |
-| `stale` | That is too long ago to take the figures as how things are now. |
+| `stale` | The figures of the limit nearest to stopping it are too old to take as how things are now. A running chat can have reported them since `observed_at`. |
 | `windows` | Its limits, each a `label`, a `left_percent` from 0 to 100, `resets_at` when known, and `refilled` when it has reset since it was read, so that `left_percent` no longer holds. |
 | `extra` | Paid use beyond the plan, in words. |
 

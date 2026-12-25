@@ -1,0 +1,32 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::TerminalHookActivity"
+  },
+  "server": {
+    "Option": "Str"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::TerminalHookActivity": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "working",
+          "Bool"
+        ],
+        [
+          "take",
+          "Bool"
+        ],
+        [
+          "deadline_ms",
+          "U64"
+        ]
+      ]
+    }
+  }
+}

@@ -54,6 +54,11 @@ pub enum Event {
     /// hidden state (macOS, X11, and Wayland `xdg_toplevel` v6+ `SUSPENDED`).
     Occluded(bool),
 
+    /// The window manager changed a window state (such as maximized or
+    /// full screen) on a platform whose toolkit does not report state changes
+    /// on their own, such as X11 `_NET_WM_STATE`.
+    StateChanged,
+
     /// A file is being hovered over the window.
     ///
     /// When the user hovers multiple files at once, this event will be emitted

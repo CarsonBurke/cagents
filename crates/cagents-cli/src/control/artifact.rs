@@ -36,6 +36,12 @@ fn show(file: &Path, title: Option<&str>) -> Result<CommandOutput, AppError> {
             "A page is shown in the chat of the agent that runs this command. Run it from a chat in cagents.",
         ));
     }
+    if cagents::device::is_remote() {
+        return Err(AppError::new(
+            "daemon_local_only",
+            "A page is shown in the chat of the agent that runs this command, which is on this computer. Omit --device or select local.",
+        ));
+    }
     if !artifact::is_page_name(file) {
         return Err(AppError::new(
             "invalid_page",
@@ -74,7 +80,7 @@ fn show(file: &Path, title: Option<&str>) -> Result<CommandOutput, AppError> {
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running cagents background service predates pages in chats. Restart cagents to update it.",
+                older_service("The running cagents background service predates pages in chats."),
             )
         })?;
     Ok(CommandOutput {

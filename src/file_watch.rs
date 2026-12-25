@@ -47,6 +47,22 @@ impl Target {
             Self::File(path) | Self::Folder(path) | Self::Checkout(path) => path,
         }
     }
+
+    /// Why no computer watches this target, if none does. A window finds out
+    /// before it asks, since a device refuses the whole request over one.
+    fn refusal(&self) -> Option<String> {
+        let path = self.path();
+        let watchable = path.is_absolute()
+            && !path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir));
+        (!watchable).then(|| {
+            format!(
+                "Changes to {} can't be followed: its path isn't a direct one.",
+                path.display()
+            )
+        })
+    }
 }
 
 /// What the watching computer last knew of a target. Only it can read one;
@@ -96,17 +112,14 @@ impl Request {
         if request.targets.len() > MAX_TARGETS {
             return Err(format!("At most {MAX_TARGETS} paths are watched at once."));
         }
-        for Watched { target, .. } in &request.targets {
-            let path = target.path();
-            if !path.is_absolute()
-                || path
-                    .components()
-                    .any(|part| matches!(part, std::path::Component::ParentDir))
-            {
-                return Err(format!("{} is not an absolute path.", path.display()));
-            }
+        match request
+            .targets
+            .iter()
+            .find_map(|watched| watched.target.refusal())
+        {
+            Some(refusal) => Err(refusal),
+            None => Ok(request),
         }
-        Ok(request)
     }
 }
 

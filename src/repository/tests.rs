@@ -21,13 +21,19 @@ fn conflict_marker_scan_finds_block_edges_only() {
     assert!(scan(
         b"a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n"
     ));
+    assert!(scan(
+        b"a\n<<<<<<< HEAD\nours\n||||||| base\nold\n=======\ntheirs\n>>>>>>> side\n"
+    ));
+    assert!(scan(b"<<<<<<<\tHEAD\nours\n"));
     assert!(scan(b"<<<<<<< HEAD\r\nours\r\n"));
     assert!(scan(b"x\n>>>>>>> side"));
     assert!(scan(b"x\n<<<<<<<\n"));
     assert!(scan(b"x\n>>>>>>>"));
+    assert!(!scan(b"clean text\nwith no markers\n"));
     assert!(!scan(b"Title\n=======\n"));
     assert!(!scan(b"<<<<<<<< eight\n"));
     assert!(!scan(b"  <<<<<<< indented\n"));
+    assert!(!scan(b"\t>>>>>>> indented\n"));
     assert!(!scan(b"<<<<<<"));
     assert!(!scan(b""));
     // Git merges a file holding NUL as binary and writes no markers.
@@ -979,6 +985,88 @@ mod git_contracts {
     }
 
     #[test]
+    fn status_summary_counts_untracked_files_without_descending_into_untracked_dirs() {
+        struct TooManyNormalUntracked;
+
+        impl ProcessExecutor for TooManyNormalUntracked {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                cancellation: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                if command
+                    .arguments
+                    .iter()
+                    .any(|argument| argument == "--untracked-files=normal")
+                {
+                    return Err(ProcessFailure {
+                        kind: ProcessFailureKind::OutputLimit,
+                        program: command.program.clone(),
+                        exit_code: None,
+                        signal: None,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        message: "too much".into(),
+                        started: true,
+                    });
+                }
+                IsolatedExecutor.execute(command, cancellation)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "main"]);
+        fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        fs::write(root.join(".gitignore"), "ignored.txt\nignored-dir/\n").unwrap();
+        git(root, &["add", "tracked.txt", ".gitignore"]);
+        git(root, &["commit", "-m", "initial"]);
+
+        fs::write(root.join("auth.py"), "def check(): pass\n").unwrap();
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join("nested/a.py"), "a\n").unwrap();
+        fs::write(root.join("nested/b.py"), "b\n").unwrap();
+        fs::write(root.join("ignored.txt"), "skip\n").unwrap();
+        fs::create_dir_all(root.join("ignored-dir")).unwrap();
+        fs::write(root.join("ignored-dir/skip.txt"), "skip\n").unwrap();
+
+        let command = service().status_summary_command(root);
+        assert!(
+            command
+                .arguments
+                .contains(&OsString::from("--untracked-files=normal"))
+        );
+        assert!(
+            !command
+                .arguments
+                .contains(&OsString::from("--untracked-files=all"))
+        );
+
+        let status = service()
+            .status_summary(root, &CancellationToken::new())
+            .unwrap();
+        assert!(!status.untracked_omitted);
+        assert!(!status.untracked_overflow);
+        assert!(status.entries.is_empty());
+        assert!(status.dirty.is_dirty());
+        assert_eq!(status.dirty.staged, 0);
+        assert_eq!(status.dirty.unstaged, 0);
+        assert_eq!(status.dirty.submodule, 0);
+        // `auth.py` and the collapsed `nested/` directory; ignored entries are excluded.
+        assert_eq!(status.dirty.untracked, 2);
+
+        fs::write(root.join("tracked.txt"), "two\n").unwrap();
+        let limited = RepositoryService::new("git", Arc::new(TooManyNormalUntracked));
+        let fallback = limited
+            .status_summary(root, &CancellationToken::new())
+            .unwrap();
+        assert!(fallback.untracked_omitted && fallback.untracked_overflow);
+        assert!(fallback.entries.is_empty());
+        assert_eq!(fallback.dirty.unstaged, 1);
+        assert_eq!(fallback.dirty.untracked, 0);
+    }
+
+    #[test]
     fn commit_navigation_reads_root_renames_and_deletions_from_immutable_objects() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -1591,6 +1679,204 @@ mod git_contracts {
         );
     }
 
+    /// What a person is told to replace is the commit the numbers count to.
+    #[test]
+    fn a_fetch_during_a_read_is_in_the_count_of_a_replaced_upstream() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "topic"]);
+        git(root, &["commit", "--allow-empty", "-m", "base"]);
+        git(root, &["commit", "--allow-empty", "-m", "pushed"]);
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["branch", "--set-upstream-to", "origin/topic"]);
+        git(
+            root,
+            &["commit", "--amend", "--allow-empty", "-m", "amended"],
+        );
+        let cancel = CancellationToken::new();
+        let listing = || {
+            service()
+                .snapshot_listing(root, SnapshotOptions::default(), &cancel)
+                .unwrap()
+        };
+        let before = listing();
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        git(root, &["commit", "--allow-empty", "-m", "theirs"]);
+        git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["checkout", "topic"]);
+        let torn = SnapshotListing {
+            status: before.status,
+            ..listing()
+        };
+        let snapshot = service().complete_snapshot(root, torn, &cancel).unwrap();
+        assert_eq!(snapshot.upstream_replaced, 1);
+        assert!(
+            matches!(
+                snapshot.status.tracking,
+                TrackingState::Compared {
+                    ahead: 1,
+                    behind: 2,
+                    ..
+                }
+            ),
+            "{:?}",
+            snapshot.status.tracking
+        );
+    }
+
+    /// Only what still has to be brought over is named, so that one arriving
+    /// after another was isn't lost behind a count.
+    #[test]
+    fn a_replaced_upstreams_other_commits_are_named_until_the_branch_has_copies() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let commit = |file: &str, text: &str| {
+            fs::write(root.join(file), text).unwrap();
+            git(root, &["add", file]);
+            git(root, &["commit", "-m", file]);
+        };
+        let tip = || {
+            let oid = git_output(root, &["rev-parse", "HEAD"]);
+            Oid::parse(String::from_utf8(oid).unwrap().trim()).unwrap()
+        };
+        let read = || {
+            let snapshot = service().snapshot(root, &CancellationToken::new()).unwrap();
+            assert_eq!(snapshot.upstream_replaced, 1);
+            snapshot
+                .upstream_others
+                .map(|others| (others.missing, others.noted))
+        };
+        let pushed = || git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["init", "-b", "main"]);
+        commit("base", "base\n");
+        git(root, &["checkout", "-b", "topic"]);
+        commit("ours", "one\n");
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        pushed();
+        git(root, &["branch", "--set-upstream-to", "origin/topic"]);
+        fs::write(root.join("ours"), "two\n").unwrap();
+        git(root, &["commit", "--amend", "-am", "amended"]);
+        assert_eq!(read(), None, "there is nothing else there");
+
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        commit("first", "first\n");
+        let first = tip();
+        pushed();
+        git(root, &["checkout", "topic"]);
+        assert_eq!(read(), Some((vec![first.clone()], false)));
+        git(root, &["cherry-pick", "-x", first.as_str()]);
+        assert_eq!(read(), Some((Vec::new(), false)), "it is an exact copy");
+
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        commit("second", "second\n");
+        let second = tip();
+        pushed();
+        git(root, &["checkout", "topic"]);
+        assert_eq!(read(), Some((vec![second], false)));
+
+        git(root, &["checkout", "-b", "side", "main"]);
+        commit("side", "side\n");
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        git(root, &["merge", "--no-ff", "-m", "merge", "side"]);
+        pushed();
+        git(root, &["checkout", "topic"]);
+        assert_eq!(read(), None, "a merge isn't picked like the others");
+    }
+
+    /// Git's comparison takes the first two for copies of each other. A commit
+    /// that is only like one here would be deleted by the push.
+    #[test]
+    fn a_commit_that_differs_in_white_space_is_no_copy_and_a_noted_one_is() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let commit = |file: &str, text: &str| {
+            fs::write(root.join(file), text).unwrap();
+            git(root, &["add", file]);
+            git(root, &["commit", "-m", file]);
+            let oid = git_output(root, &["rev-parse", "HEAD"]);
+            Oid::parse(String::from_utf8(oid).unwrap().trim()).unwrap()
+        };
+        let read = || {
+            let snapshot = service().snapshot(root, &CancellationToken::new()).unwrap();
+            assert_eq!(snapshot.upstream_replaced, 1);
+            snapshot
+                .upstream_others
+                .map(|others| (others.missing, others.noted))
+        };
+        git(root, &["init", "-b", "topic"]);
+        commit("base", "base\n");
+        commit("ours", "one\n");
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        git(root, &["checkout", "--detach"]);
+        let indented = commit("block", "if x:\n    y\n");
+        let conflicting = commit("both", "theirs\n");
+        git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["checkout", "topic"]);
+        git(root, &["branch", "--set-upstream-to", "origin/topic"]);
+        fs::write(root.join("ours"), "two\n").unwrap();
+        git(root, &["commit", "--amend", "-am", "amended"]);
+        commit("block", "if x:\n  y\n");
+        let neither = Some((vec![indented.clone(), conflicting.clone()], false));
+        assert_eq!(read(), neither);
+
+        // A conflict resolved to nothing, and a note beside unrelated work.
+        let note = format!("(cherry picked from commit {conflicting})");
+        git(
+            root,
+            &["commit", "--allow-empty", "-m", "both", "-m", &note],
+        );
+        assert_eq!(read(), neither);
+        fs::write(root.join("unrelated"), "unrelated\n").unwrap();
+        git(root, &["add", "unrelated"]);
+        git(root, &["commit", "-m", "both", "-m", &note]);
+        assert_eq!(read(), neither);
+
+        // As a conflict leaves it: other changes, and the note of `-x`.
+        fs::write(root.join("both"), "both\n").unwrap();
+        git(root, &["add", "both"]);
+        git(root, &["commit", "-m", "both", "-m", &note]);
+        assert_eq!(read(), Some((vec![indented], true)));
+    }
+
+    #[test]
+    fn a_checkout_during_a_read_pairs_no_branch_with_anothers_upstream() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "topic"]);
+        git(root, &["commit", "--allow-empty", "-m", "base"]);
+        git(root, &["branch", "other"]);
+        git(root, &["commit", "--allow-empty", "-m", "pushed"]);
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        for branch in ["topic", "other"] {
+            let remote = format!("refs/remotes/origin/{branch}");
+            git(root, &["update-ref", &remote, "HEAD"]);
+            let upstream = format!("origin/{branch}");
+            git(root, &["branch", "--set-upstream-to", &upstream, branch]);
+        }
+        git(
+            root,
+            &["commit", "--amend", "--allow-empty", "-m", "amended"],
+        );
+        let cancel = CancellationToken::new();
+        let listing = || {
+            service()
+                .snapshot_listing(root, SnapshotOptions::default(), &cancel)
+                .unwrap()
+        };
+        let before = listing();
+        let tracking = before.status.tracking.clone();
+        let read = |listing| service().complete_snapshot(root, listing, &cancel).unwrap();
+        assert_eq!(read(listing()).upstream_replaced, 1);
+        git(root, &["checkout", "other"]);
+        let snapshot = read(SnapshotListing {
+            status: before.status,
+            ..listing()
+        });
+        assert_eq!(snapshot.upstream_replaced, 0);
+        assert_eq!(snapshot.status.tracking, tracking);
+    }
+
     #[test]
     fn bare_repository_preserves_identity_without_a_worktree() {
         let directory = tempfile::tempdir().unwrap();
@@ -2146,7 +2432,7 @@ fn refs_and_remotes_retain_full_names() {
     );
 
     let remotes = parse_remote_config(
-        b"remote.origin.url\nssh://git@example.invalid/repo.git\0remote.origin.fetch\n+refs/heads/*\0remote.with.dots.pushurl\nhttps://example.invalid/other.git\0remote.origin.gh-resolved\nbase\0remote.stray.gh-resolved\nbase\0",
+        b"remote.origin.url\nssh://git@example.invalid/repo.git\0remote.origin.fetch\n+refs/heads/*\0remote.with.dots.pushurl\nhttps://example.invalid/other.git\0remote.origin.gh-resolved\nbase\0remote.stray.gh-resolved\nbase\0includeif.gitdir:/x\xff/.path\nother\0",
     )
     .unwrap();
     assert_eq!(remotes.len(), 2);
@@ -2273,6 +2559,7 @@ fn both_halves_of_a_ref_listing_name_a_remote_the_same_way() {
         remote_heads: refs.remote_heads.clone(),
         operation: None,
         upstream_replaced: 0,
+        upstream_others: None,
         created_base: None,
     };
     assert_eq!(
@@ -2681,6 +2968,91 @@ fn discard_index_guard_releases_through_its_open_directory_after_a_move() {
     );
 }
 
+/// Git and other programs keep their locks, and so does a running cagents.
+#[test]
+fn only_a_lock_that_a_killed_cagents_left_is_taken_over() {
+    let directory = tempfile::tempdir().unwrap();
+    let index = directory.path().join("index");
+    let lock = directory.path().join("index.lock");
+
+    let running = GitFileLock::acquire(&index).unwrap();
+    assert!(GitFileLock::acquire(&index).is_err());
+    running.check().unwrap();
+    let ours = fs::read_to_string(&lock).unwrap();
+    running.leave_behind();
+    let next = GitFileLock::acquire(&index).unwrap();
+    next.check().unwrap();
+    drop(next);
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+
+    // The last one is what another computer on the same disk writes.
+    let start = ours.strip_prefix("cagents ").unwrap();
+    for others in [
+        String::new(),
+        "1234\n".into(),
+        format!("{ours}more"),
+        format!("cagents {}", start.replace(|c: char| c != '\n', "0")),
+    ] {
+        fs::write(&lock, &others).unwrap();
+        assert!(GitFileLock::acquire(&index).is_err(), "{others:?}");
+        assert_eq!(fs::read_to_string(&lock).unwrap(), others);
+    }
+}
+
+#[test]
+fn a_git_command_that_was_given_a_lock_keeps_it_after_a_kill() {
+    use std::io::Write as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let index = directory.path().join("index");
+    let held = GitFileLock::acquire(&index).unwrap();
+    let file = held.file.clone();
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "read line"])
+        .stdin(std::process::Stdio::piped());
+    // A duplicate descriptor shares the lock as an inherited one does.
+    command.stdout(file.try_clone().unwrap());
+    let mut git = command.spawn().unwrap();
+    drop(command);
+    // The kill closes this process's descriptors and unlinks nothing.
+    let mut held = held;
+    held.active = false;
+    drop((held, file));
+    assert!(GitFileLock::acquire(&index).is_err());
+
+    git.stdin.take().unwrap().write_all(b"done\n").unwrap();
+    git.wait().unwrap();
+    // A program that another test is starting may have the file for a moment.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while let Err(error) = GitFileLock::acquire(&index) {
+        assert!(std::time::Instant::now() < deadline, "{error}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_locked_file_stays_locked_when_it_is_replaced() {
+    use std::io::Write as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let index = directory.path().join("index");
+    let lock = GitFileLock::acquire(&index).unwrap();
+    let mut unused = lock.replacement().unwrap();
+    unused.file.write_all(b"unused").unwrap();
+    drop(unused);
+    assert!(!index.exists());
+
+    let mut new = lock.replacement().unwrap();
+    new.file.write_all(b"new").unwrap();
+    new.publish().unwrap();
+    assert_eq!(fs::read(&index).unwrap(), b"new");
+    lock.check().unwrap();
+    assert!(GitFileLock::acquire(&index).is_err());
+    drop(lock);
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn discard_index_guard_releases_owned_lock_during_unwind() {
     let directory = tempfile::tempdir().unwrap();
@@ -3051,6 +3423,43 @@ fn a_push_is_refused_only_when_every_destination_refused_it() {
     ));
     // Without the destinations Git pushed to, nothing can be counted.
     assert!(!push_refused_everywhere(&refused("/a"), refspec, None));
+}
+
+/// A large repository's fetch takes longer than other commands may.
+#[test]
+fn a_review_here_lets_its_fetch_run_longer() {
+    let fetch = PullRequestFetch {
+        remote: "origin".into(),
+        number: 7,
+        base_branch: ValidatedBranchName::parse("main").unwrap(),
+        base: Some(oid(1)),
+        head: oid(2),
+    };
+    let limits = |review: bool| {
+        let service = fake_service(vec![success(b"/repo/.git\n"), Err(unstarted_failure())]);
+        let cancellation = CancellationToken::new();
+        let worktree = Path::new("/repo");
+        let refused = if review {
+            PullRequestGit::fetch_pull_request_range(&service, worktree, &fetch, &cancellation)
+        } else {
+            service.fetch_pull_request_range(worktree, &fetch, &cancellation)
+        };
+        assert!(refused.is_err());
+        let commands = service.executor.commands.lock().unwrap();
+        let fetch = &commands.last().unwrap().arguments;
+        for argument in ["fetch", "--no-auto-maintenance"] {
+            assert!(fetch.iter().any(|given| given == argument), "{fetch:?}");
+        }
+        commands
+            .iter()
+            .map(|command| command.timeout.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let (usual, review) = (limits(false), limits(true));
+    assert_eq!(usual.len(), 2);
+    assert_eq!(usual[0], usual[1]);
+    assert_eq!(review[0], usual[0]);
+    assert_eq!(review[1], Duration::from_secs(240));
 }
 
 #[test]
@@ -3825,12 +4234,17 @@ fn an_unmerged_path_reports_its_index_stages_rather_than_an_added_file() {
         oid(2),
         oid(3)
     );
-    let service = fake_service(vec![
-        success(stages.as_bytes()),
+    let mut answers = vec![success(stages.as_bytes())];
+    if cfg!(any(feature = "ui", feature = "host")) {
+        // Not knowing what the merge is doing hides no side of it.
+        answers.push(exit(128, b""));
+    }
+    answers.extend([
         success(format!("{} blob 5\nbase\n\n", oid(1)).as_bytes()),
         success(format!("{} blob 5\nours\n\n", oid(2)).as_bytes()),
         success(format!("{} blob 7\ntheirs\n\n", oid(3)).as_bytes()),
     ]);
+    let service = fake_service(answers);
     let content = service
         .diff(
             &DiffRequest {
@@ -3849,7 +4263,9 @@ fn an_unmerged_path_reports_its_index_stages_rather_than_an_added_file() {
             ours,
             theirs,
             worktree: working,
+            conflict,
         } => {
+            assert_eq!(conflict, None);
             assert_eq!(base.text(), Some("base\n"));
             assert_eq!(ours.text(), Some("ours\n"));
             assert_eq!(theirs.text(), Some("theirs\n"));

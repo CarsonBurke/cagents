@@ -234,7 +234,10 @@ that name nothing above themselves) is the `cagents-os` package in
 the same `host` and `ui` features as the shared library. Editing the shared
 library no longer recompiles that layer. The record and evidence identifiers
 (`WorkspaceId`, `OperationId`, `BootId` and the rest that `model` re-exports)
-are the `cagents-ids` package in `crates/cagents-ids`, beside it. GitHub and
+are the `cagents-ids` package in `crates/cagents-ids`, beside it. The
+installation on disk (its versions, moving to the next one, going back and
+deleting old ones) is the `cagents-install` package in
+`crates/cagents-install`, reached as `crate::install`. GitHub and
 repository state that names nothing in the shared library (`github_identity`,
 `github_status`, `worktree_content` and their helpers) is the
 `cagents-repository` package in `crates/cagents-repository`, also re-exported
@@ -244,9 +247,14 @@ under its old paths and built with the shared library's features. The daemon's n
 `crates/cagents-chat-host`, between the shared library and the daemon; it uses
 the same re-exports, so `crate::chat::protocol` still names it. Editing a
 provider adapter recompiles that package and the daemon, not the shared
-library. The terminal worker (`terminal::worker`, its reactor and service
+library. The process a Linux window belongs to while its program is replaced (`cagents
+keep-window`) is the `cagents-window-keeper` package in `crates/cagents-window-keeper`; it knows
+Wayland's messages and nothing of cagents, only the CLI depends on it, and `mise run test:lib --
+window-keeper` tests it alone. The terminal worker (`terminal::worker`, its reactor and service
 setup) is likewise the `cagents-terminal-host` package in `crates/cagents-terminal-host`,
-and the only package that resolves libghostty-vt. The UI's widgets and views (sessions, sidebar, editor,
+and the only package that resolves libghostty-vt. Preparing the next version in the
+background (finding, fetching, building and verifying it) is the `cagents-stage` package in
+`crates/cagents-stage`. The UI's widgets and views (sessions, sidebar, editor,
 settings controls, diff and document rendering, and the rest outside `app`) are the
 `cagents-ui-kit` package in `crates/cagents-ui-kit`, which depends on the shared
 library's `ui` feature. The chat pane's rendering leaves, the modules of
@@ -747,13 +755,17 @@ instance lock they hold, so it also lists those built outside a checkout's
 An instance stops by itself 10 minutes after the session that started it ends:
 the agent's provider process for a hosted caller, otherwise the shell that ran
 the runner. The grace period is meant to leave an instance alone while its
-agent moves on to its next step. A restarted provider is a new process,
-though, so the instance doesn't pass to it: it still stops 10 minutes after the
-first one ended. Outside a cagents session the starter is the runner's parent
-process. A tool that runs each command in a shell of its own, as an agent in a
-plain terminal does, ends that shell as soon as the command returns, so its
-instance stops 10 minutes later; start it with `--keep` or `--ttl` instead. `CAGENTS_INSTANCE_GRACE_SECONDS` changes the 10 minutes for
-the instances a launch starts.
+agent moves on to its next step. A restarted provider is a new process, though,
+so the instance doesn't pass to it: it still stops 10 minutes after the first
+one ended. Outside a cagents session the starter is the process that ran the
+runner, or the one that ran mise if a mise task did. If that is a service
+manager such as `systemd --user`, because a service ran the runner or because
+the starter had already ended, the instance stops 10 minutes after it started.
+A tool that runs each command in a shell of its own, as an agent in a plain
+terminal does, ends that shell as soon as the command returns, so its instance
+stops 10 minutes later; start it with `--keep` or `--ttl` instead.
+`CAGENTS_INSTANCE_GRACE_SECONDS` changes the 10 minutes for the instances a
+launch starts.
 
 - `--keep` keeps it until someone stops it, so another agent or a person can
   go on using it. Use it when you start an instance for someone else, or
@@ -1162,7 +1174,7 @@ and the persistent sentinel worktree cache, without a held slot between lanes.
 The sentinel neither merges nor modifies another checkout or native session.
 A lane fails when it does not compile or when a workspace crate prints a
 compiler or Clippy warning; it reads Cargo's JSON messages to tell the workspace's crates, the
-checked commit's `[workspace] members`, from vendored path dependencies, whose
+checked commit's `[workspace] members` outside `vendor/`, from vendored ones, whose
 warnings do not count. The lane tasks apply the same rule with the same code,
 `scripts/cargo_warnings.py`, so the rule an author checks a branch against is
 the one main is held to. Its logs hold Cargo's rendered diagnostics, and
@@ -1171,6 +1183,19 @@ compiled, the issue shows those rather than the log's tail. The failing lanes
 share one budget for those tails, at most 5,000 characters each, so the body
 stays under GitHub's limit when many lanes fail together; room a short tail
 doesn't use goes to the longer ones.
+
+A check whose status isn't Cargo's 0 or 101, such as the disk guard's refusal or
+a kill, says nothing about the code. The same goes for an isolation check that
+ends with anything but 0 or 1. The other lanes still run, and those that fail
+are reported. The tick then ends, before the tests, and opens the watcher error
+issue described below, which names each such lane and its status. Later ticks
+keep the answers they have and check only those lanes again, or a newer commit
+once there is one: what stopped them may be the commit's own scripts. A
+bisection then checks the lane at a commit it had an answer for. If that one
+answers, it passes over the stopped commit and tries another; its comment names those
+passed over where one of them may be the first to fail. If neither answers,
+as when the disk is full, it waits up to four hours, once for all of its lanes,
+before it passes over any.
 
 Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour
@@ -1229,8 +1254,8 @@ set starts a new count. Other outside-code stops preserve the count.
 
 The sentinel also reads GitHub's own runs on `main`, which test what landed but
 tell nobody when they fail. For each of the Rust, Rust compile, Script contracts,
-Script contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
-newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
+Daily script contracts, Mobile app, Deploy website to GitHub Pages and macOS behavior
+workflows whose newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
 WORKFLOW failed**, with a link to the run, the commits since the last run that
 passed, the jobs and steps that failed, and their failed tests or errors. Under
 `Likely (changed a file or test named below):` come first up to five of those
@@ -1257,7 +1282,9 @@ the log of each that failed once. When GitHub limits
 requests, it waits as long as the answer says. What it last read is in
 `github-runs.json` in the state directory. See `scripts/github_runs.py`. The
 Rust workflow's issue lists each lane whose code failed, and `scripts/land-pr`
-[holds landings into those](#landing-a-pull-request). A lane stopped by
+[holds landings into those](#landing-a-pull-request). A lane that wasn't tested
+because it doesn't compile isn't among them, and opens no issue there: Rust
+compile's names its errors. A lane stopped by
 something else, such as a full disk or a step that ran out of time before any
 test had failed, is named only in what the run said. It holds no landing unless
 its code had failed before: a lane that failed holds them until it passes. Where
@@ -1270,8 +1297,9 @@ tell those from an error without a file.
 
 When GitHub has said nothing for four hours, the sentinel opens **Main GitHub
 sentinel: no word on main**: either its runs could not be read, or no Rust run
-has ended since a commit that landed that long ago, as when the workflow is
-disabled or every run is cancelled. The next answer closes it.
+of every lane has ended since a commit that landed that long ago, as when `main`
+hasn't compiled since, the workflow is disabled or every run is cancelled. The
+next answer closes it.
 
 An error that stops the watcher itself opens a separate issue, **Main Rust
 build sentinel: watcher error**. The next completed tick comments and closes it.
@@ -1587,7 +1615,14 @@ the back. The build host also takes a waiting build out of the line when
 nothing has come from its caller for three minutes, as after a power cut.
 The gate of a native evidence build runs on the build host itself, and so
 leaves the line only once the connection to it closes. A build that already has
-its slot ends with its caller.
+its slot ends with its caller. If that is because the connection was lost, its
+place in line is kept in the same way, for 15 minutes from when the build host
+last heard from the caller or noticed the loss. The slot itself is free for
+another build only once the lost command has ended there. A build that finishes,
+fails or is cancelled keeps no place. One whose client is killed with SIGKILL
+does: the build host can't tell that from a lost connection. The host may not
+notice a loss while nothing passes through the connection. The checkout's next
+build then takes the place once the host has heard nothing for three minutes.
 
 A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
 gets in line an hour before it came, because one run tests several finished
@@ -1601,11 +1636,20 @@ SSH probes the server every 15 seconds and gives up after four unanswered
 probes. The transfer deadline also covers a stuck local SSH proxy, including
 `tailscale nc`. The client stops and reaps the transport tree when its
 invoking process exits. Once a remote command begins, a lost connection
-fails the command so its effects cannot be replayed. Waiting for the build
-host to accept a lease keeps its separate admission budget and retry interval.
-Source and artifact transfers hold the slot on the build host until they exit.
-A delayed channel must still prove its exact lease before it starts. If a
-gate update refuses a command inside an older hold, finish that hold and
+fails the command, with status 255, so its effects cannot be replayed: a test,
+a program or an `exec` script may have done half of what it does, and only its
+caller knows whether that may happen twice. `check`, `clippy`, `build` and `doc`
+only compile. After a lost connection the client runs them again, up to three
+times, from the same place in line, and waits for the host first if it is away.
+It says so on standard error. It does not repeat a command that was killed on
+the build host while the connection stayed, as for its memory, nor any with
+`--fix`, in a slot that an enclosing `exec --hold` holds, after its admission
+budget has run out, or once any of the command's standard output was passed on,
+since a reader of Cargo's JSON messages would get them twice. Waiting for the
+build host to accept a lease keeps its separate admission budget and retry
+interval. Source and artifact transfers hold the slot on the build host until
+they exit. A delayed channel must still prove its exact lease before it starts.
+If a gate update refuses a command inside an older hold, finish that hold and
 start a new one.
 
 The host has build slots under
@@ -1897,6 +1941,17 @@ off or on discards the workspace crates' incremental state once. Dependencies,
 commands that already pass `-Z` options, and a `RUSTC_BOOTSTRAP` you set
 yourself are left as they are.
 
+An incremental compile that generates code also gets `-Ccodegen-units=8192`.
+Rustc gives each module's code units of its own and reuses the units of
+modules that haven't changed, but above its default of 256 it merges the
+smallest, and an edit that changes their sizes merges them differently. The
+root crate has more modules than that. The higher limit leaves nothing to
+merge: measured once on fw16, taking eight merges at a time cost the shared
+library 103 CPU-seconds instead of 128 and the host tests 286 instead of 344,
+while a one-line edit cost about the same either way.
+A profile that sets `codegen-units`, a check, a dependency and a compile
+without incremental state keep what Cargo passes.
+
 #### Compiled units shared between slots
 
 The same wrapper asks a store beside the slots,
@@ -2079,6 +2134,8 @@ It never touches:
 - a native-evidence task's `shots/`, its marker or its owner record;
 - other users' files;
 - anything reached through a symlink.
+
+A machine that sends its builds to another host runs no local build, so the guard above, its floor and its low-space run never act there. What fills its disk is the executables those builds bring back into each worktree's `target/`, which carry none of Cargo's markers. `scripts/cargo-offload` therefore lists the ones it brings into a linked worktree's own `target/` in that worktree's Git directory (`cagents-offloaded.json`), with each file's size, times and inode, and after a build that brought some back, at most every `CAGENTS_BUILD_PRUNE_INTERVAL_HOURS` per repository, starts `scripts/prune-build-dirs --offloaded` in the background. That removes a worktree's listed files together, only when no build has brought any back for 7 days, none was written or changed in that time, no build of the worktree is running and no process has anything open in the `target/`. Running such a program doesn't renew it; the next build brings it back. It never removes a file that isn't listed, such as `.check-format-cache` or an executable brought back before there were lists, or one that is no longer as it was listed, though the others go. It leaves alone the main checkout, a `target/` that Cargo itself built in or that is a symlink, and test harnesses in a separate build directory. Its schedule and removal records are in `cagents-offloaded/` in the repository's Git directory. Run `scripts/prune-build-dirs --offloaded "$(git rev-parse --path-format=absolute --git-common-dir)" --verbose` to see what it would remove.
 
 Up to 1 MiB of recent removal records go to `/var/tmp/cagents-prune-build-dirs-UID.tsv` (`CAGENTS_BUILD_PRUNE_STATE` sets the prefix). The pruner's explicit `--log FILE` option appends without rotating. The last two background runs' output goes to `.log` and `.log.1` beside it. Run `scripts/prune-build-dirs --verbose` without `--apply` to see what it would remove and why the rest stays. On the build host, gated builds take this path too. Builds offloaded from other hosts write only into the slots there, and the leases manage those. Cargo run without the gate is pruned only when a gated build next runs on that host. Remove worktrees you no longer need. Set `CAGENTS_BUILD_FREE_FLOOR_GIB` to change the floor, or `0` to disable the guard.
 
@@ -2380,7 +2437,7 @@ daemon and payload.
 | Same Mac | Direct launch without a job | Payload inherits the caller's resource coalition | Same coalition as payload |
 
 **Linux launch paths.** With unified cgroup v2 and a verified user manager,
-the PTY keeper, retained Claude actor and native holder confirm their unique
+the PTY keeper, chat helper and native holder confirm their unique
 session scope before creating a payload. For direct providers, the daemon
 starts a trusted copy of its own image and enrolls that child while it waits
 on a private socket. The stage verifies membership and execs the provider in
@@ -2619,7 +2676,8 @@ command; `--clippy` also lints the lane once they pass
 `os`, `os-host` and `os-ui` run the operating-system layer's (`-p cagents-os`)
 without features, under `host` and under `ui`. `repository` and `repository-host` run the
 GitHub and repository package's (`-p cagents-repository`) without features and
-under `host`.
+under `host`, `install` the installation's on disk (`-p cagents-install`) and
+`stage` the preparation of new versions (`-p cagents-stage`).
 The `host` lane runs the daemon's tests (`-p cagents-host`), `chat-host` the
 native chat's (`-p cagents-chat-host`), `terminal-host` the terminal worker's
 (`-p cagents-terminal-host`), and
@@ -2755,16 +2813,29 @@ frontend and its retry on one thread after a crash. The log then has a
 `cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
 image in memory, where a sync costs nothing.
 
-Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
-changes only guides, the website or the mobile clients, which no lane builds or
-reads; `tests/lane_reads.py` holds the workflow to that. Two runs go at a
-time, even and odd by number, so one compiles what landed while the other tests,
-and each always finishes. Pushes made meanwhile wait: GitHub keeps only the
-newest queued run of each kind, so it tests everything that landed before it. A
-failure therefore belongs to one of the commits after the last run that passed.
+Nothing runs on a pull request. `main` is checked first and then tested:
+`.github/workflows/rust-compile.yml`, `Rust compile`, runs for every push to it,
+unless the push changes only guides, the website or the mobile clients, which no
+lane builds or reads; `tests/lane_reads.py` holds the workflow to that. When it
+passes, `Rust` runs all four lanes at the commit it checked. GitHub lists that run
+at `main`'s newest commit, so its title, `Rust at COMMIT`, names the one tested. Two
+runs go at a time, even and odd by number, so one compiles what landed while the
+other tests, and each always finishes. Commits that compile meanwhile wait: GitHub
+keeps only the newest queued run of each kind, so it tests everything that landed
+before it. A failure therefore belongs to one of the commits after the last run
+that passed. After a check that was cancelled, `Rust` has a run whose jobs were all
+skipped. Running `Rust compile` again for a commit starts the tests only while that
+commit is `main`'s newest, so that no older one is judged after a newer one.
 
-`.github/workflows/rust-compile.yml`, `Rust compile`, answers first whether `main`
-compiles. For each lane it checks and lints every target, then the executable as a
+When a lane doesn't compile, the others are tested all the same, in a run titled
+`Rust at COMMIT, where it compiles`, so that a broken `main` still hears of its
+failed tests. The job of the lane that doesn't compile ends at once and says so,
+which fails the run, so that it neither passes `main` nor stands in for a run of
+every lane. A lane that fails for warnings alone, or only as a release selects it,
+is tested. These runs go one at a time beside the others and replace only each
+other.
+
+For each lane `Rust compile` checks and lints every target, then the executable as a
 release selects it, which its verdict calls `shipped`. It links no executable and
 runs no test, and has its own queue, so it doesn't wait for tests. When it fails,
 the issue "Main GitHub sentinel: Rust compile failed" names the errors and
@@ -2794,6 +2865,13 @@ started again: the command names the run and how it ended, with the
 are cancelled if none of their lanes had started and the new request names them
 all. Read the result from the run; `scripts/land-pr` doesn't look at it.
 
+The jobs branches ask for take turns on 12 of the account's 20 runners. GitHub
+gives a free one to any job that waits, not to the one that has waited longest, so
+`main`'s lanes would otherwise wait among all of them. The command puts each lane
+where the fewest such jobs run or wait, in a concurrency group, and says how many go
+first. A branch cut before this has its lanes tested without a place, until you merge
+`main` into it.
+
 Some tests pass without checking anything when a tool they need is missing. The
 workflow installs those the lanes are known to need, including fish as the login
 shell. Nothing else tests `main` in these lanes, so a run of `main` fails when a
@@ -2804,8 +2882,8 @@ print `skipped: ` and the reason, and add its tool to the workflow.
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
-read-only token and no secrets. They wait only for a runner, which they share with
-releases, Pages and the script contracts.
+read-only token and no secrets. Those of `main` wait only for a runner, which they
+share with releases, Pages and the script contracts.
 
 A lane starts from what `main`'s last run of it built, so Cargo compiles only what
 changed since. Each run of `main` keeps its target directory as an artifact for
@@ -2822,30 +2900,36 @@ artifacts and run the lane again.
 #### Script contracts
 
 GitHub's script contracts run the Python suites listed in
-`scripts/script-contracts` on every push to `main`, and on no pull request. As
+`scripts/script-contracts` on pushes to `main`, and on no pull request. As
 with the Rust lanes, a started run finishes and one queued run covers every push
 made meanwhile. Every job checks out the pushed commit, so the suite list and
-the files it tests always come from the same tree. There are at most six jobs,
-since everything the account runs shares its 20 hosted runners. Each job works
-out the same plan and runs its own part, five suites at once. The first, in
-`script-contracts.yml`, also makes the source checks: it refuses missing,
-symlinked or unlisted suites, scripts a suite loads undeclared and shell syntax
-errors, then checks formatting and the protocol contract, before its suites
-start. The others are in
-`script-contracts-more.yml`; one that the plan doesn't need ends as soon as it
-has planned.
+the files it tests always come from the same tree. A push runs the suites that
+[what changed](#which-suites-a-change-runs) since the last run that passed can
+affect, usually a few seconds' worth. The first job plans them, five at once in
+each job, and makes the source checks: it refuses missing, symlinked or unlisted
+suites, scripts a suite loads undeclared and shell syntax errors, then checks
+formatting and the protocol contract, before its suites start. Up to three more
+jobs start after it when the plan has more than one job's work, and no more than
+that, since everything the account runs shares its 20 hosted runners. The Daily
+script contracts workflow runs every suite once a day, for what the choice can't
+see, or by hand: `gh workflow run script-contracts-daily.yml`. GitHub leaves out
+some of the runs it is to start each day, so the main build sentinel starts one
+of this workflow's or of macOS behavior's that is an hour late.
 
 The plan packs the suites by how long each took on a hosted runner, recorded
 in `scripts/script-contracts-durations.json`, and splits a suite longer than
 `SHARD_SECONDS` into shards that partition its tests, each with its own
-recorded duration, so a full run takes about as long as its slowest job. A
-suite shares its runner with four others, which may be its own shards, so its
+recorded duration, so a full run takes about as long as its first job and the
+slowest of the others. A suite shares its runner with four others, which may be its own shards, so its
 tests must keep files, ports and home directories in places of their own, and
 must not count processes or files that they did not make.
 
-Every push to `main` runs every suite. `plan --base REF` lists the ones a branch's
-change can affect, for running before it lands: those whose own file it changes,
-and those that declare a changed file. A suite declares the files it
+##### Which suites a change runs
+
+`plan --base REF` lists the suites a branch's change can affect, for running
+before it lands: those whose own file it changes, and those that declare a
+changed file. `main` chooses alike, by what changed since the commit that last
+passed; the plan step's log names it. A suite declares the files it
 tests or reads as `sources`, or as `reads` globs when there are too many to
 list. A check that only looks through the whole tree, such as the credential
 guard, gives it as `scans`, which select the suite but don't count as declaring
@@ -2861,8 +2945,8 @@ to or starts a tracked file that it doesn't declare, wherever it runs, and names
 the file. What this can't see is a file that a program started by the suite
 reads, one that Git reads from the repository's history, one the suite only
 lists or checks for, and a script it starts by a relative path other than as the
-program or its first operand, or without `subprocess`. `plan --base` leaves the
-suite out for a change to such a file alone. When a suite starts a script that loads another,
+program or its first operand, or without `subprocess`. A change to such a file
+alone leaves the suite out until the day's run of them all. When a suite starts a script that loads another,
 declare both. `verify` refuses a glob that matches no file.
 
 `verify` also names the scripts that a suite loads undeclared, without running
@@ -2904,7 +2988,7 @@ A new `tests/` file that imports `unittest` must be added to a group, or to
 `UNSCHEDULED` when CI deliberately does not run it; `verify` refuses it
 otherwise. A suite without a recorded duration plans as a short one. When
 suites are added or their running time changes much, record the durations of
-a full run, such as a `main` push's, and commit the file. Given several runs'
+a full run, such as a Daily script contracts run's, and commit the file. Given several runs'
 logs, it averages them, since a hosted runner's speed varies by a tenth or
 more from run to run:
 
@@ -2946,7 +3030,8 @@ baseline path. An update source from protocol 298 onward can negotiate
 `update.interruption_impact.v1` so the updater checks each stop target without
 rereading every paired terminal. The updater still checks the full inventory
 at the start of each interruption pass, if the generation changes, and before
-preparation.
+preparation. It can negotiate `chat.reopens.v1` too, which tells the source
+that the person can resume the chat the update closes, so its schedule stays.
 
 Name the capability after the operation and include a revision, such as
 `workspace.sequence.named.v1`. Check the negotiated name before sending.
@@ -2963,13 +3048,30 @@ operation's shared request and reply types in the client, daemon and fixture.
 Record one framed request and reply in
 `tests/fixtures/wire-formats/capabilities/<feature>.json` and verify the
 bytes in Rust. An operation with several kinds of request or reply records one
-of each, as `requests` or `responses`. Exercise the operation with and without a successful
+of each, as `requests` or `responses`. List it in
+`src/terminal/ipc/wire_contract/tests/operations.rs`, which records the shape of
+its request and reply types in `tests/fixtures/wire-formats/operations/` with
+`CAGENTS_RECORD_WIRE_FORMAT=1` and refuses a later change. Exercise the operation with and without a successful
 negotiation. Give an incompatible revision its own name and recording.
 Additive features leave `PROTOCOL_VERSION`, the numeric snapshots,
 `proven_at` and the update-source lists alone.
 
-A breaking change to the baseline, or a release that deliberately establishes
-a new baseline, takes a fresh `PROTOCOL_VERSION`. Run
+Between two releases the newer side speaks the older one's number. A daemon
+serves every client from `OLDEST_PROTOCOL` on in the client's. A daemon that
+refuses a newer greeting says its own number and reads another greeting on the
+same connection, and a client that still speaks that number greets once more in
+it (`Greeting` in `src/terminal/ipc/client_session.rs`) and goes on in it, so
+use the connection's number (`ControlClient::protocol`, `FrameCodec::protocol`)
+rather than `PROTOCOL_VERSION` for whatever is sent on a connection. A request,
+reply or notification is only ever added by name, never as a variant of a
+baseline enum. A field added to a baseline type is left out for an
+older peer and read as absent from one (`OMITTED_FIELDS` and `DECODED_WITHOUT`
+in `src/terminal/ipc/wire_contract.rs`), and a variant added to a nested enum is
+sent to it as one it knows. `every_protocol_in_the_range_is_read_in_both_directions`
+checks this. A named operation's payload is the same in every protocol. Raise
+`OLDEST_PROTOCOL` along with `PROTOCOL_VERSION` only while no release speaks it.
+
+A change to the baseline takes a fresh `PROTOCOL_VERSION`. Run
 `scripts/check-protocol-contract --record`, record the numeric wire format,
 re-prove older clients, and qualify or retire the previous baseline. Preserve
 recordings required by the published and qualified update sources. When
@@ -3024,7 +3126,8 @@ scripts/cargo-gate test --locked --no-default-features -p cagents --features ui 
 
 The vendored cosmic-text `wrapped_ellipsis` and `richtext_layout` regressions run
 through the workspace member package `cagents-cosmic-text-contracts` (`mise run test:contracts`). Cargo
-refuses to test a crate under the workspace that is not a member.
+refuses to test a crate under the workspace that is not a member. The vendored
+renderer, `iced_wgpu`, has unit tests of its own, so it is a member itself.
 
 ### Integration test binaries
 
@@ -3419,11 +3522,30 @@ Pass the head the reviewer approved.
 The helper refuses a different head and skips automatic branch updates so a
 conflict must be resolved and the resulting head reviewed before landing.
 
+To hold landings, for example while `main` doesn't compile, give the reason in a
+setting that all of this repository's worktrees share:
+
+```sh
+git config --local cagents.landingHold "ui-build: main's UI doesn't compile; only its repair lands"
+git config --local --unset-all cagents.landingHold   # let landings go on
+```
+
+Until it is cleared, the helper refuses every PR, in dry runs too, and prints the
+reason. It looks again before it updates the branch and before it merges. For a
+PR the reason lets through, pass the hold's name, which is what stands before the
+first colon: `--during-hold ui-build`. A later hold needs its own name.
+
+When a worktree's `scripts/` differs from `main`'s, the helper says so and runs
+`main`'s version on that worktree, so a repair to it reaches every worktree as it
+lands. Pass `--own-version` to try a change to the helper, or to land the repair
+when `main`'s version is broken. A copy from before this option always runs
+itself, so bring its worktree up to date with `origin/main` first.
+
 It squash-merges the PR pinned to the head it checked (a REST merge with
 `sha=`), so a push made meanwhile can't land unseen. The squash message is the PR
-title with `(#1234)` and a `*` bullet per commit message, with AI attribution
-lines removed: a `…-by:` trailer whose value is Claude, Anthropic, OpenAI,
-Codex, ChatGPT, GPT or Copilot (`Co-Authored-By`, `Generated-by`,
+title with `(#1234)` and a `*` bullet for each commit `main` lacks, with AI
+attribution lines removed: a `…-by:` trailer whose value is Claude, Anthropic,
+OpenAI, Codex, ChatGPT, GPT or Copilot (`Co-Authored-By`, `Generated-by`,
 `Assisted-by`), an `AI-…:` trailer, a line that is only a "Generated with",
 "Made with" or similar footer naming one of them, with an optional emoji and
 link, and lines with `noreply@anthropic.com`, `noreply@openai.com` or
@@ -3449,6 +3571,14 @@ changes what that covers: two PRs can take the same protocol number, and
 section of the user guide that no page in `website/lib/docs.js` shows, stops the
 website deploying. Run that script after renaming a heading; it needs none of the
 website's packages.
+
+It must not define a Rust item twice either. Two PRs that each add the same
+method, function, type, field or enum variant merge without a conflict, are each
+right alone, and stop `main` compiling. `scripts/rust_items.py` tells such names
+from the text of the changed files, in a second or two; the refusal says where
+both stand. It leaves out what a `cfg` other than `cfg(test)` may drop, methods
+of generic types, and those whose type it can't tell from others of the same
+name. If it is wrong, pass `--allow-same-name`.
 
 Three more checks run on the whole merged tree, unpacked below `/var/tmp` for a
 few seconds, since a change to one file can make another's list wrong:
@@ -3650,7 +3780,9 @@ harness, it provides:
   reaches it except locale and terminal settings, `WGPU_BACKEND` (`gl` renders
   with the OpenGL fallback a machine without a working Vulkan driver gets, also
   through `--remote`; it is not remembered, so set it on every `start`,
-  `relaunch` and `open-window` of both sides), and where Cargo and rustup live. `claude` is the offline
+  `relaunch` and `open-window` of both sides), `CAGENTS_KEEPER` (`1` gives each
+  window a process that keeps it while its program is replaced; as little
+  remembered), and where Cargo and rustup live. `claude` is the offline
   [synthetic provider](chat-composer-fixture.md), the same file on both sides, and
   `gh` always fails unless `$CAGENTS_EVIDENCE_FIXTURE/home/.config/fixture-forge`
   exists, which makes it an offline, signed-in github.com with project avatars
@@ -3756,6 +3888,11 @@ harness, it provides:
   steps script run under `set -e`; that happens only where shots were edited,
   never on the host. `raw/` holds the unedited originals, so never publish
   from it.
+- **Earlier shots are named.** A `--remote` task keeps its shots from one
+  `pair` to the next, so several steps files can fill one comparison. `pair`
+  ends by naming the pictures it took and those from before it, which may show
+  a revision that has changed since. `pair --together` first moves the earlier
+  ones to the task's `earlier/`, except those you edited.
 - **Identities at shot time.** The native app replaces deliverable account
   addresses with aliases in evidence sessions. The same task uses the same
   aliases across launches and sides that support redaction. Fixture addresses
@@ -4246,11 +4383,11 @@ scripts/smoke-package-upgrades
 ```
 
 The second command requires Bubblewrap and `dpkg`. It uses an unprivileged,
-networkless root filesystem with fixture executable processes, including an
-unlinked old executable. It installs, upgrades, and removes fixture Debian
-packages using the generated maintainer-script contract, checks
-mixed-generation interruption, and preserves unrelated files and fixture user
-data. It does not signal the host daemon or install anything on the host.
+networkless root filesystem with fixture executable processes. It installs,
+upgrades, and removes fixture Debian packages with the generated maintainer
+scripts, checks that an upgrade leaves a running service alone and a removal
+waits for it, and preserves unrelated files and fixture user data. It does not
+signal the host daemon or install anything on the host.
 
 ## Installing your checkout
 
@@ -4431,8 +4568,8 @@ first. `scale-seed.json` records the counts and seeding time.
 Use `--queue-behind N` to rehearse work waiting behind a running turn. Once
 the seed is verified, it sends `chat-alpha`, whose first turn is still running,
 N prompts with `agent send` and, after the first of them, one message with
-`send`. Each holds a unique token. The daemon holds at most eight prompts and
-messages behind a run, so N is at most 7, or 6 with `--send-while-draining`. `--send-while-draining` also sends
+`send`. Each holds a unique token. The daemon holds at most 64 prompts and
+messages behind a run, so N is at most 63, or 62 with `--send-while-draining`. `--send-while-draining` also sends
 one prompt the first time the confirmed update waits for turns to finish,
 which the update must hold for NEW. The update waits only for conversations it
 replaces, not for the carried Claude chat, so give it one to wait for, such as
@@ -4496,6 +4633,26 @@ two things:
   interrupted, and the same run is still running after the update.
 
 All three options record what they found in `records/after/carried.json`.
+
+Four options change a person's work while the confirmed update is under way.
+Each opens its own chats and terminals after the baseline record, so the
+comparison ignores them, and what they found is in `during-update.json`:
+
+- `--close-while-waiting` closes a listed chat and terminal and renames another
+  chat while the update waits for turns to finish. It must not ask again. It
+  needs `--upgrade-arg=--wait-for-idle` and a Codex turn that lasts, such as
+  `--codex-pause 90`.
+- `--terminals-in-handover` has a terminal exit by itself as the daemon is
+  handed over, and opens another as soon as a daemon accepts it. The update
+  must still be verified.
+- `--kill-holder-in-handover` kills a terminal's holder, and so its program, at
+  that moment. The update must be recorded unverified and name the terminal.
+  Such an update has failed, so the run reports `Outcome: FAIL`; the Notes say
+  that it was recorded as it must be.
+- `--confirm-twice` replaces the private holder directory with a file once the
+  confirmed inventory is saved, as `--uncarryable` does, and restores it when
+  the update asks again. Confirmed again, the same update must complete. It
+  rehearses NEW's worker, so it can't be combined with `--feed`.
 
 `--unsent-text` types a sentence into the seeded Claude chat in the main window
 and another into the seeded Codex chat in the second one, and sends neither.
@@ -4629,7 +4786,10 @@ once the windows are ready.
 A failed Prepared update retains its original census and selected target.
 Use the exact `daemon recover-update --checkpoint ... --yes` command printed by
 that target; an old `current` executable cannot recover Prepared. A retry must
-resolve the retained job before capturing a fresh source inventory.
+resolve the retained job before capturing a fresh source inventory. The daemon
+that recovered starts no courier, schedules, automations or Work board, so that
+nothing begins a turn before the recovery is verified; `cagents daemon restart`
+afterwards starts them, as the recovery's report says.
 
 A partial recovery claim with no settled outcome is intentionally not retryable.
 The claim may have transferred owner custody before the process exited; it is
@@ -4713,6 +4873,70 @@ since it refuses inherited authority; CI and a plain `ssh fw16` shell run them.
 The tests of that refusal still run.
 The two that run `stop` also skip where the user has no systemd user manager,
 and the startup bind fixture's check skips without a C compiler.
+
+## Proving updates
+
+`scripts/prove-update` moves a working cagents from version to version and counts
+what it lost. It builds on `scripts/torture-restart`, which kills one version and
+starts it again: a private user with offline providers that log every prompt they
+get. Chats are in the middle of a turn when the service changes, and afterwards
+each turn and terminal is compared with what its provider or shell noted, and each
+Claude chat's whole transcript with what it was sent. Run it on fw16 from a plain
+`ssh`, as the rehearsal.
+
+```sh
+# Between directories that hold a matched cagents and cagentsd:
+scripts/prove-update --version old=DIR --version new=DIR --route old,new,old --way update
+
+# A release that updates itself from a feed (see scripts/release feed), and goes back:
+scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
+```
+
+- `--way kill` (the default) kills the old service and starts the new version, and
+  nobody asks for anything in between. `--way update` asks the service to change
+  while commands go on: typing, prompts and listings. It takes the `bin` folders of
+  versions that know the question, which those up to 0.2.19 don't. `--strikes` then
+  kills one of the processes at another point of every switch, and with `--unasked`
+  no client is there that could start the service again: it has to come back by
+  itself, or within 2 s of the first client where the strike left no process.
+  `--installer` has another installer begin during every switch and keep services
+  from starting for 2 s. The switch is asked for again when it was put off for that,
+  and fails when it gave up for another reason. Each line says whether the installer
+  was in the way, and a run in which it never was fails.
+- `--chats 80 --terminals 30 --providers codex,agy,muse,omp --other-chats 2` is a
+  large workload, and `--past 1200` puts that many closed agents with their runs
+  into the store.
+- `--rounds N` walks the route again, for many switches in a row.
+- `--flushes` counts what the service flushes to disk during a switch with `--way
+  update` (not `msync`), and how often it looks through all processes, with `strace`.
+  Some flushes run side by side, so their times add up to more than a client waits.
+  `strace` slows the switch, so no time limit applies, and a traced service takes
+  every caller for a sandboxed one.
+- `--steps` keeps how the old service let go and what each part of the new one's start
+  took, by their own account. With `--install`, for releases from 0.2.20 on, it starts
+  the installed service again, as only one that is started here writes `service.log`.
+- `--computers 3` links three private users, over an `ssh` of its own, and presses
+  Update on the first.
+
+It fails when a prompt, a terminal's line, an approval or a run is lost, doubled
+or stuck, when a chat's permission mode differs, when another version serves than
+was asked for, or when no chat was at work, and names each. Where commands go on
+during the switch, none may fail, and none may wait: 300 ms without a service that
+serves is the most, 2 s after a strike, and a command may take that much longer than
+twice what it took before. Updates from 0.2.19 are timed without a limit.
+`--report FILE` keeps every number, `--keep` the private user's files, with what the
+service said in `service.log` (`--way update` or `--steps`, up to a strike after
+which a client started it).
+
+`scripts/prove-network` presses Update on one of three linked private users, each
+with a release installed and a service of its own, and puts something in the way:
+a computer that sleeps or has no service, a new version that doesn't start here or
+there, and the way back. It takes two to three minutes for each of its scenarios,
+which `--help` lists.
+
+```sh
+scripts/prove-network --install RELEASE_DIR --feed FEED [SCENARIO ...]
+```
 
 ## Troubleshooting
 
@@ -4826,10 +5050,12 @@ to be verified on a real Mac.
 The "macOS behavior" workflow runs `scripts/test-macos` on one of GitHub's
 standard Apple Silicon runners, which are free for a public repository, each
 night on `main` and by hand:
-`gh workflow run macos.yml --ref BRANCH`. It runs the libraries' tests, moves
+`gh workflow run macos.yml --ref BRANCH`. When the newest run on `main` failed,
+[an issue](#watching-main-after-merges) says so until one there passes, a run by hand
+included. It runs the libraries' tests, moves
 files to the Trash, detaches and reattaches a volume, and opens the window. The
 account can run five macOS jobs at once and releases need them, so don't start
 it for every pull request. The same script runs on any Mac:
-`scripts/test-macos system`, `daemon`, `ui` or `app`. A runner can't restart, sleep or be
+`scripts/test-macos system`, `daemon`, `service`, `ui` or `app`. A runner can't restart, sleep or be
 scrolled with a trackpad, so those still need a person at a Mac.
 

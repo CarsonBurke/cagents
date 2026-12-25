@@ -17,12 +17,25 @@ pub(in crate::app) struct Unfinished {
     conversations: HashMap<String, usize>,
     /// Those the person marked as done, until each one's next turn.
     settled: HashSet<TerminalId>,
+    /// Those that were cut off and wait to go on by themselves.
+    waiting: Vec<Chat>,
+    /// Those of `waiting` that need a newer version of cagents first.
+    waiting_for_newer: Vec<TerminalId>,
 }
 
 impl Unfinished {
-    fn new(Reply { chats, settled, .. }: Reply) -> Self {
+    fn new(reply: Reply) -> Self {
+        let Reply {
+            chats,
+            settled,
+            waiting,
+            waiting_for_newer,
+            ..
+        } = reply;
         let mut unfinished = Self {
             settled: settled.into_iter().collect(),
+            waiting,
+            waiting_for_newer,
             ..Self::default()
         };
         for (index, chat) in chats.iter().enumerate() {
@@ -103,6 +116,14 @@ pub(super) fn observe(
         .map_err(|error| error.to_string())
 }
 
+/// Whether `chat` is `session`, or an earlier one of its conversation.
+fn is_of(chat: &Chat, session: &Session) -> bool {
+    chat.session == session.id
+        || chat.provider == session.launch.provider
+            && chat.conversation.is_some()
+            && chat.conversation == session.launch.session_id
+}
+
 impl Cagents {
     pub(super) fn unfinished_changed(&mut self, reply: Reply) {
         self.notification_ui.unfinished = Unfinished::new(reply);
@@ -138,6 +159,28 @@ impl Cagents {
     /// What `session`, or an earlier one of its conversation, left unfinished.
     pub(in crate::app) fn left_unfinished(&self, session: &Session) -> Option<&Fact> {
         Some(&self.notification_ui.unfinished.chat(session)?.fact)
+    }
+
+    /// How `session`, or an earlier one of its conversation, was cut off,
+    /// while it waits to go on by itself, and whether it needs a newer version
+    /// of cagents for that.
+    pub(in crate::app) fn waits_after_cut(&self, session: &Session) -> Option<(&Fact, bool)> {
+        let unfinished = &self.notification_ui.unfinished;
+        let chat = unfinished
+            .waiting
+            .iter()
+            .find(|chat| is_of(chat, session))?;
+        let newer = unfinished.waiting_for_newer.contains(&chat.session);
+        Some((&chat.fact, newer))
+    }
+
+    /// The daemon no longer has `session` go on. It tells every window of what
+    /// waits too, a moment later.
+    pub(in crate::app) fn waits_no_more_after_cut(&mut self, session: &Session) {
+        self.notification_ui
+            .unfinished
+            .waiting
+            .retain(|chat| !is_of(chat, session));
     }
 
     /// Every open chat whose last run went wrong, and how, until it is
@@ -241,6 +284,8 @@ impl Cagents {
                 .map(|chat| chat.session)
                 .chain(unfinished.settled.iter().copied())
                 .collect(),
+            waiting: unfinished.waiting.clone(),
+            waiting_for_newer: unfinished.waiting_for_newer.clone(),
             ..Reply::default()
         };
         self.notification_ui.changed(|pending| {
@@ -300,8 +345,9 @@ impl Cagents {
             })
     }
 
-    /// Keeps the sidebar's marks for the chats that could not start and are
-    /// not on screen, where each says why itself. Whether they changed.
+    /// Keeps the sidebar's marks for the chats that could not start or send
+    /// their message and are not on screen, where each says why itself.
+    /// Whether they changed.
     pub(in crate::app) fn note_refused_starts(&mut self) -> bool {
         let refused: BTreeMap<_, _> = self
             .cards
@@ -309,15 +355,20 @@ impl Cagents {
             .copied()
             // Read after every message: what rules out nearly every pane
             // comes first.
-            .filter_map(|card| Some((card, self.refused_start_reason(card)?)))
+            .filter_map(|card| Some((card, self.refused_send_reason(card)?)))
             .filter(|(card, _)| {
                 self.workspace.visibility(*card) != Some(VisibilityClass::Visible)
                     && self.card_index(*card).is_some()
             })
-            .map(|(card, detail)| {
+            .map(|(card, (starts, detail))| {
                 let fact = Fact {
                     kind: crate::chat::unfinished::START_REFUSED.into(),
-                    words: "couldn’t start".into(),
+                    words: if starts {
+                        "couldn’t start"
+                    } else {
+                        "couldn’t send"
+                    }
+                    .into(),
                     unfinished: true,
                     at_ms: None,
                     detail: Some(detail),
@@ -336,7 +387,7 @@ impl Cagents {
     }
 
     /// What this window itself knows of its open chats, by pane: those whose
-    /// accounts have no usage left, and those that could not start.
+    /// accounts have no usage left, and those that could not start or send.
     pub(in crate::app) fn window_facts(&self) -> BTreeMap<CardId, Fact> {
         // A later one stands for a pane an earlier one names too.
         self.waiting_facts()

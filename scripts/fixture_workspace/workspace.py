@@ -14,6 +14,7 @@ import os
 
 from . import content
 from .determinism import EPOCH, Streams
+from .scenes import SCENES, Project
 
 DAY = 86400
 UTILITY = ("settings", "accounts", "automations", "work")
@@ -34,6 +35,7 @@ def channel_title(prompt):
 class Planner:
     def __init__(self, profile, seed, root, epoch=EPOCH):
         self.profile = profile
+        self.scene = SCENES[profile.scene] if profile.scene else None
         self.seed = seed
         self.root = root
         self.home = os.path.join(root, "home")
@@ -80,11 +82,20 @@ class Planner:
                 "avatar": None,
                 "dirty": [],
             }
-            if index < profile.avatars:
-                owner = f"cagents-fixture-{name}"
+            owner = f"cagents-fixture-{name}" if index < profile.avatars else None
+            if self.scene and name in self.scene:
+                owner = self.scene[name].owner
+            if owner:
                 project["remote"] = f"https://github.com/{owner}/{name}.git"
                 project["avatar"] = {"owner": owner, "color": [stream.randint(40, 220) for _ in range(3)]}
             self.projects.append(project)
+        if self.scene:
+            self.plan_scene_worktrees(stream)
+        else:
+            self.plan_worktrees(stream)
+
+    def plan_worktrees(self, stream):
+        profile = self.profile
         branches = list(content.BRANCH_WORDS)
         stream.shuffle(branches)
         used = {}
@@ -601,6 +612,79 @@ class Planner:
         """What writing an edge case's conversation chose, for tests to find."""
         self.edge_cases[spec["edge"]].update(details)
 
+    # Scenes.
+
+    def plan_scene_worktrees(self, stream):
+        for project in self.projects:
+            for branch, worktree in self.scene.get(project["name"], Project()).worktrees.items():
+                path = os.path.join(project["checkout"], ".worktrees", branch)
+                project["worktrees"].append({"id": stream.uuid4(), "path": path, "branch": branch,
+                                             "removed": False, "main": False})
+                if worktree.dirty:
+                    project["dirty"].append(path)
+
+    def plan_scene(self):
+        """The scene's channels with their panes and conversations, and the
+        finished conversations before them, in place of random ones."""
+        stream = self.streams("scene")
+        self.unread, self.writer_locks = [], []
+        for project in self.projects:
+            work = self.scene.get(project["name"], Project())
+            by_branch = {worktree["branch"]: worktree for worktree in project["worktrees"]}
+            for planned in work.channels:
+                channel = {"id": stream.uuid4(), "project": project["id"], "title": planned.title,
+                           "title_source": "Prompt" if planned.chats else "Manual", "cards": [], "focused": None}
+                self.channels.append(channel)
+                worktree = by_branch[planned.branch or "main"]
+                for chat in planned.chats:
+                    # The chat ended when its worktree last changed.
+                    ended = work.worktrees[planned.branch].age
+                    card = self.scene_chat(stream, project, worktree, chat, ended)
+                    channel["cards"].append(card["id"])
+                    if chat.unread:
+                        self.unread.append({"project": project["id"], "worktree": worktree["id"],
+                                            "cards": [card["id"]]})
+                for command in planned.terminals:
+                    card = self.new_card(stream, "terminal", project, worktree["path"])
+                    card["title"] = command
+                    card["kind"]["arguments"] = ["-lc", command]
+                    channel["cards"].append(card["id"])
+                channel["focused"] = next(iter(channel["cards"]), None)
+                self.views.append({"scope": {"channel": channel["id"]}, "project": project, "channel": channel,
+                                   "panes": list(channel["cards"]), "retired": [], "edits": 0})
+            for past in work.past:
+                self.scene_chat(stream, project, project["worktrees"][0], past, past.days * DAY, closed=True)
+        for project in self.projects:
+            for worktree in project["worktrees"]:
+                self.views.append({"scope": {"worktree": {"repository": project["repository"],
+                                                          "path": worktree["path"]}},
+                                   "project": project, "worktree": worktree, "panes": [], "retired": [], "edits": 0})
+        for kind in UTILITY:
+            self.new_card(stream, kind, None, None)
+
+    def scene_chat(self, stream, project, worktree, chat, ago, closed=False):
+        """A chat of one turn: its title as the prompt, and its reply."""
+        ended = self.epoch - ago
+        card = self.new_card(stream, "chat", project, worktree["path"], closed_at=ended if closed else None)
+        card["title"] = chat.title
+        started = ended - stream.uniform(300, 900)
+        spec = {"cwd": worktree["path"], "branch": worktree["branch"], "started_at": started,
+                "prompts": [chat.title], "reply": chat.reply, "long_turns": []}
+        details = card["kind"]
+        details.update(provider=chat.provider, program=chat.provider,
+                       arguments=["--model", "haiku"] if chat.provider == "claude" else ["-m", "gpt-5.2-codex"])
+        if chat.provider == "claude":
+            session = stream.uuid4()
+            spec.update(session_id=session, file_id=session, title=("ai-title", chat.title), subagent_turns=[],
+                        noise=[], edge=None)
+            self.claude.append(spec)
+        else:
+            session = stream.uuid7(int(started * 1000))
+            spec.update(thread_id=session, name=chat.title, endings={})
+            self.codex.append(spec)
+        details["session_id"] = session
+        return card
+
     # Windows.
 
     def plan_windows(self):
@@ -623,6 +707,8 @@ class Planner:
         unread = {card: (entry["project"], entry["worktree"]) for entry in self.unread for card in entry["cards"]}
         for card in stream.sample(chats, min(len(chats), 3)):
             unread.setdefault(card["id"], None)
+        if self.scene:
+            unread = {card: owner for card, owner in unread.items() if owner}
         primary = {
             "slot": "primary",
             "workspace_id": stream.uuid4(),
@@ -639,6 +725,10 @@ class Planner:
             "collapsed_projects": [p["id"] for p in self.projects[len(self.projects) // 2:][::3]],
             "worktree_offsets": {w["path"]: round(stream.uniform(0, 1200), 1) for w in live},
         }
+        if self.scene:
+            # Titles of the reader's own, half-typed drafts and first messages
+            # still on their way are states to test, not to photograph.
+            primary.update(drafts={}, pending_chat_admissions=[], user_titles={})
         windows = [primary]
         if self.profile.second_window_cards:
             closed = [c["id"] for c in self.cards if c["closed_at_ms"] is not None]
@@ -657,7 +747,10 @@ class Planner:
     def plan(self):
         self.plan_projects()
         self.plan_environments()
-        self.plan_views_and_cards()
-        self.plan_history()
+        if self.scene:
+            self.plan_scene()
+        else:
+            self.plan_views_and_cards()
+            self.plan_history()
         self.plan_windows()
         return self

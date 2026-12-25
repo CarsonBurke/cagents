@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Contracts of scripts/prove-network that need no build of cagents."""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import script_loader
+
+proof = script_loader.load_repo_script(ROOT, "scripts/prove-network")
+
+
+class Versions(unittest.TestCase):
+    def test_the_newest_is_the_highest_number(self):
+        self.assertLess(proof.number("0.2.9"), proof.number("0.2.21"))
+        self.assertLess(proof.number(None), proof.number("0.1.0"))
+
+    def test_the_feed_s_newest_metadata_counts(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            latest = Path(folder, "latest/download")
+            latest.mkdir(parents=True)
+            for name, version in (("", "0.2.19"), ("-2", "0.2.20"), ("-10", "0.2.21")):
+                (latest / f"release-metadata{name}.json").write_text(json.dumps({"version": version}))
+            self.assertEqual(proof.newest_in(folder), "0.2.21")
+
+    def test_a_folder_holds_one_release(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            with self.assertRaises(ValueError):
+                proof.version_in(folder)
+            Path(folder, "cagents-0.2.20-x86_64-unknown-linux-gnu.tar.gz").touch()
+            self.assertEqual(proof.version_in(folder), "0.2.20")
+            Path(folder, "cagents-0.2.21-x86_64-unknown-linux-gnu.tar.gz").touch()
+            with self.assertRaises(ValueError):
+                proof.version_in(folder)
+
+    def test_a_version_runs_once_it_serves_and_starts(self):
+        there = {"running": "0.2.21", "selected": "0.2.21", "serving": True}
+        self.assertTrue(proof.runs(there, "0.2.21"))
+        for otherwise in ({"running": "0.2.20"}, {"selected": "0.2.20"}, {"serving": False}):
+            self.assertFalse(proof.runs({**there, **otherwise}, "0.2.21"))
+
+
+class Breaking(unittest.TestCase):
+    def test_only_the_named_version_of_that_computer_is_broken(self):
+        computer = proof.Computer("desk")
+        self.addCleanup(shutil.rmtree, computer.root)
+        kept = computer.root / "kept"
+        kept.write_text("works")
+        for name in ("0.2.20", "0.2.21-b62a34cdc1b8"):
+            programs = computer.versions / name / "bin"
+            programs.mkdir(parents=True)
+            os.link(kept, programs / "cagentsd")
+        proof.break_program(computer, "0.2.21")
+        with self.assertRaises(proof.Failed):
+            proof.starts_of(computer)
+        self.assertIn("made to fail", (computer.versions / "0.2.21-b62a34cdc1b8/bin/cagentsd").read_text())
+        self.assertEqual((computer.versions / "0.2.20/bin/cagentsd").read_text(), "works")
+        self.assertEqual(kept.read_text(), "works")
+        self.assertEqual(subprocess.run([computer.versions / "0.2.21-b62a34cdc1b8/bin/cagentsd"], check=False,
+                                        stderr=subprocess.DEVNULL).returncode, 1)
+        self.assertEqual(proof.starts_of(computer), 1)
+        with self.assertRaises(proof.Failed):
+            proof.break_program(computer, "0.2.2")
+
+
+class Links(unittest.TestCase):
+    def test_a_computer_lists_the_others(self):
+        computers = [proof.Computer(name) for name in proof.NAMES]
+        for computer in computers:
+            self.addCleanup(shutil.rmtree, computer.root)
+        desk, *others = computers
+        desk.meet(others, {other.name: {"HOME": str(other.home)} for other in others})
+        reached = json.loads((desk.root / "computers.json").read_text())
+        listed = json.loads((desk.home / ".config/cagents/devices.json").read_text())["devices"]
+        self.assertEqual([it["name"] for it in listed], ["laptop", "server"])
+        self.assertEqual([it["host"] for it in listed], list(reached))
+
+
+if __name__ == "__main__":
+    unittest.main()

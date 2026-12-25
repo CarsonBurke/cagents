@@ -223,8 +223,11 @@ impl Core {
     }
 
     /// Changes the scaling factor used by the application.
+    ///
+    /// cagents: public, for an application that opens its own window: one
+    /// created before its scale is set is laid out, and says its size, without.
     #[cold]
-    pub(crate) fn set_scale_factor(&mut self, factor: f32) {
+    pub fn set_scale_factor(&mut self, factor: f32) {
         self.scale_factor = factor;
         self.is_condensed_update();
     }

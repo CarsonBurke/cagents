@@ -3,33 +3,6 @@
 use super::*;
 use crate::chat::permission_mode;
 
-/// A schedule as a person reads it, in its own timezone.
-pub(super) fn schedule_phrase(pattern: &SchedulePattern) -> String {
-    match pattern {
-        SchedulePattern::Hourly { minute } => format!("Every hour at :{minute:02}"),
-        SchedulePattern::Daily { hour, minute } => format!("Every day at {hour:02}:{minute:02}"),
-        SchedulePattern::Weekdays { hour, minute } => {
-            format!("Weekdays at {hour:02}:{minute:02}")
-        }
-        SchedulePattern::Weekly {
-            weekday,
-            hour,
-            minute,
-        } => match WEEKDAYS.get(usize::from(*weekday).wrapping_sub(1)) {
-            Some(day) => format!("Every {day} at {hour:02}:{minute:02}"),
-            None => "Invalid schedule".into(),
-        },
-        // A cron in words where it has them; the expression is the editor's.
-        SchedulePattern::Cron { .. } => pattern.expression().map_or_else(
-            |_| "Invalid schedule".into(),
-            |cron| {
-                crate::automations::schedule::cadence(&cron)
-                    .unwrap_or_else(|| format!("Cron {cron}"))
-            },
-        ),
-    }
-}
-
 /// `checkout` is the main checkout of the project `automation` runs in.
 pub(super) fn launch_description<'a>(
     automation: &'a Automation,
@@ -595,7 +568,7 @@ pub fn schedule_description(
     zone: Option<&jiff::tz::TimeZone>,
     calendar: &Calendar,
 ) -> String {
-    let phrase = schedule_phrase(&schedule.pattern);
+    let phrase = schedule.pattern.phrase();
     if zone.is_some_and(|zone| !calendar.differs_now(zone)) {
         phrase
     } else {

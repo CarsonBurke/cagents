@@ -1,0 +1,58 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AttendedSide"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::AttendedSideReply"
+  },
+  "containers": {
+    "cagents::notifications::Side": {
+      "Enum": [
+        [
+          "here",
+          "Unit"
+        ],
+        [
+          "away",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AttendedSide": {
+      "Struct": [
+        [
+          "used",
+          {
+            "Option": {
+              "Container": "cagents::terminal::ipc::named::WindowUsed"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AttendedSideReply": {
+      "Struct": [
+        [
+          "side",
+          {
+            "Option": {
+              "Container": "cagents::notifications::Side"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::WindowUsed": {
+      "Struct": [
+        [
+          "window",
+          "Str"
+        ],
+        [
+          "ms_ago",
+          "U64"
+        ]
+      ]
+    }
+  }
+}

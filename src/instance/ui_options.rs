@@ -4,9 +4,10 @@ use super::WindowRestorePolicy;
 
 const PRODUCT: &str = "cagents-ui";
 /// The internal `--confirm-daemon-stop`, `--startup-error`, `--startup-update`,
-/// `--startup-wait` and `--internal-render-page` modes are deliberately absent: cagents spawns
-/// itself with those, and documenting them would invite a user to hand-craft
-/// a capability payload.
+/// `--startup-wait`, `--take-over`, `--watch-window`, `--internal-render-page`
+/// and `--internal-render-diagram` modes are deliberately absent: cagents
+/// spawns itself with those, and documenting them would invite a user to
+/// hand-craft a capability payload.
 const USAGE: &str = "\
 Usage: cagents-ui [OPTIONS]
 
@@ -31,7 +32,13 @@ pub struct Options<'a> {
     pub restore_policy: WindowRestorePolicy,
     /// See [`super::CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT`].
     pub caller_reports_startup_failure: bool,
+    /// Another program has this window, and hands it over once this one is
+    /// ready: see [`crate::window_words`].
+    pub take_over: bool,
 }
+
+/// Started by a window for another program, never typed.
+pub const TAKE_OVER_ARGUMENT: &str = "--take-over";
 
 /// `Ok(None)` means the request was answered without opening a window, which
 /// informational flags do.
@@ -47,6 +54,7 @@ pub fn parse<'a>(
         device_window_scoped: false,
         restore_policy: WindowRestorePolicy::Ordinary,
         caller_reports_startup_failure: false,
+        take_over: false,
     };
     while let Some(argument) = arguments.next() {
         match argument {
@@ -59,6 +67,7 @@ pub fn parse<'a>(
             super::CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT => {
                 options.caller_reports_startup_failure = true;
             }
+            TAKE_OVER_ARGUMENT => options.take_over = true,
             "--window" => options.slot = Some(arguments.next().ok_or("missing window name")?),
             "--from-window" => {
                 options.source = Some(arguments.next().ok_or("missing source window name")?);
@@ -80,6 +89,9 @@ pub fn parse<'a>(
     if !options.device_window_scoped && options.slot.is_some_and(|slot| slot.starts_with("device-"))
     {
         return Err("window names beginning device- are reserved for device windows".into());
+    }
+    if options.take_over && options.slot.is_none() {
+        return Err("--take-over names the window with --window".into());
     }
     if options.new_window && options.slot.is_some() {
         return Err("--new-window and --window are mutually exclusive".into());
