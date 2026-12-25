@@ -636,6 +636,7 @@ where
             TopCommand::Daemon {
                 command: DaemonCommand::Bridge { .. }
                     | DaemonCommand::Upgrade { .. }
+                    | DaemonCommand::LatestUpdate
                     | DaemonCommand::RecoverUpdate { .. }
                     | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
@@ -1197,6 +1198,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
             | TopCommand::Daemon {
                 command: DaemonCommand::ProtocolVersion
                     | DaemonCommand::VerifyUpdateLease
+                    | DaemonCommand::LatestUpdate
                     | DaemonCommand::CaptureUpdateCensus { .. }
                     | DaemonCommand::VerifyUpdateCensus { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
@@ -1710,7 +1712,7 @@ fn describe_unattached(
         ),
         (
             UnattachedDisposition::Stopped,
-            "chat{s} could not be restarted after the background service update. Each restart was stopped and nothing was resent; open each in cagents to reopen it.",
+            "chat{s} could not be restarted after the background service update. The update left none of them running and resent nothing; open each in cagents to reopen it, unless its line below names another way.",
         ),
     ] {
         let group = conversations
@@ -2146,6 +2148,18 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 command: "daemon.downgrade_store",
                 data: json!({ "schema": schema, "converted": !printed.is_empty() }),
                 human: printed,
+            })
+        }
+        DaemonCommand::LatestUpdate => {
+            let update = cagents::update::status()
+                .map_err(|error| AppError::new("update", error))?
+                .map(cagents::device::provision::LatestUpdate::from);
+            Ok(CommandOutput {
+                command: "daemon.latest_update",
+                human: update
+                    .as_ref()
+                    .map_or_else(|| "Nothing was updated.".into(), ToString::to_string),
+                data: json!({ "update": update }),
             })
         }
         DaemonCommand::ProtocolVersion => Ok(CommandOutput {

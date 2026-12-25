@@ -2476,6 +2476,9 @@ fn raw_scan_inner(
             // the part it is in.
             // A command that took several steps keeps each one's folds apart.
             let several = coordinated.len() > 1;
+            let card = coordinated
+                .iter()
+                .any(chat::coordination::Coordination::is_card);
             for (index, reading) in coordinated.iter().enumerate() {
                 use chat::coordination::Kind;
                 let place = several.then_some(index);
@@ -2525,6 +2528,7 @@ fn raw_scan_inner(
                         .outcome
                         .run
                         .as_ref()
+                        .filter(|_| super::coordination::draws_result(item, reading, card))
                         .map(|run| ("result".into(), run.result.as_str())),
                 );
                 for (part, text) in texts {
@@ -2612,9 +2616,6 @@ fn raw_scan_inner(
             let raw_disclosure = !matches!(&item.content, ItemContent::Delivery { .. })
                 && raw.raw_disclosure
                 && words;
-            let card = coordinated
-                .iter()
-                .any(chat::coordination::Coordination::is_card);
             // A card folds its call beneath what its steps said, which a
             // match there opens, where it is not in what they said: as
             // its first disclosure step's detail, where it took several.
