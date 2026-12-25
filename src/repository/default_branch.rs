@@ -1,5 +1,11 @@
 //! Resolve the local ref that represents a repository's main branch.
 use super::*;
+use crate::worktree_content::SNAPSHOT_REFS;
+
+/// The refs that keep a commit once a worktree on it has gone, besides the
+/// default branch. A remote-tracking branch is none: a pruning fetch drops it
+/// once its branch is deleted on the remote.
+pub const KEEPING_REFS: [&str; 3] = ["refs/heads/", "refs/tags/", SNAPSHOT_REFS];
 
 /// Whether the full ref name `refname` is `branch`, here or on a remote.
 pub fn is_ref_of_branch(refname: &str, branch: &str) -> bool {
@@ -11,6 +17,20 @@ pub fn is_ref_of_branch(refname: &str, branch: &str) -> bool {
 }
 
 impl<E: ProcessExecutor> RepositoryService<E> {
+    /// What names [`KEEPING_REFS`] and the default branch to `git rev-list`.
+    pub fn keeping_revisions(
+        &self,
+        repository: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, RepositoryError> {
+        let default = self.default_branch_ref(repository, cancellation)?;
+        Ok(KEEPING_REFS
+            .iter()
+            .map(|prefix| format!("--glob={prefix}"))
+            .chain(default)
+            .collect())
+    }
+
     /// The remote-tracking default branch, such as `refs/remotes/origin/main`:
     /// what `refs/remotes/<remote>/HEAD` points at, preferring `upstream`
     /// (a fork's parent, as `gh repo fork` names it) and then `origin`, then a

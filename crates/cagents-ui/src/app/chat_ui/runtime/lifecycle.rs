@@ -121,6 +121,17 @@ impl Runtime {
     pub(in crate::app) fn is_visible(&self) -> bool {
         self.visible.load(Ordering::Relaxed)
     }
+    /// This chat, where it is on screen with messages of the provider's
+    /// `conversation` that Find can go through.
+    pub(in crate::app) fn shows_conversation(&self, conversation: &str) -> Option<Target> {
+        (self.is_visible()
+            && self.session.launch.session_id.as_deref() == Some(conversation)
+            && self.selected_subagent.is_none()
+            && !self.awaiting_admission()
+            && !self.snapshot.items.is_empty()
+            && self.can_page())
+        .then_some(self.target)
+    }
 
     pub(in crate::app) fn set_disconnected(&mut self, disconnected: bool) {
         self.disconnected = disconnected;
@@ -131,6 +142,30 @@ impl Runtime {
         } else {
             self.saved_view = None;
             self.connect = saved_view::Connect::default();
+        }
+    }
+
+    /// The conversation's own transcript goes out of the reader's sight, with
+    /// the chat or behind a subagent's.
+    pub(super) fn look_away(&self) {
+        if let Some(last) = self.snapshot.items.last() {
+            self.scroll_memory.look_away(Some(scroll::Seen {
+                last: last.id.clone(),
+                token: ChangeToken::of(&last.content),
+                later: view::later_history(&self.snapshot),
+            }));
+        }
+    }
+
+    /// Where the reader sees all there is of that transcript, what comes next
+    /// comes in their sight.
+    pub(super) fn look_back(&self) {
+        if self.is_visible()
+            && self.selected_subagent.is_none()
+            && self.reader().is_some_and(|handle| !handle.is_behind())
+            && self.shows_publication()
+        {
+            self.scroll_memory.look_away(None);
         }
     }
 
@@ -147,16 +182,10 @@ impl Runtime {
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
         if changed && !visible {
             self.find_navigation.reader_moved();
-        }
-        if changed
-            && !visible
-            && let Some(last) = self.snapshot.items.last()
-        {
-            self.scroll_memory.look_away(Some(scroll::Seen {
-                last: last.id.clone(),
-                token: ChangeToken::of(&last.content),
-                later: view::later_history(&self.snapshot),
-            }));
+            // Behind a subagent's transcript it was out of sight already.
+            if self.selected_subagent.is_none() {
+                self.look_away();
+            }
         }
         let rewarmed = visible && self.warm.take().is_some();
         if !visible && changed && self.warm.is_none() && self.keeps_warm() {

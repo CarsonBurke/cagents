@@ -18,6 +18,8 @@ pub struct Intent {
     document: Arc<AtomicU64>,
     moved: Arc<AtomicBool>,
     moves: Arc<AtomicU64>,
+    trips: Arc<AtomicU64>,
+    trip: u64,
 }
 impl Intent {
     pub(super) fn current(&self) -> bool {
@@ -30,6 +32,13 @@ impl Intent {
     pub(super) fn cancel(&self) {
         self.moves.fetch_add(1, Ordering::AcqRel);
         self.moved.store(true, Ordering::Release);
+        // Apart from the clock, which a resize may have moved on already.
+        let _ = self.trips.compare_exchange(
+            self.trip,
+            self.trip.wrapping_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.outdate();
     }
     /// What was measured for this no longer holds, and the reader is still
@@ -67,6 +76,8 @@ pub(super) struct State {
     moved: Arc<AtomicBool>,
     /// See [`State::moves`].
     moves: Arc<AtomicU64>,
+    /// See [`State::trip`].
+    trips: Arc<AtomicU64>,
     /// How large the transcript was when last drawn with Find open, and how
     /// much height the list took from it.
     room: Option<(iced::Size, f32)>,
@@ -165,6 +176,7 @@ impl State {
     }
     fn cancel_navigation(&mut self) {
         self.clock.fetch_add(1, Ordering::AcqRel);
+        self.trips.fetch_add(1, Ordering::AcqRel);
         self.pending = None;
     }
     /// Ends a navigation that could not bring its match on screen.
@@ -236,6 +248,12 @@ impl State {
     pub(super) fn intent_epoch(&self) -> u64 {
         self.clock.load(Ordering::Acquire)
     }
+    /// Which way somewhere the reader is on. Another begins wherever the
+    /// [`Self::intent_epoch`] moves on, except where only what was measured
+    /// is outdated, as by a resize: that takes nobody off their way.
+    pub(super) fn trip(&self) -> u64 {
+        self.trips.load(Ordering::Acquire)
+    }
     pub(super) fn changed_document(&self) {
         self.document.fetch_add(1, Ordering::AcqRel);
     }
@@ -245,6 +263,8 @@ impl State {
             document: self.document.clone(),
             moved: self.moved.clone(),
             moves: self.moves.clone(),
+            trips: self.trips.clone(),
+            trip: self.trip(),
             epoch: IntentEpoch(self.clock.load(Ordering::Acquire)),
         }
     }
@@ -757,6 +777,15 @@ impl Cagents {
         runtime.search_for(last);
         runtime.find_navigation.whole.stay();
         self.find_wanted(target)
+    }
+    /// Finds `query` and goes to its first match, as opening Find, typing it
+    /// and pressing Enter does. The keyboard stays where it is.
+    pub(in crate::app) fn find_first(&mut self, target: Target, query: String) -> Task<Message> {
+        Task::batch([
+            self.open_find(target),
+            self.find_typed(target, query),
+            self.find_enter(target),
+        ])
     }
     /// Closes Find and brings the reader back to where they were before it
     /// moved them.
@@ -2467,6 +2496,9 @@ fn raw_scan_inner(
             // the part it is in.
             // A command that took several steps keeps each one's folds apart.
             let several = coordinated.len() > 1;
+            let card = coordinated
+                .iter()
+                .any(chat::coordination::Coordination::is_card);
             for (index, reading) in coordinated.iter().enumerate() {
                 use chat::coordination::Kind;
                 let place = several.then_some(index);
@@ -2516,6 +2548,7 @@ fn raw_scan_inner(
                         .outcome
                         .run
                         .as_ref()
+                        .filter(|_| super::coordination::draws_result(item, reading, card))
                         .map(|run| ("result".into(), run.result.as_str())),
                 );
                 for (part, text) in texts {
@@ -2603,9 +2636,6 @@ fn raw_scan_inner(
             let raw_disclosure = !matches!(&item.content, ItemContent::Delivery { .. })
                 && raw.raw_disclosure
                 && words;
-            let card = coordinated
-                .iter()
-                .any(chat::coordination::Coordination::is_card);
             // A card folds its call beneath what its steps said, which a
             // match there opens, where it is not in what they said: as
             // its first disclosure step's detail, where it took several.

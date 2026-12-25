@@ -389,7 +389,8 @@ pub enum Action {
     /// Brings forward the tab of the agent whose ID starts with the given
     /// one, as the CLI printed it when a conversation started the agent.
     OpenAgent(String),
-    SessionResolved(Result<session_links::Destination, String>),
+    /// Where the session that the link's ID, or start of one, names is.
+    SessionResolved(String, Result<session_links::Destination, String>),
     SessionLinkOpened(Result<(), String>),
     SessionLinkWindowBackend(String, TerminalId, bool),
     SessionLinkToken(String, TerminalId, Option<String>),
@@ -440,6 +441,9 @@ pub enum Action {
     ProbeFigures(Target),
     /// What a device's daemon said of the images asked about.
     FiguresProbed(Target, Vec<images::figure::Probed>),
+    /// A picture a person waits for lacks memory that Markdown images out of
+    /// sight hold.
+    MakeImageRoom,
     /// A while after a Markdown image could not be shown: it is looked at
     /// again if it is still near the viewport.
     RecheckFigure(Target, u64),
@@ -550,7 +554,10 @@ pub enum Action {
     ComposerActions(Target, bool),
     /// What the reader has typed into the `+` menu's search.
     ComposerActionsQuery(Target, String),
-    /// Enter in the `+` menu's search: its first row that can be pressed.
+    /// Down or, when true, Up in the `+` menu's search: marks another row for
+    /// Enter to take.
+    ComposerActionsStep(Target, bool),
+    /// Enter in the `+` menu's search: the row it marks.
     ComposerActionsSubmit(Target),
     /// The `+` menu's search took the keyboard or lost it.
     ComposerSearchFocus(Target, bool),
@@ -639,7 +646,7 @@ pub enum Action {
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
     /// Where the person's own message beyond the loaded window is, by the
-    /// reader's intent it was looked for with.
+    /// reader's trip it was looked for on.
     OwnMessage(
         Target,
         u64,
@@ -709,6 +716,8 @@ pub enum Action {
     ComposerUndo(Target, bool),
     /// The composer's selection is about to be copied or cut.
     ComposerCopied(Target),
+    /// Copies what is selected in the composer, or cuts it when `true`.
+    CopyFromComposer(Target, bool),
     /// Opens the tray's `index`th image in the image viewer.
     OpenAttachment(Target, usize),
     /// The full-size pixels of a draft image the tray asked to open.
@@ -1158,6 +1167,7 @@ impl Action {
             Self::RecheckPagePreview(..) => "RecheckPagePreview",
             Self::ProbeFigures(..) => "ProbeFigures",
             Self::FiguresProbed(..) => "FiguresProbed",
+            Self::MakeImageRoom => "MakeImageRoom",
             Self::RecheckFigure(..) => "RecheckFigure",
             Self::FigureOutOfSight => "FigureOutOfSight",
             Self::Figure(..) => "Figure",
@@ -1197,6 +1207,7 @@ impl Action {
             Self::MoveDraftOffMissingProvider(..) => "MoveDraftOffMissingProvider",
             Self::ComposerActions(..) => "ComposerActions",
             Self::ComposerActionsQuery(..) => "ComposerActionsQuery",
+            Self::ComposerActionsStep(..) => "ComposerActionsStep",
             Self::ComposerActionsSubmit(..) => "ComposerActionsSubmit",
             Self::ComposerSearchFocus(..) => "ComposerSearchFocus",
             Self::ComposerName(..) => "ComposerName",
@@ -1260,6 +1271,7 @@ impl Action {
             Self::ToggleLocalQuote(..) => "ToggleLocalQuote",
             Self::ComposerUndo(..) => "ComposerUndo",
             Self::ComposerCopied(..) => "ComposerCopied",
+            Self::CopyFromComposer(..) => "CopyFromComposer",
             Self::OpenAttachment(..) => "OpenAttachment",
             Self::AttachmentOpened(..) => "AttachmentOpened",
             Self::Model(..) => "Model",
@@ -1422,6 +1434,7 @@ impl Action {
                 | Self::RecheckPagePreview(..)
                 | Self::ProbeFigures(..)
                 | Self::FiguresProbed(..)
+                | Self::MakeImageRoom
                 | Self::RecheckFigure(..)
                 | Self::FigureOutOfSight
                 | Self::SelectionPrepared(..)
@@ -1670,7 +1683,7 @@ impl Action {
                 ImageRef::Transcript(target, _) | ImageRef::Viewer(ViewerHost::Pane(target), _),
                 ImageCommand::OpenExternally,
             )
-            | Self::Figure(target, _, FigureCommand::Open | FigureCommand::OpenSource) => {
+            | Self::Figure(target, _, FigureCommand::Open { .. } | FigureCommand::OpenSource) => {
                 Some(*target)
             }
             // The copy the window keeps of a page is this computer's.

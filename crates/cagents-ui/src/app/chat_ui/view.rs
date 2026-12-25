@@ -2755,10 +2755,10 @@ enum RowCurrent {
     /// it types in the draft: the row the arrow keys are on is filled.
     Highlighted(bool),
     /// A row of the `+` menu, which the keyboard moves through: filled
-    /// where the keyboard or the pointer is, as every menu's row is. `enter`
-    /// shows the key on the row Enter in the menu's search takes, as the
-    /// model and account pickers do, so the search's answer is not drawn as
-    /// a second current row.
+    /// where the keyboard or the pointer is, as every menu's row is. While
+    /// the keyboard is in the menu's search instead, `enter` is the row the
+    /// arrows marked for Enter to take: it is filled as the command palette's
+    /// is, and shows the key.
     Menu { enter: bool },
 }
 
@@ -2812,7 +2812,8 @@ fn menu_row<'a>(
         RowCurrent::Highlighted(highlighted) => {
             crate::ui_controls::control_style(highlighted, None)
         }
-        RowCurrent::Menu { .. } => crate::sidebar::menu_row_style(),
+        RowCurrent::Menu { enter: true } => crate::sidebar::highlighted_row_style(true),
+        RowCurrent::Menu { enter: false } => crate::sidebar::menu_row_style(),
     })
     .padding(iced::Padding::from([0.0, design::list::INSET]))
     .height(Length::Fixed(COMPLETION_ROW))
@@ -2841,6 +2842,17 @@ pub(super) fn completion_scroll(target: Target, offset: f32) -> Task<Message> {
         },
     )
 }
+
+/// Scrolls the `+` menu's list so its `row` is in view.
+pub(super) fn reveal_composer_row(target: Target, row: usize) -> Task<Message> {
+    crate::interaction::reveal_list_selection(
+        card_control_id(target.card, COMPOSER_ROWS),
+        row,
+        COMPLETION_ROW,
+        0.0,
+    )
+}
+
 /// Which end of the loaded window a history request is extending.
 ///
 /// A conversation is paged in both directions - earlier, and back to the
@@ -3502,6 +3514,16 @@ impl Cagents {
         }
     }
 
+    /// What the rows of `card`'s `+` menu can be pressed by, as its pane draws
+    /// them: whether the chat is in the middle of a change, and whether its
+    /// projects are still loading.
+    pub(super) fn composer_menu_waits(&self, card: CardId) -> (bool, bool) {
+        (
+            !matches!(self.chat_pane_transition(card), ViewTransition::Idle),
+            self.workspace_holds_chat_start(card),
+        )
+    }
+
     /// Whether `card`'s composer is drawn read-only now.
     pub(in crate::app) fn chat_composer_read_only(&self, card: CardId) -> bool {
         let transitioning = !matches!(self.chat_pane_transition(card), ViewTransition::Idle);
@@ -3970,6 +3992,35 @@ fn delivery_has_body(
     )
 }
 
+/// A delivery's heading as its first line, which its row shows, and the lines
+/// after it, which wait for its detail.
+fn delivery_heading_lines(heading: &str) -> (&str, &str) {
+    heading
+        .split_once(['\r', '\n'])
+        .map_or((heading, ""), |(first, rest)| {
+            (first, rest.trim_start_matches(['\r', '\n']))
+        })
+}
+
+/// How much of a heading's first line its row carries.
+const DELIVERY_TITLE_CHARS: usize = 1024;
+
+/// What an opened delivery draws of its heading above its body, in the order
+/// drawn: the later lines, then a first line longer than its row carries.
+/// Each comes with where in the message a selection finds it.
+fn delivery_heading_detail<'a>(
+    first: &'a str,
+    remainder: &'a str,
+) -> impl Iterator<Item = ([u32; 2], &'a str)> {
+    let overlong = first.chars().nth(DELIVERY_TITLE_CHARS).is_some();
+    [
+        (!remainder.is_empty()).then_some(([3, 0], remainder)),
+        overlong.then_some(([3, 1], first)),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 /// The agent a report's title names, as `Agent "NAME"` or `Agent NAME`
 /// say it.
 fn delivery_agent_name(title: &str) -> Option<&str> {
@@ -4283,6 +4334,8 @@ struct SelectionBuild {
     job: u64,
     key: SelectionKey,
     copy: Option<selection::CopyRequest>,
+    /// What a middle click is to paste, which displaces no copy.
+    primary: Option<selection::CopyRequest>,
 }
 
 impl SelectionDocument {
@@ -4486,18 +4539,10 @@ fn field_view<'a>(
         }
         let mut control = widget::button::custom(
             widget::row::with_children(vec![
-                // The mark keeps its column whether or not this row
-                // carries it, so a list of answers reads as a list
-                // rather than stepping in and out at its left edge.
-                if selected {
-                    widget::icon(Icon::Check.handle())
-                        .size(design::COMPACT_ICON_SIZE)
-                        .into()
-                } else {
-                    iced::widget::Space::new()
-                        .width(f32::from(design::COMPACT_ICON_SIZE))
-                        .into()
-                },
+                // A mark on every answer, chosen or not: it says that the
+                // row is an answer, and by its shape whether one or
+                // several can be chosen.
+                crate::ui_controls::option_mark(selected, field.multiple),
                 widget::column::with_children(label)
                     .spacing(step::GAP_XS)
                     .width(Length::Fill)
@@ -4715,7 +4760,10 @@ fn cost_estimate_label(estimate: crate::chat::pricing::CostEstimate) -> (String,
         "{amount} est.{}",
         if estimate.partial { " · observed" } else { "" }
     );
-    let mut tooltip = "API-equivalent text token estimate using the model, cached input, and service tier reported for observed requests. Rates checked 2026-10-12. ChatGPT plan usage is not billed per token; tool fees and regional premiums are excluded.".to_owned();
+    let mut tooltip = format!(
+        "API-equivalent text token estimate using the model, cached input, and service tier reported for observed requests. Rates checked {}. ChatGPT plan usage is not billed per token; tool fees and regional premiums are excluded.",
+        crate::chat::pricing::RATES_CHECKED
+    );
     if estimate.partial {
         tooltip.push_str(" Some usage could not be fully priced or reconciled, including unobserved earlier requests. This is a partial estimate, not a complete chat total.");
     }
