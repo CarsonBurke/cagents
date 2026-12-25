@@ -1261,6 +1261,17 @@ macro_rules! delivery_notice {
     };
 }
 
+/// Said when a reader goes to messages that nothing kept as their chat ended.
+/// Those that were kept can still be read, so nothing failed.
+pub const HISTORY_NOT_KEPT: &str =
+    "This part of the chat can't be shown now that the chat has ended.";
+
+/// Whether a reader was refused with `reason` only because those messages
+/// were not kept.
+pub fn history_not_kept(reason: &str) -> bool {
+    reason == HISTORY_NOT_KEPT
+}
+
 /// A command other than a message that the conversation took and did not
 /// answer in time: the provider may still carry it out.
 pub const COMMAND_UNACKNOWLEDGED: &str =

@@ -4,7 +4,7 @@ use super::transport::RemoteActor;
 use super::transport::{ActorIdentity, PROTOCOL, RetirementReceipt, payload_digest};
 use super::{MAX_FRAME, execution_exit};
 use crate::{
-    chat::{self, Snapshot},
+    chat::{self, Snapshot, failure::HISTORY_NOT_KEPT},
     daemon::holder_registry::{self as registry, Kind, Record},
     model::HostSessionProof,
 };
@@ -117,11 +117,6 @@ impl Newest {
     }
 }
 
-/// Said when a reader goes to messages that an ended conversation's helper did
-/// not leave.
-pub(super) const NOT_KEPT: &str =
-    "This part of the chat can't be shown now that the chat has ended.";
-
 /// The window that a reader's `command` moves an ended conversation to from
 /// `shown`. What its helper left is two windows, which may not meet: the one
 /// its readers shared as it ended, `left`, and its `newest` messages. Each
@@ -141,7 +136,7 @@ pub(super) fn page(
         None => (!shown.has_later).then(|| shown.clone()),
     };
     match command {
-        chat::Command::Refresh => last.ok_or_else(|| NOT_KEPT.into()),
+        chat::Command::Refresh => last.ok_or_else(|| HISTORY_NOT_KEPT.into()),
         chat::Command::Seek { index } => {
             let left = left.map(|left| Snapshot {
                 items: left.items.clone(),
@@ -155,14 +150,14 @@ pub(super) fn page(
                 .into_iter()
                 .flatten()
                 .find(|window| holds(window, *index))
-                .ok_or_else(|| NOT_KEPT.into())
+                .ok_or_else(|| HISTORY_NOT_KEPT.into())
         }
         // The pane takes these two as nothing to load there, and says nothing.
         chat::Command::LoadLater => Err("No newer cached transcript is available".into()),
         chat::Command::LoadEarlier if !shown.has_earlier || shown.history.before > 0 => {
             Err("No earlier transcript is available".into())
         }
-        _ => Err(NOT_KEPT.into()),
+        _ => Err(HISTORY_NOT_KEPT.into()),
     }
 }
 
