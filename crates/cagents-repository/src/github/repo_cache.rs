@@ -99,7 +99,7 @@ pub(super) struct MissedRead {
     pub(super) at: u64,
     /// How long it waited.
     pub(super) wait_ms: u64,
-    /// How many have missed in a row, it included.
+    /// How many that waited as long have missed in a row, it included.
     pub(super) count: u32,
 }
 
@@ -569,7 +569,9 @@ pub(super) fn lookup_numbered_batch(
 
 /// Persists a batch of numbered PR/issue entries into `root`, pruning expired
 /// entries and keeping newer concurrent writes (and fresh check-rollup detail
-/// for the same PR revision) intact.
+/// for the same PR revision) intact. Those least lately read go first when it
+/// is full, whether or not that read got an answer: a miss without one is
+/// recorded at 0, and forgetting it would have it asked for again at once.
 pub(super) fn record_numbered_batch(
     root: &Path,
     updates: Vec<(String, CachedNumbered)>,
@@ -590,7 +592,10 @@ pub(super) fn record_numbered_batch(
                     ) if keeps_richer_pull_request(existing_pr, incoming_pr)
                 )
         },
-        |item| (item.recorded_at, item.expires_at),
+        |item| {
+            let missed_at = item.missed.map_or(0, |missed| missed.at);
+            (item.recorded_at.max(missed_at), item.expires_at)
+        },
     )
 }
 
@@ -761,6 +766,37 @@ mod tests {
         assert_eq!(
             lookup_entry::<(u64, String)>(&root, &spec, "newest", |_| true).map(|entry| entry.0),
             Some(30)
+        );
+    }
+
+    #[test]
+    fn a_full_cache_keeps_a_late_miss_over_an_older_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gh-cache");
+        let answered = |recorded_at| CachedNumbered {
+            recorded_at,
+            expires_at: 1_000,
+            value: CachedNumberedValue::Missing,
+            missed: None,
+        };
+        let missed = CachedNumbered {
+            missed: Some(MissedRead {
+                at: 200,
+                wait_ms: 3_000,
+                count: 1,
+            }),
+            ..answered(0)
+        };
+        // One more than it holds.
+        let updates = (1..NUMBERED_ITEMS.max_entries)
+            .map(|index| (format!("answer-{index}"), answered(150)))
+            .chain([("missed".into(), missed), ("oldest".into(), answered(100))])
+            .collect();
+        record_numbered_batch(&root, updates, 200).unwrap();
+        let kept = lookup_numbered_batch(&root, &["missed".into(), "oldest".into()], 200);
+        assert_eq!(
+            kept.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [true, false]
         );
     }
 

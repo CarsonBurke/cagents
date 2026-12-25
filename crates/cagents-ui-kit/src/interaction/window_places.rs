@@ -355,6 +355,8 @@ fn uses(event: &Event) -> bool {
     match event {
         // Without a word, an input method says only that it is there.
         Event::InputMethod(input_method::Event::Preedit(text, _)) => !text.is_empty(),
+        // Held for what comes next.
+        event if super::is_modifier_press(event) => false,
         event => matches!(
             event,
             Event::Keyboard(keyboard::Event::KeyPressed { .. })
@@ -374,13 +376,14 @@ fn uses(event: &Event) -> bool {
 /// Whether a list or the keyboard may have moved once `event` was handled. A
 /// key that types moves neither.
 fn may_move(event: &Event) -> bool {
-    match event {
-        Event::Keyboard(keyboard::Event::KeyPressed { text, .. }) => {
-            (text.as_ref()).is_none_or(|text| text.chars().all(char::is_control))
+    uses(event)
+        && match event {
+            Event::Keyboard(keyboard::Event::KeyPressed { text, .. }) => {
+                (text.as_ref()).is_none_or(|text| text.chars().all(char::is_control))
+            }
+            Event::InputMethod(_) => false,
+            _ => true,
         }
-        Event::InputMethod(_) => false,
-        event => uses(event),
-    }
 }
 
 /// Whether another page may open by `event`. Its lists can have the names of
@@ -791,8 +794,26 @@ mod tests {
 
     #[test]
     fn a_list_that_appears_once_the_person_went_elsewhere_is_left_alone() {
-        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-        for (used, place) in [(wheel(), Some(200.0)), (press, None)] {
+        let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let key = |key| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key),
+                modified_key: keyboard::Key::Named(key),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        for (used, place) in [
+            (wheel(), Some(200.0)),
+            (key(keyboard::key::Named::Control), Some(200.0)),
+            (key(keyboard::key::Named::Enter), None),
+            (click, None),
+        ] {
             let mut window = Window::open(Places {
                 scrolled: Scrolled::from([("page".to_owned(), 200.0)]),
                 focused: None,

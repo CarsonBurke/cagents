@@ -9623,9 +9623,8 @@ fn retirement_worker_start_failure_refuses_before_handshake_or_payload_admission
         panic!("thread factory failure must refuse the client");
     };
     assert!(error.message.contains("retirement worker startup failed"));
-    let mut byte = [0];
     assert_eq!(
-        server.read(&mut byte).unwrap(),
+        server.read_to_end(&mut Vec::new()).unwrap(),
         0,
         "no Connect/ChatStart or body ownership may precede retirement admission"
     );
