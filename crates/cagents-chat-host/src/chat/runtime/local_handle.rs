@@ -304,6 +304,7 @@ impl LocalHandle {
         let stopped_continuity = Arc::new(Mutex::new(
             super::super::protocol::StoppedContinuity::default(),
         ));
+        let stopped_mode_settled = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref())));
@@ -368,6 +369,7 @@ impl LocalHandle {
             completed: completed.clone(),
             exited_recovery_queue: exited_recovery_queue.clone(),
             stopped_continuity: stopped_continuity.clone(),
+            stopped_mode_settled: stopped_mode_settled.clone(),
             draining: draining.clone(),
             failure: failure.clone(),
             worker: Mutex::new(None),
@@ -858,11 +860,28 @@ impl LocalHandle {
                 if matches!(
                     continuity,
                     super::super::protocol::StoppedContinuity::Antigravity(_)
+                        | super::super::protocol::StoppedContinuity::Codex(_)
                 ) {
                     *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
                 }
+                stopped_mode_settled
+                    .store(actor.adapter.permission_mode_settled(), Ordering::Release);
                 completed.store(native_closed && direct_closed, Ordering::Release);
                 if native_closed && direct_closed {
+                    if !parked
+                        && !matches!(
+                            actor.adapter.provider_metadata(),
+                            super::super::protocol::ProviderMetadata::Claude { .. }
+                        )
+                    {
+                        // Whether the chat can start again here depends on
+                        // that flag, so whoever read the exit without it
+                        // reads once more.
+                        let mut state = actor.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if state.error.is_some() {
+                            state.generation += 1;
+                        }
+                    }
                     // Completion can leave a detached daemon with no other
                     // event. Publish once after the ownership flag, even when
                     // its hidden observation was already consumed. Reuse the
@@ -1923,16 +1942,23 @@ impl LocalHandle {
         }
         retained.take();
         detached.take();
-        let generation = {
-            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.native_continuity = super::super::NativeContinuity::ReconnectOnly;
-            state.generation += 1;
-            state.generation
-        };
+        // The completed chat must already read as one no server is kept for.
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_continuity = super::super::NativeContinuity::ReconnectOnly;
         // A provider that outlived its worker might have consumed its queue.
         // Do not recover the actor's last unconfirmed copy of that input.
         self.0.completed.store(true, Ordering::Release);
         self.0.native_exit_pending.store(false, Ordering::Release);
+        // As after the worker's own exit: whoever read the chat before those
+        // flags reads it once more.
+        let generation = {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.generation += 1;
+            state.generation
+        };
         drop(detached);
         drop(retained);
         drop(worker);
@@ -1949,6 +1975,10 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub(super) fn stopped_mode_settled(&self) -> bool {
+        self.is_completed() && self.0.stopped_mode_settled.load(Ordering::Acquire)
     }
 
     pub(super) fn stopped_claude_settings(

@@ -160,6 +160,14 @@ pub fn before_background_work<T>(_: &T) -> bool {
     encoding_before(BACKGROUND_WORK)
 }
 
+/// A stopped chat's snapshot says whether the daemon can start its provider
+/// again in place. An older window goes on offering what it did.
+pub const STOPPED_RESUMES: u16 = 331;
+
+pub fn before_stopped_resumes<T>(_: &T) -> bool {
+    encoding_before(STOPPED_RESUMES)
+}
+
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.
 pub const ACP_REASONING_OBSERVATIONS: u16 = 220;
@@ -757,6 +765,7 @@ mod tests {
             unknown_turn_stopped_by_reader: true,
             compacting: true,
             plan_turn: Some(4),
+            resumes_after_stop: true,
             send_now: Some(SendNow::Requested),
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
@@ -803,6 +812,8 @@ mod tests {
             KEPT_SCHEDULES,
             PLAN_TURN - 1,
             PLAN_TURN,
+            STOPPED_RESUMES - 1,
+            STOPPED_RESUMES,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -831,6 +842,9 @@ mod tests {
             }
             if protocol < PLAN_TURN {
                 expected.plan_turn = None;
+            }
+            if protocol < STOPPED_RESUMES {
+                expected.resumes_after_stop = false;
             }
             // An older peer keeps offering images; the adapter refuses them
             // at Send as it did before.
@@ -861,9 +875,11 @@ mod tests {
         );
         json.as_object_mut().unwrap().remove("history");
         json.as_object_mut().unwrap().remove("plan_turn");
+        json.as_object_mut().unwrap().remove("resumes_after_stop");
         let legacy: Snapshot = serde_json::from_value(json).unwrap();
         assert_eq!(legacy.history, HistoryExtent::default());
         assert_eq!(legacy.plan_turn, None);
+        assert!(!legacy.resumes_after_stop);
     }
 
     /// A message already with the agent reaches a client that knows the

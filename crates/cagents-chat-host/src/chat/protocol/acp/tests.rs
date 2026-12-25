@@ -9218,6 +9218,41 @@ fn mode_choices(acp: &Acp) -> Vec<String> {
 }
 
 #[test]
+fn a_mode_choice_is_unsettled_until_it_is_answered() {
+    for profile in [&TEST_PROFILE, &antigravity::PROFILE] {
+        let mut acp = adapter(&[], None);
+        acp.profile = profile;
+        // The mode it was started for isn't confirmed either.
+        assert!(!acp.permission_mode_settled());
+        ready(&mut acp);
+        assert!(acp.permission_mode_settled());
+
+        let plan = acp
+            .command(Command::SetPermissionMode {
+                mode: "plan".into(),
+            })
+            .unwrap();
+        let plan = only_write(&plan).clone();
+        assert!(!acp.permission_mode_settled());
+        // Chosen while the first waits for its answer, so not sent yet.
+        let auto = acp
+            .command(Command::SetPermissionMode {
+                mode: "auto".into(),
+            })
+            .unwrap();
+        assert!(auto.writes.is_empty());
+        let refused = acp.receive(refusal(&plan, -32603, "No")).unwrap();
+        let auto = only_write(&refused).clone();
+        assert!(!acp.permission_mode_settled());
+        let mut options = agy_new()["configOptions"].clone();
+        options[2]["currentValue"] = json!("auto");
+        acp.receive(reply(&auto, json!({"configOptions": options})))
+            .unwrap();
+        assert!(acp.permission_mode_settled());
+    }
+}
+
+#[test]
 fn stopped_antigravity_ignores_early_mode_reports_and_refuses_unconfirmed_live_changes() {
     let mut acp = Acp::new(&antigravity::PROFILE);
     acp.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
@@ -9492,6 +9527,7 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
         ]
     );
     assert!(acp.take_restart().is_none());
+    assert!(acp.permission_mode_settled());
 
     // A running turn holds the change, and its working status says so.
     let running = prompt(&mut acp, "Keep going");
@@ -9504,9 +9540,11 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     assert!(waiting.events.iter().any(|event| matches!(event,
         Event::Status { busy: true, detail } if detail.contains("Always proceed when this turn ends"))));
     assert!(acp.take_restart().is_none());
+    assert!(!acp.permission_mode_settled());
     acp.receive(reply(&running, json!({"stopReason":"end_turn"})))
         .unwrap();
     let restart = acp.take_restart().unwrap().unwrap();
+    assert!(!restart.adapter.permission_mode_settled());
     assert!(acp.take_restart().is_none());
     let mut arguments = spec.arguments.clone();
     restart.apply(&mut arguments).unwrap();

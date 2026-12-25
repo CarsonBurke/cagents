@@ -1076,10 +1076,21 @@ impl Runtime {
     ///
     /// An update stops turns of its own accord, and what waits for it goes
     /// once it is done.
+    ///
+    /// A provider that stopped by itself leaves all of it to the reader,
+    /// whoever starts it again: only what was written since goes.
     pub(super) fn observe_stopped_followups(&mut self, snapshot: &Snapshot) {
         let waited = self.followups_stopped;
+        if snapshot.resumes_after_stop && !self.snapshot.resumes_after_stop {
+            // The turn this names ended with its provider.
+            self.followups_go = None;
+        }
         if self.followups.is_empty() {
             self.followups_stopped = false;
+        } else if (snapshot.resumes_after_stop || self.snapshot.resumes_after_stop)
+            && self.followups_go.is_none()
+        {
+            self.followups_stopped = true;
         } else if !snapshot.busy
             && (snapshot.unknown_turn_stopped_by_reader
                 || chat::turn_outcome::TurnOutcome::of(snapshot)
@@ -2110,6 +2121,7 @@ impl Runtime {
             followups_stopped: false,
             woken_for_followups: false,
             followups_go: None,
+            restarted_after_stop: false,
             stop_named: None,
             routed_chat: None,
             restored_wait: None,

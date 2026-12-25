@@ -1678,6 +1678,7 @@ pub(crate) fn retain_reader_fields(snapshot: &mut crate::chat::Snapshot) {
     take(&mut snapshot.queue_removals);
     take(&mut snapshot.send_now);
     take(&mut snapshot.compacting);
+    take(&mut snapshot.resumes_after_stop);
     take(&mut snapshot.branch_points);
     take(&mut snapshot.file_changes);
 }

@@ -660,7 +660,8 @@ impl Runtime {
     }
     /// Whether this card can ask its daemon to resume the stopped actor.
     /// Retained Claude communicates exit through its attachment. A failed
-    /// account or terminal handoff confirms the stop in its refusal.
+    /// account or terminal handoff confirms the stop in its refusal. Any other
+    /// provider that stopped by itself resumes only where its daemon says so.
     pub(in crate::app) fn resumes_in_place(&self) -> bool {
         self.session.proof.is_some()
             && !self.has_connected_saved_history(&self.snapshot)
@@ -669,6 +670,7 @@ impl Runtime {
                 || (self.connected()
                     && self.snapshot.exited
                     && (self.snapshot.provider_parked
+                        || self.snapshot.resumes_after_stop
                         || self.stopped_at_sign_in()
                         || self.session.native_continuity.is_retained_actor())))
     }

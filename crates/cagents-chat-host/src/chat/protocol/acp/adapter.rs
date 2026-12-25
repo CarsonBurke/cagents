@@ -518,6 +518,10 @@ impl Adapter for Acp {
         )
     }
 
+    fn permission_mode_settled(&self) -> bool {
+        self.was_ready && !self.mode_pending()
+    }
+
     fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
         self.permission_settings
             .as_ref()

@@ -48,11 +48,13 @@ pub(super) use upgrade::{
 };
 pub(super) mod codex_reconnect;
 mod console_relaunch;
+mod crashed;
 mod stopped_login;
 pub(super) use console_relaunch::{
     checkpoint as console_checkpoint, end_unpaired as end_unpaired_console, matched_cli,
     require_ended as require_console_ended,
 };
+pub(in crate::host) use crashed::{CrashResume, crash_resume};
 #[cfg(test)]
 pub(super) mod console_relaunch_tests;
 #[cfg(test)]
@@ -1286,9 +1288,12 @@ fn current_session_snapshot(
     handle: Handle,
     execution_instance: uuid::Uuid,
 ) -> Result<ServerResponse, ProtocolError> {
-    let response =
+    let mut response =
         installed_session_snapshot(&host.services().sandbox_approvals(), &session, &handle)
             .map_err(retryable_unavailable)?;
+    if let ServerResponse::ChatAttached { snapshot, .. } = &mut response {
+        crashed::tell(host, session.id, &handle, snapshot);
+    }
     if host.shutting_down() {
         return Err(retryable_unavailable(
             "Native attachment changed while its exact snapshot was loading",
@@ -2344,7 +2349,7 @@ fn publication_refusal(
     proof: &HostSessionProof,
     reservation_id: TerminalId,
     reservation: &Session,
-    replacing_login: Option<&CloseTarget>,
+    replacing_failed: Option<&CloseTarget>,
 ) -> Option<ProtocolError> {
     const MESSAGE: &str = "Native startup ownership changed before attachment publication";
     let transient = state.shutting_down()
@@ -2352,7 +2357,7 @@ fn publication_refusal(
         || state.proof() != proof
         || state.chats.get(&session.id).is_some_and(|current| {
             current.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(current))
+                && !replacing_failed.is_some_and(|owner| owner.replaces_completed(current))
         });
     if transient {
         Some(retryable_unavailable(MESSAGE))
@@ -3431,8 +3436,21 @@ pub(super) fn read_presentation(
     let response = handle
         .presentation_wire(chat_id, plan.actor_after())
         .map_err(read_failure)?;
-    let (response, applied) =
+    let (mut response, applied) =
         super::sandbox_approvals::SandboxApprovals::apply_to_response(&plan, response);
+    // A chat another process runs isn't reopened this way.
+    if let crate::terminal_ipc::PreparedResponse::Decoded(response) = &mut response {
+        match response {
+            ServerResponse::ChatSnapshot {
+                snapshot: Some(snapshot),
+                ..
+            } => crashed::tell(host, chat_id, &handle, snapshot),
+            ServerResponse::ChatUpdate { update, .. } => {
+                crashed::tell(host, chat_id, &handle, &mut update.metadata);
+            }
+            _ => {}
+        }
+    }
     // A close, detach, replacement actor, or visibility change during
     // hydration must not publish data under the old attachment.
     require_current_read_attachment(

@@ -789,6 +789,9 @@ struct Inner {
     completed: Arc<AtomicBool>,
     exited_recovery_queue: Arc<Mutex<Option<Arc<[super::QueuedMessage]>>>>,
     stopped_continuity: Arc<Mutex<super::protocol::StoppedContinuity>>,
+    /// [`super::protocol::Adapter::permission_mode_settled`] as the provider
+    /// stopped.
+    stopped_mode_settled: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,

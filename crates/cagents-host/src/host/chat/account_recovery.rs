@@ -247,8 +247,7 @@ impl MovingChat {
                         source: source.clone(),
                         execution: ResumeExecution::Stopped(self.original.instance),
                         permission_mode: None,
-                        login_refusal: false,
-                        parked_settings: None,
+                        basis: ResumeBasis::Closed,
                         pane: None,
                     },
                 );
@@ -291,18 +290,63 @@ pub(in crate::host) struct DirectResume {
     pub(super) execution: ResumeExecution,
     /// The last policy confirmed by the stopped ACP provider, when known.
     pub(super) permission_mode: Option<String>,
-    pub(super) login_refusal: bool,
-    pub(super) parked_settings: Option<ParkedSettings>,
+    pub(super) basis: ResumeBasis,
     pub(super) pane: Option<crate::terminal_ipc::PaneResumeOrigin>,
 }
 
+/// Why the provider of a chat to reopen isn't running, which decides what its
+/// next one must take over from it.
 #[derive(Clone)]
-pub(super) struct ParkedSettings {
+pub(super) enum ResumeBasis {
+    /// cagents closed it, for a switch that then didn't happen.
+    Closed,
+    /// It stopped because it needs a sign-in.
+    SignIn,
+    /// cagents paused it while it was idle.
+    Parked(ModelSettings),
+    /// It stopped by itself.
+    Crashed {
+        settings: ModelSettings,
+        /// It was already started again since, and finished no turn.
+        repeated: bool,
+    },
+}
+
+impl DirectResume {
+    pub(super) fn signs_in(&self) -> bool {
+        matches!(self.basis, ResumeBasis::SignIn)
+    }
+
+    pub(super) fn crashed(&self) -> bool {
+        matches!(self.basis, ResumeBasis::Crashed { .. })
+    }
+
+    /// Whether the stopped chat keeps a failure, and so still counts as at
+    /// work until its replacement takes over.
+    pub(super) fn replaces_failed(&self) -> bool {
+        self.signs_in() || self.crashed()
+    }
+
+    /// Whether the next provider goes on with what the stopped one ran under.
+    pub(super) fn restores_stopped(&self) -> bool {
+        !matches!(self.basis, ResumeBasis::Closed)
+    }
+
+    pub(super) fn settings(&self) -> Option<&ModelSettings> {
+        match &self.basis {
+            ResumeBasis::Parked(settings) | ResumeBasis::Crashed { settings, .. } => Some(settings),
+            ResumeBasis::Closed | ResumeBasis::SignIn => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ModelSettings {
     pub(super) model: Option<String>,
     pub(super) reasoning: Option<String>,
 }
 
-impl ParkedSettings {
+impl ModelSettings {
     pub(super) fn matches(&self, snapshot: &chat::Snapshot) -> bool {
         self.model
             .as_ref()
@@ -711,31 +755,37 @@ pub(in crate::host) fn resume_direct(
             .filter(|resume| {
                 direct_resume_source_matches(&resume.source, &source)
                     && resume.execution == execution
+                    // Whether a crashed chat can start again is judged anew
+                    // each time; its entry only counts what was tried.
+                    && !(resume.crashed() && matches!(execution, ResumeExecution::Stopped(_)))
             })
             .cloned()
             .or_else(|| stopped_login::candidate(&state, &source))
             .or_else(|| parked_direct_resume(&state, &source))
-            .ok_or_else(changed)?;
+            .or_else(|| crashed::candidate(&state, &source))
+            .ok_or_else(|| {
+                crashed::refusal(&state, &source).map_or_else(changed, retryable_unavailable)
+            })?;
         let current = record.current_session();
         let mut expected = source.clone();
         // A resumed actor can learn its own continuity after it starts.
         expected.native_continuity = current.native_continuity.clone();
         let confirmed = record.handle().confirmed_session_id();
-        if resume.login_refusal
+        if resume.signs_in()
             && matches!(execution, ResumeExecution::Reopened(_))
             && source.launch.session_id.is_none()
         {
             expected.launch.session_id = confirmed.clone();
         }
         let matching_identity = confirmed == expected.launch.session_id
-            || (resume.login_refusal
+            || (resume.signs_in()
                 && matches!(execution, ResumeExecution::Stopped(_))
                 && confirmed.is_none());
         if expected != current
             || !source.has_valid_native_continuity()
             || !matching_identity
-            || (!resume.login_refusal && source.launch.session_id.is_none())
-            || ((resume.login_refusal || resume.permission_mode.is_none())
+            || (!resume.signs_in() && source.launch.session_id.is_none())
+            || ((resume.replaces_failed() || resume.permission_mode.is_none())
                 && (source.terminal.is_some() || record.paired_terminal.is_some()))
             || record.returning_terminal()
             || record.handle().actor_identity().is_some()
@@ -743,10 +793,7 @@ pub(in crate::host) fn resume_direct(
         {
             return Err(changed());
         }
-        if !resume.login_refusal
-            && resume.parked_settings.is_none()
-            && resume.permission_mode.is_some()
-        {
+        if !resume.restores_stopped() && resume.permission_mode.is_some() {
             // A converted Muse pane still names its old terminal. Keep that
             // exact, stopped alias so the pane and queued input keep their ID.
             paired_close::Owners::capture(&state, record)?
@@ -917,8 +964,7 @@ pub(super) fn parked_direct_resume(state: &HostState, source: &Session) -> Optio
         source: source.clone(),
         execution: ResumeExecution::Stopped(record.execution_instance()),
         permission_mode,
-        login_refusal: false,
-        parked_settings: Some(ParkedSettings { model, reasoning }),
+        basis: ResumeBasis::Parked(ModelSettings { model, reasoning }),
         pane: None,
     })
 }

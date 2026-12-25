@@ -181,6 +181,11 @@ impl Runtime {
     ) -> Stopped {
         let snapshot = &self.snapshot;
         let provider = self.session.launch.provider.label();
+        let kept = if self.has_unsent_words_or_attachments() {
+            "The chat and your draft are kept."
+        } else {
+            "The chat is kept."
+        };
         let unresumable = fresh_available;
         let saved_history = self.has_connected_saved_history(snapshot);
         let enabled = self.offer_enabled(transitioning, saved_history);
@@ -236,7 +241,7 @@ impl Runtime {
                         format!("{provider} stopped. Send a message to continue.")
                     }
                     Some(chat::ReadOnlyReason::NOT_STARTED) | None => {
-                        format!("{provider} stopped. The chat and your draft are kept.")
+                        format!("{provider} stopped. {kept}")
                     }
                     Some(reason) => chat::ReadOnlyReason::from(reason).into(),
                 },
@@ -262,7 +267,7 @@ impl Runtime {
                 guidance: if resuming {
                     format!("Starting {provider} again on this chat…")
                 } else if self.resume_failed && !unresumable {
-                    format!("{provider} did not start again. The chat and your draft are kept.")
+                    format!("{provider} did not start again. {kept}")
                 } else if unresumable {
                     format!(
                         "{provider} stopped before the saved chat loaded. {}",
@@ -272,8 +277,10 @@ impl Runtime {
                     format!("{provider} paused while idle. Send a message to resume.")
                 } else if self.can_send_after_idle_resume() {
                     format!("{provider} stopped. Send a message to continue.")
+                } else if self.restarted_after_stop && snapshot.resumes_after_stop {
+                    format!("{provider} stopped again. {kept}")
                 } else {
-                    format!("{provider} stopped. The chat and your draft are kept.")
+                    format!("{provider} stopped. {kept}")
                 },
                 primary: Some((
                     if resuming {
@@ -323,10 +330,15 @@ impl Runtime {
             });
             return Stopped {
                 guidance: if ended {
-                    format!("{provider} stopped. The chat and your draft are kept.")
+                    format!("{provider} stopped. {kept}")
                 } else {
+                    let place = if self.session.terminal.is_some() {
+                        " in its terminal"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "This chat lost its link to the {provider} session, which may still be running in its terminal. Your draft is kept."
+                        "This chat lost its link to the {provider} session, which may still be running{place}. Your draft is kept."
                     )
                 },
                 primary: Some(("Reconnect", Press::Reconnect, enabled)),
@@ -982,10 +994,7 @@ mod tests {
             let runtime = chat_runtime_mut(&mut app, card);
             Arc::make_mut(&mut runtime.snapshot).error = Some(error);
             let stopped = runtime.stopped(false, false);
-            assert_eq!(
-                stopped.guidance,
-                "Codex stopped. The chat and your draft are kept."
-            );
+            assert_eq!(stopped.guidance, "Codex stopped. The chat is kept.");
             assert_eq!(stopped.primary, Some(("Reconnect", Press::Reconnect, true)));
         }
     }

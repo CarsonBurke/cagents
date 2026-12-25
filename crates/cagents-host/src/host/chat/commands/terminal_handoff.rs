@@ -150,6 +150,7 @@ pub(super) fn return_terminal(
             .get(&chat_id)
             .is_some_and(|resume| {
                 resume.permission_mode.is_some()
+                    && !resume.crashed()
                     && resume.execution == ResumeExecution::Stopped(record.execution_instance())
             })
         {
@@ -304,8 +305,7 @@ pub(super) fn return_terminal(
                     source: record.current_session(),
                     execution: ResumeExecution::Stopped(owners.target.instance),
                     permission_mode: Some(mode.clone()),
-                    login_refusal: false,
-                    parked_settings: None,
+                    basis: ResumeBasis::Closed,
                     pane: None,
                 });
             let can_resume = resume.is_some();

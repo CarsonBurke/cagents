@@ -308,6 +308,11 @@ impl Codex {
                     step.events.push(Event::Capabilities(self.capabilities()));
                     return Ok(step);
                 }
+                // A server too old to keep a queue left nothing in it.
+                if matches!(pending, Pending::LeftQueue) && confirmed::keeps_no_queue(error) {
+                    self.attach_thread(&mut step)?;
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::Skills) {
                     // An app-server without a skills catalog answers with an
                     // error, and a composer that offers no completions is not
@@ -379,7 +384,13 @@ impl Codex {
                         detail: chat::TURN_FAILED.into(),
                     });
                 }
-                let fatal = matches!(pending, Pending::Initialize | Pending::Attach { .. });
+                let fatal = matches!(
+                    pending,
+                    Pending::Initialize
+                        | Pending::LeftQueue
+                        | Pending::LeftQueueDelete
+                        | Pending::Attach { .. }
+                );
                 let message = format!(
                     "{}{}",
                     if matches!(pending, Pending::StopChild(_)) {
@@ -392,6 +403,12 @@ impl Codex {
                         .map(str::to_owned)
                         .unwrap_or_else(|| error.to_string())
                 );
+                let message = if matches!(pending, Pending::Attach { .. }) && self.restore.is_some()
+                {
+                    confirmed::resume_refused(&message)
+                } else {
+                    message
+                };
                 if let Some(request) = prompt {
                     step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
                         request,
@@ -482,37 +499,21 @@ impl Codex {
                     self.server_identity = identity;
                     step.writes
                         .push(json!({"method":"initialized","params":{}}));
-                    let pending = Pending::Attach {
-                        renamed: None,
-                        source_order: self.next_id.saturating_add(1),
-                    };
-                    let (method, mut params) = if self.thread.is_some() {
-                        (
-                            "thread/resume",
-                            json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}),
-                        )
+                    if self.restore.is_some() {
+                        self.list_left_queue(&mut step)?;
                     } else {
-                        ("thread/start", self.start.clone())
-                    };
-                    if let Some(projects) = &self.projects {
-                        params["config"]["projects"] = projects.clone();
+                        self.attach_thread(&mut step)?;
                     }
-                    self.call(&mut step, method, params, pending)?;
-                    self.call(
-                        &mut step,
-                        "model/list",
-                        json!({"limit":100}),
-                        Pending::Models,
-                    )?;
-                    // Configuration layers - the home's, the project's,
-                    // profiles and overrides - are Codex's to resolve.
-                    self.call(
-                        &mut step,
-                        "config/read",
-                        json!({"includeLayers":false,"cwd":self.cwd}),
-                        Pending::Config,
-                    )?;
-                    self.skills(&mut step)?;
+                }
+                Pending::LeftQueue => self.empty_left_queue(result, &mut step)?,
+                Pending::LeftQueueDelete => {
+                    if !self
+                        .pending
+                        .values()
+                        .any(|pending| matches!(pending, Pending::LeftQueueDelete))
+                    {
+                        self.list_left_queue(&mut step)?;
+                    }
                 }
                 Pending::Attach {
                     renamed,
@@ -526,6 +527,10 @@ impl Codex {
                                 .into(),
                         );
                     }
+                    if let Some(restore) = self.restore.take() {
+                        restore.check(result)?;
+                    }
+                    self.confirmed_policy.attached(result);
                     let fresh = self.thread.is_none();
                     if fresh {
                         self.cursor = None;
@@ -613,6 +618,8 @@ impl Codex {
                 }
                 Pending::Config => {
                     let config = &result["config"];
+                    let trusts_project = self.trusts_project();
+                    self.confirmed_policy.config_read(result, trusts_project);
                     let token_budget = &config["features"]["token_budget"];
                     self.context_config = ContextConfig {
                         // A limit scoped to what grows after the carried
@@ -1317,6 +1324,14 @@ impl Codex {
                     }
                 }
                 Pending::PermissionMode { mode } => {
+                    // An earlier change's reply says nothing of a later one.
+                    if !self
+                        .pending
+                        .values()
+                        .any(|pending| matches!(pending, Pending::PermissionMode { .. }))
+                    {
+                        self.confirmed_policy.accepted();
+                    }
                     // The report may have come first. With another choice
                     // still unreported, the mode shown may not be the last.
                     if self.mode_unreported.is_some()
@@ -1541,6 +1556,7 @@ impl Codex {
             }
             "thread/settings/updated" => {
                 let settings = &params["threadSettings"];
+                self.confirmed_policy.updated(settings);
                 if self.idle_retirement.policy_confirmed() {
                     self.idle_retirement.observe_settings(settings);
                 }

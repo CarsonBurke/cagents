@@ -4442,6 +4442,9 @@ pub(super) struct Runtime {
     /// The turn whose end sends what is held here even if it is stopped: the
     /// reader stopped it here, or wrote what is held after it was stopped.
     pub(super) followups_go: Option<u64>,
+    /// Whether this conversation's provider stopped by itself and was started
+    /// again, and hasn't finished a turn since.
+    pub(super) restarted_after_stop: bool,
     /// The turn on screen as the last Stop said what it was for, and whether
     /// that Stop came late: see [`Self::name_seen_turn`].
     pub(super) stop_named: Option<(u64, bool)>,
