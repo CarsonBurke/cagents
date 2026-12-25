@@ -25,6 +25,8 @@ pub struct PullRequestBranch {
     pub line: Option<String>,
     /// `line` for a base other than `base`, which the count in it is about.
     pub uncounted: Option<String>,
+    /// The remote was asked what it has, and didn't say.
+    pub unanswered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -67,10 +69,6 @@ struct Destination {
     at: Option<Oid>,
     /// It is the repository the pull request goes to.
     same: bool,
-    /// It is, or may be under another name. A renamed repository still takes
-    /// what is pushed to its old address, so only a remote with the name the
-    /// pull request goes by shows that this one, of someone else, is a fork.
-    may_be_same: bool,
     /// The repository as the address names it, for the person.
     shown: String,
     head: String,
@@ -161,6 +159,8 @@ pub fn read_pull_request_branch(
                 commit: commit.clone(),
             })?
             .into_push_preview()?;
+            found.unanswered =
+                preview.address.is_some() && preview.branch == RemoteBranch::Unanswered;
             destination(
                 &snapshot,
                 repository,
@@ -233,16 +233,15 @@ pub fn read_pull_request_branch(
         .filter_map(|head| remote_branch(&snapshot.remotes, head))
         .map(|(_, branch)| branch)
         .collect();
-    if to.may_be_same
-        && (defaults.contains(&to.branch) || matches!(to.branch.as_str(), "main" | "master"))
-    {
+    // Also not a fork's: a repository that was renamed or transferred still
+    // takes what is pushed to its old address, and looks like one.
+    if defaults.contains(&to.branch) || matches!(to.branch.as_str(), "main" | "master") {
         let why = if to.same {
             "it is the branch work lands on".to_owned()
         } else {
             format!(
-                "{} may be another name of {}/{}, where work may land on {}. If it is a fork, \
-                 push it in Changes first",
-                to.shown, repository.owner, repository.name, to.branch
+                "work may land on it. If {} is your fork, push it in Changes first",
+                to.shown
             )
         };
         return Ok(found.kept(name, &why));
@@ -261,13 +260,11 @@ pub fn read_pull_request_branch(
             );
             return Ok(found.kept(name, &why));
         }
-        // The first branch a repository gets becomes its default.
-        if to.may_be_same
-            && !snapshot
-                .remote_refs
-                .iter()
-                .any(|known| known.remote == to.remote)
-        {
+        // The first branch a repository gets becomes its default. A fork that
+        // wasn't fetched yet has its parent's.
+        if !snapshot.remote_refs.iter().any(|known| {
+            known.remote == to.remote || listed.as_deref() == Some(known.remote.as_str())
+        }) {
             let why = format!(
                 "no branch of {} is known here. Publish its main branch from Changes first, or \
                  fetch",
@@ -301,7 +298,7 @@ pub fn read_pull_request_branch(
         }
         Some(ahead) if ahead.merge_base == *at => {
             // A branch GitHub lacks can't be its default; one it has can.
-            if to.may_be_same && defaults.is_empty() {
+            if defaults.is_empty() {
                 return Ok(found.kept(
                     name,
                     "cagents can't tell whether it is the branch work lands on. Push it in \
@@ -377,6 +374,13 @@ fn destination(
     if !same && key.authority() != repository.authority() {
         return Err(elsewhere);
     }
+    // gh takes the only remote for the repository, under the name it has now,
+    // unless the person chose a fork's parent, which gh notes as its name.
+    let renamed = listed.is_none()
+        && !preview.elsewhere
+        && matches!(snapshot.remotes.as_slice(), [only]
+            if only.gh_resolved.as_deref().is_none_or(|chosen| chosen == "base"));
+    let same = same || renamed;
     let at = match preview.branch {
         _ if gone => None,
         RemoteBranch::Tracked => snapshot
@@ -390,7 +394,6 @@ fn destination(
             return Err(format!("{remote} didn't say whether it has this branch"));
         }
     };
-    let may_be_same = same || listed.is_none() || key.owner.eq_ignore_ascii_case(&repository.owner);
     let head = if same {
         branch.clone()
     } else {
@@ -402,7 +405,6 @@ fn destination(
         address,
         at,
         same,
-        may_be_same,
         shown: format!("{}/{}", key.owner, key.name),
         head,
     })

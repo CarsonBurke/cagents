@@ -55,6 +55,7 @@ fn found(sends: Sends, line: Option<&str>) -> PullRequestBranch {
         sends,
         line: line.map(str::to_owned),
         uncounted: None,
+        unanswered: false,
     }
 }
 
@@ -364,8 +365,34 @@ fn a_branch_with_nothing_to_send_is_read_again_before_it_is_used() {
             cause: "gone".into(),
         })
     );
+    let silent = PullRequestBranch {
+        unanswered: true,
+        ..found(Sends::Nothing, kept)
+    };
+    assert_eq!(
+        open(&app).check().unwrap().compare(Ok(silent)),
+        Err(PullRequestNotSent::BranchUnread {
+            branch: "topic".into(),
+            cause: "This doesn't publish topic.".into(),
+        }),
+        "no answer isn't a change"
+    );
     drop(app.update(Message::PullRequestHeadChanged("other".into())));
     assert_eq!(open(&app).check(), None, "what is read isn't about it");
+}
+
+#[tokio::test]
+async fn a_failed_push_or_check_never_asks_github() {
+    // There is no such checkout, so neither gets anywhere.
+    let pushed = publish(push(), "topic".into()).await;
+    let (mut app, _) = opened();
+    answer(&mut app, Ok(found(Sends::Nothing, None)));
+    let checked = open(&app).check().unwrap().run().await;
+    for ready in [pushed, checked] {
+        let stopped = ready.clone().expect_err("no checkout");
+        let result = pull_request_cards::create_once(ready, || panic!("GitHub was asked")).await;
+        assert_eq!(result, Err(stopped));
+    }
 }
 
 /// `dialog`'s current submission failing after its branch was pushed.

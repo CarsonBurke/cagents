@@ -239,6 +239,10 @@ impl BranchCheck {
         match now {
             Ok(now) if now.sends == Sends::Nothing && now.line.is_none() => Ok(()),
             Ok(now) if now.sends == self.sends && now.line == self.line => Ok(()),
+            Ok(now) if now.unanswered => Err(PullRequestNotSent::BranchUnread {
+                branch,
+                cause: now.line.unwrap_or_default(),
+            }),
             Ok(_) => Err(PullRequestNotSent::BranchChanged { branch }),
             Err(cause) => Err(PullRequestNotSent::BranchUnread { branch, cause }),
         }

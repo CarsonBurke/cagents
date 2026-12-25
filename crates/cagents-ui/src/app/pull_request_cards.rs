@@ -754,19 +754,14 @@ impl Cagents {
                 (None, None) => Ok(()),
             };
             let published = publishes && ready.is_ok();
-            let result = match ready {
-                Ok(()) => joined_creation(
-                    tokio::task::spawn_blocking(move || match device_request {
-                        Some(device_request) => device_github::create_on_device(device_request),
-                        // gh never ran: every failure after it starts is an outcome.
-                        None => GitHubService::system("gh")
-                            .create(&request, &CancellationToken::default())
-                            .map_err(|error| PullRequestNotSent::Refused(error.to_string())),
-                    })
-                    .await,
-                ),
-                Err(not_sent) => Err(not_sent),
-            };
+            let result = create_once(ready, move || match device_request {
+                Some(device_request) => device_github::create_on_device(device_request),
+                // gh never ran: every failure after it starts is an outcome.
+                None => GitHubService::system("gh")
+                    .create(&request, &CancellationToken::default())
+                    .map_err(|error| PullRequestNotSent::Refused(error.to_string())),
+            })
+            .await;
             Message::PullRequestCreated {
                 dialog: Box::new(dialog),
                 generation,
@@ -1028,6 +1023,16 @@ pub(super) fn though_published(branch: &str, mut notice: TransientNotice) -> Tra
     notice.message =
         format!("{branch} is on GitHub now, but the pull request wasn't created. {why}");
     notice
+}
+
+/// Runs `create` once its branch is `ready`: a push that failed, or a branch
+/// that may have more to send, ends it before GitHub is asked.
+pub(super) async fn create_once(
+    ready: Result<(), PullRequestNotSent>,
+    create: impl FnOnce() -> Result<PullRequestCreationOutcome, PullRequestNotSent> + Send + 'static,
+) -> Result<PullRequestCreationOutcome, PullRequestNotSent> {
+    ready?;
+    joined_creation(tokio::task::spawn_blocking(create).await)
 }
 
 /// The creator's result once its worker is joined. A worker that panicked

@@ -239,36 +239,41 @@ fn a_renamed_repository_s_own_branches_are_never_pushed() {
     fixture.online(&["push", "--set-upstream", "origin", "develop"]);
     fixture.git(&["remote", "set-head", "origin", "develop"]);
     commit(&fixture.work, "develops");
-    let assert_kept = |name: &str, old: &str| {
-        fixture.git(&["checkout", name]);
-        let why = format!(
-            "{old} may be another name of o/r, where work may land on {name}. If it is a fork, \
-             push it in Changes first"
-        );
-        fixture.assert_kept(name, &why);
+    let assert_kept = |old: &str, why: &str| {
+        fixture.address("origin", &format!("https://github.com/{old}"));
+        for name in ["main", "develop"] {
+            fixture.git(&["checkout", name]);
+            fixture.assert_kept(name, why);
+        }
     };
     for old in ["o/old", "me/r"] {
-        fixture.address("origin", &format!("https://github.com/{old}"));
-        assert_kept("main", old);
-        assert_kept("develop", old);
+        assert_kept(old, "it is the branch work lands on");
     }
-
-    // Its own branches still go there.
-    fixture.address("origin", "https://github.com/o/old");
-    fixture.git(&["checkout", "--no-track", "-b", "topic", "origin/develop"]);
-    commit(&fixture.work, "one");
-    let found = fixture.read("topic");
-    assert_eq!(found.head, "o:topic");
-    assert_eq!(
-        found.line.as_deref(),
-        Some("topic isn't on GitHub yet. This publishes its 1 commit to o/old first.")
-    );
-    published(found);
-
-    // Both names here don't make one of them a fork.
+    // With both names here, the old one looks like a fork.
     fixture.git(&["remote", "add", "renamed", REPOSITORY]);
-    assert_kept("main", "o/old");
-    assert_kept("develop", "o/old");
+    for old in ["o/old", "me/r"] {
+        let why = format!("work may land on it. If {old} is your fork, push it in Changes first");
+        assert_kept(old, &why);
+    }
+}
+
+#[test]
+fn the_only_remote_is_the_repository_unless_a_fork_s_parent_was_chosen() {
+    let fixture = Fixture::topic(&["one"]);
+    fixture.address("origin", "https://github.com/me/r");
+    let line = "topic isn't on GitHub yet. This publishes its 1 commit to me/r first.";
+    let assert_head = |head: &str| {
+        let found = fixture.read("topic");
+        assert_eq!(found.head, head);
+        assert_eq!(found.line.as_deref(), Some(line));
+        published(found);
+    };
+    assert_head("topic");
+    // As `gh repo set-default` notes it.
+    fixture.git(&["config", "remote.origin.gh-resolved", "base"]);
+    assert_head("topic");
+    fixture.git(&["config", "remote.origin.gh-resolved", "o/r"]);
+    assert_head("me:topic");
 }
 
 #[test]
@@ -328,16 +333,19 @@ fn a_fork_is_published_to_and_the_base_is_its_parent_s() {
     fixture.address("upstream", REPOSITORY);
     fixture.address("origin", "https://github.com/me/r");
     commit(&fixture.work, "ahead");
+    fixture.assert_kept(
+        "main",
+        "work may land on it. If me/r is your fork, push it in Changes first",
+    );
+    // Once it was, it is as good as any other.
+    fixture.online(&["push", "origin", "main"]);
+    fixture.address("origin", "https://github.com/me/r");
     let found = fixture.read("main");
     assert_eq!(
         (found.head.as_str(), found.base.as_str()),
         ("me:main", "main")
     );
-    assert_eq!(
-        found.line.as_deref(),
-        Some("GitHub doesn't have the newest commits of main. This pushes 1 commit to me/r first.")
-    );
-    pushed(found);
+    assert_eq!((found.sends, found.line), (Sends::Nothing, None));
 
     fixture.git(&["checkout", "--no-track", "-b", "topic", "upstream/main"]);
     commit(&fixture.work, "one");
@@ -350,6 +358,16 @@ fn a_fork_is_published_to_and_the_base_is_its_parent_s() {
         found.line.as_deref(),
         Some("topic isn't on GitHub yet. This publishes its 1 commit to me/r first.")
     );
+    published(found);
+}
+
+#[test]
+fn a_fork_that_was_not_fetched_yet_is_published_to() {
+    let fixture = Fixture::topic(&["one"]);
+    fixture.git(&["remote", "add", "fork", "https://github.com/me/r"]);
+    fixture.git(&["config", "remote.pushDefault", "fork"]);
+    let found = fixture.read("topic");
+    assert_eq!(found.head, "me:topic");
     published(found);
 }
 
@@ -374,6 +392,7 @@ fn a_fork_that_is_only_pushed_to_is_named_too() {
         ..preview
     };
     let found = fixture.read_as("topic", false, Some(&silent));
+    assert!(found.unanswered);
     assert_eq!(found.sends, Sends::Nothing);
     assert_eq!(
         found.line.as_deref(),
