@@ -25376,9 +25376,7 @@ fn reopen_with(
         SavedQueue {
             host: Some(daemon_proof(queue_daemon)),
             messages: waiting,
-            stopped: false,
-            returning: Vec::new(),
-            restored: None,
+            ..SavedQueue::default()
         },
     );
     let target = chat_runtime_attempt(&app, card);
@@ -25705,9 +25703,7 @@ fn a_provider_queue_is_saved_while_it_holds_messages() {
         Some(&SavedQueue {
             host: Some(daemon_proof("fixture")),
             messages: saved_queue(),
-            stopped: false,
-            returning: Vec::new(),
-            restored: None,
+            ..SavedQueue::default()
         })
     );
     // The provider's next publication is saved when it arrives.

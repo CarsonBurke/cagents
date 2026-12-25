@@ -576,3 +576,65 @@ fn a_remote_service_that_leaves_is_waited_for() {
         assert_eq!(chat.runtime().is_waited_for(), leaves);
     }
 }
+
+/// A provider that ran in its service took its queue with it, though the next
+/// one goes by the same proof: what it held is the reader's again. One in a
+/// process of its own still has it.
+#[test]
+fn a_queue_comes_back_only_from_a_provider_that_ended() {
+    for (continuity, listed, back) in [
+        (NativeContinuity::ReconnectOnly, false, true),
+        (RETAINED, true, false),
+        (RETAINED, false, false),
+    ] {
+        let mut chat = Chat::with(continuity);
+        let queued = vec![provider_message("q-1", "And the docs")];
+        chat.publish(|snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+            snapshot.queued_messages = queued.clone();
+        });
+        let saved = chat.app.chat_waiting_to_save(chat.card);
+        assert_eq!(saved.turn, Some(DaemonTurn::FIRST));
+        chat.service_goes(Fate::NotTaken, true);
+        chat.is_back(|snapshot| {
+            if !listed {
+                snapshot.busy = false;
+                snapshot.queued_messages.clear();
+            }
+        });
+        let runtime = chat.runtime();
+        let draft = if back { "And the docs" } else { "" };
+        assert_eq!(runtime.composer.text().trim(), draft);
+        assert_eq!(runtime.restored_waiting.is_some(), back);
+        assert_eq!(!runtime.snapshot.queued_messages.is_empty(), listed);
+        assert!(runtime.commands.is_idle());
+    }
+}
+
+/// The same for a queue an earlier window saved.
+#[test]
+fn a_saved_queue_comes_back_when_its_service_was_replaced() {
+    for (turns, continuity, back) in [
+        (1, NativeContinuity::ReconnectOnly, true),
+        (0, NativeContinuity::ReconnectOnly, false),
+        (1, RETAINED, false),
+    ] {
+        let mut chat = Chat::with(continuity);
+        chat.publish(|snapshot| {
+            snapshot.queued_messages = vec![provider_message("q-1", "And the docs")];
+        });
+        let saved = chat.app.chat_waiting_to_save(chat.card);
+        chat.publish(|snapshot| snapshot.queued_messages.clear());
+        chat.service_goes(Fate::NotTaken, true);
+        // Another window's provider listed it to that one alone.
+        chat.app.chat_ui.waiting.insert(chat.card, saved);
+        make_attempt(&mut chat.app, chat.card);
+        for _ in 0..turns {
+            chat.turn = chat.turn.next();
+        }
+        chat.connects(|_| {});
+        let draft = if back { "And the docs" } else { "" };
+        assert_eq!(chat.runtime().composer.text().trim(), draft);
+    }
+}

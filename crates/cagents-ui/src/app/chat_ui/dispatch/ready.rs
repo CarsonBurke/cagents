@@ -391,6 +391,7 @@ impl Cagents {
                 // is held nowhere now, and comes back with the reopened
                 // conversation unless the conversation shows it arrived.
                 let stopped_in_place = saved.stopped && attempt.session.id == session.id;
+                let saved_turn = saved.turn;
                 let (mut waiting, stopped) = if saved.stopped {
                     (Vec::new(), saved.messages)
                 } else if saved.host.is_some() && saved.host == attempt.session.proof {
@@ -405,31 +406,36 @@ impl Cagents {
                 handle.take_observed();
                 let visible =
                     self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
+                // One daemon goes on from another under the same proof, by its
+                // turn. Only a provider in a process of its own lives on.
+                let turn = handle.run().turn;
+                let retained = attempt.session.native_continuity.retains_provider()
+                    && session.native_continuity.retains_provider();
+                let runs_on = |last: Option<crate::model::DaemonTurn>| {
+                    retained || (!other_daemon && last.is_none_or(|last| Some(last) == turn))
+                };
                 let mut keeps_place = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     // A provider that ended took its queue with it,
                     // whichever daemon starts the next one.
                     let previous = runtime.latest_snapshot();
-                    let ended =
-                        previous.exited || runtime.resume_failed || resumed_source.is_some();
-                    // One daemon goes on from another under the same proof, by
-                    // its turn. Only a provider in a process of its own lives
-                    // on, and one started in its place counts its turns anew.
-                    let provider_ran_on = !ended
-                        && if attempt.session.native_continuity.retains_provider()
-                            && session.native_continuity.retains_provider()
-                        {
-                            !snapshot.ready || snapshot.turn_generation >= previous.turn_generation
-                        } else {
-                            let last = runtime.handle().and_then(|handle| handle.run().turn);
-                            !other_daemon && last.is_none_or(|last| Some(last) == handle.run().turn)
-                        };
+                    let last = runtime
+                        .handle()
+                        .map_or(saved_turn, |handle| handle.run().turn);
+                    let provider_ran_on = !previous.exited
+                        && !runtime.resume_failed
+                        && resumed_source.is_none()
+                        && runs_on(last)
+                        // One started in its place counts its turns anew.
+                        && !(retained
+                            && snapshot.ready
+                            && snapshot.turn_generation < previous.turn_generation);
                     // What went over the lost connection goes again, where the
                     // chat can tell what it has.
                     let goes_again = runtime.is_waited_for()
                         || runtime.commands.has_put_off()
                         || runtime.commands.awaits_chat();
-                    if ended || other_daemon {
+                    if other_daemon || !provider_ran_on {
                         runtime.end_recalls(&previous);
                         for message in runtime.waiting_messages_in(&previous) {
                             if !waiting.iter().any(|saved| saved.id == message.id) {
@@ -569,7 +575,7 @@ impl Cagents {
                     self.sync_decision_inbox_summary();
                     // The same daemon still hosts the provider that
                     // held the saved queue, and lists what it holds.
-                    if !other_daemon && resumed_source.is_none() {
+                    if !other_daemon && resumed_source.is_none() && runs_on(saved_turn) {
                         waiting.clear();
                     }
                 }
