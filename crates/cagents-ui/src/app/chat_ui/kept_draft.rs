@@ -1287,15 +1287,38 @@ impl Cagents {
 
     fn reclaim_kept_draft_mode(&mut self, closed: CardId, await_recipient: bool) -> bool {
         if !self.durable.kept_chat_drafts.contains_key(&closed) {
-            return self.reclaim_returned_unsent(closed);
+            if self.reclaim_returned_unsent(closed) {
+                return true;
+            }
+            let Some(draft) = self.carried.take_aside_kept_draft(closed) else {
+                return false;
+            };
+            return self.reclaim_taken_kept_draft(closed, draft, None, await_recipient);
         }
-        let Some(mut draft) = Arc::make_mut(&mut self.durable)
+        let Some(draft) = Arc::make_mut(&mut self.durable)
             .kept_chat_drafts
             .remove(&closed)
         else {
             return false;
         };
         let unsent = self.chat_ui.kept_attachments.remove(&closed);
+        if let Some(aside) = self
+            .carried
+            .aside_kept_draft(closed)
+            .and_then(carried_state::kept_draft_prompt)
+        {
+            self.chat_ui.restore_aside(closed, aside);
+        }
+        self.reclaim_taken_kept_draft(closed, draft, unsent, await_recipient)
+    }
+
+    fn reclaim_taken_kept_draft(
+        &mut self,
+        closed: CardId,
+        mut draft: KeptChatDraft,
+        unsent: Option<attachment_inserts::Unsent>,
+        await_recipient: bool,
+    ) -> bool {
         if unix_millis().saturating_sub(draft.closed_at_unix_ms) > KeptChatDraft::RETENTION_MS {
             return false;
         }
@@ -1327,7 +1350,11 @@ impl Cagents {
             if draft.sending {
                 let unplaced = match draft.sent_after {
                     SentAfter::Same(anchor) => {
-                        let delivery = match self.card_state(closed).map(|state| &state.kind) {
+                        let delivery = match self
+                            .card_state(closed)
+                            .or_else(|| self.carried.aside_kept_card(closed))
+                            .map(|state| &state.kind)
+                        {
                             Some(CardKind::Chat(session)) if draft.attachments.is_empty() => {
                                 ChatDraftDelivery::new(session, anchor, &draft.text)
                             }
@@ -1478,6 +1505,12 @@ impl Cagents {
         }
         if let Some(notice) = self.chat_ui.restored_draft_queues.remove(&source) {
             self.chat_ui.restored_draft_queues.insert(card, notice);
+        }
+        if let Some(aside) = self.chat_ui.aside_drafts.remove(&source) {
+            self.carried.note_reopened_aside_origin(source, card);
+            for prompt in aside {
+                self.chat_ui.restore_aside(card, prompt);
+            }
         }
         // Only messages no provider holds go with the draft; another
         // card's queue stays its own.
