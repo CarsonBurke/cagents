@@ -1451,26 +1451,64 @@ fn removing_a_project_keeps_an_unstarted_chat_in_the_window_store() {
     assert!(app.kept_chat_entry(chat).is_some());
 }
 
-/// A pane refused language tools for another pane's file can still take
-/// them once that owner's worktree is gone.
+/// The language-server status `card` shows.
+fn shown_status(app: &Cagents, card: CardId) -> Option<LspStatus> {
+    app.lsp_context(card)?.status.clone()
+}
+
+/// Two panes on one file of a deleted worktree both say why neither has
+/// language tools. Once a worktree is at its path again, one of them has them.
 #[test]
-fn a_pane_refused_language_tools_recovers_after_the_owner_is_removed() {
+fn editors_kept_from_a_deleted_worktree_say_so_until_it_is_back() {
     removal_callback_test(|| {
         let (mut app, _root, target) = removal_lsp_app();
         let (owner, _) = removal_editor(&mut app, &target, false);
         let capture = app.capture_worktree_removal(&target);
         let refused = removal_pane(&mut app, &target, false, "main.rs");
         assert_eq!(app.lsp_document(refused), None);
+        let path = target.path.clone();
         drop(app.update(Message::ProjectUi(Action::Deleted {
             target,
             capture: Box::new(capture),
             result: Ok(Box::default()),
         })));
-        assert_eq!(app.lsp_document(owner), None);
+        let panes = [owner, refused];
+        for card in panes {
+            assert_eq!(app.lsp_document(card), None);
+            assert_eq!(shown_status(&app, card), Some(LspStatus::WorktreeDeleted));
+            // Neither a Restart nor the file loading again says less.
+            drop(app.update(Message::ContextInspector(
+                InspectorAction::RestartLanguageServer(card),
+            )));
+            drop(app.resync_lsp_document(card));
+            assert_eq!(app.lsp_document(card), None);
+            assert_eq!(shown_status(&app, card), Some(LspStatus::WorktreeDeleted));
+        }
+
+        app.sidebar_model.projects[0]
+            .worktrees
+            .push(SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                path,
+                Some("feature".into()),
+            ));
         drop(app.update(Message::ContextInspector(
-            InspectorAction::RestartLanguageServer(refused),
+            InspectorAction::ToggleLanguageServerDetails(owner),
         )));
-        assert!(app.lsp_document(refused).is_some());
+        let served = panes.map(|card| app.lsp_document(card).is_some());
+        assert_eq!(served.iter().filter(|served| **served).count(), 1);
+        for (card, served) in panes.into_iter().zip(served) {
+            let status = shown_status(&app, card).unwrap();
+            if served {
+                assert_eq!(status, LspStatus::Starting);
+            } else {
+                assert!(
+                    matches!(&status, LspStatus::Unavailable { reason }
+                    if reason.contains("another pane")),
+                    "{status:?}"
+                );
+            }
+        }
     });
 }
 
@@ -1892,6 +1930,26 @@ async fn a_repeated_or_old_answer_about_stopped_servers_changes_nothing() {
     assert!(app.project_ui.held_worktree_deletions.is_empty());
     assert!(app.project_ui.is_deleting(id));
     app.lsp_ui.manager.begin_shutdown().await;
+}
+
+/// A restarted server isn't one the deletion found, so it would go on running
+/// in the worktree and have the deletion refused.
+#[test]
+fn a_restart_in_a_worktree_being_deleted_leaves_its_server_to_the_deletion() {
+    removal_callback_test(|| {
+        let (mut app, _root, target) = removal_lsp_app();
+        let (card, doc) = removal_editor(&mut app, &target, false);
+        let capture = app.capture_worktree_removal(&target);
+        begin_removal(&mut app, &target);
+        drop(app.update(Message::ContextInspector(
+            InspectorAction::RestartLanguageServer(card),
+        )));
+        assert_eq!(app.lsp_document(card), Some(doc));
+        assert_eq!(
+            app.lsp_ui.manager.remove_captured_worktree(capture.lsp),
+            [doc]
+        );
+    });
 }
 
 /// A server started during the deletion would run in the worktree, and have

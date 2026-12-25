@@ -535,6 +535,7 @@ pub fn has_problems(lsp: &LspInspectorContext) -> bool {
         || lsp.status.as_ref().is_some_and(|status| match status {
             LspStatus::Missing { .. }
             | LspStatus::Unavailable { .. }
+            | LspStatus::WorktreeDeleted
             | LspStatus::Failed { .. } => true,
             // A retry the user asked for shows as a spinner where its
             // failure was, rather than the section vanishing until the
@@ -607,6 +608,9 @@ pub struct StatusLine {
     pub action: Option<StatusAction>,
 }
 
+/// What a file's editor says once its worktree was deleted.
+pub const WORKTREE_DELETED: &str = "This file's worktree was deleted.";
+
 /// What the Problems section says before its diagnostics: the language
 /// server's state when that is worth a line, then the notice.
 pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> {
@@ -658,6 +662,16 @@ pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> 
                 }),
             });
         }
+        Some(LspStatus::WorktreeDeleted) => lines.push(StatusLine {
+            tone: StatusTone::Warning,
+            summary: WORKTREE_DELETED.trim_end_matches('.').to_owned(),
+            reason: WORKTREE_DELETED.into(),
+            detail: Vec::new(),
+            output: None,
+            // No server can start until the worktree is back, and then one
+            // does by itself.
+            action: None,
+        }),
         Some(LspStatus::Failed {
             server,
             reason,

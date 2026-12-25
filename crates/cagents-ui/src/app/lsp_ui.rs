@@ -432,6 +432,11 @@ impl Cagents {
             state.context.set_status(LspStatus::Disabled);
             return self.flush_pending_lsp_jump_with_source(card, path, Some(text));
         };
+        if self.project_ui.in_deleted_worktree(worktree) {
+            let state = self.lsp_ui.contexts.entry(card).or_default();
+            state.context.set_status(LspStatus::WorktreeDeleted);
+            return self.flush_pending_lsp_jump_with_source(card, path, Some(text));
+        }
         if self.lsp_ui.has_other_buffer(card, path) {
             let state = self.lsp_ui.contexts.entry(card).or_default();
             state.blocked_by_other_buffer = true;
@@ -744,6 +749,17 @@ impl Cagents {
                     }
                     return Task::none();
                 };
+                if self
+                    .lsp_ui
+                    .contexts
+                    .get(&card)
+                    .and_then(|state| state.path.as_deref())
+                    .is_some_and(|path| self.project_ui.deleting_directory(path))
+                {
+                    // The deletion stops the servers it found there, and one
+                    // started since would keep the worktree from going.
+                    return Task::none();
+                }
                 self.lsp_ui.manager.restart(doc);
                 if let Some(state) = self.lsp_ui.contexts.get_mut(&card) {
                     // The replacement process republishes from scratch. Keeping

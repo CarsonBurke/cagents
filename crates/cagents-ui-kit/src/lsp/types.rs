@@ -75,6 +75,9 @@ pub enum LspStatus {
     /// The server could not be used at all: the path cannot be addressed as a
     /// document URI, no async runtime is running, or a limit refused it.
     Unavailable { reason: String },
+    /// The file's worktree was deleted while its editor stayed, so there is
+    /// nothing left for a server to work in.
+    WorktreeDeleted,
     /// The process is spawned and `initialize` is in flight.
     Starting,
     /// `initialize` succeeded and the document is synchronised.
@@ -93,7 +96,7 @@ impl LspStatus {
     /// Whether the surface should offer a `Restart` action.
     #[must_use]
     pub fn can_restart(&self) -> bool {
-        !matches!(self, Self::Disabled)
+        !matches!(self, Self::Disabled | Self::WorktreeDeleted)
     }
 
     #[must_use]

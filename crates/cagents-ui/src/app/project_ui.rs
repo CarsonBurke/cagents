@@ -138,6 +138,9 @@ pub struct State {
     /// failed one stays so its row can say why and offer to run it again.
     deletions: HashMap<WorktreeId, Deletion>,
     held_worktree_deletions: HashMap<WorktreeId, HeldDeletion>,
+    /// Where worktrees deleted by this window were, until one is there again.
+    /// An editor kept from one says so in place of language help.
+    deleted_worktrees: HashSet<PathBuf>,
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<WorktreeId, String>,
     /// What the daemon says deleting each worktree would lose.
     deletion_checks: Checks,
@@ -389,6 +392,13 @@ impl State {
     pub(super) fn deleting_directory(&self, directory: &Path) -> bool {
         self.running()
             .any(|target| directory.starts_with(&target.path))
+    }
+
+    /// Whether `worktree` is, or was in, one this window deleted.
+    pub(super) fn in_deleted_worktree(&self, worktree: &Path) -> bool {
+        self.deleted_worktrees
+            .iter()
+            .any(|deleted| worktree.starts_with(deleted))
     }
 
     /// Whether `card` works inside a worktree whose deletion is running.
@@ -2334,7 +2344,11 @@ impl Cagents {
                             })
                             .map(|owner| owner.id)
                             .collect::<Vec<_>>();
-                        if capture.device == removal_device_key() {
+                        let on_this_device = capture.device == removal_device_key();
+                        if on_this_device {
+                            self.project_ui
+                                .deleted_worktrees
+                                .insert(target.path.clone());
                             let closed = self.lsp_ui.manager.remove_captured_worktree(capture.lsp);
                             self.clear_removed_lsp_documents(&closed);
                             // What it was to commit went with it.
@@ -2455,6 +2469,13 @@ impl Cagents {
                         if kept {
                             self.report_kept_chat_work();
                         }
+                        // The editors that stay say why they have no language
+                        // help any more.
+                        let explained = if on_this_device {
+                            self.reopen_worktree_documents(&target.path)
+                        } else {
+                            Task::none()
+                        };
                         let refresh = self.repository_load_task(
                             target.repository,
                             Some(target.project),
@@ -2463,6 +2484,7 @@ impl Cagents {
                         return Task::batch([
                             select,
                             emptied,
+                            explained,
                             refresh,
                             self.lifecycle_sweep(),
                             self.sync_chrome(),
@@ -2699,8 +2721,34 @@ impl Cagents {
         }
     }
 
-    /// Gives the editors in `worktree`, which wasn't deleted, their language
-    /// servers back: they closed for the deletion, and none opened during it.
+    /// Gives the editors kept from a deleted worktree their language servers
+    /// back once a worktree is at its path again, restored or created anew.
+    pub(super) fn reconcile_deleted_worktrees(&mut self) -> Option<Task<Message>> {
+        if self.project_ui.deleted_worktrees.is_empty() {
+            return None;
+        }
+        let projects = &self.sidebar_model.projects;
+        let back: Vec<_> = self
+            .project_ui
+            .deleted_worktrees
+            .extract_if(|deleted| {
+                projects
+                    .iter()
+                    .flat_map(|project| &project.worktrees)
+                    .any(|worktree| worktree.path == *deleted)
+            })
+            .collect();
+        (!back.is_empty()).then(|| {
+            Task::batch(
+                back.iter()
+                    .map(|worktree| self.reopen_worktree_documents(worktree)),
+            )
+        })
+    }
+
+    /// Opens the documents of the editors in `worktree` again: they closed
+    /// for its deletion, and none opened during it. One that wasn't deleted
+    /// gives them their language servers back.
     fn reopen_worktree_documents(&mut self, worktree: &Path) -> Task<Message> {
         let editors: Vec<_> = self
             .durable
