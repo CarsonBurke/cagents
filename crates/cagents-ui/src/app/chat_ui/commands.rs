@@ -4707,6 +4707,27 @@ mod tests {
         }
     }
 
+    /// A command sent while messages wait here stays one: it isn't joined to
+    /// them as more words for the agent, and doesn't send them.
+    #[test]
+    fn a_command_does_not_join_the_messages_that_wait() {
+        let (mut app, card, target) = holding_for_the_next_turn(&["Then fix them"]);
+        end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+        publish(&mut app, card, |snapshot| {
+            snapshot.capabilities.compact = true;
+        });
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("/compact"));
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.followups.len(), 1);
+        assert_eq!(runtime.composer.text().trim_end(), "/compact");
+        let note = runtime.composer_note().unwrap();
+        assert!(note.contains("messages waiting here"), "{note}");
+    }
+
     /// A refused steer and a follow-up held for the next turn come back
     /// together in the order they were written, whichever was first.
     #[test]

@@ -42062,6 +42062,16 @@ fn prompts_held_by_a_confirmed_update_go_once_it_stops_holding_them() {
             .replace_draft(text_editor::Content::with_text(text));
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
     }
+    // A command would wait there as words for the agent, so it stays put.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).capabilities.compact = true;
+    runtime.replace_draft(text_editor::Content::with_text("/compact"));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.composer.text().trim_end(), "/compact");
+    let note = runtime.composer_note().unwrap();
+    assert!(note.contains("about to be updated"), "{note}");
+    runtime.replace_draft(text_editor::Content::new());
     let held = chat_runtime(&app, card);
     assert_eq!(
         held.followups
