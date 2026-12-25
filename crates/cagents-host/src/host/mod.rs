@@ -53,6 +53,7 @@ mod provider_update;
 ))]
 mod provider_update_contract;
 mod recovery_admission;
+mod repository_changes;
 mod sandbox_approvals;
 mod schedules;
 mod service;

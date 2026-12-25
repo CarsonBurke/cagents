@@ -1847,6 +1847,18 @@ impl Operation for SearchText {
     type Reply = String;
 }
 
+/// Changes a checkout on the daemon's computer in a way its window can cancel,
+/// or cancels that: a `crate::device_service::repository_change::Request` as
+/// JSON, answered by its `Reply` as JSON. Closing the connection cancels
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryChange(pub String);
+
+impl Operation for RepositoryChange {
+    const CAPABILITY: Capability = Capability::RepositoryChange;
+    type Reply = String;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5926,7 +5938,12 @@ mod tests {
     #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn device_work_frames_match_the_recordings() {
-        use crate::{file_search, file_watch, worktree_creation};
+        use crate::{
+            device_service::repository_change,
+            file_search, file_watch,
+            repository::{RepositoryReply, RepositoryRequest},
+            worktree_creation,
+        };
 
         json_exchanges_match_their_recording(
             WorktreeCreation,
@@ -5981,6 +5998,34 @@ mod tests {
                 r#"{"matches":[{"path":"src/a.rs","line":3,"range":{"start":7,"end":11},"snippet":"let a, plan;","snippet_start":0,"to_line_end":true,"neighbours":18446744073709551615}],"held":[{"file":0,"before":1}],"summary":{"truncated":true,"skipped":2,"too_large":1}}"#,
             ],
             |text| file_search::text::remote::Reply::decode(text)?.encode(),
+        );
+        json_exchanges_match_their_recording(
+            RepositoryChange,
+            &[
+                r#"{"Run":{"operation":"00000000-0000-0000-0000-000000000007","request":"{\"Fetch\":{\"worktree\":\"/project\",\"remote\":\"origin\"}}"}}"#,
+                r#"{"Cancel":{"operation":"00000000-0000-0000-0000-000000000007"}}"#,
+            ],
+            |text| {
+                let request = repository_change::Request::decode(text)?;
+                if let repository_change::Request::Run { request, .. } = &request {
+                    serde_json::from_str::<RepositoryRequest>(request)
+                        .map_err(|error| error.to_string())?;
+                }
+                request.encode()
+            },
+            &[
+                r#"{"Answered":"{\"Mutation\":{\"outcome\":\"applied\",\"paths\":[]}}"}"#,
+                r#"{"Cancel":"Stopping"}"#,
+                r#"{"Cancel":"NotRunning"}"#,
+            ],
+            |text| {
+                let reply = repository_change::Reply::decode(text)?;
+                if let repository_change::Reply::Answered(answer) = &reply {
+                    serde_json::from_str::<RepositoryReply>(answer)
+                        .map_err(|error| error.to_string())?;
+                }
+                reply.encode()
+            },
         );
     }
 

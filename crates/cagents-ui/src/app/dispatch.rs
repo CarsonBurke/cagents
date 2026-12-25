@@ -3699,8 +3699,7 @@ impl Cagents {
                 committed,
             } => handled!(self.index_mutation_settled(key, operation, report, committed)),
             Message::SourceControlMutationSlow { key, operation } => {
-                self.source_control_mutation_slow(&key, operation);
-                Task::none()
+                self.source_control_mutation_slow(&key, operation)
             }
             Message::SourceControlDiscarded {
                 key,

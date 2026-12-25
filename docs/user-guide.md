@@ -496,7 +496,7 @@ The Source control, Files and Search views:
   elsewhere or lists them. While one Git command runs in a worktree, another can't
   start there, but files you stage or unstage during a push or fetch wait their
   turn. **Cancel** stops a commit, push,
-  pull or fetch, though not yet in a worktree on another device. A pull whose
+  pull or fetch, also in a worktree on another device. A pull whose
   commits have arrived gets ten seconds to finish joining them. After that, a rebase
   or merge left half done is undone, unless tracked files changed during a rebase,
   which undoing would reset. `Ctrl+Enter` in either field does what the commit

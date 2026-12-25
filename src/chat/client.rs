@@ -179,6 +179,8 @@ fn start_failure(error: ipc::ProtocolError) -> StartFailure {
         ProtocolErrorCode::ChatCapacity => Recovery::Capacity,
         ProtocolErrorCode::DaemonBusy if class.is_daemon_busy() => Recovery::Busy,
         ProtocolErrorCode::NotAdmitted => Recovery::NotAdmitted,
+        // It did nothing with the start, which its successor can take.
+        ProtocolErrorCode::DaemonShutdownCommitted => Recovery::Retry,
         ProtocolErrorCode::AccountSwitchSourceClosed => Recovery::AccountSwitchSourceClosed,
         ProtocolErrorCode::TerminalHandoffSourceClosed => Recovery::TerminalHandoffSourceClosed,
         _ => match class.retry_advice() {

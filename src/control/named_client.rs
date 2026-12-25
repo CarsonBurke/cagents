@@ -124,6 +124,21 @@ impl ControlClient {
         )
     }
 
+    /// Changes a checkout, or cancels that, as a window on another computer
+    /// does; see [`crate::device_service::repository_change`]. `Ok(None)` from
+    /// a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn repository_change(
+        &mut self,
+        request: String,
+        timeout: Duration,
+    ) -> Result<Option<String>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::RepositoryChange(request),
+            Instant::now() + timeout,
+        )
+    }
+
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
     /// a daemon that predates it.
     pub fn plan_worktree_clearing(
@@ -789,7 +804,13 @@ impl ControlClient {
         request: R,
         sign: Signer,
     ) -> Result<Option<R::Reply>, ControlError> {
-        self.request_named_at(request, sign, None)
+        // One this daemon doesn't know is never sent, and leaves the first
+        // request's allowance to what is asked in its place.
+        let opening = self.supports(R::CAPABILITY).then(|| self.take_opening());
+        let Some(until) = opening.flatten() else {
+            return self.request_named_at(request, sign, None);
+        };
+        self.request_named_within(request, sign, until)
     }
 
     pub(crate) fn request_named_until<R: Operation>(
@@ -797,9 +818,18 @@ impl ControlClient {
         request: R,
         deadline: Instant,
     ) -> Result<Option<R::Reply>, ControlError> {
+        self.request_named_within(request, sign_here, deadline)
+    }
+
+    fn request_named_within<R: Operation>(
+        &mut self,
+        request: R,
+        sign: Signer,
+        deadline: Instant,
+    ) -> Result<Option<R::Reply>, ControlError> {
         let result = self.request_named_at(
             request,
-            sign_here,
+            sign,
             Some(RequestBudget {
                 max_write_time: None,
                 reply: deadline,
@@ -822,6 +852,12 @@ impl ControlClient {
         self.request_named_until(request, deadline)
     }
 
+    /// A handle to this connection, whose shutdown ends a wait for its answer.
+    #[cfg(feature = "ui")]
+    pub(crate) fn connection(&self) -> Result<std::os::unix::net::UnixStream, ControlError> {
+        self.stream.try_clone().map_err(ControlError::Configure)
+    }
+
     fn request_named_at<R: Operation>(
         &mut self,
         request: R,
@@ -832,6 +868,7 @@ impl ControlClient {
         if !self.supports(capability) {
             return Ok(None);
         }
+        self.opening = None;
         let deadline = budget.as_ref().map(|budget| budget.reply);
         self.renew_device_peer(sign, deadline)?;
         let request_id = self.take_request_id();

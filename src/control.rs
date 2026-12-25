@@ -97,6 +97,8 @@ const LOST_PROCESSES_TIMEOUT: Duration = Duration::from_secs(20);
 const RETAINED_CHAT_CLOSE_TIMEOUT: Duration = Duration::from_secs(75);
 /// How often to ask whether a conversation has changed accounts yet.
 const MOVE_POLL: Duration = Duration::from_millis(250);
+/// How often [`while_busy`] asks again.
+const BUSY_POLL: Duration = Duration::from_millis(50);
 const SNAPSHOT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 /// A device streams the attachment replay, potentially including a full grid
 /// and event history, over SSH. Keep the whole command bounded on that link.
@@ -355,6 +357,23 @@ impl ControlError {
     }
 }
 
+/// Asks again while the daemon is too busy to admit the request, until
+/// `until`. For a request the daemon turns away rather than let it wait behind
+/// an exclusive one. A busy daemon admitted nothing, so nothing is done twice.
+pub fn while_busy<T>(
+    until: Instant,
+    mut ask: impl FnMut() -> Result<T, ControlError>,
+) -> Result<T, ControlError> {
+    loop {
+        match ask() {
+            Err(error) if error.is_daemon_busy() && Instant::now() + BUSY_POLL < until => {
+                std::thread::sleep(BUSY_POLL);
+            }
+            answer => return answer,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RequestDeadline {
     Request(Instant),
@@ -559,6 +578,12 @@ pub struct ControlClient {
     protocol: u16,
     capabilities: crate::terminal_ipc::capabilities::Capabilities,
     next_request_id: u64,
+    /// How long the first request may take, where that is longer than
+    /// [`io_timeout`]: what is left of the connection's own allowance. A
+    /// daemon with a stop or update waiting answers a hello at once and holds
+    /// the first request instead, so one allowance covers both. `None` once
+    /// any request was made.
+    opening: Option<Instant>,
     /// How many requests this connection has written whole, so a caller can
     /// tell a request that failed before the daemon could have read it.
     requests_written: u64,
@@ -3987,7 +4012,20 @@ impl ControlClient {
         request: ClientRequest,
         streaming_terminal: Option<TerminalId>,
     ) -> Result<ServerResponse, ControlError> {
-        self.request_inner(request, streaming_terminal, None)
+        match self.take_opening() {
+            Some(until) => {
+                self.request_until(request, streaming_terminal, RequestDeadline::Request(until))
+            }
+            None => self.request_inner(request, streaming_terminal, None),
+        }
+    }
+
+    /// The first request's deadline, for a request without one of its own,
+    /// unless an ordinary request already gets as long.
+    fn take_opening(&mut self) -> Option<Instant> {
+        self.opening
+            .take()
+            .filter(|until| *until > Instant::now() + io_timeout())
     }
 
     /// Sends a correlated request within a caller's absolute I/O deadline.
@@ -4041,6 +4079,7 @@ impl ControlClient {
         streaming_terminal: Option<TerminalId>,
         deadline: Option<RequestDeadline>,
     ) -> Result<ServerResponse, ControlError> {
+        self.opening = None;
         let inventory_deadline = match deadline {
             Some(RequestDeadline::TerminalList(deadline)) => Some(deadline),
             _ => None,

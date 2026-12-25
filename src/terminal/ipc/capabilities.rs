@@ -95,6 +95,7 @@ pub enum Capability {
     SearchFiles,
     SendOnce,
     SearchText,
+    RepositoryChange,
 }
 
 impl Capability {
@@ -181,6 +182,7 @@ impl Capability {
         Self::SearchFiles,
         Self::SendOnce,
         Self::SearchText,
+        Self::RepositoryChange,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -269,6 +271,7 @@ impl Capability {
             Self::SearchFiles => "device.files.search.v1",
             Self::SendOnce => "agent.send_once.v1",
             Self::SearchText => "device.files.text.v1",
+            Self::RepositoryChange => "device.change.v1",
         }
     }
 

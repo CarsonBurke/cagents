@@ -17,12 +17,13 @@ use crate::terminal_ipc::named::{
     MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
     Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
     PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SearchFiles, SearchText, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
-    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
-    UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    ReopenObservedProject, ReopenObservedProjectReply, RepositoryChange, ResolveExistingChat,
+    RoutingUsage, SearchFiles, SearchText, SendOnce, SessionListing, SessionListingV2,
+    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UsageReport, UsageReportReply, WatchFiles, WorkHolders,
+    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -299,6 +300,11 @@ fn dispatch(
             let SearchText(request) = payload::<SearchText>(frame)?;
             let answer = device_files::search_text(host, client_id, stream, &request)?;
             reply::<SearchText>(frame, proof, answer, Vec::new())
+        }
+        Some(RepositoryChange::CAPABILITY) => {
+            let RepositoryChange(request) = payload::<RepositoryChange>(frame)?;
+            let answer = repository_changes::answer(host, client_id, &request)?;
+            reply::<RepositoryChange>(frame, proof, answer, Vec::new())
         }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)

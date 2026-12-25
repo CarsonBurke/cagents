@@ -15,7 +15,7 @@ pub mod launch;
 use crate::{
     agent::Provider,
     agent_execution::{AUTHORITY_ENV, Authority, Operation, Reply, mailbox::Hook},
-    control::ControlClient,
+    control::{ControlClient, while_busy},
     terminal_ipc::named::{Operation as _, TerminalHookActivity},
 };
 use serde::Deserialize;
@@ -94,35 +94,40 @@ pub fn entry() -> bool {
 fn ask(provider: Provider, take: bool, working: Option<bool>, deadline: Instant) -> Option<String> {
     let socket = crate::terminal_ipc::local_daemon_socket_path().ok()?;
     let mut client = ControlClient::connect_before(&socket, deadline).ok()?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let left = deadline.saturating_duration_since(Instant::now());
-    let deadline_ms = u64::try_from((now + left).as_millis()).unwrap_or(u64::MAX);
+    let deadline_ms = || {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let left = deadline.saturating_duration_since(Instant::now());
+        u64::try_from((now + left).as_millis()).unwrap_or(u64::MAX)
+    };
     let authority = Authority::from_environment();
     if let Some(working) = working
         && client.supports(TerminalHookActivity::CAPABILITY)
     {
-        return client
-            .request_named_until(
+        // The daemon turns this away rather than let it wait behind a stop or
+        // update, and has then neither noted it nor handed over a message.
+        return while_busy(deadline, || {
+            client.request_named_until(
                 TerminalHookActivity {
-                    authority,
+                    authority: authority.clone(),
                     working,
                     take,
-                    deadline_ms,
+                    deadline_ms: deadline_ms(),
                 },
                 deadline,
             )
-            .ok()
-            .flatten()
-            .flatten();
+        })
+        .ok()
+        .flatten()
+        .flatten();
     }
     // Old daemons already know how to deliver, without the activity report.
     match client.agent_before(
         authority,
         Operation::Hook(Hook {
             provider,
-            take_until_ms: take.then_some(deadline_ms),
+            take_until_ms: take.then(deadline_ms),
         }),
         Some(deadline),
     ) {

@@ -15,6 +15,9 @@ pub enum CommitAll {
     NotStaged(Result<MutationOutcome, String>),
     /// Git was asked to commit.
     Ran(Result<CommitOutcome, String>),
+    /// Git was asked to commit and didn't, and what was staged for it may
+    /// still be: taking it back failed too.
+    LeftStaged(Result<CommitOutcome, String>),
 }
 
 /// Stages `selection` and commits it by asking `ask`, for a person who saw the
@@ -63,13 +66,15 @@ pub fn commit_all(
     }
     let unstage = || {
         // Cancelling stopped the commit, not this.
-        let _ = ask(
+        let unstaged = ask(
             RepositoryRequest::Unstage(UnstageRequest {
                 worktree: worktree.clone(),
                 selection: selection.clone(),
             }),
             &CancellationToken::default(),
-        );
+        )
+        .and_then(RepositoryReply::into_mutation);
+        matches!(unstaged, Ok(MutationOutcome::Applied { .. }))
     };
     let staged = ask(
         RepositoryRequest::Stage(StageRequest {
@@ -98,13 +103,12 @@ pub fn commit_all(
         cancellation,
     )
     .and_then(RepositoryReply::into_commit);
-    // An answer that was lost may belong to a commit still running, whose
-    // index must be left alone. Cancelling ends the commit only on this
-    // computer: another one's may go on.
-    if matches!(committed, Ok(CommitOutcome::NotCreated { .. }))
-        || (committed.is_err() && cancellation.is_cancelled() && !cagents::device::is_remote())
-    {
-        unstage();
+    // An error means that Git never began. A commit whose answer was lost is
+    // an unknown outcome instead: it may still be running, so its index must
+    // be left alone.
+    let made_none = matches!(committed, Ok(CommitOutcome::NotCreated { .. }) | Err(_));
+    if made_none && !unstage() {
+        return CommitAll::LeftStaged(committed);
     }
     CommitAll::Ran(committed)
 }

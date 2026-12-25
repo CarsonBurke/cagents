@@ -21,6 +21,17 @@
 //!   instead of losing it to the next keystroke. No client request reaches a
 //!   terminal worker while an exclusive request holds the gate.
 //!
+//! A plain handshake, which resumes no terminal, is no holder at all. It only
+//! has to tell the client whether a shutdown has committed, so it reads that
+//! with [`ControlGate::settled`]: not while an exclusive holder that may be
+//! committing one is inside, but without waiting for a queued request, which
+//! has committed nothing. A client can therefore still connect to cancel what
+//! a queued request is waiting for, and because a handshake never counts as
+//! shared, no number of reconnecting windows keeps that request from the first
+//! empty gate. What a client asks next is admitted like any other request. A
+//! handshake that resumes terminals attaches to them, and stays an ordinary
+//! request.
+//!
 //! A connection's requests run one at a time, so a request that waits ahead of
 //! a keystroke on the same connection delays it just as surely. The snapshot a
 //! redraw asks for is therefore admitted as terminal I/O only while its read is
@@ -193,6 +204,20 @@ impl ControlGate {
         }
         counts.shared += 1;
         Some(Shared(self))
+    }
+
+    /// What `read` sees with no exclusive request inside, without admission:
+    /// it neither waits for a queued request nor delays one. Once ordinary exit
+    /// reserves the gate it reads at once, as [`Self::shared_or_exit`] returns.
+    ///
+    /// `read` runs with the counts locked, so that no exclusive request enters
+    /// beside it. It may only load what needs no lock.
+    pub(super) fn settled<T>(&self, read: impl FnOnce() -> T) -> T {
+        let mut counts = self.counts();
+        while counts.exclusive && !counts.exit_waiting {
+            counts = self.wait(counts);
+        }
+        read()
     }
 
     /// Ordinary shared admission for a wire request whose client stops
