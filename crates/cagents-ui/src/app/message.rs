@@ -944,6 +944,11 @@ pub enum Message {
     /// the view to rebuild without overwriting newer live readings.
     DeviceLoadTransition,
     CandidatesUi(crate::candidates_ui::Action),
+    /// Something done on the page of a branch opened from the candidates, or
+    /// the answer to one of its reads. The number names the page.
+    BranchPage(u64, crate::candidates_ui::page::Action),
+    /// A key pressed on the tab of a pane that shows such a branch.
+    BranchKey(CardId, crate::candidates_ui::BranchKey),
     DecisionInbox(decision_inbox::Way),
     AutomationApproval(automation_approval::Action),
     /// The shell's light or dark mode changed, so a rendered document page no

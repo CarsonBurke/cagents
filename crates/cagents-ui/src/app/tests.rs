@@ -20988,7 +20988,7 @@ fn candidates_beneath_a_dialog_only_keep_time_and_close_what_is_open() {
     for action in [
         Action::Tick,
         Action::ProjectMenu(false),
-        Action::MarkedRead(Ok(())),
+        Action::MarkedRead(Vec::new(), Ok(Vec::new())),
         details(crate::work_ui::Action::Problems(false)),
         details(crate::work_ui::Action::Dismiss(widget::Id::new("opener"))),
     ] {

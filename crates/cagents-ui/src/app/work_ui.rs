@@ -13,13 +13,15 @@ pub(super) mod transport;
 const CLOCK: Duration = Duration::from_secs(30);
 
 impl Cagents {
-    /// Whether Candidates, which lists what is on the board, is on screen in a
-    /// visible window.
+    /// Whether what is on the board is on screen in a visible window: in
+    /// Candidates, which lists it, or in a branch opened from there, which may
+    /// outlast that pane.
     pub(super) fn work_board_watched(&self) -> bool {
-        self.refresh_ui.watching() && self.work_pane_visible()
+        self.refresh_ui.watching() && (self.work_pane_visible() || self.branch_on_screen())
     }
 
-    /// Only a Candidates pane the user can see keeps the daemon's listings fresh.
+    /// Only Candidates or a branch opened from it that the user can see keeps the
+    /// daemon's listings fresh. The two share the one watch.
     pub(super) fn work_subscription(&self) -> Subscription<Message> {
         if !self.work_board_watched() {
             return Subscription::none();

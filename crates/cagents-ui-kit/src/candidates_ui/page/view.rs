@@ -23,7 +23,8 @@ use crate::{
     candidates_ui::{Facts, branches, git, state_look},
     design::{self, Tone, space},
     diff_view::{DiffPalette, DiffRowKind, RenderedDiff, styled_line_spans},
-    repository::ChangeKind,
+    live_read::Retry,
+    repository::{ChangeArea, ChangeKind},
     steward_ui,
     ui_controls::{
         Close, Icon, badge, icon_button, owned, placeholder, pointer_moves_focus, popover,
@@ -53,6 +54,8 @@ pub(in crate::candidates_ui) struct Context<'a> {
     pub steward: Option<(&'a Queue, &'a crate::work::Item)>,
     /// The projects of the Work board.
     pub projects: &'a [crate::work::Project],
+    /// The pull request opened from a branch since the branch was opened here.
+    pub pull_request: Option<u64>,
 }
 
 const TIMELINE_ESTIMATE: f32 = 48.0;
@@ -82,11 +85,30 @@ fn muted<'a>(text: impl Into<String>) -> iced::widget::Text<'a, cosmic::Theme, c
     design::caption(text.into()).class(cosmic::theme::Text::Custom(design::muted_text))
 }
 
+/// What a branch that changes nothing says, naming its base as a person does.
+fn no_changes(candidate: &Candidate) -> String {
+    let base = git::short_ref(&candidate.base_branch);
+    format!(
+        "No changes against {}",
+        base.strip_prefix("origin/").unwrap_or(base)
+    )
+}
+
 fn short(oid: &str) -> &str {
     &oid[..oid.len().min(7)]
 }
 
 impl Page {
+    /// The identity of a control of this page, which a branch's page may be
+    /// on screen beside.
+    fn control(&self, name: &'static str) -> widget::Id {
+        if self.branch {
+            widget::Id::new(format!("{name}.{}", self.id))
+        } else {
+            widget::Id::new(name)
+        }
+    }
+
     fn gated(&self, context: Context<'_>, action: Action) -> Option<Action> {
         (!context.modal_open).then_some(action)
     }
@@ -97,14 +119,14 @@ impl Page {
     ) -> Element<'a, Action> {
         let back = icon_button(Icon::ChevronLeft, "Back to candidates")
             .chord(Some("Escape"))
-            .id(widget::Id::new(BACK_ID))
+            .id(self.control(BACK_ID))
             .on_press_maybe(self.gated(context, Action::Back));
         let Some(candidate) = &self.candidate else {
             let body: Element<'a, Action> = match self.read.error() {
                 Some(error) => crate::live_read::failed(
                     "This candidate couldn’t be read",
                     error,
-                    crate::live_read::Retry::of(&self.read, self.gated(context, Action::RetryRead)),
+                    Retry::of(&self.read, self.gated(context, Action::RetryRead)),
                     context.daemon_health,
                 )
                 .into(),
@@ -157,39 +179,44 @@ impl Page {
         .spacing(space::S)
         .align_y(Alignment::Center);
         let (_, color, label) = state_look(&candidate.state);
-        let mut facts: Vec<Element<'a, Action>> = vec![
-            badge(label, Tone::Themed(color)),
-            crate::interaction::tooltip(
-                design::caption(branches(candidate))
-                    .font(cosmic::iced::Font::MONOSPACE)
-                    .wrapping(iced::widget::text::Wrapping::None),
-                format!(
-                    "{} in {}",
-                    branches(candidate),
-                    context.facts.project_name(&candidate.project)
-                ),
+        let mut facts: Vec<Element<'a, Action>> = Vec::new();
+        // A branch's row says how its work stands.
+        if !self.branch {
+            facts.push(badge(label, Tone::Themed(color)));
+        }
+        facts.push(crate::interaction::tooltip(
+            design::caption(branches(candidate))
+                .font(cosmic::iced::Font::MONOSPACE)
+                .wrapping(iced::widget::text::Wrapping::None),
+            format!(
+                "{} in {}",
+                branches(candidate),
+                context.facts.project_name(&candidate.project)
             ),
-        ];
-        facts.extend(self.provenance(candidate, context));
+        ));
+        if !self.branch {
+            facts.extend(self.provenance(candidate, context));
+        }
         let facts = widget::row::with_children(facts)
             .spacing(space::S)
             .align_y(Alignment::Center)
             .wrap();
-        let mut lines = vec![
-            title.into(),
-            widget::container(facts)
+        let beneath_title = |line: Element<'a, Action>| -> Element<'a, Action> {
+            widget::container(line)
                 .padding(Padding {
                     left: design::PRIMARY_CONTROL_SIZE + space::S,
                     ..Padding::ZERO
                 })
-                .into(),
-            widget::container(self.actions(candidate, context))
-                .padding(Padding {
-                    left: design::PRIMARY_CONTROL_SIZE + space::S,
-                    ..Padding::ZERO
-                })
-                .into(),
-        ];
+                .into()
+        };
+        let actions = if self.branch {
+            self.open_worktree(context)
+        } else {
+            Some(self.actions(candidate, context))
+        };
+        let mut lines = vec![title.into(), beneath_title(facts.into())];
+        lines.extend(self.new_pull_request(context).map(beneath_title));
+        lines.extend(actions.map(beneath_title));
         if let Some(notice) = &self.notice {
             lines.push(
                 design::caption(notice.as_str())
@@ -205,7 +232,23 @@ impl Page {
                 self.read.read_ms(),
                 context.now_ms,
                 error,
-                crate::live_read::Retry::of(&self.read, self.gated(context, Action::RetryRead)),
+                Retry::of(&self.read, self.gated(context, Action::RetryRead)),
+                context.daemon_health,
+            ));
+        }
+        if let Some((error, read_ms, reading)) = self.stale_branch() {
+            let retry = if reading {
+                Retry::Trying
+            } else {
+                self.gated(context, Action::RetryRead)
+                    .map_or(Retry::Blocked, Retry::Ready)
+            };
+            lines.push(crate::live_read::stale_notice(
+                "this branch",
+                read_ms,
+                context.now_ms,
+                error,
+                retry,
                 context.daemon_health,
             ));
         }
@@ -308,6 +351,36 @@ impl Page {
             parts.push(muted("· its chat has ended").into());
         }
         parts
+    }
+
+    /// Says that a branch has a pull request by now, which has a page of its
+    /// own, and opens that.
+    fn new_pull_request<'a>(&'a self, context: Context<'a>) -> Option<Element<'a, Action>> {
+        let number = context.pull_request?;
+        Some(
+            widget::row::with_children(vec![
+                design::caption(format!("This branch now has pull request #{number}")).into(),
+                crate::ui_controls::button::secondary("Open pull request")
+                    .icon(Icon::PullRequest.handle())
+                    .on_press_maybe(self.gated(context, Action::OpenPullRequest))
+                    .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .wrap()
+            .into(),
+        )
+    }
+
+    /// The way to the checkout of a branch nothing was filed from.
+    fn open_worktree<'a>(&'a self, context: Context<'a>) -> Option<Element<'a, Action>> {
+        self.worktree()?;
+        Some(
+            crate::ui_controls::button::secondary("Open worktree")
+                .icon(Icon::OpenFolder.handle())
+                .on_press_maybe(self.gated(context, Action::OpenWorktree))
+                .into(),
+        )
     }
 
     /// The page's actions: open its pull request, open its channel, and
@@ -512,29 +585,32 @@ impl Page {
                         .and_then(|action| self.gated(context, action)),
                 }
             };
-        crate::ui_controls::view_tabs(
-            vec![
-                tab(
-                    PageTab::Conversation,
-                    "Conversation",
-                    "What happened, and feedback to agents",
-                    (events > 0).then_some(events),
-                ),
-                tab(
-                    PageTab::Commits,
-                    "Commits",
-                    "The commits its base does not have",
-                    commits,
-                ),
-                tab(
-                    PageTab::Files,
-                    "Files changed",
-                    "What it changes, where you can comment on lines",
-                    files,
-                ),
-            ],
-            true,
-        )
+        let mut tabs = Vec::with_capacity(3);
+        if !self.branch {
+            tabs.push(tab(
+                PageTab::Conversation,
+                "Conversation",
+                "What happened, and feedback to agents",
+                (events > 0).then_some(events),
+            ));
+        }
+        tabs.push(tab(
+            PageTab::Commits,
+            "Commits",
+            "The commits its base does not have",
+            commits,
+        ));
+        tabs.push(tab(
+            PageTab::Files,
+            "Files changed",
+            if self.branch {
+                "What it changes, and what isn’t committed"
+            } else {
+                "What it changes, where you can comment on lines"
+            },
+            files,
+        ));
+        crate::ui_controls::view_tabs(tabs, true)
     }
 
     /// The description and timeline, then the composer.
@@ -1261,7 +1337,7 @@ impl Page {
     /// Every changed file's diff, with comments drafted on its lines.
     fn files_view<'a>(
         &'a self,
-        _candidate: &'a Candidate,
+        candidate: &'a Candidate,
         context: Context<'a>,
     ) -> Element<'a, Action> {
         if !context.local {
@@ -1283,6 +1359,18 @@ impl Page {
                     .into();
             }
             Load::Ready(comparison) if comparison.files.is_empty() && bare => {
+                if let Some((first, rest)) = comparison.gaps.split_first() {
+                    let mut said = placeholder(first.words()).icon(Icon::Warning.handle());
+                    if let Some(second) = rest.first() {
+                        said = said.detail(second.words());
+                    }
+                    return said.into();
+                }
+                if self.branch {
+                    return placeholder(no_changes(candidate))
+                        .icon(Icon::Diff.handle())
+                        .into();
+                }
                 return placeholder("No changes yet")
                     .icon(Icon::Diff.handle())
                     .detail("The branch changes no files against its base.")
@@ -1314,29 +1402,33 @@ impl Page {
                 ]
             }
             Load::Ready(comparison) => {
-                let (added, removed) =
-                    comparison
-                        .files
-                        .iter()
-                        .fold((0, 0), |(added, removed), file| {
-                            (
-                                added + file.added_lines.unwrap_or_default(),
-                                removed + file.removed_lines.unwrap_or_default(),
-                            )
-                        });
-                vec![
+                let (added, removed) = (0..comparison.files.len())
+                    .filter_map(|file| self.line_counts(file))
+                    .fold((0, 0), |(added, removed), (more, less)| {
+                        (added + more, removed + less)
+                    });
+                let mut summary = vec![
                     design::caption(crate::candidates_ui::files(
                         (comparison.files.len() + comparison.omitted) as u64,
                     ))
                     .into(),
                     crate::ui_controls::change_counts(&format!("+{added} −{removed}")),
-                    muted(if self.changes_wait() {
-                        "Newer changes show once you finish this comment"
-                    } else {
-                        "Select a line to comment on it"
-                    })
-                    .into(),
-                ]
+                ];
+                if !self.branch {
+                    summary.push(
+                        muted(if self.changes_wait() {
+                            "Newer changes show once you finish this comment"
+                        } else {
+                            "Select a line to comment on it"
+                        })
+                        .into(),
+                    );
+                } else if !comparison.uncommitted.is_empty() {
+                    let uncommitted = comparison.uncommitted.len() as u64;
+                    summary
+                        .push(muted(crate::ui_controls::uncommitted_label(uncommitted, "")).into());
+                }
+                summary
             }
         };
         summary.push(widget::Space::new().width(Length::Fill).into());
@@ -1351,7 +1443,7 @@ impl Page {
                 crate::ui_controls::button::primary(format!(
                     "Send review ({}) to {}",
                     self.drafts.len(),
-                    self.destination_object(_candidate, self.destination())
+                    self.destination_object(candidate, self.destination())
                 ))
                 .on_press_maybe(
                     self.sending
@@ -1362,11 +1454,20 @@ impl Page {
                 .into(),
             );
         }
+        let summary = widget::row::with_children(summary)
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .wrap();
+        let gaps = self.comparison.ready().into_iter().flat_map(|comparison| {
+            comparison.gaps.iter().map(|gap| {
+                design::caption(gap.words())
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .into()
+            })
+        });
         let summary = widget::container(
-            widget::row::with_children(summary)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .wrap(),
+            widget::column::with_children(std::iter::once(summary.into()).chain(gaps))
+                .spacing(space::XS),
         )
         .padding(Padding::from([space::S, space::L]));
         let keys = self.lines.iter().map(|line| line.key()).collect();
@@ -1397,7 +1498,7 @@ impl Page {
                 widget::scrollable(widget::container(body).padding(design::with_vertical_rail(
                     Padding::from([space::S, space::L]),
                 )))
-                .id(widget::Id::new(FILES_ID))
+                .id(self.control(FILES_ID))
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
                 ))
@@ -1451,19 +1552,23 @@ impl Page {
                         .width(Length::Fill)
                         .into(),
                 ];
-                if let (Some(added), Some(removed)) = (entry.added_lines, entry.removed_lines) {
+                if let Some((added, removed)) = self.line_counts(file) {
                     parts.push(crate::ui_controls::change_counts(&format!(
                         "+{added} −{removed}"
                     )));
                 }
                 let kind = match entry.kind {
-                    ChangeKind::Added => Some("Added"),
+                    ChangeKind::Added | ChangeKind::Untracked => Some("Added"),
                     ChangeKind::Deleted => Some("Deleted"),
                     ChangeKind::Renamed => Some("Renamed"),
                     _ => None,
                 };
                 if let Some(kind) = kind {
                     parts.push(muted(kind).into());
+                }
+                let uncommitted = self.uncommitted(file);
+                if let Some(uncommitted) = uncommitted {
+                    parts.push(muted(uncommitted).into());
                 }
                 widget::container(
                     widget::button::custom(
@@ -1472,8 +1577,11 @@ impl Page {
                             .align_y(Alignment::Center),
                     )
                     .name(format!(
-                        "{} {name}",
-                        if collapsed { "Expand" } else { "Collapse" }
+                        "{} {name}{}",
+                        if collapsed { "Expand" } else { "Collapse" },
+                        uncommitted.map_or_else(String::new, |uncommitted| {
+                            format!(", {}", uncommitted.to_lowercase())
+                        })
                     ))
                     .class(crate::work_ui::card_style(false))
                     .padding([space::XS, space::S])
@@ -1622,6 +1730,17 @@ impl Page {
         }
     }
 
+    /// That a file's change isn't committed, and what sets it apart from
+    /// another of the same file.
+    fn uncommitted(&self, file: usize) -> Option<&'static str> {
+        let uncommitted = self.comparison.ready()?.uncommitted(file)?;
+        Some(match uncommitted.area {
+            ChangeArea::Staged => "Uncommitted, staged",
+            ChangeArea::Conflict => "Uncommitted, in conflict",
+            ChangeArea::Unstaged | ChangeArea::Untracked => "Uncommitted",
+        })
+    }
+
     /// One row of a file's diff: its line numbers and text, pressed to
     /// comment on its new line.
     fn diff_row<'a>(
@@ -1696,10 +1815,13 @@ impl Page {
         })
         .width(Length::Fill);
         match row.new_line {
-            Some(line) if !old && !context.modal_open => widget::mouse_area(content)
-                .interaction(iced::mouse::Interaction::Pointer)
-                .on_press(Action::Comment(file, line))
-                .into(),
+            // Nobody takes comments on a branch nothing was filed from.
+            Some(line) if !old && !context.modal_open && !self.branch => {
+                widget::mouse_area(content)
+                    .interaction(iced::mouse::Interaction::Pointer)
+                    .on_press(Action::Comment(file, line))
+                    .into()
+            }
             _ => content.into(),
         }
     }
