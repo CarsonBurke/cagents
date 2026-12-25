@@ -727,16 +727,34 @@ impl<'b, Message: Clone + 'static> Menu<'b, Message> {
                             .distance(view_cursor.position().unwrap_or_default())
                             < 2.0
                     {
-                        let is_inside = state.menu_states[..=if self.is_overlay {
+                        let shown = &state.menu_states[..=if self.is_overlay {
                             state.active_root.len().saturating_sub(1)
                         } else {
                             self.depth
-                        }]
+                        }];
+                        let is_inside = shown
                             .iter()
                             .any(|ms| ms.menu_bounds.check_bounds.contains(overlay_cursor));
+                        // cagents: a click on the row whose submenu is open
+                        // chooses nothing, so it leaves both menus open. In a
+                        // narrow window the submenu can cover that row, and
+                        // answers for what it covers.
+                        let pressed_menu = if self.is_overlay {
+                            shown.iter().rposition(|ms| {
+                                ms.menu_bounds.children_bounds.contains(overlay_cursor)
+                            })
+                        } else {
+                            Some(self.depth)
+                        };
+                        let on_open_folder = pressed_menu
+                            .and_then(|depth| state.menu_states.get(depth + 1))
+                            .is_some_and(|submenu| {
+                                submenu.menu_bounds.parent_bounds.contains(overlay_cursor)
+                            });
                         let mut needs_reset = false;
                         needs_reset |= self.close_condition.click_inside
                             && is_inside
+                            && !on_open_folder
                             && matches!(
                                 event,
                                 Mouse(ButtonReleased(Left)) | Touch(FingerLifted { .. })
@@ -2038,7 +2056,9 @@ where
 
         // get new active item
         // * add new menu if the new item is a menu
-        if !item.children.is_empty() && old_index.is_none_or(|i| i != new_index) {
+        // cagents: the last menu of an overlay has no submenu open, though the
+        // arrow keys can have left its folder the active row.
+        if !item.children.is_empty() && (menu.is_overlay || old_index != Some(new_index)) {
             let item_position = Point::new(
                 0.0,
                 last_menu_bounds.child_positions[new_index] + last_menu_state.scroll_offset,

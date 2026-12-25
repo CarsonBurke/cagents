@@ -878,6 +878,37 @@ mod tests {
                     messages.is_empty(),
                     "{case}: hover must not activate an action"
                 );
+                let id = cosmic::iced::touch::Finger(1);
+                for event in [
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                    Event::Touch(cosmic::iced::touch::Event::FingerPressed {
+                        id,
+                        position: pointer,
+                    }),
+                    Event::Touch(cosmic::iced::touch::Event::FingerLifted {
+                        id,
+                        position: pointer,
+                    }),
+                ] {
+                    popup.as_overlay_mut().update(
+                        &event,
+                        Layout::new(&measured),
+                        mouse::Cursor::Available(pointer),
+                        &renderer,
+                        &mut clipboard::Null,
+                        &mut Shell::new(&mut messages),
+                    );
+                    assert_eq!(
+                        popup
+                            .as_overlay_mut()
+                            .layout(&renderer, window)
+                            .children()
+                            .len(),
+                        2,
+                        "{case}: {event:?} on the folder leaves its submenu open"
+                    );
+                }
                 for event in [
                     mouse::Event::CursorMoved { position: hidden },
                     mouse::Event::ButtonPressed(mouse::Button::Left),
@@ -908,6 +939,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// ArrowLeft closes a submenu and stays on its row, where the pointer may
+    /// be resting too.
+    #[test]
+    fn a_click_opens_the_submenu_the_arrow_keys_closed() {
+        use cosmic::iced::keyboard::{self, key::Named};
+        use widget::menu::Item;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(900.0, 600.0);
+        let viewport = Rectangle::with_size(window);
+        let anchor = Point::new(70.0, 60.0);
+        let mut element: Element<'_, usize> = surface(widget::menu::items(
+            &std::collections::HashMap::new(),
+            vec![Item::Folder(
+                "Open in".to_owned(),
+                vec![Item::Button("Editor".to_owned(), None, RowAction(4))],
+            )],
+        ));
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(window, window),
+        );
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            Layout::new(&node),
+            mouse::Cursor::Available(anchor),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        let mut popup = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("right click opens the native menu");
+        // Sends one event and says how many menus are open after it.
+        let mut send = |event: Event, cursor: mouse::Cursor| {
+            let measured = popup.as_overlay_mut().layout(&renderer, window);
+            popup.as_overlay_mut().update(
+                &event,
+                Layout::new(&measured),
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+            );
+            let measured = popup.as_overlay_mut().layout(&renderer, window);
+            let folder = Layout::new(&measured)
+                .children()
+                .next()
+                .and_then(|menu| menu.children().next())
+                .map(|row| row.bounds().center());
+            (measured.children().len(), folder)
+        };
+        let key = |named: Named| {
+            let key = keyboard::Key::Named(named);
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let away = mouse::Cursor::Unavailable;
+        let (_, folder) = send(
+            Event::Window(window::Event::RedrawRequested(Instant::now())),
+            mouse::Cursor::Available(anchor),
+        );
+        send(key(Named::ArrowDown), away);
+        assert_eq!(send(key(Named::ArrowRight), away).0, 2);
+        assert_eq!(send(key(Named::ArrowLeft), away).0, 1);
+        let pointer = mouse::Cursor::Available(folder.expect("the folder's row is shown"));
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            assert_eq!(send(Event::Mouse(event), pointer).0, 2);
+        }
+        assert!(messages.is_empty());
     }
 
     /// The pointer marks what a press or a rest on the row would do; a row

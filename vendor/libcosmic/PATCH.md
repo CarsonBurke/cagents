@@ -274,6 +274,15 @@ keep the arrow.
 `interaction::context_menu::tests::only_rows_that_do_something_show_the_pointer`
 in `crates/cagents-ui-kit` covers it.
 
+A click on a folder's row closed the whole menu, since `Menu::update` took any
+click inside for a choice. It now leaves the menu open when the pointer is on
+the row whose submenu is open, and the pointer opens the submenu of a row the
+arrow keys had left active and closed.
+
+`interaction::context_menu::tests::pointer_opens_and_activates_folders_before_between_and_after_actions`
+and `a_click_opens_the_submenu_the_arrow_keys_closed` in
+`crates/cagents-ui-kit` cover it.
+
 # Applications can read an open context menu
 
 A context menu is an overlay, which iced's accessibility tree never reads, and
