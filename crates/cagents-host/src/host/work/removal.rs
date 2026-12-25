@@ -350,6 +350,33 @@ impl Handle {
         ))
     }
 
+    /// Fetches the remotes of every project `scope` covers and invalidates
+    /// their last full scan so a following fresh board read sees the updated
+    /// remote refs.
+    pub(in crate::host) fn fetch_scope(
+        &self,
+        host: &SharedHost,
+        scope: &Scope,
+    ) -> Result<(), String> {
+        let projects = self.resolve(host, scope)?;
+        for project in projects {
+            self.fetch(&project.repository)?;
+            {
+                let mut shared = self.shared();
+                if let Some(tracked) = shared.projects.get_mut(&project.repository) {
+                    tracked
+                        .pending
+                        .get_or_insert_with(Default::default)
+                        .references = true;
+                    tracked.last_full_scan = None;
+                    tracked.fetched_at_scan = tracked.scans_started;
+                }
+            }
+            self.0.scanner.notify();
+        }
+        Ok(())
+    }
+
     fn fetch(&self, worktree: &Path) -> Result<(), String> {
         use crate::process::ProcessExecutor;
         let command = branch::git_command(worktree)
