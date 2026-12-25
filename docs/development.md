@@ -2755,16 +2755,21 @@ frontend and its retry on one thread after a crash. The log then has a
 `cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
 image in memory, where a sync costs nothing.
 
-Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
-changes only guides, the website or the mobile clients, which no lane builds or
-reads; `tests/lane_reads.py` holds the workflow to that. Two runs go at a
-time, even and odd by number, so one compiles what landed while the other tests,
-and each always finishes. Pushes made meanwhile wait: GitHub keeps only the
-newest queued run of each kind, so it tests everything that landed before it. A
-failure therefore belongs to one of the commits after the last run that passed.
+Nothing runs on a pull request. `main` is tested only at commits that compile:
+`.github/workflows/rust-compile.yml`, `Rust compile`, runs for every push to it,
+unless the push changes only guides, the website or the mobile clients, which no
+lane builds or reads; `tests/lane_reads.py` holds the workflow to that. When it
+passes, `Rust` runs all four lanes at the commit it checked. GitHub lists that run
+at `main`'s newest commit, so its title, `Rust at COMMIT`, names the one tested. Two
+runs go at a time, even and odd by number, so one compiles what landed while the
+other tests, and each always finishes. Commits that compile meanwhile wait: GitHub
+keeps only the newest queued run of each kind, so it tests everything that landed
+before it. A failure therefore belongs to one of the commits after the last run
+that passed. After a commit that doesn't compile, `Rust` has a run whose jobs were
+all skipped. Running `Rust compile` again for a commit starts the tests only while
+that commit is `main`'s newest, so that no older one is judged after a newer one.
 
-`.github/workflows/rust-compile.yml`, `Rust compile`, answers first whether `main`
-compiles. For each lane it checks and lints every target, then the executable as a
+For each lane `Rust compile` checks and lints every target, then the executable as a
 release selects it, which its verdict calls `shipped`. It links no executable and
 runs no test, and has its own queue, so it doesn't wait for tests. When it fails,
 the issue "Main GitHub sentinel: Rust compile failed" names the errors and
@@ -3464,6 +3469,14 @@ changes what that covers: two PRs can take the same protocol number, and
 section of the user guide that no page in `website/lib/docs.js` shows, stops the
 website deploying. Run that script after renaming a heading; it needs none of the
 website's packages.
+
+It must not define a Rust item twice either. Two PRs that each add the same
+method, function, type, field or enum variant merge without a conflict, are each
+right alone, and stop `main` compiling. `scripts/rust_items.py` tells such names
+from the text of the changed files, in a second or two; the refusal says where
+both stand. It leaves out what a `cfg` other than `cfg(test)` may drop, methods
+of generic types, and those whose type it can't tell from others of the same
+name. If it is wrong, pass `--allow-same-name`.
 
 Three more checks run on the whole merged tree, unpacked below `/var/tmp` for a
 few seconds, since a change to one file can make another's list wrong:

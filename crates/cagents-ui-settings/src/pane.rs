@@ -1709,7 +1709,7 @@ fn save_status<'a>(
             .into()
     };
     Some(match feedback? {
-        SettingsFeedback::Saved => design::caption(SAVED).into(),
+        SettingsFeedback::Saved => design::announced(design::caption(SAVED)).into(),
         SettingsFeedback::Pending => design::caption(SAVING).into(),
         SettingsFeedback::Invalid => refused_text(match refused {
             1 => "1 setting not saved".to_owned(),
