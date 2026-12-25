@@ -2601,7 +2601,8 @@ fn focused_escape_answers_before_the_native_field_blurs() {
 
 /// The first Escape in a panel's field leaves the panel, though a native field
 /// lets go of the keyboard on that key. What has a use for Escape inside, such
-/// as a search it closes, answers first, and so does an open menu.
+/// as a search it closes, answers first, and so does an open menu. So it is when
+/// Escape is the first thing after the keyboard moved, before any frame.
 #[test]
 fn escape_in_a_panels_field_reaches_the_panel_at_once() {
     use cosmic::iced::keyboard::{Event as Key, key::Named};
@@ -2638,13 +2639,16 @@ fn escape_in_a_panels_field_reaches_the_panel_at_once() {
     let subject = cosmic::iced::widget::text_editor::Content::new();
     let ids = ["subject", "branch", "search", "menu"].map(|name| Id::from(name.to_owned()));
     let [subject_id, branch, search, menu] = &ids;
-    for (focused, right_click, first) in [
+    for ((focused, right_click, first), drawn) in [
         (Some(subject_id), false, vec![1_u8]),
         (Some(branch), false, vec![1]),
         (Some(search), false, vec![3]),
         (Some(menu), true, vec![]),
         (None, false, vec![]),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|case| [(case.clone(), false), (case, true)])
+    {
         let panel = focused_unclaimed_key(
             widget::column::with_children(vec![
                 context_menu(
@@ -2695,23 +2699,28 @@ fn escape_in_a_panels_field_reaches_the_panel_at_once() {
             );
             (messages, statuses)
         };
-        // The window draws once the keyboard has moved, and an editor that it
-        // isn't on says there that it dropped its selection, not on the key.
-        send(&[Event::Window(window::Event::RedrawRequested(
-            std::time::Instant::now(),
-        ))]);
+        if drawn {
+            send(&[Event::Window(window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            ))]);
+        }
         if right_click {
             send(&[
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
             ]);
         }
-        let (messages, statuses) = send(std::slice::from_ref(&escape));
-        assert_eq!(messages, first, "{focused:?}");
+        let (mut messages, statuses) = send(std::slice::from_ref(&escape));
+        // The editor that the keyboard moved past reports its dropped
+        // selection on the next event: the frame, or else the key.
+        if !drawn && (focused == Some(branch) || focused == Some(search)) {
+            assert_eq!(messages.remove(0), 0, "{focused:?}");
+        }
+        assert_eq!(messages, first, "{focused:?}, drawn: {drawn}");
         // The window, which has its own use for an Escape nobody took, sees
         // only the one pressed outside the panel.
         let taken = statuses[0] == cosmic::iced::event::Status::Captured;
-        assert_eq!(taken, focused.is_some(), "{focused:?}");
+        assert_eq!(taken, focused.is_some(), "{focused:?}, drawn: {drawn}");
     }
 }
 

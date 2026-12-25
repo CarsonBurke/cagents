@@ -4452,6 +4452,27 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 .filter(|_| self.child_focused(tree, layout, renderer));
         }
         if let Some(message) = inside {
+            use cosmic::iced::keyboard;
+            // An editor the keyboard has just left reports its dropped
+            // selection on whatever event comes next, which is no answer to
+            // this key. The modifiers, as the key has them, bring that out
+            // first: they are only ever noted.
+            if let Event::Keyboard(
+                keyboard::Event::KeyPressed { modifiers, .. }
+                | keyboard::Event::KeyReleased { modifiers, .. },
+            ) = event
+            {
+                self.content.as_widget_mut().update(
+                    &mut tree.children[0],
+                    &Event::Keyboard(keyboard::Event::ModifiersChanged(*modifiers)),
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+            }
             let mut published = Vec::new();
             let mut taken = Shell::new(&mut published);
             self.content.as_widget_mut().update(
