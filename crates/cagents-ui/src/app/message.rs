@@ -748,8 +748,7 @@ pub enum Message {
         /// Asked for again, after [`Self::DeviceSetupLost`].
         retried: bool,
         worktree: PathBuf,
-        result:
-            Result<Box<crate::worktree_setup::SetupPreparation>, crate::device_service::Unanswered>,
+        result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
     },
     WorktreeInputResolved {
         project_id: ProjectId,

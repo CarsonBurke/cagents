@@ -77,7 +77,13 @@ impl Cagents {
     }
 
     pub(in crate::app) fn show_worktree_setup(&mut self, operation: OperationId) {
-        let Some(run) = self.project_ui.setups.get(&operation) else {
+        // Someone may have cancelled it by the time this is due.
+        let Some(run) = self
+            .project_ui
+            .setups
+            .get(&operation)
+            .filter(|run| !run.cancel.is_cancelled())
+        else {
             return;
         };
         self.status = Some(TransientNotice::progress(
@@ -139,8 +145,16 @@ impl Cagents {
     ) -> Task<Message> {
         let name = run.name().into_owned();
         let notice = match result {
-            // Another window sets it up, or there is nothing left to withhold.
-            Ok(prepared) if prepared.skipped || prepared.command.is_none() => {
+            // The device doesn't tell this window whether the cancellation came
+            // in time for the other one.
+            Ok(prepared) if prepared.skipped => TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "Another window was copying setup files into {name}, and was told to stop. It shows how that ended."
+                ),
+            ),
+            // There is nothing left to withhold.
+            Ok(prepared) if prepared.command.is_none() => {
                 return self.finish_worktree_setup_prepare(run.worktree, Ok(prepared));
             }
             Ok(_) => TransientNotice::warning(
@@ -291,6 +305,77 @@ mod tests {
         );
         let entry = app.notices.recent().next().unwrap();
         assert_eq!(entry.notice.details, None, "it says nothing more");
+    }
+
+    /// Its timer can end just after the person cancelled it.
+    #[test]
+    fn a_cancelled_copy_is_not_shown_as_copying_again() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (operation, _) = begin(&mut app, &plan(&[]));
+        drop(app.update(Message::CancelWorktreeSetup(operation)));
+        drop(app.update(Message::ShowWorktreeSetup(operation)));
+        assert_eq!(
+            notice(&app),
+            (
+                "Stopping the copy of setup files into feature…".into(),
+                Vec::new()
+            )
+        );
+    }
+
+    #[test]
+    fn cancelling_what_another_window_copies_says_where_it_ends() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let skipped = || SetupPreparation {
+            skipped: true,
+            ..Default::default()
+        };
+        // Nobody asked about one that is left to the other window.
+        let (operation, _) = begin(&mut app, &plan(&[]));
+        end(&mut app, operation, Ok(skipped()));
+        assert!(app.notices.recent().next().is_none());
+
+        let (operation, _) = begin(&mut app, &plan(&["true"]));
+        drop(app.update(Message::ShowWorktreeSetup(operation)));
+        drop(app.update(Message::CancelWorktreeSetup(operation)));
+        end(&mut app, operation, Ok(skipped()));
+        assert!(!shown(&app, operation));
+        assert_eq!(
+            notice(&app).0,
+            "Another window was copying setup files into feature, and was told to stop. It shows how that ended."
+        );
+    }
+
+    /// The device may be copying for this very window, which asked before its
+    /// connection dropped.
+    #[test]
+    fn a_setup_asked_for_again_and_cancelled_blames_no_other_window() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let worktree = PathBuf::from("/repo/.worktrees/feature");
+        let (operation, _) = begin(&mut app, &plan(&[]));
+        drop(app.update(Message::DeviceSetupLost {
+            operation,
+            worktree: worktree.clone(),
+            intent: Box::new(crate::repository::WorktreeSetupIntent {
+                plan: Some(plan(&[])),
+                ..Default::default()
+            }),
+            reason: "connection closed".into(),
+        }));
+        let again = app.begin_worktree_setup(operation, &worktree, &plan(&[]), Duration::ZERO);
+        assert!(again.is_some());
+        drop(app.update(Message::CancelWorktreeSetup(operation)));
+        drop(app.update(Message::WorktreeSetupPrepared {
+            operation,
+            retried: true,
+            worktree,
+            result: Ok(Box::new(SetupPreparation {
+                skipped: true,
+                ..Default::default()
+            })),
+        }));
+        let (message, _) = notice(&app);
+        assert!(message.starts_with("The connection dropped"), "{message}");
     }
 
     #[test]

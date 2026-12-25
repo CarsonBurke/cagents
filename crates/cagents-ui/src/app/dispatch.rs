@@ -2683,6 +2683,8 @@ impl Cagents {
                 self.settle_lost_device_setup(operation, retried, skipped);
                 let result = result.map(|prepared| *prepared);
                 match cancelled {
+                    // How that stands was just said.
+                    Some(_) if skipped && retried => Task::none(),
                     Some(cancelled) => self.finish_cancelled_worktree_setup(
                         operation,
                         cancelled,
