@@ -842,6 +842,7 @@ impl Cagents {
         // can wait; see `REPORTED_TITLE_SAVE_DELAY`.
         let mut title_changed = false;
         let mut recovery = None;
+        let mut paste_lost = false;
         let mut clipboard_task = Task::none();
         let mut rejoin_look = Task::none();
         let mut exit_look = Task::none();
@@ -1047,10 +1048,13 @@ impl Cagents {
                     let notice =
                         terminal_notices::failure_notice(card, &pane, operation, &message);
                     let message = format!("terminal {operation}: {message}");
-                    if operation == "connect to cagents daemon"
-                        && self.has_terminal_transfer(card)
+                    if matches!(
+                        operation,
+                        "connect to cagents daemon" | "attach hosted terminal"
+                    ) && self.has_terminal_transfer(card)
                     {
                         // It goes with this connection.
+                        paste_lost = true;
                         self.notices
                             .record(terminal_notices::paste_held_notice(card, &pane));
                     }
@@ -1146,7 +1150,7 @@ impl Cagents {
                 Instant::now(),
             );
             self.cards.insert(card, CardRuntime::Loading);
-            let typing_waits = self.wait_for_terminal(card);
+            let typing_waits = self.wait_for_terminal(card, paste_lost);
             return (
                 Task::batch([
                     title_save,

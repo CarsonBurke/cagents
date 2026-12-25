@@ -162,6 +162,7 @@ pub(super) struct Peer {
     reject_next_key: Arc<std::sync::Mutex<Option<ProtocolError>>>,
     reject_next_copy: Arc<AtomicBool>,
     reject_next_search: Arc<AtomicBool>,
+    lost: Arc<AtomicBool>,
     observed: crossbeam_channel::Receiver<ObservedInput>,
 }
 impl Peer {
@@ -186,31 +187,50 @@ impl Peer {
         let reject_copy = Arc::clone(&reject_next_copy);
         let reject_next_search = Arc::new(AtomicBool::new(false));
         let reject_search = Arc::clone(&reject_next_search);
+        let lost = Arc::new(AtomicBool::new(false));
+        let loses = Arc::clone(&lost);
         let (observe, observed) = crossbeam_channel::unbounded();
         let worker = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut stream = loop {
-                if stopping.load(Ordering::Relaxed) {
-                    return;
-                }
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline);
-                        thread::sleep(Duration::from_millis(1));
+            let accept = || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let stream = loop {
+                    if stopping.load(Ordering::Relaxed) {
+                        return None;
                     }
-                    Err(error) => panic!("private accept: {error}"),
-                }
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline);
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => panic!("private accept: {error}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(10)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                Some(stream)
             };
-            stream
-                .set_read_timeout(Some(Duration::from_millis(10)))
-                .unwrap();
-            stream
-                .set_write_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
+            let Some(mut stream) = accept() else {
+                return;
+            };
             let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
             let mut connected = false;
+            let mut replaced = false;
             while !stopping.load(Ordering::Relaxed) {
+                if loses.swap(false, Ordering::Relaxed) {
+                    drop(stream);
+                    let Some(next) = accept() else {
+                        return;
+                    };
+                    stream = next;
+                    codec = FrameCodec::new(MAX_FRAME_BYTES);
+                    connected = false;
+                    replaced = true;
+                }
                 for message in messages.try_iter() {
                     if write_frame(
                         &mut stream,
@@ -254,11 +274,19 @@ impl Peer {
                 let message = if !connected {
                     assert!(matches!(request.request, ClientRequest::Connect { .. }));
                     connected = true;
-                    ServerMessage::Response {
-                        response: ServerResponse::Connected {
-                            proof: proof.clone(),
-                            resumed: vec![descriptor.clone()],
-                        },
+                    if replaced {
+                        ServerMessage::Error(ProtocolError::new(
+                            ProtocolErrorCode::ProofMismatch,
+                            "another daemon",
+                            false,
+                        ))
+                    } else {
+                        ServerMessage::Response {
+                            response: ServerResponse::Connected {
+                                proof: proof.clone(),
+                                resumed: vec![descriptor.clone()],
+                            },
+                        }
                     }
                 } else if matches!(request.request, ClientRequest::Paste { .. })
                     && reject_paste.swap(false, Ordering::Relaxed)
@@ -324,12 +352,27 @@ impl Peer {
             reject_next_key,
             reject_next_copy,
             reject_next_search,
+            lost,
             observed,
         };
         peer.handle
             .wait_until_attached(Duration::from_secs(3))
             .unwrap();
         peer
+    }
+    /// The connection drops, and the daemon that answers next is another, so
+    /// the handle gives up. `app` hears of it.
+    fn lose(&mut self, app: &mut Cagents, card: CardId) {
+        self.lost.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.handle.events().is_empty() {
+            assert!(Instant::now() < deadline, "the handle gives up");
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(app.update(Message::TerminalWake {
+            card,
+            generation: self.handle.generation(),
+        }));
     }
     fn publish(&mut self, event: Option<WireTerminalEvent>) -> u64 {
         self.sequence += 1;
@@ -2771,52 +2814,137 @@ fn refused_key_before_completion_keeps_the_actual_app_surface_and_exit_status() 
     }
 }
 
-#[test]
-fn typing_waits_for_a_terminal_that_is_attached_again() {
+/// How often it was said that typing may be lost with the connection.
+fn told_of_lost_typing(app: &Cagents) -> usize {
+    app.notices
+        .recent()
+        .filter(|entry| {
+            entry
+                .notice
+                .message
+                .contains("some of what you typed or pasted may not have arrived")
+        })
+        .count()
+}
+
+/// The terminal in front, whose connection has been lost for good and which
+/// is being attached again.
+fn lost_in_front() -> (Cagents, CardId, Peer) {
     let (mut app, card, mut peer) = fixture();
     // Or no terminal takes keys.
     app.refresh_ui.focused = true;
     assert_eq!(app.workspace.focused(), Some(card));
     assert!(app.pane_takes_keys(card, true));
-    apply(
-        &mut app,
-        card,
-        &mut peer,
-        Some(WireTerminalEvent::Error {
-            operation: "connect to cagents daemon".into(),
-            message: "daemon connection was lost".into(),
-        }),
-    );
+    peer.lose(&mut app, card);
     assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
-    let told = |app: &Cagents| {
-        app.notices
-            .recent()
-            .filter(|entry| {
-                entry
-                    .notice
-                    .message
-                    .contains("some of what you typed or pasted may not have arrived")
-            })
-            .count()
-    };
-    assert_eq!(told(&app), 0, "nothing was typed yet");
+    assert_eq!(told_of_lost_typing(&app), 0, "nothing was typed yet");
+    (app, card, peer)
+}
 
-    // However long it takes, what is typed meanwhile has nowhere to go.
+fn typing_pauses(app: &mut Cagents) {
     let paused = app.pause_typing();
     drop(app.update(paused));
-    assert!(app.landed_on(card));
-    drop(app.update(super::tests::KeyPress::character("r").message(false)));
-    assert_eq!(told(&app), 1);
+}
 
-    app.cards
-        .insert(card, CardRuntime::Terminal(peer.handle.clone().into()));
+fn press(app: &mut Cagents, key: super::tests::KeyPress) {
+    drop(app.update(key.message(false)));
+}
+
+/// `card`'s terminal is attached again, with nobody asking for it.
+fn attached_again(app: &mut Cagents, card: CardId) -> Peer {
+    let CardKind::Terminal(session) = app.card_state(card).unwrap().kind.clone() else {
+        panic!("a terminal card")
+    };
+    let proof = super::terminal_launch::terminal_continuity(app.card_state(card))
+        .and_then(TerminalContinuity::live_proof)
+        .expect("a live terminal");
+    let peer = Peer::new(session.clone(), proof);
+    let terminal = session.id;
+    drop(app.terminal_started_for_operation(
+        card,
+        terminal,
+        Ok(StartedTerminal {
+            handle: peer.handle.clone().into(),
+            session,
+            spawned: false,
+            save_failure: None,
+        }),
+        Some(TerminalStartIntent::Background),
+    ));
+    assert!(matches!(
+        app.cards.get(&card),
+        Some(CardRuntime::Terminal(_))
+    ));
+    peer
+}
+
+#[test]
+fn typing_waits_for_a_terminal_that_is_attached_again() {
+    use super::tests::KeyPress;
+    use cosmic::iced::keyboard::key::Named;
+
+    let (mut app, card, _lost) = lost_in_front();
+    // However long it takes, what is typed meanwhile has nowhere to go.
+    typing_pauses(&mut app);
+    assert!(app.landed_on(card));
+    press(&mut app, KeyPress::character("r"));
+    assert_eq!(told_of_lost_typing(&app), 1);
+    typing_pauses(&mut app);
+
+    let _peer = attached_again(&mut app, card);
     assert!(
         !app.pane_takes_keys(card, true),
-        "the rest of a command must not run without its beginning"
+        "what arrived of a command must not run by Enter alone"
     );
-    let paused = app.pause_typing();
-    drop(app.update(paused));
+    press(&mut app, KeyPress::named(Named::Enter));
+    typing_pauses(&mut app);
     assert!(app.pane_takes_keys(card, true), "a new command can");
+}
+
+/// Someone who paused as asked and types anew loses that too, and hears of it.
+#[test]
+fn typing_anew_for_a_terminal_still_away_is_told_again() {
+    use super::tests::KeyPress;
+
+    let (mut app, _, _lost) = lost_in_front();
+    press(&mut app, KeyPress::character("l"));
+    assert_eq!(told_of_lost_typing(&app), 1);
+    app.notices.clear();
+    press(&mut app, KeyPress::character("s"));
+    assert_eq!(told_of_lost_typing(&app), 0, "part of what was told");
+    typing_pauses(&mut app);
+    press(&mut app, KeyPress::character("l"));
+    assert_eq!(told_of_lost_typing(&app), 1);
+}
+
+/// A terminal can take long to come back, and its pane can be closed or left
+/// from the keyboard meanwhile, though not by a key that was still typing.
+#[test]
+fn a_pane_whose_terminal_is_away_can_be_closed_and_left_after_a_pause() {
+    use super::tests::KeyPress;
+    use cosmic::iced::keyboard::{
+        Modifiers,
+        key::{Code, Named},
+    };
+
+    let (mut app, card, _lost) = lost_in_front();
+    let keys = [
+        KeyPress::character("w")
+            .code(Code::KeyW)
+            .modifiers(Modifiers::CTRL),
+        KeyPress::named(Named::Tab),
+        KeyPress::named(Named::Escape),
+    ]
+    .map(KeyPress::event);
+    for key in &keys {
+        assert!(app.typed_at_landing(card, key), "{key:?}");
+    }
+    typing_pauses(&mut app);
+    for key in &keys {
+        assert!(!app.typed_at_landing(card, key), "{key:?}");
+    }
+    let text = KeyPress::character("l").event();
+    assert!(app.typed_at_landing(card, &text));
 }
 
 #[test]
@@ -2824,15 +2952,7 @@ fn a_paste_on_its_way_to_a_lost_terminal_is_told_as_not_sent() {
     let (mut app, card, mut peer) = fixture();
     drop(app.reserve_terminal_paste(card));
     assert!(app.has_terminal_transfer(card));
-    apply(
-        &mut app,
-        card,
-        &mut peer,
-        Some(WireTerminalEvent::Error {
-            operation: "connect to cagents daemon".into(),
-            message: "daemon connection was lost".into(),
-        }),
-    );
+    peer.lose(&mut app, card);
     assert!(
         !app.has_terminal_transfer(card),
         "it goes with its terminal"

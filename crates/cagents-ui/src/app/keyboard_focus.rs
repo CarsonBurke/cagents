@@ -69,6 +69,9 @@ pub(super) struct State {
     ended_shell: Option<EndedShell>,
     /// See [`super::pane_follow::ReadAhead`].
     pub(super) read_ahead: Option<super::pane_follow::ReadAhead>,
+    /// Terminals whose connection was lost for good, until each is attached
+    /// again; see [`Landing`].
+    lost_terminals: HashSet<CardId>,
     /// Since when the strip opened here has had no pane yet. The first one to
     /// arrive was asked for with it, unless something was pressed since.
     pub(super) awaiting_pane: Option<Instant>,
@@ -95,8 +98,9 @@ pub(super) struct Unasked {
 /// kept from the window, and the wait goes on over the pane that comes.
 ///
 /// A terminal whose connection is lost for good is attached again in the same
-/// pane. The keyboard waits there too, for as long as that takes: the rest of a
-/// command must not run without its beginning.
+/// pane. The keyboard waits there too, for as long as that takes and until the
+/// typing pauses once it is back: the rest of a command must not run without
+/// its beginning, nor Enter alone run what arrived of it.
 struct Landing {
     id: u64,
     /// `None` where no pane took its place at once: whichever is in front.
@@ -487,19 +491,52 @@ impl Cagents {
 
     /// Whether the terminal that `landing` waits for isn't there yet.
     fn returning(&self, landing: &Landing) -> bool {
-        landing.returns
-            && landing
-                .card
-                .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Loading)))
+        landing.returns && landing.card.is_some_and(|card| self.awaits_terminal(card))
+    }
+
+    /// Whether the lost terminal of `card` is being attached again.
+    fn awaits_terminal(&self, card: CardId) -> bool {
+        self.input_focus.lost_terminals.contains(&card)
+            && matches!(self.cards.get(&card), Some(CardRuntime::Loading))
     }
 
     /// Has what is typed in `card`, whose terminal is about to be attached
-    /// again, wait until it is and the typing pauses; see [`Landing`].
-    pub(super) fn wait_for_terminal(&mut self, card: CardId) -> Task<Message> {
+    /// again, wait until it is and the typing pauses; see [`Landing`]. `told`
+    /// is whether the person knows that what they type isn't kept.
+    pub(super) fn wait_for_terminal(&mut self, card: CardId, told: bool) -> Task<Message> {
+        self.input_focus.lost_terminals.insert(card);
+        self.hold_typing_in(card, told)
+    }
+
+    /// Has the typing in `card` pause before it goes to its terminal, attached
+    /// again now, as nobody saw what they typed at until then. `asked` is
+    /// whether the person had it attached.
+    pub(super) fn terminal_returned(&mut self, card: CardId, asked: bool) -> Task<Message> {
+        if !self.input_focus.lost_terminals.remove(&card) || asked {
+            return Task::none();
+        }
+        if let Some(landing) = &mut self.input_focus.landing
+            && landing.returns
+            && landing.card == Some(card)
+        {
+            let now = Instant::now();
+            // Whoever paused as asked is told again if they type too soon.
+            landing.told &= now < landing.until;
+            // The question that is out finds the later end.
+            landing.until = now + TYPING_PAUSE;
+            return Task::none();
+        }
+        self.hold_typing_in(card, false)
+    }
+
+    fn hold_typing_in(&mut self, card: CardId, told: bool) -> Task<Message> {
         if self.workspace.focused() != Some(card) {
             return Task::none();
         }
         let paused = self.land_on(Some(card), card);
+        if let Some(landing) = &mut self.input_focus.landing {
+            landing.told |= told;
+        }
         Task::batch([self.focus_pane_keyboard_on_activation(), paused])
     }
 
@@ -656,6 +693,22 @@ impl Cagents {
                 .filter(|command| !self.withheld_shortcuts().contains(*command))
         };
         let taken = pressed_in(self.pressed_pane(event));
+        // A terminal can take long to come back. Once the typing has paused, a
+        // command for its pane is meant, as to close it, and so is a key that
+        // leads out of it.
+        if self
+            .input_focus
+            .landing
+            .as_ref()
+            .is_some_and(|landing| landing.returns && Instant::now() >= landing.until)
+            && (taken.is_some_and(acts_on_pane)
+                || matches!(
+                    key,
+                    keyboard::Key::Named(keyboard::key::Named::Tab | keyboard::key::Named::Escape)
+                ))
+        {
+            return (taken, LandingKey::Aside);
+        }
         let from_terminal = self
             .input_focus
             .landing
@@ -668,15 +721,7 @@ impl Cagents {
         } else {
             taken
         };
-        // A terminal can take long to come back. Once the typing has paused, a
-        // command for its pane is meant, as to close it.
-        let paused = self
-            .input_focus
-            .landing
-            .as_ref()
-            .is_some_and(|landing| landing.returns && Instant::now() >= landing.until);
         let does = match command {
-            Some(command) if acts_on_pane(command) && paused => LandingKey::Aside,
             Some(command) if acts_on_pane(command) => LandingKey::Typed,
             Some(command) if acts_on_window(command) => LandingKey::Aside,
             Some(_) => LandingKey::Leaves,
@@ -728,7 +773,10 @@ impl Cagents {
         let Some(landing) = &mut self.input_focus.landing else {
             return;
         };
-        landing.until = Instant::now() + TYPING_PAUSE;
+        let now = Instant::now();
+        // Typed anew after the pause that was asked for, and lost again.
+        landing.told &= now < landing.until;
+        landing.until = now + TYPING_PAUSE;
         let returns = landing.card.filter(|_| landing.returns);
         if !std::mem::replace(&mut landing.told, true) {
             if let Some(card) = returns {
