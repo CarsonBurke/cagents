@@ -519,6 +519,19 @@ mod steward {
         let said = "When its run ended, its agent said: “Waiting for the checks before I merge.”";
         assert_eq!(queue.entry("a").note.as_deref(), Some(said));
 
+        // Nor does it, while its subagents may have its agent say more.
+        queue
+            .registry
+            .automation_awaits_subagents(claim.firing.id, queue.now)
+            .unwrap();
+        let entry = queue.entry("a");
+        assert_eq!((entry.state, entry.note), (State::Running, None));
+        queue
+            .registry
+            .automation_said_last(claim.firing.id, "Merged it.".into(), queue.now)
+            .unwrap();
+        let said = "When its run ended, its agent said: “Merged it.”";
+
         queue
             .registry
             .automation_left_running(claim.firing.id, &["gh pr checks".into()], queue.now)
@@ -540,21 +553,143 @@ mod steward {
     }
 
     #[test]
+    fn a_stopped_item_carries_what_its_agent_said_and_a_failed_one_its_reason() {
+        use crate::agent_execution::{ResultSummary, State as RunState, Update};
+        let mut queue = Queue::new(2);
+        queue.mark(&["a", "b"], Mode::Soft);
+        for (state, diagnostic) in [
+            (RunState::Cancelled, None),
+            (RunState::Failed, Some("The provider refused it")),
+        ] {
+            let accepted = queue.take().accepted.expect("the run is accepted");
+            bind_fixture_agent(&mut queue.registry, &accepted.agent);
+            let mut revision = accepted.run.revision;
+            for update in [
+                Update::Started {
+                    provider_key: "turn".into(),
+                },
+                Update::Finished {
+                    state,
+                    result: ResultSummary {
+                        text: "Couldn't push: permission denied.".into(),
+                        diagnostic: diagnostic.map(Into::into),
+                        ..Default::default()
+                    },
+                },
+            ] {
+                queue.now += 1;
+                revision = queue
+                    .registry
+                    .update_agent_run(accepted.run.id, revision, update, queue.now)
+                    .unwrap()
+                    .revision;
+            }
+            queue
+                .registry
+                .reconcile_automation_run(accepted.run.id, queue.now)
+                .unwrap();
+        }
+        let ended = |name| {
+            let entry = queue.entry(name);
+            (entry.state, entry.note.unwrap())
+        };
+        let said = "Its run was stopped. When its run ended, its agent said: \
+                    “Couldn't push: permission denied.”";
+        assert_eq!(ended("a"), (State::Failed, said.to_owned()));
+        assert_eq!(
+            ended("b"),
+            (State::Failed, "The provider refused it".to_owned())
+        );
+    }
+
+    #[test]
+    fn only_items_a_run_has_or_had_lately_are_looked_up_for_a_pull_request() {
+        const MINUTE: u64 = 60 * 1000;
+        const DAY: u64 = 24 * 60 * MINUTE;
+        let mut queue = Queue::new(1);
+        queue.mark(&["a", "b"], Mode::Soft);
+        let claim = queue.take();
+        let id = queue.entry("a").id;
+        let to_note = |queue: &Queue, now| {
+            let items = queue.registry.steward_items_to_note(now).unwrap();
+            items.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            to_note(&queue, queue.now + 2 * DAY),
+            [id],
+            "not one that waits"
+        );
+        placement_finish(&mut queue.registry, claim, queue.now + 1);
+        let finished = queue.entry("a").finished_at_unix_ms.unwrap();
+        assert_eq!(to_note(&queue, finished + DAY), [id]);
+        assert!(to_note(&queue, finished + DAY + 1).is_empty());
+    }
+
+    /// The run merged its own. Another opened from the branch that day is other
+    /// work, and the item would say that it hasn't merged.
+    #[test]
+    fn a_pull_request_opened_long_after_the_run_does_not_replace_the_runs_own() {
+        const MINUTE: u64 = 60 * 1000;
+        let mut queue = Queue::new(1);
+        let [own, soon, later] =
+            [7, 8, 9].map(|number| format!("https://github.com/o/r/pull/{number}"));
+        queue.mark(&["a"], Mode::Merge);
+        let claim = queue.take();
+        let look = |queue: &mut Queue, now, address: &str| {
+            for (id, _) in queue.registry.steward_items_to_note(now).unwrap() {
+                queue.registry.steward_item_opened(id, address).unwrap();
+            }
+            queue.entry("a").item.pull_request
+        };
+        let now = queue.now;
+        assert_eq!(look(&mut queue, now, &own), Some(own));
+        placement_finish(&mut queue.registry, claim, now + 1);
+        let finished = queue.entry("a").finished_at_unix_ms.unwrap();
+        assert_eq!(
+            look(&mut queue, finished + 15 * MINUTE, &soon),
+            Some(soon.clone()),
+            "GitHub may be read that long after"
+        );
+        assert_eq!(
+            look(&mut queue, finished + 15 * MINUTE + 1, &later),
+            Some(soon)
+        );
+    }
+
+    #[test]
     fn an_item_marked_by_its_branch_is_found_by_the_pull_request_opened_from_it() {
         let mut queue = Queue::new(1);
+        let [first, second, third] =
+            [7, 8, 9].map(|number| format!("https://github.com/o/r/pull/{number}"));
         queue.mark(&["a"], Mode::Soft);
-        let id = queue.entry("a").id;
-        for address in [
-            "https://github.com/o/r/pull/7",
-            "https://github.com/o/r/pull/8",
-        ] {
-            queue.registry.steward_item_opened(id, address).unwrap();
+        let marked = ItemRef {
+            pull_request: Some(third.clone()),
+            ..queue.item("b")
+        };
+        queue
+            .registry
+            .mark_for_steward(&[marked], Mode::Soft, queue.now)
+            .unwrap();
+        let ids: Vec<_> = {
+            let entries = queue.registry.steward_queue().unwrap().entries;
+            entries.iter().map(|entry| entry.id).collect()
+        };
+        let known = |queue: &Queue| -> Vec<_> {
+            let entries = queue.registry.steward_queue().unwrap().entries;
+            let known = |entry: Entry| entry.item.pull_request;
+            entries.into_iter().map(known).collect()
+        };
+        for address in [&first, &second] {
+            queue.registry.steward_item_opened(ids[0], address).unwrap();
+            let expected = [Some(address.clone()), Some(third.clone())];
+            assert_eq!(known(&queue), expected, "the newer one takes its place");
         }
-        let entries = queue.registry.steward_queue().unwrap().entries;
+        queue.registry.steward_item_opened(ids[1], &first).unwrap();
+        queue.registry.steward_item_opened(ids[0], &third).unwrap();
         assert_eq!(
-            entries[0].item.pull_request.as_deref(),
-            Some("https://github.com/o/r/pull/7"),
-            "the first one stays"
+            known(&queue),
+            [Some(second), Some(third)],
+            "what the person marked stays, and stays one item"
         );
     }
 

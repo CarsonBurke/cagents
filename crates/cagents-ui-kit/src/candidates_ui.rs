@@ -942,6 +942,11 @@ impl State {
             .get(*self.stewarded.get(card)?)
     }
 
+    /// What came of the pull request of `row`'s work, which `entry` is about.
+    fn landing(&self, row: &Row, entry: &steward::Entry) -> Option<steward_ui::Landing> {
+        steward_ui::landing(entry, self.item(row)?, &self.board.as_ref()?.projects)
+    }
+
     /// The selected rows the steward queue can take: one that isn't work any
     /// more would have it refuse them all.
     fn stewardable(&self) -> impl Iterator<Item = &crate::work::Item> {
@@ -2386,6 +2391,10 @@ impl State {
                 local: self.local,
                 daemon_health,
                 steward: self.steward.as_deref().zip(self.filed_item(page.id())),
+                projects: self
+                    .board
+                    .as_ref()
+                    .map_or(&[], |board| board.projects.as_slice()),
             };
             return page.view(context).map(Action::Page);
         }

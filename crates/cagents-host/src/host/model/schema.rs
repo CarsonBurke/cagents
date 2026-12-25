@@ -270,8 +270,12 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
-            // An older daemon knows no steward queue.
-            71 => super::steward_queue::downgrade(&tx)?,
+            // An older daemon knows no steward queue, and never takes back that
+            // a run's subagents are still at work.
+            71 => {
+                super::automations::settle_subagents(&tx)?;
+                super::steward_queue::downgrade(&tx)?;
+            }
             // An older daemon lets no automation's run wait for a sign-in, or
             // unsent, and sends no notice of a session that can't be released.
             70 => {
