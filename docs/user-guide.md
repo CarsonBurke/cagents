@@ -1646,8 +1646,9 @@ chat closes.
 
 Answer a run's question in its chat, or with `cagents agent requests` and `cagents
 agent answer`; other items go on meanwhile, with at most 8 runs open. An item waits
-while another agent is working in its worktree or needs you there, and while
-subagents of the run before it are still at work. A row that waits for more than its
+while another agent is working in its worktree or needs you there, while one a usage
+limit stopped there is to go on by itself, and while subagents of the run before it
+are still at work. A row that waits for more than its
 turn says **held up**, or **no automation on**, and hovering over it says why. While
 an item waits you can move it or take it off the queue; while an agent works on it,
 choose **Stop its run** first. The queue is kept when cagents restarts. An item

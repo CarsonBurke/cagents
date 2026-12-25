@@ -1372,6 +1372,30 @@ fn messages_wait_a_day_at_most_for_a_reset_nobody_knows() {
     }
 }
 
+/// No other agent is started in the folder of one that goes on by itself, even
+/// while it has no process. Once the person has it stay stopped, or its usage
+/// has been back for so long that only the person starts it, nothing waits.
+#[test]
+fn a_folder_is_waited_for_until_its_stopped_conversation_no_longer_goes_on() {
+    if isolated("host::agent_execution::continuation::tests::a_folder_is_waited_for_until_its_stopped_conversation_no_longer_goes_on").is_some() {
+        return;
+    }
+    let folders = |chat: &Limited| {
+        with_registry(&chat.host, |registry| folders_waited_in(registry, now())).unwrap()
+    };
+    let chat = Limited::waiting();
+    let project = chat.root.join("project").canonicalize().unwrap();
+    assert_eq!(folders(&chat), [project.clone()]);
+    let chat = chat.over_a_reboot(&[]);
+    assert_eq!(folders(&chat), [project]);
+    chat.reset_passed(Duration::from_secs(25 * 60 * 60));
+    assert!(folders(&chat).is_empty());
+    chat.reset_passed(Duration::ZERO);
+    assert_eq!(folders(&chat).len(), 1);
+    chat.plan(Some(LimitWaitChange::Stop));
+    assert!(folders(&chat).is_empty());
+}
+
 /// Once the person has the conversation stay stopped, nothing goes before the
 /// message.
 #[test]

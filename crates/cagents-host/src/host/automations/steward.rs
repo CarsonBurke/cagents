@@ -7,7 +7,11 @@
 //! without a run. One the board can't speak for yet, as before a project's
 //! first scan or while GitHub can't be read, waits.
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use uuid::Uuid;
 
@@ -143,6 +147,17 @@ pub(super) fn tick(
             again(BUSY_FALLBACK);
             continue;
         }
+        // The board shows an agent a limit stopped as doing nothing, or not at
+        // all after a restart, though it takes its work up again by itself.
+        if let Some(worktree) = &work.worktree {
+            let now = super::service::now()?;
+            let waited_in = agent_execution::continuation::folders_waited_in(&registry(), now)?;
+            if any_in_checkout(&waited_in, worktree) {
+                registry().steward_item_says(item.attempt, Some(CHAT_GOES_ON))?;
+                again(BUSY_FALLBACK);
+                continue;
+            }
+        }
         if board.as_ref().is_none_or(|(_, current)| !current) {
             // GitHub is being asked, and its answer wakes this.
             again(RETRY);
@@ -178,17 +193,19 @@ const PROJECT_UNREAD: &str = "Its project can't be read. See the Candidates list
 const GITHUB_UNREAD: &str = "Its pull request can't be read from GitHub";
 const CHAT_WORKS: &str = "Waits for an agent already working in its worktree";
 const CHAT_ASKS: &str = "Waits for an agent in its worktree that needs you";
+const CHAT_GOES_ON: &str = "Waits for a stopped agent in its worktree that goes on by itself";
 const RUN_LINGERS: &str = "Waits for the run before it, whose agent still has work going on";
 /// How long after a run ended its agent is let go of in the ordinary way.
 const LINGERS_MS: u64 = 10_000;
 /// What may keep an item waiting where an automation would take it.
-const WAITS: [&str; 8] = [
+const WAITS: [&str; 9] = [
     PROJECT_CLOSED,
     FOLDER_IN_USE,
     PROJECT_UNREAD,
     GITHUB_UNREAD,
     CHAT_WORKS,
     CHAT_ASKS,
+    CHAT_GOES_ON,
     RUN_LINGERS,
     AUTOMATION_BLOCKED,
 ];
@@ -220,6 +237,16 @@ fn checkout_of(folder: &Path) -> &Path {
         .ancestors()
         .find(|above| above.join(".git").exists())
         .unwrap_or(folder)
+}
+
+/// Whether any of `folders` is in the checkout at `worktree`, however each
+/// path is spelled.
+fn any_in_checkout(folders: &[PathBuf], worktree: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let worktree = real(worktree);
+    folders
+        .iter()
+        .any(|folder| checkout_of(&real(folder)) == checkout_of(&worktree))
 }
 
 #[derive(Debug, PartialEq, Eq)]

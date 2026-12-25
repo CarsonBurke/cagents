@@ -209,3 +209,21 @@ fn a_part_of_a_checkout_is_that_checkout_and_a_worktree_in_it_is_not() {
     assert_eq!(checkout_of(&app), app);
     assert_eq!(checkout_of(&worktree), worktree);
 }
+
+#[test]
+fn a_folder_is_in_a_checkout_however_its_path_is_spelled() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = directory.path().join("app");
+    let worktree = app.join(".worktrees/fix");
+    let part = worktree.join("web");
+    std::fs::create_dir_all(app.join(".git")).unwrap();
+    std::fs::create_dir_all(&part).unwrap();
+    std::fs::write(worktree.join(".git"), "gitdir: elsewhere").unwrap();
+    let link = directory.path().join("link");
+    std::os::unix::fs::symlink(&app, &link).unwrap();
+    assert!(any_in_checkout(&[part], &link.join(".worktrees/fix")));
+    assert!(!any_in_checkout(
+        &[app, directory.path().join("gone")],
+        &worktree
+    ));
+}
