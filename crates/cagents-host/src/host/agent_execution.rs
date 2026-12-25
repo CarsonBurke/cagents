@@ -557,9 +557,9 @@ impl From<Accepted> for Started {
 /// is the default they set for new chats, if they set one: always its
 /// permission mode, and its model and effort where `unnamed` says so. An
 /// agent's own request keeps to its caller's mode instead. `attachments` go
-/// with its first message, which only the person may ask for: a repeated
-/// request finds its agent whatever they are, since a file sent again is kept
-/// at another path.
+/// with its first message, which only the person and an agent with Full
+/// approvals may ask for: a repeated request finds its agent whatever they
+/// are, since a file sent again is kept at another path.
 ///
 /// The supplied callback can release control admission for the provider read.
 /// It must return with admission held again before the request can commit.
@@ -582,9 +582,17 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     }
     if !attachments.is_empty() {
         crate::agent_execution::check_start_attachments(attachments).map_err(invalid)?;
-        if owner != Origin::User || !matches!(request.destination, Destination::New(_)) {
+        // The daemon reads the files, so for a limited agent this would be a
+        // way around what its own mode lets it read.
+        let may = owner == Origin::User || terminals::full_agent(host, authority).unwrap_or(false);
+        if !may {
             return Err(invalid(
-                "Only the person can attach files to a new agent's first message".into(),
+                "Only the person, or an agent on this computer with Full approvals, can attach files to a new agent's first message. Name the files in the prompt instead".into(),
+            ));
+        }
+        if !matches!(request.destination, Destination::New(_)) {
+            return Err(invalid(
+                "Files can only be attached to a new agent's first message".into(),
             ));
         }
         if spec.surface != crate::agent_execution::Surface::Chat {

@@ -827,8 +827,8 @@ impl Operation for StartAgent {
 /// Starts a new agent as `Submit` does, whose first message carries
 /// `attachments`: images of this computer's store and files on it. They are
 /// accepted with the request, so the message never goes without them, and a
-/// repeat of the request finds its agent whatever it attaches. The person's
-/// alone to ask.
+/// repeat of the request finds its agent whatever it attaches. Only the person
+/// and an agent of this computer with Full approvals may ask.
 ///
 /// JSON both ways, so either side may be the older one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

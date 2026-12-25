@@ -3502,6 +3502,83 @@ fn a_new_agents_first_message_goes_with_the_files_it_was_accepted_with() {
     );
 }
 
+/// The daemon reads what is attached, so an agent whose approvals are limited
+/// and a linked computer's session, whatever its approvals, attach nothing.
+#[test]
+fn only_a_full_agent_attaches_files_to_the_agent_it_starts() {
+    if isolated("only_a_full_agent_attaches_files_to_the_agent_it_starts").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let file = root.join("attached-notes.txt");
+    std::fs::write(&file, "THE_ATTACHED_WORDS").unwrap();
+    let session = |mode: &str| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(mode.into());
+        request.idempotency_key = mode.into();
+        let started = submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, started.run.id).state, State::Succeeded);
+        agent_authority(&host, started.agent.id)
+    };
+    let start = |authority: &Authority, key: &str, attached: &chat::Attachment| {
+        let request = Submit {
+            idempotency_key: key.into(),
+            ..request.clone()
+        };
+        spawn(
+            &host,
+            authority,
+            &request,
+            std::slice::from_ref(attached),
+            request.destination.launch().unwrap(),
+            Unnamed::Provider,
+            |refresh| {
+                refresh
+                    .run(&host)
+                    .map_err(|error| crate::agent_execution::AcceptanceError::from(error.message))
+            },
+        )
+        .map(|started| started.accepted)
+        .map_err(|error| error.to_string())
+    };
+    let attached = chat::Attachment::file(&file);
+
+    let linked = host.lock().unwrap().peers.issue(
+        91,
+        uuid::Uuid::new_v4(),
+        crate::agent_execution::Lineage(crate::model::TerminalId::new()),
+        crate::agent_execution::permission::Ceiling::confirmed(
+            Provider::Claude,
+            Some("bypassPermissions"),
+        ),
+    );
+    for (refused, key) in [
+        (session("default"), "limited"),
+        (Authority::session(linked), "linked"),
+    ] {
+        let error = start(&refused, key, &attached).unwrap_err();
+        assert!(error.contains("with Full approvals"), "{key}: {error}");
+    }
+
+    let full = session("bypassPermissions");
+    // The checks on the files themselves stay.
+    assert!(start(&full, "relative", &chat::Attachment::file("notes.txt")).is_err());
+    let started = start(&full, "attached", &attached).unwrap();
+    assert!(matches!(started.agent.origin, Origin::Child { .. }));
+    let result = settled(&host, started.run.id);
+    assert_eq!(result.state, State::Succeeded, "{result:?}");
+    let frames = std::fs::read_to_string(root.join("user-frames")).unwrap();
+    assert!(
+        frames.contains("THE_ATTACHED_WORDS") || frames.contains("attached-notes.txt"),
+        "{frames}"
+    );
+}
+
 #[test]
 fn committed_native_dispatch_is_idempotent_and_children_have_real_scoped_authority() {
     if isolated("committed_native_dispatch_is_idempotent_and_children_have_real_scoped_authority")
