@@ -282,7 +282,7 @@ cagents daemon stop --confirm
   [Configuration](configuration.md#default-shell); `--cwd` sets its directory.
   Its latest output is kept, as in a window, and shown again when the terminal
   is started again after a restart of the computer.
-- `terminal write ID 'npm test' --enter` types a line and submits it; without `--enter` or a line break it is only typed. `--enter` alone presses Enter, `--` passes text beginning with `-`, and `-` or `--file FILE` gives longer text.
+- `terminal write ID 'npm test' --enter` types a line and submits it; without `--enter` or a line break it is only typed. `--enter` alone presses Enter, `--` passes text beginning with `-`, and `-` or `--file FILE` gives longer text. The text arrives once even if the background service is replaced meanwhile; where nobody can tell whether it arrived, the command says so and types nothing again.
 - Inside a hosted session, `terminal write` and `close` reach only the
   terminals that session controls; see
   [Hosted agent execution](agent-execution.md#finding-other-sessions).
@@ -299,6 +299,11 @@ cagents daemon stop --confirm
   works too, even through `..`.
 
 ## Compatible upgrades
+
+On Linux, `install.sh` updates an older cagents that is running: it puts the new
+version beside it and runs that version's `cagents update`, which closes the
+windows, replaces the daemon and opens the windows again. What follows is for a
+downgrade, `--restart-daemon` and installing over the same version.
 
 By default, `install.sh` verifies the staged CLI against the running daemon
 before switching the `current` symlink. Compatible upgrades keep the daemon PID,
