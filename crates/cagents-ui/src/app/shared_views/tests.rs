@@ -13974,7 +13974,7 @@ fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
             session: source.clone(),
             card: closed,
             title: "Closed".into(),
-            close_receipt: None,
+            close_receipt: Some(uuid::Uuid::new_v4()),
             refused: None,
             dismissed: false,
             stopped: false,
@@ -13989,7 +13989,7 @@ fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
     drop(app.resume_stopping_chats());
     let target = app
         .background_close_for_test(closed)
-        .expect("the stop is asked again");
+        .expect("the stop's answer is read");
     drop(
         app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
             target,
@@ -14015,7 +14015,7 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
             session: source.clone(),
             card: closed,
             title: "Closed".into(),
-            close_receipt: None,
+            close_receipt: Some(uuid::Uuid::new_v4()),
             refused: None,
             dismissed: false,
             stopped: false,
@@ -14025,7 +14025,7 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
     drop(app.resume_stopping_chats());
     let target = app
         .background_close_for_test(closed)
-        .expect("the stop is asked again");
+        .expect("the stop's answer is read");
     drop(
         app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
             target,
