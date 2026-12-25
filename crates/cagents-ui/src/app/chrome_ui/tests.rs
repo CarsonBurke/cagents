@@ -3529,20 +3529,26 @@ fn window_controls_divider_mounts_and_accounts_width_only_when_window_controls_s
     );
 
     // 2. Window controls disabled on the header or empty `end`: no divider.
-    let mut undecorated = app.native_header(
-        widget::Space::new().into(),
-        Some(widget::Space::new().into()),
-        false,
-    );
-    assert!(
-        !container_bounds(&mut undecorated, 1_200.0).contains_key("chrome.window-controls-divider"),
-        "undecorated header must not mount a trailing divider"
-    );
-    let mut empty_end = app.native_header(widget::Space::new().into(), None, true);
-    assert!(
-        !container_bounds(&mut empty_end, 1_200.0).contains_key("chrome.window-controls-divider"),
-        "header with no end controls must not mount a trailing divider"
-    );
+    {
+        let mut undecorated = app.native_header(
+            widget::Space::new().into(),
+            Some(widget::Space::new().into()),
+            false,
+        );
+        assert!(
+            !container_bounds(&mut undecorated, 1_200.0)
+                .contains_key("chrome.window-controls-divider"),
+            "undecorated header must not mount a trailing divider"
+        );
+    }
+    {
+        let mut empty_end = app.native_header(widget::Space::new().into(), None, true);
+        assert!(
+            !container_bounds(&mut empty_end, 1_200.0)
+                .contains_key("chrome.window-controls-divider"),
+            "header with no end controls must not mount a trailing divider"
+        );
+    }
 
     // 3. All `show_*` flags off (e.g., macOS traffic lights): no divider and
     //    exact width delta accounting.
