@@ -5,7 +5,7 @@
 //! pending/failed homes remain intact. Historical namespace enrollment and
 //! complete actor/reader retirement census belong to that separate cut.
 mod removal;
-pub(super) use removal::admit_pane_edit;
+pub(super) use removal::{admit_agent, admit_pane_edit};
 
 use super::state::SharedHost;
 use crate::chat::protocol::SetupError;
@@ -655,7 +655,7 @@ impl Reservation {
         if removing {
             let held = reservation.current().map_err(refusal)?;
             if let Some((source, target)) = held.homes.split_first() {
-                removal::ensure_unoccupied(host, accounts[0].provider, source, target)?;
+                removal::ensure_unoccupied(host, &accounts[0], source, target)?;
             }
         }
         if create.is_some()

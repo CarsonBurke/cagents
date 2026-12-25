@@ -10974,6 +10974,71 @@ fn a_new_agent_that_waits_for_a_slot_ends_with_its_channel() {
     );
 }
 
+/// An account isn't removed from under an agent that waits to start on it,
+/// whoever chose the account, and no agent is accepted on it meanwhile.
+#[test]
+fn an_account_is_not_removed_while_an_agent_waits_to_start_on_it() {
+    use super::account_selection::tests::Accounts;
+    use crate::{
+        account::{UsageStatus, remote::Operation as Lifecycle},
+        host::AccountReservation,
+    };
+    if isolated("an_account_is_not_removed_while_an_agent_waits_to_start_on_it").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let accounts = Accounts::of(Provider::Claude);
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
+    take_the_only_slot(&host, &request);
+    let ask = |key: &str, named: Option<&Account>| {
+        let mut request = Submit {
+            name: Some(key.into()),
+            idempotency_key: key.into(),
+            ..request.clone()
+        };
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.account = named.map(Account::id);
+        submit(&host, &Authority::default(), request)
+    };
+    let archive = |account: &Account| {
+        AccountReservation::for_operation(
+            &host,
+            &Lifecycle::Archive {
+                id: account.id(),
+                move_to: None,
+            },
+        )
+    };
+    for (key, named, account) in [
+        ("picked", None, &accounts.default),
+        ("named", Some(&accounts.other), &accounts.other),
+    ] {
+        let waiting = ask(key, named).unwrap();
+        assert!(waits_for_slot(&host, waiting.run.id));
+        assert_eq!(waiting.agent.spec.account, Some(account.id()));
+        let Err(refused) = archive(account) else {
+            panic!("the account was let go of under its agent");
+        };
+        assert!(refused.retryable, "{refused:?}");
+        assert!(refused.message.contains(key), "{refused:?}");
+        assert!(waits_for_slot(&host, waiting.run.id), "it still waits");
+
+        process(
+            &host,
+            Authority::default(),
+            Operation::Close(waiting.agent.id),
+        )
+        .unwrap();
+        let removing = archive(account).unwrap();
+        let late = ask("late", Some(account)).unwrap_err().to_string();
+        assert!(late.contains("being removed"), "{late}");
+        drop(removing);
+    }
+}
+
 /// Raising the limit changes no run, so the courier has to look by itself.
 #[test]
 fn a_raised_agent_limit_starts_what_waits_for_a_slot() {

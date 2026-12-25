@@ -1,7 +1,9 @@
 use super::{Home, SharedHost, pending_operation, refusal};
 use crate::{
+    account::Account,
     agent::Provider,
-    host::model::ActorCensus,
+    agent_execution::{Submit, agent_label},
+    host::model::{ActorCensus, Registry},
     model::{CardKind, LaunchRecipe},
     terminal_ipc::ProtocolError,
     workspace_model::{ModelEdit, views::Change},
@@ -15,7 +17,7 @@ use std::{
 /// pane bindings cannot overtake this read.
 pub(super) fn ensure_unoccupied(
     host: &SharedHost,
-    provider: Provider,
+    account: &Account,
     source: &Home,
     target: &[Home],
 ) -> Result<(), ProtocolError> {
@@ -42,6 +44,11 @@ pub(super) fn ensure_unoccupied(
     let registry = super::super::agent_execution::registry(host).map_err(refusal)?;
     let panes = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(agent) = waiting_agent(&registry, account).map_err(refusal)? {
+            return Err(pending_operation(format!(
+                "An agent is waiting to start on this account: “{agent}”. Close it before removing the account."
+            )));
+        }
         let mut after = None;
         loop {
             let owners = registry
@@ -52,7 +59,7 @@ pub(super) fn ensure_unoccupied(
             }
             for owner in &owners {
                 if owner.owner().boot != proof.boot_id
-                    || owner.source().launch.provider != provider
+                    || owner.source().launch.provider != account.provider
                     || registry
                         .native_actor_retirement(owner.actor())
                         .map_err(refusal)?
@@ -111,6 +118,29 @@ pub(super) fn ensure_unoccupied(
         }
     }
     Ok(())
+}
+
+/// What an agent is called that was accepted on `account` and has no
+/// conversation yet, as while it waits for a free slot. Only its record says
+/// which account it will use.
+fn waiting_agent(registry: &Registry, account: &Account) -> Result<Option<String>, String> {
+    let id = account.id();
+    let Some(agent) = registry
+        .active_agents()?
+        .into_iter()
+        .find(|agent| agent.session.is_none() && agent.spec.account.as_ref() == Some(&id))
+    else {
+        return Ok(None);
+    };
+    let task = registry
+        .unfinished_agent_runs(agent.id)?
+        .first()
+        .map(|run| registry.agent_request(run.id))
+        .transpose()?;
+    Ok(Some(agent_label(
+        agent.name.as_deref().unwrap_or_default(),
+        task.as_ref().map(Submit::subject),
+    )))
 }
 
 fn ensure_no_detached_holders(
@@ -249,6 +279,45 @@ fn uses_home(kind: &CardKind, home: &Home) -> Result<bool, ProtocolError> {
     }
 }
 
+/// The homes of the accounts being removed.
+fn homes_being_removed(host: &SharedHost) -> Result<Vec<Home>, ProtocolError> {
+    let mut homes = host
+        .account_lifecycle()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .filter(|scope| scope.removing)
+        .filter_map(|scope| scope.homes.first().cloned())
+        .collect::<Vec<_>>();
+    for home in &mut homes {
+        home.refresh_ancestors().map_err(refusal)?;
+    }
+    Ok(homes)
+}
+
+/// Refuses a new agent on an account being removed. The removal has already
+/// looked for waiting agents, and one that waits for a slot launches nothing
+/// that would be refused.
+pub(in crate::host) fn admit_agent(
+    host: &SharedHost,
+    account: &Account,
+) -> Result<(), ProtocolError> {
+    let removed = homes_being_removed(host)?;
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let Some(path) = account.resolved_home() else {
+        return Ok(());
+    };
+    let home = Home::capture(path).map_err(refusal)?;
+    if removed.iter().any(|removed| removed.overlaps(&home)) {
+        return Err(pending_operation(
+            "This account is being removed. Start the agent again in a moment, or on another account.",
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::host) fn admit_pane_edit(
     host: &SharedHost,
     edit: &ModelEdit,
@@ -264,16 +333,7 @@ pub(in crate::host) fn admit_pane_edit(
         } => std::slice::from_ref(pane),
         _ => return Ok(()),
     };
-    let homes = host
-        .account_lifecycle()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .values()
-        .filter(|scope| scope.removing)
-        .filter_map(|scope| scope.homes.first().cloned())
-        .collect::<Vec<_>>();
-    for mut home in homes {
-        home.refresh_ancestors().map_err(refusal)?;
+    for home in homes_being_removed(host)? {
         for pane in panes {
             if uses_home(&pane.kind, &home)? {
                 return Err(pending_operation(
