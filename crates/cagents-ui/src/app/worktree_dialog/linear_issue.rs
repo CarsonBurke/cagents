@@ -197,18 +197,24 @@ impl WorktreeDialog {
     }
 
     /// Whether Create has to wait to know what the text names: Linear may
-    /// still answer, or a branch may turn out to have that name.
+    /// still answer, or a branch may turn out to have that name, which a base
+    /// has no part in.
     pub(super) fn waits(&self) -> bool {
         match self.draft.answer() {
             Some(IssueAnswer::Asking) => true,
             Some(IssueAnswer::Found(_) | IssueAnswer::Unknown(_)) => !self.refs_settled,
-            Some(IssueAnswer::Declined) | None => false,
+            Some(IssueAnswer::Declined) | None => {
+                !self.refs_settled
+                    && self.checkout_notice.is_none()
+                    && !self.draft.base.trim().is_empty()
+            }
         }
     }
 
-    /// Whether a Create that waited goes ahead now.
+    /// Whether a Create that waited goes ahead now. One whose base turns out
+    /// not to be used stops, as nobody was told yet.
     fn goes_ahead(&mut self) -> bool {
-        !self.waits() && std::mem::take(&mut self.create_when_answered)
+        !self.waits() && std::mem::take(&mut self.create_when_answered) && !self.base_unused()
     }
 
     /// Takes `answer` about `typed`. A waiting Create goes on only if the
