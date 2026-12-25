@@ -1098,7 +1098,7 @@ impl Index {
     /// new. `None` if the file is not a continuation of what was indexed.
     fn grown(&self, rollout: &Rollout, capture_ids: bool) -> std::io::Result<Option<Self>> {
         // Changed at the same length, it was rewritten rather than continued.
-        if rollout.metadata().len() <= self.ending.end() || !rollout.continues(&self.ending) {
+        if rollout.bytes() <= self.ending.end() || !rollout.continues(&self.ending) {
             return Ok(None);
         }
         let ending = rollout.ending()?;
@@ -1252,7 +1252,7 @@ impl Rollouts {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        if revision.len <= BATCH_BYTES {
+        if rollout.bytes() <= BATCH_BYTES {
             let (items, closing) = rollout.read();
             let items = Arc::new(items);
             if closing.as_ref().and_then(FileRevision::of) == Some(revision) && cacheable(&items) {

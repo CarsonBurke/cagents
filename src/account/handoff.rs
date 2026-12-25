@@ -199,7 +199,12 @@ fn in_one_file(rollout: &Path) -> Result<(), String> {
         .file_stem()
         .and_then(|stem| crate::agent::codex::rollout_ids(stem.to_str()?))
         .is_some_and(|(_, own)| own.is_some());
-    if began_again {
+    let continues = open_transcript(rollout)
+        .map(crate::agent::CodexRolloutHead::read)
+        .map_err(|error| error.to_string())?
+        .history_base
+        .is_some();
+    if began_again || continues {
         return Err("Codex keeps this conversation in several files".into());
     }
     Ok(())
@@ -723,6 +728,12 @@ mod tests {
         let later = rollout.with_file_name(format!("rollout-2026-11-27T11-00-00-{id}_{own}.jsonl"));
         fs::write(&later, "").unwrap();
         assert!(in_one_file(&later).unwrap_err().contains("several files"));
+        // A fork has a name like any other, and says what it continues.
+        let base = serde_json::json!({"type":"session_meta","payload":{"id":id,"history_base":
+            {"thread_id":own,"end_ordinal_exclusive":2,"end_byte_offset":9}}});
+        fs::write(&rollout, format!("{base}\n")).unwrap();
+        let refused = in_one_file(&rollout).unwrap_err();
+        assert!(refused.contains("several files"), "{refused}");
     }
 
     #[test]

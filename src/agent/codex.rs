@@ -309,6 +309,92 @@ pub fn archived_rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, Str
     current_rollout(found)
 }
 
+/// What a rollout's first record says of the conversation in it.
+#[cfg(feature = "host")]
+#[derive(Default, serde::Deserialize)]
+pub struct RolloutHead {
+    /// The thread, which stays the same in every rollout of it.
+    pub id: Option<String>,
+    pub(crate) history_base: Option<HistoryBase>,
+    subagent_history_start_ordinal: Option<u64>,
+}
+
+/// The rollout that holds what came before another's first record, and how
+/// much of it does. It may have gone on since, without the other.
+#[cfg(feature = "host")]
+#[derive(serde::Deserialize)]
+pub struct HistoryBase {
+    /// Codex's name for it is older than rollouts with an ID of their own.
+    #[serde(rename = "thread_id")]
+    pub rollout: String,
+    end_ordinal_exclusive: u64,
+    pub end_byte_offset: u64,
+}
+
+#[cfg(feature = "host")]
+impl RolloutHead {
+    /// Reads it from the start of a rollout. One that says nothing, as an
+    /// empty file does, leaves everything out.
+    pub fn read(rollout: impl std::io::Read) -> Self {
+        use std::io::{BufRead as _, Read as _};
+        const BYTES: u64 = 1024 * 1024;
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+        enum Record {
+            SessionMeta(RolloutHead),
+        }
+        let mut line = Vec::new();
+        std::io::BufReader::new(rollout.take(BYTES))
+            .read_until(b'\n', &mut line)
+            .ok()
+            .and_then(|_| serde_json::from_slice::<Record>(&line).ok())
+            .map(|Record::SessionMeta(head)| head)
+            .unwrap_or_default()
+    }
+
+    /// Where the conversation before this rollout is. What a subagent only
+    /// inherited for its model to know is not part of its own.
+    pub fn base(self) -> Option<HistoryBase> {
+        let own = self.subagent_history_start_ordinal.unwrap_or(0);
+        self.history_base
+            .filter(|base| base.end_byte_offset > 0 && base.end_ordinal_exclusive > own)
+    }
+}
+
+/// The rollout with the ID `id` that the one at `rollout` continues, wherever
+/// in the same Codex home it is.
+#[cfg(feature = "host")]
+pub fn base_rollout(rollout: &std::path::Path, id: &str) -> Result<PathBuf, String> {
+    check_thread_id(id)?;
+    let home = rollout
+        .ancestors()
+        .find(|directory| {
+            directory
+                .file_name()
+                .is_some_and(|name| name == "sessions" || name == "archived_sessions")
+        })
+        .and_then(std::path::Path::parent)
+        .ok_or(MISSING)?;
+    let sessions = home.join("sessions");
+    let mut budget = ROLLOUT_SCAN;
+    // The first rollout of a thread goes by the thread's ID.
+    let named = |thread: &str, own: Option<&str>| own.unwrap_or(thread) == id;
+    let mut found = Vec::new();
+    for day in creation_days(id) {
+        find_rollouts(&sessions.join(day), 1, &named, &mut budget, &mut found)?;
+    }
+    for (directory, depth) in [(home.join("archived_sessions"), 1), (sessions, 4)] {
+        if found.is_empty() {
+            find_rollouts(&directory, depth, &named, &mut budget, &mut found)?;
+        }
+    }
+    match <[PathBuf; 1]>::try_from(found) {
+        Ok([path]) => Ok(path),
+        Err(found) if found.is_empty() => Err(MISSING.into()),
+        Err(_) => Err("Codex has more than one rollout of that ID".into()),
+    }
+}
+
 /// The rollout Codex's index has thread `id` at, if it is a file of that
 /// thread's within the canonical `home`.
 #[cfg(any(feature = "ui", feature = "host"))]

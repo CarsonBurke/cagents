@@ -12,6 +12,11 @@
 //! recorded turn items keep all their raw calls. One rollout can hold both:
 //! a newer Codex appends to a conversation an older one began, and a forked
 //! thread replays its parent's turns with their raw calls alone.
+//!
+//! A newer Codex copies nothing into a fork, nor into the rollout it begins
+//! when the person goes back to an earlier message. Such a rollout names the
+//! one that has what came before, and how much of it; here they read as one,
+//! with the byte offsets and lines of all of them in a row.
 
 use std::{
     borrow::Cow,
@@ -29,7 +34,7 @@ use serde_json::Value;
 
 use super::super::terminal_output;
 use super::{errors::error_report, recorded_agents};
-use crate::agent::Provider;
+use crate::agent::{CodexHistoryBase, CodexRolloutHead, Provider};
 use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
 use crate::chat::failure::mark_provider_error;
 use crate::chat::turn_work::TurnWork;
@@ -50,6 +55,8 @@ const PAGE_TEXT: usize = 2 * 1024 * 1024;
 /// tool output or lengthy instructions.
 const OPENING_BYTES: u64 = 16 * 1024 * 1024;
 const OPENING_RECORD_BYTES: u64 = 256 * 1024;
+/// How many rollouts one can continue, each through the last.
+const EARLIER_ROLLOUTS: usize = 256;
 /// Tool output kept per call. A transcript clips it far shorter unless asked
 /// for whole output, and this bounds what a long session holds in memory.
 const TOOL_OUTPUT: usize = 64 * 1024;
@@ -123,20 +130,116 @@ impl Pages {
     }
 }
 
-/// One securely opened rollout and the file version we observed on opening it.
+/// One securely opened rollout, after those it continues, and the file
+/// version we observed on opening it.
 pub struct Rollout {
+    /// What it continues, oldest first. Codex only appends to a rollout, so
+    /// these stay as they are.
+    earlier: Vec<Earlier>,
+    /// Whether some of what it continues could not be found.
+    incomplete: bool,
+    /// The thread it says it is of.
+    thread: Option<String>,
     file: File,
     metadata: Metadata,
     stopped_by_updates: HashSet<String>,
 }
 
+/// The beginning of a rollout, which another continues.
+struct Earlier {
+    file: File,
+    bytes: u64,
+}
+
+impl Earlier {
+    /// All that `head`, read from the rollout at `path`, continues, oldest
+    /// first, and whether some of it is missing.
+    fn all(path: &Path, head: CodexRolloutHead) -> (Vec<Self>, bool) {
+        let mut earlier = Vec::new();
+        let mut visited = HashSet::new();
+        let mut base = head.base();
+        while let Some(CodexHistoryBase {
+            rollout,
+            end_byte_offset: bytes,
+            ..
+        }) = base
+        {
+            let opened = if visited.contains(&rollout) || visited.len() == EARLIER_ROLLOUTS {
+                Err("The Codex rollouts continue each other without end".into())
+            } else {
+                Self::open(path, &rollout, bytes)
+            };
+            match opened {
+                Ok((part, head)) => {
+                    earlier.push(part);
+                    base = head.base();
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "What a Codex rollout continues could not be read");
+                    earlier.reverse();
+                    return (earlier, true);
+                }
+            }
+            visited.insert(rollout);
+        }
+        earlier.reverse();
+        (earlier, false)
+    }
+
+    fn open(path: &Path, id: &str, bytes: u64) -> Result<(Self, CodexRolloutHead), String> {
+        let (file, metadata) = open(&crate::agent::codex_base_rollout(path, id)?)?;
+        let mut last = [0];
+        if metadata.len() < bytes
+            || file.read_exact_at(&mut last, bytes - 1).is_err()
+            || last != *b"\n"
+        {
+            return Err("The earlier Codex rollout does not hold what was continued".into());
+        }
+        let head = CodexRolloutHead::read(&file);
+        Ok((Self { file, bytes }, head))
+    }
+}
+
 impl Rollout {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let mut rollout = Self::open_records(path)?;
+        rollout.stopped_by_updates = crate::chat::protocol::turns_stopped_by_updates();
+        Ok(rollout)
+    }
+
+    /// Opens it for its records, without what cagents knows of its turns.
+    fn open_records(path: &Path) -> Result<Self, String> {
         let (file, metadata) = open(path)?;
+        let mut head = CodexRolloutHead::read(&file);
+        let thread = head.id.take();
+        let (earlier, incomplete) = Earlier::all(path, head);
         Ok(Self {
+            earlier,
+            incomplete,
+            thread,
             file,
             metadata,
-            stopped_by_updates: crate::chat::protocol::turns_stopped_by_updates(),
+            stopped_by_updates: HashSet::new(),
+        })
+    }
+
+    /// How long it is with all it continues.
+    pub fn bytes(&self) -> u64 {
+        let earlier: u64 = self.earlier.iter().map(|part| part.bytes).sum();
+        earlier + self.metadata.len()
+    }
+
+    /// The first item of a conversation that lacks its start.
+    fn missing_start(&self) -> Option<Item> {
+        self.incomplete.then(|| Item {
+            id: line_id(0),
+            role: Role::System,
+            content: notice(
+                "Earlier messages are not shown",
+                "Codex kept them in another file, which could not be read.",
+            ),
+            started_at: None,
+            at: None,
         })
     }
 
@@ -155,8 +258,9 @@ impl Rollout {
     /// Reads up to the opening length. Return closing metadata only when the
     /// whole span was read, so a partial read cannot seed a reusable snapshot.
     pub fn read(self) -> (Vec<Item>, Option<Metadata>) {
-        let mut reader = self.span(0, self.metadata.len());
-        let items = parse_from(&mut reader, 0, &self.stopped_by_updates);
+        let mut reader = self.span(0, self.bytes());
+        let mut items = parse_from(&mut reader, 0, &self.stopped_by_updates);
+        items.splice(0..0, self.missing_start());
         let finished = (reader.limit() == 0)
             .then(|| self.file.metadata().ok())
             .flatten();
@@ -166,8 +270,7 @@ impl Rollout {
     /// What the turn did after the message its sender gave the ID `message`
     /// (`clientUserMessageId`), or `None` if it isn't there.
     pub fn after_message(&self, message: &str) -> std::io::Result<Option<After>> {
-        let length = self.metadata.len();
-        let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, length));
+        let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, self.bytes()));
         let mut record = Vec::new();
         let mut end = 0;
         for line in 1.. {
@@ -232,7 +335,8 @@ impl Rollout {
         } else {
             TURN_MARKER_BYTES
         };
-        let length = self.metadata.len().saturating_sub(first.byte);
+        let end = self.bytes();
+        let length = end.saturating_sub(first.byte);
         let mut reader = BufReader::with_capacity(64 * 1024, self.span(first.byte, length));
         let mut batches = Vec::new();
         let mut start = Boundary {
@@ -243,7 +347,7 @@ impl Rollout {
         let mut next = start;
         let mut explicit = capture_ids.then(Vec::new);
         let mut head = Vec::new();
-        while next.position.byte < self.metadata.len() {
+        while next.position.byte < end {
             head.clear();
             let (bytes, complete) = read_record(&mut reader, record_bytes, &mut head)?;
             if complete && bytes <= TURN_MARKER_BYTES && starts_turn(&head) {
@@ -277,6 +381,10 @@ impl Rollout {
     /// Index only batches the cursor search actually visits. An oversized or
     /// unfamiliar record makes the batch a candidate for normal replay.
     pub fn id_hints(&self, batch: &Batch, max_hints: usize) -> std::io::Result<IdHints> {
+        if self.incomplete && batch.start.byte == 0 {
+            // It has an item no record gives.
+            return Ok(IdHints::default());
+        }
         let lines = batch.start.line..batch.end.line;
         match &batch.explicit {
             ExplicitIds::Known(ids) => {
@@ -319,9 +427,12 @@ impl Rollout {
     /// The descriptor and the batch table must have the same revision.
     pub fn replay(&self, batch: &Batch) -> std::io::Result<Vec<Item>> {
         let mut reader = self.span(batch.start.byte, batch.bytes());
-        let items = parse_from(&mut reader, batch.start.line, &self.stopped_by_updates);
+        let mut items = parse_from(&mut reader, batch.start.line, &self.stopped_by_updates);
         if reader.limit() != 0 {
             return Err(short_read());
+        }
+        if batch.start.byte == 0 {
+            items.splice(0..0, self.missing_start());
         }
         tracing::trace!(
             bytes = batch.bytes(),
@@ -334,10 +445,10 @@ impl Rollout {
     /// What the rollout ended on when it was opened.
     pub fn ending(&self) -> std::io::Result<Ending> {
         const BYTES: u64 = 4096;
-        let end = self.metadata.len();
+        let end = self.bytes();
         let mut bytes = vec![0; end.min(BYTES) as usize];
         let start = end - bytes.len() as u64;
-        self.file.read_exact_at(&mut bytes, start)?;
+        self.span(start, end - start).read_exact(&mut bytes)?;
         Ok(Ending { end, bytes })
     }
 
@@ -346,26 +457,43 @@ impl Rollout {
     pub fn continues(&self, ending: &Ending) -> bool {
         let mut bytes = vec![0; ending.bytes.len()];
         let start = ending.end - ending.bytes.len() as u64;
-        self.file.read_exact_at(&mut bytes, start).is_ok() && bytes == ending.bytes
+        self.span(start, ending.end - start)
+            .read_exact(&mut bytes)
+            .is_ok()
+            && bytes == ending.bytes
     }
 
     fn span(&self, offset: u64, bytes: u64) -> std::io::Take<Positioned<'_>> {
         Positioned {
-            file: &self.file,
+            rollout: self,
             offset,
         }
         .take(bytes)
     }
+
+    /// Reads at `offset` from the start of all it continues.
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let mut start = 0;
+        for part in &self.earlier {
+            let end = start + part.bytes;
+            if offset < end {
+                let bytes = (buffer.len() as u64).min(end - offset) as usize;
+                return part.file.read_at(&mut buffer[..bytes], offset - start);
+            }
+            start = end;
+        }
+        self.file.read_at(buffer, offset - start)
+    }
 }
 
 struct Positioned<'a> {
-    file: &'a File,
+    rollout: &'a Rollout,
     offset: u64,
 }
 
 impl Read for Positioned<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let bytes = self.file.read_at(buffer, self.offset)?;
+        let bytes = self.rollout.read_at(buffer, self.offset)?;
         self.offset += bytes as u64;
         Ok(bytes)
     }
@@ -941,10 +1069,12 @@ pub(super) fn opening_title(home: &Path, id: &str) -> Option<crate::chat::Openin
 
 /// [`opening_title`] from the rollout at `path`.
 pub(super) fn opening_title_at(path: &Path, id: &str) -> Option<crate::chat::OpeningTitle> {
-    let (file, metadata) = open(path).ok()?;
-    let mut reader = BufReader::new(file.take(metadata.len().min(OPENING_BYTES)));
+    let rollout = Rollout::open_records(path).ok()?;
+    if rollout.thread.as_deref() != Some(id) {
+        return None;
+    }
+    let mut reader = BufReader::new(rollout.span(0, rollout.bytes().min(OPENING_BYTES)));
     let mut line = Vec::new();
-    let mut exact = false;
     let mut fallback = None;
     loop {
         line.clear();
@@ -961,8 +1091,7 @@ pub(super) fn opening_title_at(path: &Path, id: &str) -> Option<crate::chat::Ope
             continue;
         }
         if ![
-            b"\"session_meta\"".as_slice(),
-            b"\"user\"",
+            b"\"user\"".as_slice(),
             b"\"UserMessage\"",
             b"\"user_message\"",
         ]
@@ -975,16 +1104,6 @@ pub(super) fn opening_title_at(path: &Path, id: &str) -> Option<crate::chat::Ope
             continue;
         };
         let payload = &record["payload"];
-        if record["type"] == "session_meta" {
-            if payload["id"].as_str() != Some(id) {
-                return None;
-            }
-            exact = true;
-            continue;
-        }
-        if !exact {
-            continue;
-        }
         let text = match (record["type"].as_str(), payload["type"].as_str()) {
             (Some("response_item"), Some("message")) => match message(payload) {
                 Some((Role::User, ItemContent::Text { text, .. })) => text,
@@ -1029,53 +1148,14 @@ pub(super) fn last_turn_plan_at(
     path: &Path,
     expected_id: Option<&str>,
 ) -> Option<Vec<crate::chat::PlanStep>> {
-    use std::io::Seek;
-
-    let (mut file, metadata) = open(path).ok()?;
-    let len = metadata.len();
-    // Verify `session_meta` at the start of the file before jumping into the tail.
-    let mut reader = BufReader::new(file.try_clone().ok()?.take(len.min(OPENING_BYTES)));
-    let mut line = Vec::new();
-    let mut exact = expected_id.is_none();
-    if let Some(expected) = expected_id {
-        loop {
-            line.clear();
-            let read = (&mut reader)
-                .take(OPENING_RECORD_BYTES)
-                .read_until(b'\n', &mut line)
-                .ok()?;
-            if read == 0 {
-                return None;
-            }
-            if !line.ends_with(b"\n") {
-                reader.skip_until(b'\n').ok()?;
-                continue;
-            }
-            if !line
-                .windows(b"\"session_meta\"".len())
-                .any(|w| w == b"\"session_meta\"")
-            {
-                continue;
-            }
-            let Ok(record) = serde_json::from_slice::<Value>(&line) else {
-                continue;
-            };
-            if record["type"] == "session_meta" {
-                if record["payload"]["id"].as_str() != Some(expected) {
-                    return None;
-                }
-                exact = true;
-                break;
-            }
-        }
-    }
-    if !exact {
+    let rollout = Rollout::open_records(path).ok()?;
+    if expected_id.is_some() && rollout.thread.as_deref() != expected_id {
         return None;
     }
-
+    let len = rollout.bytes();
     let start = len.saturating_sub(PLAN_TAIL_BYTES);
-    file.seek(std::io::SeekFrom::Start(start)).ok()?;
-    let mut scan = BufReader::new(file.take(len - start));
+    let mut scan = BufReader::new(rollout.span(start, len - start));
+    let mut line = Vec::new();
     if start > 0 {
         // Skip the partial first line when seeking into the middle of a large file.
         scan.skip_until(b'\n').ok()?;
@@ -1978,6 +2058,107 @@ mod tests {
             assert_eq!(spans(&known), spans(&rollout.batches(600, true).unwrap()));
         }
         assert!(known.len() > 10);
+    }
+
+    #[test]
+    fn a_fork_shows_what_came_before_it_and_nothing_its_parent_said_since() {
+        use std::io::Write as _;
+        let ids = [
+            "01a1b0ba-e200-7000-8000-000000000001",
+            "01a1b0ba-e200-7000-8000-000000000002",
+            "01a1b0ba-e200-7000-8000-000000000003",
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let day = home.join("sessions/2026/11/06");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = |id: &str| day.join(format!("rollout-2026-11-06T12-00-00-{id}.jsonl"));
+        let turn = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let plan = |step: String| {
+            json!({"type":"response_item","payload":{"type":"function_call",
+                "name":"update_plan","arguments":{"plan":[{"step":step,"status":"pending"}]}}})
+        };
+        // Each goes on from the one before, which then said something else.
+        let mut base = Value::Null;
+        for (index, id) in ids.iter().enumerate() {
+            let kept = lines(&[
+                json!({"type":"session_meta","payload":{"id":id,"history_base":base}}),
+                turn.clone(),
+                message("user", &format!("Fix the login test, part {index}")),
+                message("assistant", &format!("Reply {index}")),
+                plan(format!("Step {index}")),
+            ]) + "\n";
+            base = json!({"thread_id":id,"end_ordinal_exclusive":5,"end_byte_offset":kept.len()});
+            let since = lines(&[turn.clone(), message("user", &format!("Aside {index}"))]);
+            std::fs::write(path(id), format!("{kept}{since}\n")).unwrap();
+        }
+        let texts = |items: &[Item]| {
+            items
+                .iter()
+                .filter_map(|item| match &item.content {
+                    ItemContent::Text { text, .. } => Some(text.clone()),
+                    ItemContent::Delivery { summary, .. } => Some(summary.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let all = read(&path(ids[2])).unwrap();
+        assert_eq!(
+            texts(&all),
+            [
+                "Fix the login test, part 0",
+                "Reply 0",
+                "Fix the login test, part 1",
+                "Reply 1",
+                "Fix the login test, part 2",
+                "Reply 2",
+                "Aside 2",
+            ]
+        );
+        let mut seen = HashSet::new();
+        assert!(all.iter().all(|item| seen.insert(item.id.clone())));
+        assert_eq!(Pages::open(&path(ids[2])).unwrap().earlier().unwrap(), all);
+        let title = opening_title_at(&path(ids[2]), ids[2]).unwrap();
+        assert_eq!(
+            Some(title),
+            crate::chat::OpeningTitle::from_text("Fix the login test, part 0")
+        );
+        assert_eq!(opening_title_at(&path(ids[2]), ids[0]), None);
+
+        // Its index goes on as the rollout grows, from the same places.
+        let before = Rollout::open(&path(ids[2])).unwrap();
+        let (known, ending) = (before.batches(1, true).unwrap(), before.ending().unwrap());
+        assert_eq!(known.len(), 5);
+        assert_eq!(ending.end(), before.bytes());
+        let more = lines(&[turn, message("user", "More"), plan("Last".into())]) + "\n";
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path(ids[2]))
+            .unwrap()
+            .write_all(more.as_bytes())
+            .unwrap();
+        let grown = Rollout::open(&path(ids[2])).unwrap();
+        assert!(grown.continues(&ending));
+        let replayed: Vec<_> = grown
+            .grown_batches(&known, 1, true)
+            .unwrap()
+            .iter()
+            .flat_map(|batch| grown.replay(batch).unwrap())
+            .collect();
+        assert_eq!(replayed, read(&path(ids[2])).unwrap());
+        assert!(last_turn_plan_at(&path(ids[2]), Some(ids[2])).is_some());
+
+        // Without the first of them, the conversation says it lacks its start.
+        std::fs::remove_file(path(ids[0])).unwrap();
+        let rest = read(&path(ids[2])).unwrap();
+        assert_eq!(
+            texts(&rest)[..2],
+            [
+                "Earlier messages are not shown",
+                "Fix the login test, part 1"
+            ]
+        );
+        assert_eq!(Pages::open(&path(ids[2])).unwrap().earlier().unwrap(), rest);
     }
 
     #[test]
