@@ -828,7 +828,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 ).into());
             }
             if let Some(worktree) = self
-                .list_worktrees(&journal.request.repository, cancellation)?
+                .list_checkouts(&journal.request.repository, cancellation)?
                 .iter()
                 .find(|worktree| {
                     worktree.branch.as_deref() == Some(journal.request.branch.full_ref().as_str())
@@ -1550,7 +1550,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             ))
             .into());
         }
-        for worktree in self.list_worktrees(&request.repository, cancellation)? {
+        for worktree in self.list_checkouts(&request.repository, cancellation)? {
             let missing = !worktree.path.exists();
             if (made && worktree.path == request.destination)
                 || (request.replaces_missing

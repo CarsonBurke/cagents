@@ -825,6 +825,33 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
     }
 
+    /// [`Self::list_worktrees`] by the folders a person works in: a
+    /// submodule's main checkout, which Git lists as the directory holding
+    /// its data, takes the path of its own folder. So does one made with
+    /// `--separate-git-dir`, if `repository` is that folder.
+    pub(crate) fn list_checkouts(
+        &self,
+        repository: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<WorktreeRecord>, RepositoryError> {
+        let mut worktrees = self.list_worktrees(repository, cancellation)?;
+        // Git lists the main checkout first.
+        let key = worktrees
+            .first()
+            .map(|main| main.path.clone())
+            .filter(|path| path.join("HEAD").is_file());
+        if let Some(key) = key {
+            crate::project_location::resolve_primary_row(
+                &mut worktrees,
+                repository,
+                None,
+                &key,
+                cancellation,
+            );
+        }
+        Ok(worktrees)
+    }
+
     pub fn status(
         &self,
         worktree: &Path,
@@ -3742,7 +3769,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 "An existing branch keeps its history; clear the base override or choose a new branch".into()
             ).into());
         }
-        let listed = self.list_worktrees(&repository, cancellation)?;
+        let listed = self.list_checkouts(&repository, cancellation)?;
         let (base, track) = if let Some((remote, name)) = selected_remote {
             (
                 BaseRevision::remote_ref(format!("refs/remotes/{remote}/{name}"))?,

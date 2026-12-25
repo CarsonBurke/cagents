@@ -1129,6 +1129,41 @@ fn launched_daemon_that_dies_while_restoring_fails_without_its_allowance() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+/// Whether or not an update was interrupted: opening without its checkpoint
+/// would only meet the full disk again.
+#[test]
+fn a_daemon_that_ends_on_a_full_disk_is_named_for_it_before_any_update() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let exited = || HostedTerminalStartError::HostExited {
+        path: "daemon.sock".into(),
+        status: ExitStatus::from_raw(1 << 8),
+    };
+    let closed = || HostedTerminalStartError::HostProtocol(ControlError::ConnectionClosed);
+    for ended in [exited(), closed()] {
+        let named = name_interrupted_update(name_full_disk(ended, || true), || {
+            panic!("an update was looked for on a full disk")
+        });
+        assert!(
+            matches!(named, HostedTerminalStartError::DiskFull),
+            "{named:?}"
+        );
+        assert!(crate::terminal_ipc::says_disk_is_full(&named.to_string()));
+    }
+    assert!(matches!(
+        name_full_disk(exited(), || false),
+        HostedTerminalStartError::HostExited { .. }
+    ));
+    let slow = HostedTerminalStartError::HostReadyTimeout {
+        path: "daemon.sock".into(),
+        timeout: Duration::from_secs(5),
+    };
+    assert!(matches!(
+        name_full_disk(slow, || true),
+        HostedTerminalStartError::HostReadyTimeout { .. }
+    ));
+}
+
 #[test]
 fn a_daemon_that_ends_over_an_interrupted_update_is_named_for_it() {
     use crate::upgrade::handoff::Store;
