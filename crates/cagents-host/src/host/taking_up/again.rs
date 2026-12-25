@@ -124,7 +124,8 @@ impl LeftAlone {
             return Ok(false);
         }
         taking_up.became(kind, id, left);
-        if let Some(agent) = self.0.get(&id)
+        if kind == Kind::Native
+            && let Some(agent) = self.0.get(&id)
             && let Err(error) = agent.settle(host, here, left)
         {
             taking_up.became(kind, id, Some(Left::Returning));
