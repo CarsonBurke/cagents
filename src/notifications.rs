@@ -779,9 +779,11 @@ fn worktree_segments(directory: &Path) -> Option<(&OsStr, &OsStr)> {
                 if tail
                     .iter()
                     .all(|&folder| rest.next() == Some(Component::Normal(OsStr::new(folder))))
-                    && let Some(Component::Normal(slug)) = rest.next()
+                    && let Some(Component::Normal(_)) = rest.next()
                 {
-                    return Some((repo, slug));
+                    // cagents nests branch folders (`agy/fix-a`), so the
+                    // last folder names the worktree, not the first.
+                    return directory.file_name().map(|leaf| (repo, leaf));
                 }
             }
         }
@@ -1155,7 +1157,28 @@ mod tests {
             context(&with_directory(PathBuf::from(
                 "/workspace/acme-api/.worktrees/feat-dark-mode/crates/api"
             ))),
-            "Claude Code · acme-api/feat-dark-mode"
+            "Claude Code · acme-api/api"
+        );
+        // Branch folders nest (`developer/team-123-fix`); each worktree keeps
+        // its own name.
+        assert_eq!(
+            context(&with_directory(PathBuf::from(
+                "/workspace/acme-api/.worktrees/developer/team-123-fix"
+            ))),
+            "Claude Code · acme-api/team-123-fix"
+        );
+        assert_eq!(
+            context(&with_directory(PathBuf::from(
+                "/workspace/acme-api/.worktrees/developer/team-124-fix"
+            ))),
+            "Claude Code · acme-api/team-124-fix"
+        );
+        // A Claude worktree inside a cagents worktree keeps its own name.
+        assert_eq!(
+            context(&with_directory(PathBuf::from(
+                "/workspace/acme-api/.worktrees/x/.claude/worktrees/y"
+            ))),
+            "Claude Code · acme-api/y"
         );
         assert_eq!(
             context(&with_directory(PathBuf::from(
