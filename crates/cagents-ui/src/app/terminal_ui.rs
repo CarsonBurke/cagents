@@ -1040,6 +1040,35 @@ mod tests {
         assert!(state.context.is_none());
         assert!(state.paste.is_none());
     }
+
+    #[test]
+    fn paste_summary_uses_singular_nouns_and_counts_bare_cr() {
+        assert_eq!(paste_summary("echo hi\n"), "1 line · 8 characters");
+        assert_eq!(paste_summary("\n"), "1 line · 1 character");
+        assert_eq!(paste_summary("\r\n"), "1 line · 2 characters");
+        assert_eq!(paste_summary("echo a\recho b"), "2 lines · 13 characters");
+        assert_eq!(paste_summary("a\nb\n"), "2 lines · 4 characters");
+        assert_eq!(paste_summary("a\r\nb\r\n"), "2 lines · 6 characters");
+    }
+
+    #[test]
+    fn paste_dialog_renders_singular_line_and_character_summary() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.terminal_ui.paste = Some((CardId::new(), "npm run build\n".to_owned()));
+        let mut dialog = app
+            .terminal_paste_dialog()
+            .expect("paste confirmation dialog");
+        let texts =
+            crate::app::chat_ui::test_support::texts(&mut dialog, iced::Size::new(600.0, 400.0));
+        assert!(
+            texts.iter().any(|text| text == "1 line · 14 characters"),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("1 lines")),
+            "{texts:?}"
+        );
+    }
 }
 
 /// The match a search starts at: the newest one above the row `below`, as a
@@ -2184,38 +2213,4 @@ fn paste_summary(text: &str) -> String {
         "characters"
     };
     format!("{lines} {line_word} · {chars} {char_word}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paste_summary_uses_singular_nouns_and_counts_bare_cr() {
-        assert_eq!(paste_summary("echo hi\n"), "1 line · 8 characters");
-        assert_eq!(paste_summary("\n"), "1 line · 1 character");
-        assert_eq!(paste_summary("\r\n"), "1 line · 2 characters");
-        assert_eq!(paste_summary("echo a\recho b"), "2 lines · 13 characters");
-        assert_eq!(paste_summary("a\nb\n"), "2 lines · 4 characters");
-        assert_eq!(paste_summary("a\r\nb\r\n"), "2 lines · 6 characters");
-    }
-
-    #[test]
-    fn paste_dialog_renders_singular_line_and_character_summary() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.terminal_ui.paste = Some((CardId::new(), "npm run build\n".to_owned()));
-        let mut dialog = app
-            .terminal_paste_dialog()
-            .expect("paste confirmation dialog");
-        let texts =
-            crate::app::chat_ui::test_support::texts(&mut dialog, iced::Size::new(600.0, 400.0));
-        assert!(
-            texts.iter().any(|text| text == "1 line · 14 characters"),
-            "{texts:?}"
-        );
-        assert!(
-            !texts.iter().any(|text| text.contains("1 lines")),
-            "{texts:?}"
-        );
-    }
 }
