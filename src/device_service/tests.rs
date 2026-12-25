@@ -1048,6 +1048,30 @@ fn a_worktree_made_for_a_phone_or_device_gets_the_setup_files() {
         assert!(!worktree.join("ran").exists());
     }
 
+    // A hook that fails makes Git fail with the worktree there. These
+    // fixtures run no hooks, so it is told here what Git answers then.
+    let hook_failed = Ok(crate::process::ProcessOutput {
+        exit_code: Some(1),
+        signal: None,
+        success: false,
+        stdout: Vec::new(),
+        stderr: b"hook failed\n".to_vec(),
+    });
+    let until = std::time::Instant::now() + CHECKOUT_BUDGET;
+    let hooked = root.join(".worktrees/hooked");
+    git_output(&root, &["worktree", "add", "-q", ".worktrees/hooked"]);
+    // Refused because it was there already, so it isn't this request's.
+    assert_eq!(
+        set_up_checkout(&root, &hooked, true, &hook_failed, until),
+        None
+    );
+    assert!(!hooked.join(".env").exists());
+    set_up_checkout(&root, &hooked, false, &hook_failed, until).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(hooked.join(".env")).unwrap(),
+        "KEY=value\n"
+    );
+
     // Out of time, or with a setup that can't be read, the worktree stays.
     std::fs::remove_file(window.join(".env")).unwrap();
     let late = copy_setup_files(&root, &window, std::time::Instant::now()).unwrap();

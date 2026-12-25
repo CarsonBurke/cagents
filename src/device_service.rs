@@ -1141,21 +1141,22 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
         }
     };
     command.stdout_limit = MAX_TEXT_BYTES as usize;
-    let output = SystemProcessExecutor
-        .execute(&command, &CancellationToken::new())
-        .map_err(|error| match created.as_deref().or(made.as_deref()) {
-            Some(path) if error.kind == ProcessFailureKind::TimedOut => stopped_checkout(path),
-            _ => error.to_string(),
-        })?;
+    let checkout = created.as_deref().or(made.as_deref());
+    let written_before = checkout.is_some_and(crate::project_location::files_written);
+    let ran = SystemProcessExecutor.execute(&command, &CancellationToken::new());
+    // Still under the lock, which whoever asks for the same worktree again
+    // waits for before going to work in it.
+    let setup = checkout.and_then(|path| {
+        let until = deadline + CHECKOUT_CLEANUP;
+        set_up_checkout(&root, path, written_before, &ran, until)
+    });
+    let output = ran.map_err(|error| match checkout {
+        Some(path) if error.kind == ProcessFailureKind::TimedOut => stopped_checkout(path),
+        _ => error.to_string(),
+    })?;
     if !output.success {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
     }
-    // Still under the lock, which whoever asks for the same worktree again
-    // waits for before going to work in it.
-    let setup = created
-        .as_deref()
-        .or(made.as_deref())
-        .and_then(|path| copy_setup_files(&root, path, deadline));
     if let Some(path) = created {
         return Ok(Reply::WorktreeCreated { path });
     }
@@ -1166,6 +1167,23 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
         text.push('\n');
     }
     Ok(Reply::Text(text))
+}
+
+/// [`copy_setup_files`] for the worktree at `path` if the checkout that `ran`
+/// made it. Git fails when a post-checkout hook does or is stopped, with the
+/// worktree there, which a phone goes to work in. One that was
+/// `written_before` is somebody else's.
+#[cfg(feature = "host")]
+fn set_up_checkout(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    written_before: bool,
+    ran: &Result<crate::process::ProcessOutput, crate::process::ProcessFailure>,
+    until: std::time::Instant,
+) -> Option<String> {
+    let made = ran.as_ref().is_ok_and(|output| output.success)
+        || (!written_before && crate::project_location::files_written(path));
+    made.then(|| copy_setup_files(root, path, until)).flatten()
 }
 
 /// Copies what the project's setup names into the worktree just made at
@@ -1259,16 +1277,23 @@ fn create_worktree_command(
     let directory = root.join(crate::settings::DEFAULT_MANAGED_WORKTREE_DIRECTORY);
     prepare_managed_directory(&root, &directory)?;
     // A checkout that was stopped keeps the branch it made. Asking for the
-    // same again means that branch; Git refuses one another worktree has.
-    let kept = match branch_oid(&command, &root, branch)? {
-        None => false,
-        Some(kept) => match &start {
-            Some(start) => kept == *start,
-            None => reference_oid(&command, &root, "HEAD")?.is_some_and(|head| head == kept),
-        },
-    };
+    // same again means that branch; Git refuses one another worktree has. One
+    // at another commit may be anybody's, with older files.
+    let kept = branch_oid(&command, &root, branch)?;
+    if let Some(kept) = &kept {
+        let start = match &start {
+            Some(start) => Some(start.clone()),
+            None => reference_oid(&command, &root, "HEAD")?,
+        };
+        if start.as_ref() != Some(kept) {
+            return Err(format!(
+                "The branch {branch} already exists at another commit, so the worktree wasn't \
+                 made. Choose another name, or delete that branch if you don't need it."
+            ));
+        }
+    }
     let mut command = checking_out(command, deadline)?.args(["worktree", "add"]);
-    if kept {
+    if kept.is_some() {
         return Ok(command.arg("--").arg(directory.join(name)).arg(branch));
     }
     if start.is_some() {
@@ -1543,7 +1568,8 @@ fn prepare_managed_directory(
 const DEVICE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long a checkout told to stop may take to remove the folder it began,
-/// which Git does itself.
+/// which Git does itself. What is left of it goes to copying the setup files
+/// of a worktree that was made all the same.
 #[cfg(feature = "host")]
 const CHECKOUT_CLEANUP: std::time::Duration = std::time::Duration::from_secs(10);
 
