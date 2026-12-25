@@ -2,10 +2,10 @@
 
 use super::*;
 
-/// A chat proved stopped whose terminal isn't there yet. Where the terminal
-/// never comes, the chat is an ordinary stopped one again: it can be resumed,
-/// switched again or carried through an update. A terminal that may still run
-/// keeps it waiting, as nothing may write beside that one.
+/// A chat that is stopping, or proved stopped, for a terminal that isn't there
+/// yet. Where the terminal never comes, the chat is an ordinary one again: it
+/// can be resumed, switched again or carried through an update. A terminal
+/// that may still run keeps it waiting, as nothing may write beside that one.
 struct Pending<'a> {
     host: &'a SharedHost,
     chat: TerminalId,
@@ -31,16 +31,18 @@ impl Drop for Pending<'_> {
             record.set_returning_terminal(false);
             state.inventory_changed();
         }
-        if let Some(snapshot) = self.handle.snapshot(None) {
-            changed_owned(
-                &Arc::downgrade(self.host),
-                self.chat,
-                self.instance,
-                Update::Observed {
-                    generation: snapshot.generation,
-                },
-            );
-        }
+        // A helper that died has no snapshot left to give, but what its
+        // windows show changes all the same.
+        let generation = self.handle.snapshot(None).map_or_else(
+            || self.handle.resident_generation(),
+            |snapshot| snapshot.generation,
+        );
+        changed_owned(
+            &Arc::downgrade(self.host),
+            self.chat,
+            self.instance,
+            Update::Observed { generation },
+        );
     }
 }
 
@@ -192,6 +194,11 @@ pub(super) fn return_terminal(
             "A shared Codex source must be reattached, not replaced",
         ));
     }
+    crate::host::agent_execution::holds::admit(
+        host,
+        [session.id],
+        session.launch.session_id.as_deref(),
+    )?;
     // Keep the admitted directory through teardown and pass it to
     // the terminal holder that will start the replacement provider.
     let registry = crate::host::agent_execution::registry(host).ok();
@@ -252,7 +259,6 @@ pub(super) fn return_terminal(
     // Closing interrupts active work and waits for confirmed teardown.
     // Never start a second writer before teardown has been proved.
     let detached = crate::host::agent_execution::detached_work_on_close(host, chat_id);
-    owners.close(host, &closing, Some(detached))?;
     let _pending = Pending {
         host,
         chat: chat_id,
@@ -260,6 +266,7 @@ pub(super) fn return_terminal(
         terminal: terminal_id,
         handle: handle.clone(),
     };
+    owners.close(host, &closing, Some(detached))?;
     let snapshot = handle.snapshot(None).ok_or_else(|| {
         unavailable("Exact native final snapshot is unavailable; retirement remains unconfirmed")
     })?;
@@ -342,7 +349,9 @@ pub(super) fn return_terminal(
     {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         owners.require_locked(&state, &closing)?;
-        state.recovery_independence.extend(chat_id, terminal_id);
+        // The chat was this daemon's to stop, so whatever is still being taken
+        // up has no part in its terminal.
+        state.recovery_independence.insert(terminal_id);
         // The terminal resumes this chat's conversation under its
         // claim, which refuses any other's (see
         // `reserve_spawn_for_view_reserved`).

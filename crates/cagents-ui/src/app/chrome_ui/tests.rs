@@ -35,6 +35,40 @@ fn an_application_pages_tab_menu_offers_only_what_applies_to_it() {
     }
 }
 
+/// What the palette offers of the tab menu does what the menu does (#1110).
+#[test]
+fn the_palette_sends_what_the_tab_menu_sends() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    crate::app::chat_ui::tests::draft_chat(&mut app);
+    let chat = crate::app::chat_ui::tests::draft_chat(&mut app);
+    crate::app::chat_ui::tests::set_forkable(&mut app, chat, false);
+    assert_eq!(app.workspace.focused(), Some(chat));
+
+    let offered = app.palette_entries();
+    let menu = app.pane_menu_entries(chat);
+    // A chat's action is written without what it holds.
+    let written = |message: &Message| match message {
+        Message::ChatUi(chat_ui::Action::BranchPicker(target, open)) => {
+            format!("BranchPicker({target:?}, {open})")
+        }
+        message => format!("{message:?}"),
+    };
+    for wanted in ["Copy path", "Close other panes", "Fork chat…"] {
+        let in_palette = offered
+            .iter()
+            .find(|(label, ..)| label.as_str() == wanted)
+            .map(|(_, _, message)| written(message));
+        let in_menu = menu.iter().find_map(|entry| match entry {
+            widget::menu::Item::Button(label, _, action) if label.as_str() == wanted => {
+                Some(written(&widget::menu::Action::message(action)))
+            }
+            _ => None,
+        });
+        assert!(in_menu.is_some(), "the menu has {wanted}");
+        assert_eq!(in_palette, in_menu, "{wanted}");
+    }
+}
+
 /// A close that starts under a rename would have its message dropped, so the
 /// pane stays queued until the rename ends.
 #[test]
@@ -455,6 +489,203 @@ fn tab_density_fits_four_compact_and_real_titles_when_comfortable() {
         title.0.expect("actual mounted title text").width
             >= measure_tab_title("WWWWWWWWWWWWWWWWWWWW"),
         "the real title allocation must fit, after its icon, padding and controls"
+    );
+}
+
+fn measure_column_header_bounds(
+    app: &Cagents,
+    id: CardId,
+    focused: bool,
+    width: f32,
+    expected_title: &str,
+) -> (HashMap<String, iced::Rectangle>, Option<iced::Rectangle>) {
+    use iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree, operation::Focusable},
+    };
+    struct HeaderBounds<'a> {
+        widgets: HashMap<String, iced::Rectangle>,
+        title: Option<iced::Rectangle>,
+        expected_title: &'a str,
+    }
+    impl Operation for HeaderBounds<'_> {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
+            if let Some(id) = id {
+                self.widgets.insert(id.to_string(), bounds);
+            }
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            if let Some(id) = id {
+                self.widgets.insert(id.to_string(), bounds);
+            }
+        }
+        fn text(&mut self, _: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
+            if text == self.expected_title {
+                self.title = Some(bounds);
+            }
+        }
+    }
+    let renderer = super::super::tests::headless_renderer();
+    let mut header = app.column_header(id, focused, width);
+    let mut tree = Tree::new(header.as_widget());
+    let size = iced::Size::new(width, design::PRIMARY_CONTROL_SIZE);
+    let node =
+        header
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &layout::Limits::new(size, size));
+    let mut probe = HeaderBounds {
+        widgets: HashMap::new(),
+        title: None,
+        expected_title,
+    };
+    header
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
+    (probe.widgets, probe.title)
+}
+
+#[test]
+fn focused_narrow_tab_keeps_compact_close_control_and_readable_title() {
+    let mut app = tab_fixture(2, 1_000.0);
+    let id = app.durable.cards[0].id;
+    let title = "Automations";
+    app.chrome_ui.user_titles.insert(id, title.into());
+    drop(app.sync_chrome());
+
+    let tab_id = card_control_id(id, "tab").to_string();
+    let title_id = app.card_header_widget_id(id).to_string();
+    let close_id = card_control_id(id, "close").to_string();
+
+    // Below SHRUNK_TAB_WIDTH (e.g. 96px at 150% UI scale), the focused tab
+    // keeps a centered compact close button with readable title room.
+    let width = 96.0;
+    assert!(width < crate::tab_strip::SHRUNK_TAB_WIDTH);
+    let (widgets, text) = measure_column_header_bounds(&app, id, true, width, title);
+    let tab = widgets[&tab_id];
+    let title_control = widgets[&title_id];
+    let close = widgets
+        .get(&close_id)
+        .copied()
+        .expect("focused narrow tab keeps its close control");
+    let text = text.expect("mounted tab title");
+
+    assert_eq!(close.width, design::COMPACT_CONTROL_SIZE);
+    assert_eq!(close.height, design::COMPACT_CONTROL_SIZE);
+    assert!(
+        (close.y - (design::PRIMARY_CONTROL_SIZE - design::COMPACT_CONTROL_SIZE) / 2.0).abs() < 0.1,
+        "compact close control centers vertically in the tab: {close:?}"
+    );
+    assert!(title_control.x + title_control.width <= close.x + 0.1);
+    assert!(close.x + close.width <= tab.x + tab.width + 0.1);
+    assert!(
+        (text.width - 46.0).abs() < 0.5,
+        "expected ~46px title room at 96px, got {}",
+        text.width
+    );
+
+    // Even at the narrowest width (56px), a focused tab keeps its close control
+    // cleanly inside the tab bounds without overlapping the title target.
+    let (narrow_widgets, _) = measure_column_header_bounds(&app, id, true, 56.0, title);
+    let narrow_tab = narrow_widgets[&tab_id];
+    let narrow_title = narrow_widgets[&title_id];
+    let narrow_close = narrow_widgets
+        .get(&close_id)
+        .copied()
+        .expect("focused tab keeps close control at 56px");
+    assert!(narrow_title.x + narrow_title.width <= narrow_close.x + 0.1);
+    assert!(narrow_close.x + narrow_close.width <= narrow_tab.x + narrow_tab.width + 0.1);
+
+    // Unfocused hovered tabs show the compact close control down to
+    // COMPACT_HOVER_CLOSE_MIN_WIDTH (84px), and omit it below that floor so
+    // narrow hover clicks select the tab instead of crowding it.
+    let unfocused = app.durable.cards[1].id;
+    let unfocused_title = "Workspace";
+    let unfocused_close_id = card_control_id(unfocused, "close").to_string();
+    app.chrome_ui
+        .user_titles
+        .insert(unfocused, unfocused_title.into());
+    drop(app.sync_chrome());
+    drop(app.update_chrome(Action::HoverTab(Some(unfocused))));
+
+    let (hover_at_floor, hover_text) = measure_column_header_bounds(
+        &app,
+        unfocused,
+        false,
+        COMPACT_HOVER_CLOSE_MIN_WIDTH,
+        unfocused_title,
+    );
+    let hover_close = hover_at_floor
+        .get(&unfocused_close_id)
+        .copied()
+        .expect("hovered unfocused tab shows close control at 84px");
+    assert_eq!(hover_close.width, design::COMPACT_CONTROL_SIZE);
+    assert!(
+        (hover_text.expect("mounted hovered title").width - 34.0).abs() < 0.5,
+        "expected ~34px title room at 84px"
+    );
+
+    let (hover_below_floor, _) = measure_column_header_bounds(
+        &app,
+        unfocused,
+        false,
+        COMPACT_HOVER_CLOSE_MIN_WIDTH - 1.0,
+        unfocused_title,
+    );
+    assert!(
+        !hover_below_floor.contains_key(&unfocused_close_id),
+        "hovered unfocused tab hides close control below 84px"
+    );
+}
+
+#[test]
+fn compact_focused_tab_reclaims_title_room_without_overlapping_close() {
+    let mut app = tab_fixture(2, 1_200.0);
+    let id = app.durable.cards[0].id;
+    let title = "Automations";
+    app.chrome_ui.user_titles.insert(id, title.into());
+    drop(app.sync_chrome());
+
+    let tab_id = card_control_id(id, "tab").to_string();
+    let title_id = app.card_header_widget_id(id).to_string();
+    let close_id = card_control_id(id, "close").to_string();
+
+    let (widgets, text) =
+        measure_column_header_bounds(&app, id, true, crate::tab_strip::SHRUNK_TAB_WIDTH, title);
+    let tab = widgets[&tab_id];
+    let title_control = widgets[&title_id];
+    let close = widgets[&close_id];
+    let text = text.expect("mounted compact title");
+
+    // Previously 112px spent 68px on chrome (leaving 44px for the title).
+    // Trimming duplicate horizontal padding and using the compact close target
+    // cuts chrome to 50px, leaving 62px for the title.
+    assert_eq!(close.width, design::COMPACT_CONTROL_SIZE);
+    assert_eq!(close.height, design::COMPACT_CONTROL_SIZE);
+    assert!(title_control.x + title_control.width <= close.x + 0.1);
+    assert!(close.x + close.width <= tab.x + tab.width + 0.1);
+    assert!(
+        (text.width - 62.0).abs() < 0.5,
+        "compact 112px tab should leave ~62px for title, got {}",
+        text.width
+    );
+
+    // Wide tabs (>= TAB_MIN_WIDTH) retain the regular primary close target.
+    let (wide_widgets, wide_text) =
+        measure_column_header_bounds(&app, id, true, design::TAB_MIN_WIDTH, title);
+    let wide_close = wide_widgets[&close_id];
+    assert_eq!(wide_close.width, design::PRIMARY_CONTROL_SIZE);
+    assert_eq!(wide_close.height, design::PRIMARY_CONTROL_SIZE);
+    assert!(
+        (wide_text.expect("mounted wide title").width - 88.0).abs() < 0.5,
+        "wide 160px tab should keep ~88px for title"
     );
 }
 
@@ -3117,6 +3348,94 @@ fn the_tabs_chat_switch_says_why_it_is_unavailable() {
     assert_eq!(switch(&app, card), (true, None));
 }
 
+/// A tab's name says its title, caption and marks, so its description holds
+/// only what its tooltip adds: its status, and the news waiting in it.
+#[test]
+fn a_tabs_description_repeats_nothing_its_name_says() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+    fn tab(app: &Cagents, card: CardId) -> (String, String) {
+        let renderer = super::super::tests::headless_renderer();
+        let mut header = app.column_header(card, true, 320.0);
+        let mut tree = Tree::new(header.as_widget());
+        let node = header.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(320.0, 40.0)),
+        );
+        let nodes =
+            header
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let named = &app.card_chrome[&card].focused_name;
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|entry| entry.node())
+            .find_map(|node| {
+                let name = node
+                    .label()
+                    .filter(|name| name.starts_with(named.as_str()))?;
+                Some((
+                    name.to_owned(),
+                    node.description().unwrap_or_default().to_owned(),
+                ))
+            })
+            .expect("the tab's title control")
+    }
+
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.chrome_ui.user_titles.insert(card, "Fix login".into());
+    drop(app.sync_chrome());
+    app.cards.insert(card, CardRuntime::Completed);
+    let (name, description) = tab(&app, card);
+    assert!(name.contains(" pane Fix login, "), "{name}");
+    assert_eq!(description, "");
+
+    app.cards.insert(card, CardRuntime::Loading);
+    let status = app
+        .tab_status(card, "Starting terminal\u{2026}")
+        .expect("a loading pane has a status");
+    assert_eq!(tab(&app, card).1, status.label);
+
+    app.cards.insert(card, CardRuntime::Completed);
+    app.sidebar_state.set_card_activity(
+        card,
+        crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Question,
+        ),
+    );
+    let marked = app.tab_attention(card).description();
+    let (name, description) = tab(&app, card);
+    assert!(name.ends_with(&marked), "{name}");
+    assert_eq!(description, "");
+}
+
+/// An `alert` while the page loads leaves it loading until it is answered.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shrunk_tab_marks_what_a_loading_page_asks_rather_than_its_loading() {
+    let (mut app, card) = super::super::tests::app_showing_a_page();
+    let Some(CardRuntime::Browser(browser)) = app.cards.get_mut(&card) else {
+        panic!("the pane has a browser");
+    };
+    browser.load_state = Some("interactive".into());
+    let mark = |app: &Cagents, compact| {
+        let status = app.tab_status(card, "Starting");
+        super::status_mark(status.as_ref(), app.tab_attention(card), compact)
+    };
+    assert_eq!(mark(&app, true), Some(super::TabMark::Spinner));
+    app.sidebar_state
+        .set_page_dialogs(std::collections::BTreeSet::from([card]));
+    assert_eq!(mark(&app, true), None);
+    // A wider one shows both.
+    assert_eq!(mark(&app, false), Some(super::TabMark::Spinner));
+}
+
 /// A chat's tab says that it is out of usage only where neither its
 /// channel's row in the sidebar nor the line above its composer does.
 #[test]
@@ -3203,4 +3522,865 @@ fn a_tab_marks_a_usage_limit_only_where_nothing_else_in_sight_does() {
         0,
         "the sidebar keeps its mark"
     );
+}
+
+/// Each row in the new-tab menu keeps its own label as its accessible name,
+/// and Editor is disabled with its reason whenever no project checkout is
+/// available to browse.
+#[test]
+fn new_tab_menu_names_rows_and_disables_unavailable_editor() {
+    use crate::model::{ProjectId, WorktreeId};
+    use crate::sidebar::{SidebarProject, SidebarWorktree};
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::Role;
+
+    fn rows(app: &Cagents) -> Vec<(Option<String>, bool, Option<String>)> {
+        let renderer = super::super::tests::headless_renderer();
+        let mut menu = app.new_tab_menu();
+        let mut tree = Tree::new(menu.as_widget());
+        let node = menu.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(design::COMMAND_POPOVER_WIDTH, 400.0)),
+        );
+        let nodes =
+            menu.as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|entry| entry.node())
+            .filter(|node| node.role() == Role::Button)
+            .map(|node| {
+                (
+                    node.label().map(str::to_owned),
+                    node.is_disabled(),
+                    node.description().map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let initial = rows(&app);
+    let names: Vec<Option<&str>> = initial
+        .iter()
+        .map(|(label, _, _)| label.as_deref())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            Some("New chat"),
+            Some("Resume chat"),
+            Some("Terminal"),
+            Some("Editor"),
+            Some("Browser"),
+        ]
+    );
+    assert!(
+        initial
+            .iter()
+            .filter(|(label, _, _)| label.as_deref() != Some("Editor"))
+            .all(|(_, disabled, _)| !disabled),
+        "only Editor is disabled without a project: {initial:?}"
+    );
+    assert_eq!(
+        initial[3],
+        (
+            Some("Editor".to_owned()),
+            true,
+            Some("Open a project to browse its files".to_owned()),
+        )
+    );
+
+    let main = PathBuf::from("/repo");
+    let feature = PathBuf::from("/repo/.worktrees/feature");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "repo".into(),
+        main.clone(),
+        vec![
+            SidebarWorktree::from_durable(WorktreeId::new(), main, Some("main".into())),
+            SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                feature.clone(),
+                Some("feature".into()),
+            ),
+        ],
+        Vec::new(),
+    ));
+    app.active_workspace = Some(feature);
+    let with_project = rows(&app);
+    assert_eq!(with_project[3].0.as_deref(), Some("Editor"));
+    assert!(
+        !with_project[3].1,
+        "Editor is enabled once a project is open: {with_project:?}"
+    );
+
+    // With two projects and no active checkout, Editor waits again and says why.
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "other".into(),
+        PathBuf::from("/other"),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            PathBuf::from("/other"),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    app.active_workspace = None;
+    let ambiguous = rows(&app);
+    assert_eq!(
+        ambiguous[3],
+        (
+            Some("Editor".to_owned()),
+            true,
+            Some("Open a channel in the project you want to browse".to_owned()),
+        )
+    );
+}
+
+/// Hovering the Editor row in the new-tab menu opens its tooltip with its
+/// shortcut even while disabled, naming why it waits underneath until a
+/// project checkout is available.
+#[test]
+fn new_tab_menu_editor_tooltip_keeps_shortcut_and_unavailable_reason() {
+    use crate::interaction::{RichTip, TipBody, tip_host};
+    use crate::model::{ProjectId, WorktreeId};
+    use crate::sidebar::{SidebarProject, SidebarWorktree};
+    use cosmic::iced::advanced::{
+        Layout, Shell, clipboard, layout,
+        widget::{Operation, Tree, operation::Focusable},
+    };
+    use cosmic::iced::{Event, Rectangle, Size, mouse, window};
+
+    fn editor_tooltip(app: &Cagents) -> Option<TipBody<'static>> {
+        struct EditorBounds(Option<Rectangle>);
+        impl Operation for EditorBounds {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                bounds: Rectangle,
+                _: &mut dyn Focusable,
+            ) {
+                if id == Some(&widget::Id::new("chrome.new-tab.editor")) {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
+
+        let renderer = super::super::tests::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(design::COMMAND_POPOVER_WIDTH, 400.0));
+        let mut element = tip_host(app.new_tab_menu().map(|_| None), true, Some);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut bounds = EditorBounds(None);
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
+        let pointer = bounds.0.expect("Editor row in new-tab menu").center();
+        let mut shown = None;
+        let mut step = |event| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(pointer),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            for tip in messages.into_iter().flatten() {
+                shown = tip.map(|surface| surface.body);
+            }
+        };
+        step(Event::Mouse(mouse::Event::CursorMoved {
+            position: pointer,
+        }));
+        step(Event::Window(window::Event::RedrawRequested(
+            Instant::now() + Duration::from_secs(2),
+        )));
+        shown
+    }
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    assert_eq!(
+        editor_tooltip(&app),
+        Some(TipBody::from(
+            RichTip::new("New editor").note("Open a project to browse its files")
+        ))
+    );
+
+    app.settings.keyboard_shortcuts.new_editor = vec!["Ctrl+Shift+E".into()];
+    assert_eq!(
+        editor_tooltip(&app),
+        Some(TipBody::from(
+            RichTip::new("New editor")
+                .shortcut("Ctrl+Shift+E")
+                .note("Open a project to browse its files")
+        ))
+    );
+
+    let main = PathBuf::from("/repo");
+    let feature = PathBuf::from("/repo/.worktrees/feature");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "repo".into(),
+        main.clone(),
+        vec![
+            SidebarWorktree::from_durable(WorktreeId::new(), main, Some("main".into())),
+            SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                feature.clone(),
+                Some("feature".into()),
+            ),
+        ],
+        Vec::new(),
+    ));
+    app.active_workspace = Some(feature);
+    assert_eq!(
+        editor_tooltip(&app),
+        Some(TipBody::from(
+            RichTip::new("New editor").shortcut("Ctrl+Shift+E")
+        ))
+    );
+
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "other".into(),
+        PathBuf::from("/other"),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            PathBuf::from("/other"),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    app.active_workspace = None;
+    assert_eq!(
+        editor_tooltip(&app),
+        Some(TipBody::from(
+            RichTip::new("New editor")
+                .shortcut("Ctrl+Shift+E")
+                .note("Open a channel in the project you want to browse")
+        ))
+    );
+}
+
+/// The Terminal row's description reflects where a new shell will open:
+/// the Git worktree or checkout, the non-Git project folder, or the home or
+/// starting folder when no project is open.
+#[test]
+fn new_tab_terminal_description_matches_where_the_shell_opens() {
+    use crate::model::{ProjectId, ProjectKind, WorktreeId};
+    use crate::sidebar::{SidebarProject, SidebarWorktree};
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let without_project = app.new_tab_terminal_description();
+    assert!(
+        !without_project.contains("worktree"),
+        "without a project, Terminal must not mention a worktree: {without_project}"
+    );
+    if let Some(home) = crate::ui_controls::home_folder() {
+        if STARTING_DIRECTORY.as_path() == home {
+            assert_eq!(without_project, "Shell in your home folder");
+        } else {
+            assert_eq!(
+                without_project,
+                format!("Shell in {}", directory_label(&STARTING_DIRECTORY))
+            );
+        }
+        app.active_workspace = Some(home.to_path_buf());
+        assert_eq!(
+            app.new_tab_terminal_description(),
+            "Shell in your home folder"
+        );
+    }
+
+    // Non-Git project folder.
+    let notes = PathBuf::from("/tmp/notes");
+    app.sidebar_model.projects.push(
+        SidebarProject::new(
+            ProjectId::new(),
+            crate::repository::RepositoryId::new(),
+            "notes".into(),
+            notes.clone(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder),
+    );
+    app.active_workspace = Some(notes);
+    assert_eq!(app.new_tab_terminal_description(), "Shell in notes");
+
+    // Git project worktree and main checkout.
+    let main = PathBuf::from("/repo");
+    let feature = PathBuf::from("/repo/.worktrees/feature");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "repo".into(),
+        main.clone(),
+        vec![
+            SidebarWorktree::from_durable(WorktreeId::new(), main.clone(), Some("main".into())),
+            SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                feature.clone(),
+                Some("feature".into()),
+            ),
+        ],
+        Vec::new(),
+    ));
+    app.active_workspace = Some(feature);
+    assert_eq!(app.new_tab_terminal_description(), "Shell in feature");
+    app.active_workspace = Some(main);
+    assert_eq!(app.new_tab_terminal_description(), "Shell in repo");
+}
+
+/// The title bar separates app toolbar controls from OS window controls with a
+/// hairline divider only when trailing window controls and end actions are both
+/// rendered, and accounts for that divider in its width reservation.
+#[test]
+fn window_controls_divider_mounts_and_accounts_width_only_when_window_controls_show() {
+    fn container_bounds(
+        element: &mut Element<'_, Message>,
+        width: f32,
+    ) -> HashMap<String, iced::Rectangle> {
+        use iced::advanced::{
+            Layout, layout,
+            widget::{Operation, Tree},
+        };
+        use iced::{Rectangle, Size};
+        struct Containers(HashMap<String, Rectangle>);
+        impl Operation for Containers {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn container(&mut self, id: Option<&widget::Id>, bounds: Rectangle) {
+                if let Some(id) = id {
+                    self.0.insert(id.to_string(), bounds);
+                }
+            }
+        }
+        let renderer = super::super::tests::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::new(width, 600.0), Size::new(width, 600.0)),
+        );
+        let mut containers = Containers(HashMap::new());
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut containers);
+        containers.0
+    }
+
+    let mut app = tab_fixture(4, 1_200.0);
+    app.core
+        .set_main_window_id(Some(cosmic::iced::window::Id::RESERVED));
+    let header_gap = f32::from(cosmic::theme::spacing().space_xxs);
+    let divider_width = Cagents::workflow_header_divider_width();
+
+    // Without an update control, `workflow_header` appends no empty spacer row.
+    assert!(!app.has_update_control());
+    assert_eq!(app.workflow_header().len(), 1);
+
+    // 1. All window controls shown: divider mounts after the app controls.
+    app.core.window.show_close = true;
+    app.core.window.show_maximize = true;
+    app.core.window.show_minimize = true;
+    let all_controls_width = app.workspace_base_header_width();
+    let (bounds, _) = mounted_header(&app, 1_200.0);
+    let divider = bounds
+        .get("chrome.window-controls-divider")
+        .expect("trailing divider mounts when window controls are shown");
+    let worktrees = bounds["worktrees.control"];
+    assert!((divider.width - divider_width).abs() < 0.1, "{divider:?}");
+    assert!(
+        divider.x >= worktrees.x + worktrees.width,
+        "divider {divider:?} should sit right of toolbar {worktrees:?}"
+    );
+
+    // 2. Window controls disabled on the header or empty `end`: no divider.
+    let mut undecorated = app.native_header(
+        widget::Space::new().into(),
+        Some(widget::Space::new().into()),
+        false,
+    );
+    assert!(
+        !container_bounds(&mut undecorated, 1_200.0).contains_key("chrome.window-controls-divider"),
+        "undecorated header must not mount a trailing divider"
+    );
+    let mut empty_end = app.native_header(widget::Space::new().into(), None, true);
+    assert!(
+        !container_bounds(&mut empty_end, 1_200.0).contains_key("chrome.window-controls-divider"),
+        "header with no end controls must not mount a trailing divider"
+    );
+    // They borrow the app, whose controls change next.
+    drop((undecorated, empty_end));
+
+    // 3. All `show_*` flags off (e.g., macOS traffic lights): no divider and
+    //    exact width delta accounting.
+    app.core.window.show_close = false;
+    app.core.window.show_maximize = false;
+    app.core.window.show_minimize = false;
+    let hidden_width = app.workspace_base_header_width();
+    let (bounds, _) = mounted_header(&app, 1_200.0);
+    assert!(
+        !bounds.contains_key("chrome.window-controls-divider"),
+        "hidden window controls must not leave a dangling divider"
+    );
+    let active_count = 1
+        + usize::from(cosmic::config::show_maximize())
+        + usize::from(cosmic::config::show_minimize());
+    let expected_all_delta = active_count as f32 * design::WINDOW_CONTROL_SIZE
+        + active_count.saturating_sub(1) as f32 * header_gap
+        + divider_width
+        + header_gap;
+    assert!(
+        ((all_controls_width - hidden_width) - expected_all_delta).abs() < 0.01,
+        "expected delta {expected_all_delta}, got {}",
+        all_controls_width - hidden_width
+    );
+
+    // 4. Single close control: mounts divider only when `on_close` attaches
+    //    (main window ID present), and reserves one button plus divider width.
+    app.core.window.show_close = true;
+    let one_control_width = app.workspace_base_header_width();
+    let expected_one_delta = design::WINDOW_CONTROL_SIZE + divider_width + header_gap;
+    assert!(
+        ((one_control_width - hidden_width) - expected_one_delta).abs() < 0.01,
+        "expected delta {expected_one_delta}, got {}",
+        one_control_width - hidden_width
+    );
+    let (bounds, _) = mounted_header(&app, 1_200.0);
+    assert!(bounds.contains_key("chrome.window-controls-divider"));
+
+    app.core.set_main_window_id(None);
+    let (bounds, _) = mounted_header(&app, 1_200.0);
+    assert!(
+        !bounds.contains_key("chrome.window-controls-divider"),
+        "no dangling divider when close has no main window ID to bind"
+    );
+}
+
+#[test]
+fn rename_overlay_cycles_tab_through_its_controls_while_shell_nav_is_off() {
+    use dialog_ui::tests::{enter_control, focus_after_key, key_press, shift_tab};
+
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    app.core.set_keyboard_nav(true);
+    let card = app.workspace.focused().unwrap();
+    let _ = app.update(Message::ChromeUi(Action::Rename(card)));
+    let _ = app.update(Message::ChromeUi(Action::RenameChanged("Build".into())));
+    assert!(
+        !app.core.keyboard_nav(),
+        "shell Tab traversal stays off while the rename overlay owns the keyboard"
+    );
+
+    let input = widget::Id::new(RENAME_INPUT);
+    let cancel = widget::Id::new(RENAME_CANCEL);
+    let submit = widget::Id::new(RENAME_SUBMIT);
+    let tab = key_press(keyboard::key::Named::Tab);
+    let back = shift_tab();
+
+    for (from, event, to) in [
+        (&input, &tab, &cancel),
+        (&cancel, &tab, &submit),
+        (&submit, &tab, &input),
+        (&input, &back, &submit),
+        (&submit, &back, &cancel),
+        (&cancel, &back, &input),
+    ] {
+        let (focused, captured) = focus_after_key(
+            app.pane_rename_surface().expect("rename overlay"),
+            from.clone(),
+            event.clone(),
+        );
+        assert_eq!(focused.as_ref(), Some(to), "{from:?} with {event:?}");
+        assert!(captured, "{from:?} with {event:?}");
+    }
+
+    // Arrows stay with the text field rather than stepping buttons.
+    let (focused, _) = focus_after_key(
+        app.pane_rename_surface().expect("rename overlay"),
+        input.clone(),
+        key_press(keyboard::key::Named::ArrowLeft),
+    );
+    assert_eq!(focused.as_ref(), Some(&input));
+
+    // Both buttons can be activated from the keyboard once focused.
+    assert!(matches!(
+        enter_control(
+            app.pane_rename_surface().expect("rename overlay"),
+            cancel.clone(),
+        ),
+        Message::ChromeUi(Action::RenameCancel)
+    ));
+    assert!(matches!(
+        enter_control(app.pane_rename_surface().expect("rename overlay"), submit),
+        Message::ChromeUi(Action::RenameSubmit)
+    ));
+
+    // A blank draft on an unnamed pane disables Rename, so Tab skips it.
+    let _ = app.update(Message::ChromeUi(Action::RenameChanged(String::new())));
+    for (from, event, to) in [
+        (&input, &tab, &cancel),
+        (&cancel, &tab, &input),
+        (&input, &back, &cancel),
+        (&cancel, &back, &input),
+    ] {
+        let (focused, captured) = focus_after_key(
+            app.pane_rename_surface().expect("rename overlay"),
+            from.clone(),
+            event.clone(),
+        );
+        assert_eq!(focused.as_ref(), Some(to), "blank {from:?} with {event:?}");
+        assert!(captured, "blank {from:?} with {event:?}");
+    }
+
+    // The subscription's key handler does not fight the scope or close it.
+    let _ = app.update(Message::KeyEvent {
+        event: tab,
+        captured: true,
+    });
+    assert!(app.pane_rename_surface().is_some());
+    assert!(!app.core.keyboard_nav());
+
+    let _ = app.update(Message::ChromeUi(Action::RenameCancel));
+    assert!(app.pane_rename_surface().is_none());
+    assert!(app.core.keyboard_nav());
+}
+
+#[test]
+fn settings_reset_opened_over_palette_or_popup_restores_keyboard_nav() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.core.set_keyboard_nav(true);
+
+    // Opened from the command palette, which closes as the confirmation opens.
+    let _ = app.update(Message::Palette(palette_ui::Action::Open));
+    assert!(!app.core.keyboard_nav());
+    let _ = app.update(Message::Palette(palette_ui::Action::Run(
+        palette_ui::MessageBox(Box::new(Message::ResetSettings)),
+    )));
+    assert!(app.settings_ui.reset_confirm);
+    assert!(
+        !app.core.keyboard_nav(),
+        "the reset confirmation keeps shell Tab traversal off while open"
+    );
+    assert_eq!(app.settings_ui.reset_keyboard_nav, Some(true));
+    let _ = app.update(Message::CancelResetSettings);
+    assert!(!app.settings_ui.reset_confirm);
+    assert!(
+        app.core.keyboard_nav(),
+        "cancelling the reset restores the reader's shell Tab traversal"
+    );
+
+    // Opened while the palette stays open underneath.
+    let _ = app.update(Message::Palette(palette_ui::Action::Open));
+    assert!(!app.core.keyboard_nav());
+    let _ = app.update(Message::ResetSettings);
+    assert!(app.settings_ui.reset_confirm);
+    assert!(!app.core.keyboard_nav());
+    assert_eq!(app.settings_ui.reset_keyboard_nav, Some(true));
+    let _ = app.update(Message::CancelResetSettings);
+    assert!(!app.settings_ui.reset_confirm);
+    assert!(
+        !app.core.keyboard_nav(),
+        "the still-open palette keeps owning Tab until dismissed"
+    );
+    assert_eq!(app.chrome_ui.restore_keyboard_nav, Some(true));
+    let _ = app.update(Message::Palette(palette_ui::Action::Dismiss));
+    assert!(app.core.keyboard_nav());
+
+    // An open menu takes the press aimed past it, so nothing is asked under it.
+    let _ = app.update(Message::ChromeUi(Action::ToggleNewTab));
+    assert_eq!(app.chrome_ui.popup, Some(Popup::NewTab));
+    assert!(!app.core.keyboard_nav());
+    let _ = app.update(Message::ResetSettings);
+    assert!(!app.settings_ui.reset_confirm);
+    assert_eq!(app.settings_ui.reset_keyboard_nav, None);
+    let _ = app.update(Message::ChromeUi(Action::Close));
+    assert!(app.core.keyboard_nav());
+
+    // A shell that had keyboard navigation off keeps it off.
+    app.core.set_keyboard_nav(false);
+    let _ = app.update(Message::Palette(palette_ui::Action::Open));
+    let _ = app.update(Message::Palette(palette_ui::Action::Run(
+        palette_ui::MessageBox(Box::new(Message::ResetSettings)),
+    )));
+    assert!(!app.core.keyboard_nav());
+    assert_eq!(app.settings_ui.reset_keyboard_nav, Some(false));
+    let _ = app.update(Message::CancelResetSettings);
+    assert!(!app.core.keyboard_nav());
+}
+
+#[test]
+fn arrow_keys_step_focus_in_list_popups() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree, operation},
+    };
+    use cosmic::iced::futures::StreamExt;
+
+    #[derive(Default)]
+    struct FocusProbe {
+        total: usize,
+        focused: Option<usize>,
+    }
+
+    impl Operation for FocusProbe {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+
+        fn focusable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if !state.is_focus_stop() && !state.is_focused() {
+                return;
+            }
+            if state.is_focused() {
+                self.focused = Some(self.total);
+            }
+            self.total += 1;
+        }
+    }
+
+    fn apply_task(
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        node: &layout::Node,
+        renderer: &cosmic::Renderer,
+        task: Task<Message>,
+    ) {
+        iced::futures::executor::block_on(async {
+            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Widget(mut operation) = action {
+                        loop {
+                            element.as_widget_mut().operate(
+                                tree,
+                                Layout::new(node),
+                                renderer,
+                                operation.as_mut(),
+                            );
+                            match operation.finish() {
+                                operation::Outcome::Chain(next) => operation = next,
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn probe_focus(
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        node: &layout::Node,
+        renderer: &cosmic::Renderer,
+    ) -> FocusProbe {
+        let mut probe = FocusProbe::default();
+        element
+            .as_widget_mut()
+            .operate(tree, Layout::new(node), renderer, &mut probe);
+        probe
+    }
+
+    fn phone_scope_fixture(_: &Cagents, popup: Popup) -> Element<'_, Message> {
+        widget::container(widget::column::with_children(vec![
+            crate::ui_controls::button::primary("Pair a phone")
+                .on_press(Message::ChromeUi(Action::Close))
+                .into(),
+            crate::ui_controls::button::secondary("Connection details")
+                .on_press(Message::ChromeUi(Action::Close))
+                .into(),
+        ]))
+        .id(popup.focus_scope().expect("phone popup has a scope"))
+        .into()
+    }
+
+    fn assert_scope_popup(
+        app: &mut Cagents,
+        popup: Popup,
+        element_for: for<'a> fn(&'a Cagents, Popup) -> Element<'a, Message>,
+        down: &keyboard::Event,
+        up: &keyboard::Event,
+        shift_down: &keyboard::Event,
+    ) {
+        let open = app.open_chrome_popup(popup);
+        let (captured_task, captured_projection) = app
+            .chrome_key_event_captured(down, true)
+            .expect("popup owns keys");
+        assert_eq!(
+            captured_task.units(),
+            0,
+            "{popup:?} respects captured arrow"
+        );
+        assert_eq!(captured_projection, Projection::Unchanged);
+        let (shifted_task, shifted_projection) = app
+            .chrome_key_event_captured(shift_down, false)
+            .expect("popup owns keys");
+        assert_eq!(shifted_task.units(), 0, "{popup:?} ignores modified arrow");
+        assert_eq!(shifted_projection, Projection::Unchanged);
+
+        let steps: Vec<(bool, Task<Message>)> = [false, false, true, true, true, false]
+            .into_iter()
+            .map(|backwards| {
+                let event = if backwards { up } else { down };
+                let (task, projection) = app
+                    .chrome_key_event_captured(event, false)
+                    .expect("popup handles arrow key");
+                assert_eq!(projection, Projection::Unchanged, "{popup:?}");
+                assert!(task.units() > 0, "{popup:?} steps focus on arrow key");
+                (backwards, task)
+            })
+            .collect();
+
+        let renderer = super::super::tests::headless_renderer();
+        let mut element = element_for(app, popup);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(500.0, 900.0)),
+        );
+        apply_task(&mut element, &mut tree, &node, &renderer, open);
+        let initial = probe_focus(&mut element, &mut tree, &node, &renderer);
+        let total = initial.total;
+        assert!(total >= 2, "{popup:?} has controls to step through");
+        assert_eq!(initial.focused, Some(0), "{popup:?} opens on first control");
+
+        let mut current = 0usize;
+        for (backwards, task) in steps {
+            let expected = if backwards {
+                (current + total - 1) % total
+            } else {
+                (current + 1) % total
+            };
+            apply_task(&mut element, &mut tree, &node, &renderer, task);
+            let after = probe_focus(&mut element, &mut tree, &node, &renderer);
+            assert_eq!(
+                after.focused,
+                Some(expected),
+                "{popup:?} backwards={backwards} from {current}"
+            );
+            current = expected;
+        }
+    }
+
+    let down = dialog_ui::tests::key_press(keyboard::key::Named::ArrowDown);
+    let up = dialog_ui::tests::key_press(keyboard::key::Named::ArrowUp);
+    let shift_down = super::super::tests::KeyPress::named(keyboard::key::Named::ArrowDown)
+        .shift(true)
+        .event();
+
+    // Device chooser popup.
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.devices = vec!["local".into(), "workstation".into()];
+    assert_scope_popup(
+        &mut app,
+        Popup::Device,
+        Cagents::chrome_popup_content,
+        &down,
+        &up,
+        &shift_down,
+    );
+
+    // Accounts list popup.
+    app.account_ui
+        .set_cli_for_test(crate::agent::Provider::Claude, true);
+    app.account_ui.set_answer_for_test(
+        crate::agent::Provider::Claude,
+        crate::account::UsageStatus::Ok,
+        Some("one@example.test"),
+    );
+    app.account_ui
+        .set_cli_for_test(crate::agent::Provider::Antigravity, true);
+    app.account_ui.set_answer_for_test(
+        crate::agent::Provider::Antigravity,
+        crate::account::UsageStatus::Ok,
+        Some("two@example.test"),
+    );
+    assert_scope_popup(
+        &mut app,
+        Popup::Accounts,
+        Cagents::chrome_popup_content,
+        &down,
+        &up,
+        &shift_down,
+    );
+
+    // Phone popup focus scope.
+    assert_scope_popup(
+        &mut app,
+        Popup::Phone,
+        phone_scope_fixture,
+        &down,
+        &up,
+        &shift_down,
+    );
+
+    // Notices popup (focus-ring based).
+    app.notices
+        .record(TransientNotice::warning(Raised::Background, "first"));
+    app.notices
+        .record(TransientNotice::error(Raised::Background, "second"));
+    let _ = app.update_chrome(Action::ToggleNotices);
+    let ring = app.popup_focus_ring(Popup::Notices);
+    assert_eq!(ring[app.chrome_ui.focus_index], NOTICES_CLOSE_ID);
+    let ids: Vec<String> = app
+        .notices
+        .recent()
+        .map(|entry| notice_dismiss_id(entry.id))
+        .collect();
+    for (event, expected) in [
+        (&down, ids[0].as_str()),
+        (&down, ids[1].as_str()),
+        (&down, NOTICES_DISMISS_ALL_ID),
+        (&up, ids[1].as_str()),
+        (&up, ids[0].as_str()),
+    ] {
+        let (task, projection) = app
+            .chrome_key_event_captured(event, false)
+            .expect("notices handles arrow key");
+        assert_eq!(projection, Projection::Unchanged);
+        assert!(task.units() > 0);
+        assert_eq!(ring[app.chrome_ui.focus_index], expected);
+    }
+    // Captured arrows and modified arrows leave Notices focus where it is.
+    let index = app.chrome_ui.focus_index;
+    let (captured_task, _) = app
+        .chrome_key_event_captured(&down, true)
+        .expect("notices owns keys");
+    assert_eq!(captured_task.units(), 0);
+    assert_eq!(app.chrome_ui.focus_index, index);
+    let (shifted_task, _) = app
+        .chrome_key_event_captured(&shift_down, false)
+        .expect("notices owns keys");
+    assert_eq!(shifted_task.units(), 0);
+    assert_eq!(app.chrome_ui.focus_index, index);
 }

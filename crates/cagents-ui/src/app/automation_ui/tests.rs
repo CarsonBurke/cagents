@@ -202,7 +202,7 @@ fn opening_receipt_only_acknowledges_evidence_it_covers() {
     for newer_kind in [Kind::Waiting, Kind::Succeeded] {
         let mut app = open_automations();
         let host = host("receipt-host");
-        drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+        drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
         let mut older = receipt();
         run_notice(&mut older, 3, Kind::Waiting);
         let mut newer = older.clone();
@@ -226,7 +226,7 @@ fn automatic_and_manual_receipt_refreshes_preserve_unread_attention() {
     for refresh in [Action::Tick, Action::Refresh] {
         let mut app = open_automations();
         let host = host("receipt-host");
-        drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+        drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
         let mut detail = receipt();
         drop(app.update_automation_ui(Action::Run(detail.firing.id)));
         reply(&mut app, 1, detail.clone(), &host);
@@ -272,11 +272,11 @@ fn notice_activation_acknowledges_late_evidence_from_the_receipt_host() {
         drop(app.update_automation_ui(Action::Run(other.firing.id)));
         reply(&mut app, 2, other, &receipt_host);
 
-        drop(app.update_notifications(NotificationAction::HostBound(host("other-host"))));
+        drop(app.update_notifications(NotificationAction::HostBound(host("other-host").into())));
         observe(&mut app, &notice);
         assert!(!app.notification_ui.acknowledged_for_test(notice.id));
 
-        drop(app.update_notifications(NotificationAction::HostBound(receipt_host)));
+        drop(app.update_notifications(NotificationAction::HostBound(receipt_host.into())));
         notice.event.source_session = Some(session);
         observe(&mut app, &notice);
         assert!(app.notification_ui.acknowledged_for_test(notice.id));
@@ -288,7 +288,7 @@ fn notice_activation_acknowledges_late_evidence_from_the_receipt_host() {
 fn receipt_with_a_lagging_status_preserves_the_outcome_notice() {
     let mut app = open_automations();
     let host = host("receipt-host");
-    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
     let mut detail = receipt();
     let notice = run_notice(&mut detail, 3, Kind::Succeeded);
     detail.firing.state = FiringState::Running;
@@ -303,7 +303,7 @@ fn an_explicit_receipt_waits_for_pane_focus_and_an_uncovered_window() {
     let mut app = open_automations();
     let automation_card = app.workspace.focused().unwrap();
     let host = host("receipt-host");
-    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
     let mut detail = receipt();
     let notice = run_notice(&mut detail, 3, Kind::Waiting);
     observe(&mut app, &notice);
@@ -353,7 +353,7 @@ fn an_explicit_receipt_waits_for_the_focused_pane_to_enter_the_viewport() {
     scroll(&mut app, 0.0);
     assert!(app.workspace.is_in_viewport(automation_card));
     let host = host("receipt-host");
-    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
     let mut detail = receipt();
     let notice = run_notice(&mut detail, 3, Kind::Waiting);
     observe(&mut app, &notice);
@@ -376,7 +376,7 @@ fn an_explicit_receipt_waits_for_the_focused_pane_to_enter_the_viewport() {
 fn replacing_a_hidden_receipt_discards_its_unseen_read_without_acking_new_evidence() {
     let mut app = open_automations();
     let host = host("receipt-host");
-    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
     let mut detail = receipt();
     let first = run_notice(&mut detail, 3, Kind::Waiting);
     let mut refreshed = detail.clone();
@@ -404,7 +404,7 @@ fn a_delayed_receipt_cannot_mark_attention_read_in_a_replacement_pane() {
     let mut app = open_automations();
     let original = app.workspace.focused().unwrap();
     let host = host("receipt-host");
-    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone().into())));
     let mut detail = receipt();
     let notice = run_notice(&mut detail, 3, Kind::Waiting);
     observe(&mut app, &notice);
@@ -567,7 +567,7 @@ fn opening_shows_the_list_read_ahead_without_waiting() {
     app.refresh_ui.focused = true;
     app.automation_ui.changed();
     assert_eq!(app.automation_subscription().units(), 0, "no daemon yet");
-    drop(app.update_notifications(NotificationAction::HostBound(host("ahead"))));
+    drop(app.update_notifications(NotificationAction::HostBound(host("ahead").into())));
     drop(app.update_notifications(NotificationAction::AutomationsChanged));
     assert_ne!(app.automation_subscription().units(), 0);
     drop(app.update_automation_ui(Action::Tick));
@@ -688,4 +688,249 @@ fn a_read_ahead_is_joined_once_and_dropped_when_overtaken() {
     drop(app.update_automation_ui(Action::Select(id)));
     drop(app.update_automation_ui(Action::InspectRun(RunId::new())));
     assert!(app.automation_reads_ahead.take(&history).is_none());
+}
+
+fn open_dirty_draft_prompt(
+    app: &mut Cagents,
+    frames: &mut super::super::tests::AppFrames,
+    trigger: Action,
+) -> u64 {
+    let start = app.update(Message::AutomationUi(Action::New));
+    frames.settle(app, start);
+    assert_eq!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+    let edit = app.update(Message::AutomationUi(Action::Field(
+        crate::automation_ui::Field::Name,
+        "Unsaved automation".into(),
+    )));
+    frames.settle(app, edit);
+    assert!(app.automation_ui.draft_dirty());
+    let prompt = app.update(Message::AutomationUi(trigger));
+    frames.settle(app, prompt);
+    assert!(app.automation_ui.draft_dialog_open());
+    assert_eq!(
+        frames.focused,
+        Some(crate::automation_ui::draft_dialog_focus_id())
+    );
+    let Some(Action::KeepDraft(generation)) = app.automation_ui.keep_draft_action() else {
+        panic!("discard prompt must be open");
+    };
+    generation
+}
+
+/// Discarding an automation draft closes the modal and restores keyboard focus
+/// whether the deferred action finishes locally or issues a daemon request.
+#[test]
+fn discarding_automation_draft_restores_keyboard_focus() {
+    use super::super::tests::AppFrames;
+    use iced::futures::{FutureExt, StreamExt};
+
+    // Closing the draft returns None from automation_ui.update.
+    let mut app = open_automations();
+    let card = app.workspace.focused().unwrap();
+    let expected = app.card_keyboard_focus(card);
+    let mut frames = AppFrames::new();
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::CancelEdit);
+
+    let discard = app.update(Message::AutomationUi(Action::DiscardDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(!app.automation_ui.has_draft());
+    frames.settle(&mut app, discard);
+    assert_eq!(frames.focused, Some(expected));
+
+    // Switching to another automation returns Some(Effect::Request).
+    let mut app = open_automations();
+    let card = app.workspace.focused().unwrap();
+    let expected = app.card_keyboard_focus(card);
+    let mut frames = AppFrames::new();
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::Select(Uuid::new_v4()));
+
+    let discard = app.update(Message::AutomationUi(Action::DiscardDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(!app.automation_ui.has_draft());
+    let first = iced::runtime::task::into_stream(discard)
+        .expect("discarding while switching automations must restore keyboard focus")
+        .next()
+        .now_or_never();
+    let Some(Some(iced::runtime::Action::Widget(focus))) = first else {
+        panic!("keyboard focus restoration must run before the follow-up request");
+    };
+    let focus = iced::advanced::widget::operate(focus).map(|()| unreachable!());
+    frames.settle(&mut app, focus);
+    assert_eq!(frames.focused, Some(expected));
+}
+
+/// When another modal sits beneath the draft discard prompt, keeping or
+/// replacing the draft restores focus onto that remaining modal rather than
+/// moving focus to the editor behind it.
+#[test]
+fn closing_automation_draft_prompt_focuses_covered_modal_instead_of_editor() {
+    use super::super::tests::AppFrames;
+
+    // KeepDraft with Resume open underneath.
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::CancelEdit);
+    app.resume_ui.open = true;
+    assert_eq!(app.top_modal(), Some(ModalLayer::AutomationDraft));
+
+    let keep = app.update(Message::AutomationUi(Action::KeepDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(app.automation_ui.has_draft());
+    assert_eq!(app.top_modal(), Some(ModalLayer::Resume));
+    frames.settle(&mut app, keep);
+    assert_eq!(frames.focused, Some(resume_ui::focus_id()));
+    assert_ne!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+
+    // Escape (dismiss_top_modal) with Device open underneath.
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let _ = open_dirty_draft_prompt(&mut app, &mut frames, Action::CancelEdit);
+    app.device_ui.open = true;
+    assert_eq!(app.top_modal(), Some(ModalLayer::AutomationDraft));
+
+    let dismissed = app.dismiss_top_modal();
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(app.automation_ui.has_draft());
+    assert_eq!(app.top_modal(), Some(ModalLayer::Device));
+    frames.settle(&mut app, dismissed);
+    assert_eq!(frames.focused, Some(app.device_dialog_focus()));
+    assert_ne!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+
+    // DiscardDraft followed by New (has_draft() stays true) with Resume open underneath.
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::New);
+    app.resume_ui.open = true;
+    assert_eq!(app.top_modal(), Some(ModalLayer::AutomationDraft));
+
+    let discard = app.update(Message::AutomationUi(Action::DiscardDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(app.automation_ui.has_draft());
+    assert_eq!(app.top_modal(), Some(ModalLayer::Resume));
+    frames.settle(&mut app, discard);
+    assert_eq!(frames.focused, Some(resume_ui::focus_id()));
+    assert_ne!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+}
+
+/// With no other modal open, keeping a draft or discarding it into a new draft
+/// returns keyboard focus to the draft instructions editor.
+#[test]
+fn keeping_automation_draft_focuses_editor_when_no_other_modal_is_open() {
+    use super::super::tests::AppFrames;
+
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::CancelEdit);
+
+    let keep = app.update(Message::AutomationUi(Action::KeepDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(app.automation_ui.has_draft());
+    assert!(!app.modal_is_open());
+    frames.settle(&mut app, keep);
+    assert_eq!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+
+    // Discarding into Action::New also focuses the fresh draft editor.
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::New);
+
+    let discard = app.update(Message::AutomationUi(Action::DiscardDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(app.automation_ui.has_draft());
+    assert!(!app.modal_is_open());
+    frames.settle(&mut app, discard);
+    assert_eq!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+}
+
+/// Opening or closing the automation draft discard prompt while covered by a
+/// higher-precedence modal leaves keyboard focus untouched inside that
+/// covering modal.
+#[test]
+fn automation_draft_prompt_behind_higher_modal_preserves_covering_focus() {
+    use super::super::tests::AppFrames;
+
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let start = app.update(Message::AutomationUi(Action::New));
+    frames.settle(&mut app, start);
+    let edit = app.update(Message::AutomationUi(Action::Field(
+        crate::automation_ui::Field::Name,
+        "Unsaved automation".into(),
+    )));
+    frames.settle(&mut app, edit);
+    assert!(app.automation_ui.draft_dirty());
+
+    // TransientWorkClose sits above AutomationDraft in ModalLayer::ALL. Keep
+    // its close-without-saving view mounted so its non-default button stays
+    // present even after the automation draft is discarded.
+    app.dialogs.transient_work_close = Some(window::Id::unique());
+    app.dialogs.close_save_error = Some("Disk full".into());
+    assert_eq!(app.top_modal(), Some(ModalLayer::TransientWorkClose));
+    assert_eq!(
+        app.nested_modal_focus_target(),
+        Some(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
+    );
+
+    // Place focus on a non-default control inside TransientWorkClose so any
+    // spurious focus_after_dialog() would visibly reset it to Cancel.
+    let discard_close = widget::Id::new(TRANSIENT_CLOSE_DISCARD);
+    frames.settle(
+        &mut app,
+        iced::widget::operation::focus(discard_close.clone()).map(cosmic::Action::App),
+    );
+    assert_eq!(frames.focused, Some(discard_close.clone()));
+
+    // Opening AutomationDraft while covered must not steal or blur focus.
+    let opened = app.update_automation_ui(Action::CancelEdit);
+    assert!(app.automation_ui.draft_dialog_open());
+    assert_eq!(app.top_modal(), Some(ModalLayer::TransientWorkClose));
+    frames.settle(&mut app, opened);
+    assert_eq!(frames.focused, Some(discard_close.clone()));
+
+    // Closing AutomationDraft via KeepDraft while covered must not reset focus
+    // inside TransientWorkClose or move it to the draft editor behind it.
+    let Some(Action::KeepDraft(generation)) = app.automation_ui.keep_draft_action() else {
+        panic!("discard prompt must be open");
+    };
+    let kept = app.update(Message::AutomationUi(Action::KeepDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(app.automation_ui.has_draft());
+    assert_eq!(app.top_modal(), Some(ModalLayer::TransientWorkClose));
+    frames.settle(&mut app, kept);
+    assert_eq!(frames.focused, Some(discard_close.clone()));
+
+    // Re-opening and closing AutomationDraft via DiscardDraft while covered
+    // must likewise leave focus on the same control inside TransientWorkClose.
+    let reopened = app.update_automation_ui(Action::CancelEdit);
+    assert!(app.automation_ui.draft_dialog_open());
+    frames.settle(&mut app, reopened);
+    assert_eq!(frames.focused, Some(discard_close.clone()));
+
+    let Some(Action::KeepDraft(generation)) = app.automation_ui.keep_draft_action() else {
+        panic!("discard prompt must be open");
+    };
+    let discarded = app.update(Message::AutomationUi(Action::DiscardDraft(generation)));
+    assert!(!app.automation_ui.draft_dialog_open());
+    assert!(!app.automation_ui.has_draft());
+    assert_eq!(app.top_modal(), Some(ModalLayer::TransientWorkClose));
+    frames.settle(&mut app, discarded);
+    assert_eq!(frames.focused, Some(discard_close));
 }

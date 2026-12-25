@@ -183,6 +183,11 @@ pub fn description(provider: Provider, mode: &str) -> &str {
         return description;
     }
     match (provider, mode) {
+        // The name people may know it by from Claude Code. The phone shows
+        // this line too, so it stays short.
+        (Provider::Claude, "dontAsk") => {
+            "Block actions that are not already allowed. Claude Code calls it Don't ask"
+        }
         // Antigravity's own descriptions of its modes.
         (Provider::Antigravity, "default") => "Ask before edits and commands",
         (Provider::Antigravity, "acceptEdits") => {
@@ -192,8 +197,9 @@ pub fn description(provider: Provider, mode: &str) -> &str {
             "Approve edits and safe commands; ask before irreversible actions"
         }
         (Provider::Antigravity, "plan") => "Plan carefully before carrying out a task",
+        // An organisation's account can still require its own approvals.
         (Provider::Antigravity, "bypassPermissions") => {
-            "Run every action without asking for approval"
+            "Run every action without asking, unless your organization requires it"
         }
         // Muse's.
         (Provider::Muse, "manual") => "Ask for approval when no permission rule covers the action",
@@ -317,6 +323,21 @@ mod tests {
             label(Provider::Antigravity, "acceptEdits"),
             "Auto-accept edits"
         );
+    }
+
+    /// Claude Code calls one of its modes by another name than cagents does,
+    /// so its line says which. No other provider's mode is Claude Code's.
+    #[test]
+    fn only_claude_s_line_names_claude_code_s_own_word_for_a_mode() {
+        for provider in Provider::ALL {
+            let line = description(provider, "dontAsk");
+            assert_eq!(
+                line.contains("Claude Code calls it Don't ask"),
+                provider == Provider::Claude,
+                "{provider:?}: {line}"
+            );
+        }
+        assert_eq!(label(Provider::Claude, "dontAsk"), "Allowed actions only");
     }
 
     /// Every approval and sandbox pair a Codex thread or launch runs in has

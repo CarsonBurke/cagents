@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise AppRun against a disposable installed tree."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -37,6 +38,7 @@ class AppImageLaunch(unittest.TestCase):
             '''#!/bin/sh
 set -eu
 printf 'stage %s from %s\n' "$2" "$7" >>"$CALLS"
+printf '%s %s\n' install "${CAGENTS_FROM_MENU-unmarked}" >>"$CALLS.menu"
 [ "$1" = --version ] && [ "$3" = --prefix ] && [ "$5" = --stage-only ] && [ "$6" = --appimage-current ]
 [ -f "$CAGENTS_ARCHIVE" ] && [ -f "$CAGENTS_CHECKSUMS" ]
 mkdir -p "$4/versions/$2/bin"
@@ -47,6 +49,7 @@ cat > "$4/current/bin/cagents" <<'EOF'
 set -eu
 [ -z "${APPDIR+x}" ] && [ -z "${APPIMAGE+x}" ] && [ -z "${CAGENTS_ARCHIVE+x}" ]
 printf 'open installed %s\n' "$1" >>"$CALLS"
+printf '%s %s\n' window "${CAGENTS_FROM_MENU-unmarked}" >>"$CALLS.menu"
 EOF
 chmod 0755 "$4/current/bin/cagents"
 ''',
@@ -69,18 +72,38 @@ if [ "$*" = 'record-deferred-install --help' ]; then
     exit {stage_exit}
 fi
 printf 'open existing %s\\n' "$1" >>"$CALLS"
+printf '%s %s\\n' window "${{CAGENTS_FROM_MENU-unmarked}}" >>"$CALLS.menu"
 ''')
+
+    def prepared_by_the_service(self, version, folder, window=True):
+        """An installation whose current is a version that Cagents prepared itself."""
+        self.installed(version)
+        tree = (self.prefix / "versions" / version).rename(self.prefix / "versions" / folder)
+        (tree / ".cagents-files.json").write_text(json.dumps(
+            {"schema": 1, "product": "cagents", "version": version, "files": []}, separators=(",", ":")))
+        if window:
+            self.executable(tree / "bin/cagents-ui", "#!/bin/sh\n")
+        (self.prefix / "current").unlink()
+        (self.prefix / "current").symlink_to(f"versions/{folder}")
 
     def prepare(self, version):
         (self.appdir / "VERSION").write_text(version + "\n")
         (self.appdir / f"cagents-{version}-x86_64-unknown-linux-gnu.tar.gz").touch()
         (self.appdir / "SHA256SUMS").touch()
 
-    def launch(self, version):
+    def launch(self, version, **streams):
         self.prepare(version)
+        streams = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE} | streams
         return subprocess.run(
-            [self.appdir / "AppRun"], env=self.environment, capture_output=True, text=True, timeout=10,
+            [self.appdir / "AppRun"], env=self.environment, text=True, timeout=10, **streams,
         )
+
+    def marks(self):
+        """What the installer and each window learned of the menu, then forgets it."""
+        record = Path(f"{self.log}.menu")
+        lines = record.read_text().splitlines()
+        record.unlink()
+        return lines
 
     def launch_twice(self, version):
         self.prepare(version)
@@ -102,6 +125,33 @@ printf 'open existing %s\\n' "$1" >>"$CALLS"
         self.assertEqual(self.log.read_text().splitlines(), [
             "stage 9.10.0 from -", "open installed ui", "open installed ui",
         ])
+
+    def test_only_windows_opened_without_a_terminal_take_the_shells_path(self):
+        # A first install, the same version again, then a newer one.
+        for version, desktop, terminal in (
+            ("9.9.10", ["install unmarked", "window 1"], None),
+            ("9.9.10", ["window 1"], ["window unmarked"]),
+            ("9.10.0", ["window 1", "install unmarked"], None),
+        ):
+            with self.subTest(version=version, expected=desktop):
+                result = self.launch(version, stdin=subprocess.DEVNULL)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.marks(), desktop)
+            binary = self.prefix / "current/bin/cagents"
+            text = binary.read_text()
+            if "--stage-only" not in text:
+                binary.write_text(text.replace(
+                    "set -eu\n", "set -eu\n[ \"${2:-}\" != --help ] || { echo ' --stage-only '; exit; }\n", 1))
+            if terminal is None:
+                continue
+            for stream in ("stdin", "stdout", "stderr"):
+                with self.subTest(terminal=stream):
+                    controller, device = os.openpty()
+                    self.addCleanup(os.close, controller)
+                    self.addCleanup(os.close, device)
+                    streams = {"stdin": subprocess.DEVNULL} | {stream: device}
+                    self.assertEqual(self.launch(version, **streams).returncode, 0)
+                    self.assertEqual(self.marks(), terminal)
 
     def desktop(self, *tools):
         """A session without a terminal whose dialog tools record their words."""
@@ -198,6 +248,27 @@ printf 'open existing %s\\n' "$1" >>"$CALLS"
         self.assertEqual(self.log.read_text().splitlines(), [
             "open existing ui", "stage 9.10.0 from versions/9.9.10",
         ])
+
+    def test_a_version_cagents_prepared_itself_is_compared_by_its_version(self):
+        folder = "9.10.0-0123456789ab"
+        self.prepared_by_the_service("9.10.0", folder)
+        for version in ("9.9.10", "9.10.0"):
+            result = self.launch(version)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.launch("9.10.1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "open existing ui", "open existing ui",
+            "open existing ui", f"stage 9.10.1 from versions/{folder}",
+        ])
+
+    def test_an_installation_without_a_window_says_how_to_add_it(self):
+        self.prepared_by_the_service("9.10.0", "9.10.0-0123456789ab-base", window=False)
+        for version in ("9.10.0", "9.10.1"):
+            result = self.launch(version)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cagents 9.10.0 is installed here without its window", result.stderr)
+        self.assertFalse(self.log.exists())
 
     def assert_staging_refused(self, result, installed):
         self.assertNotEqual(result.returncode, 0)

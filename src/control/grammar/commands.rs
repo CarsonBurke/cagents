@@ -25,6 +25,21 @@ pub enum CommandCommand {
         command: String,
     },
     /// Save a command, or propose it for the user's approval.
+    // The CLI's tests read the JSON.
+    #[command(after_help = r#"A definition:
+
+{
+  "name": "review-pr",
+  "description": "Review a pull request",
+  "accepts": "pull_request",
+  "prompt": "Review {{pr.url}} and list what must change.",
+  "variants": [{ "provider": "claude" }]
+}
+
+- "accepts" is "nothing", "pull_request" or "issue"; left out, it is "nothing".
+- "variants" are its agents in order of preference. Each also takes "model", "permission_mode" and "reasoning_effort".
+- "input_label" asks for text under that name, which {{input}} places in the prompt.
+- "accounts" is "auto" or {"pinned": [ACCOUNT_ID]}, and "session" is "foreground" or "background"."#)]
     Create {
         /// JSON definition file. Use - to read standard input.
         #[arg(long)]
@@ -34,6 +49,9 @@ pub enum CommandCommand {
         request_id: Option<Uuid>,
     },
     /// Edit a saved revision, or propose the edit for the user's approval.
+    #[command(
+        after_help = "The definition replaces every field: start from the one `show` prints with --json."
+    )]
     Edit {
         /// Saved command name or UUID.
         #[arg(value_name = "NAME_OR_UUID")]
@@ -77,7 +95,7 @@ pub enum CommandCommand {
         /// Text for the command's input field, up to 4 KiB.
         #[arg(long)]
         input: Option<String>,
-        /// Path within an open project. Without a subject URL or agent, defaults to the current directory.
+        /// Path within an open project. Without a subject URL or agent, defaults to the current directory. A subject URL of another repository runs in that repository's project instead, and the answer says so.
         #[arg(long)]
         project: Option<PathBuf>,
         /// Send to this existing agent ID.

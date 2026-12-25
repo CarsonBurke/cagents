@@ -38,14 +38,15 @@
 //! started yet refuses. Should the turn end or never begin meanwhile, a
 //! message waiting for it is sent as a message of its own.
 use super::*;
-use crate::model::{BootId, MessageSending, UnconfirmedMessage};
+use crate::model::{DaemonRun, MessageSending, UnconfirmedMessage};
 use std::collections::VecDeque;
+use unsent_answers::AskedField;
 
 /// How long a model or permission mode the provider took reads as chosen
 /// while the conversation still reports the one before it. A provider
 /// confirms a choice in a later report than its answer to the command; one
 /// that never does has not made the change.
-const CHOICE_PATIENCE: Duration = Duration::from_secs(5);
+pub(super) const CHOICE_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long a message the provider took may go without its turn beginning
 /// before what the conversation shows is taken as final: a conversation
@@ -74,6 +75,12 @@ pub(super) struct PendingCommand {
     pub(super) recall: Option<String>,
     pub(super) id: u64,
     pub(super) request: Option<String>,
+    /// What that request asked as this command answered it. Another can have
+    /// its ID by the time the outcome is known.
+    pub(super) asked: Vec<AskedField>,
+    /// That request as the reader answered it, which has to be the one open
+    /// when this command goes.
+    pub(super) answered: Option<Box<chat::Request>>,
     /// The first user prompt, used to name a new channel once locally queued.
     pub(super) first_prompt: Option<(String, bool)>,
     /// The provider conversation and storage selected for the prompt.
@@ -117,6 +124,8 @@ pub(super) struct PendingCommand {
     /// The publication on screen as the reader pressed Stop, where the turn
     /// it showed is all there was to stop; see [`Runtime::name_seen_turn`].
     pub(super) saw: Option<u64>,
+    /// The turns the provider had started when this went.
+    turns: u64,
 }
 
 impl PendingCommand {
@@ -140,6 +149,8 @@ impl PendingCommand {
             recall: None,
             id,
             request: command.answered_request().map(str::to_owned),
+            asked: Vec::new(),
+            answered: None,
             first_prompt,
             prompt_source: None,
             choice: Choice::of(command),
@@ -167,6 +178,7 @@ impl PendingCommand {
             held: false,
             at_once: false,
             saw: None,
+            turns: 0,
         }
     }
 
@@ -196,7 +208,16 @@ impl PendingCommand {
 
     /// Whether this command moves the transcript window to an item.
     pub(super) fn seeks(&self) -> bool {
-        matches!(self.repeat, Some(Command::Seek { .. }))
+        self.sought().is_some()
+    }
+
+    /// The item this command moves the transcript window to, by its place in
+    /// the conversation.
+    pub(super) fn sought(&self) -> Option<u64> {
+        match self.repeat {
+            Some(Command::Seek { index }) => Some(index),
+            _ => None,
+        }
     }
 
     /// Marks this command as carrying the held follow-ups `ids`, which
@@ -316,6 +337,15 @@ impl Choice {
     }
 }
 
+/// Whether the provider answers `command` with its permission settings, in a
+/// later report than its answer to the command.
+pub(super) fn reports_permission_settings(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::RefreshPermissions | Command::UpdatePermissionSettings { .. }
+    )
+}
+
 /// The model and reasoning effort a conversation is set to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ChosenModel<'a> {
@@ -380,9 +410,9 @@ pub(super) struct Outgoing {
     /// What this message is called, so that the daemon delivers it at most
     /// once and can say what became of it.
     pub(super) delivery: chat::DeliveryKey,
-    /// The daemon it was sent to, once it was: only that one can say that it
-    /// never arrived.
-    service: Option<HostSessionProof>,
+    /// The run of the daemon it was sent to, once it was: only that one can
+    /// say that it never arrived.
+    service: Option<DaemonRun>,
     /// See [`UnconfirmedMessage::distinct`].
     distinct: bool,
     /// See [`MessageSending::lost`].
@@ -452,6 +482,18 @@ impl Outgoing {
         // the transcript is at hand.
         outgoing.leaves_after(snapshot, false);
         outgoing
+    }
+
+    /// All of [`Self::to_save`] that can change, and whether it is saved.
+    fn standing(&self) -> impl std::hash::Hash + use<> {
+        (
+            self.delivery,
+            self.service.is_some(),
+            self.arrived,
+            self.again.len(),
+            self.lost,
+            self.distinct,
+        )
     }
 
     /// This message as a window saves it once its outcome is in doubt.
@@ -548,13 +590,15 @@ impl Outgoing {
             && self.reads_as_one_in(snapshot)
     }
 
-    /// Whether the computer this was sent to has restarted since, now that it
-    /// runs as `boot`: whatever took it then is gone.
-    fn before_restart(&self, boot: Option<&BootId>) -> bool {
-        self.service
-            .as_ref()
-            .zip(boot)
-            .is_some_and(|(service, boot)| service.boot_id != *boot)
+    /// Whether the provider that took this message could not have outlived
+    /// the change to `current`: a computer restart ends every provider, and a
+    /// new run of the daemon ends one that does not outlive its daemon.
+    fn provider_lost_in(&self, current: Option<&DaemonRun>, retains_provider: bool) -> bool {
+        let Some((service, current)) = self.service.as_ref().zip(current) else {
+            return false;
+        };
+        service.proof.boot_id != current.proof.boot_id
+            || (!retains_provider && !same_daemon_run(service, current))
     }
 
     /// Whether this message, not yet answered for, is saved as not confirmed:
@@ -575,9 +619,10 @@ impl Outgoing {
     /// or among those held for later, or it never will. A turn started and
     /// finished since has had this message's place in it; a reader looking
     /// at earlier history sees it arrive out of view; an exited conversation
-    /// shows nothing more. A message steered into a turn has had its place
-    /// once that turn is over. A snapshot without its items, as a hidden
-    /// chat's is, can only show where the message is held.
+    /// shows nothing more, and is asked [`Self::went_down_in`] first. A
+    /// message steered into a turn has had its place once that turn is over.
+    /// A snapshot without its items, as a hidden chat's is, can only show
+    /// where the message is held.
     fn settled_by(&self, snapshot: &Snapshot, items: bool) -> bool {
         self.reached(snapshot, items)
             || (snapshot.turn_generation > self.turns && !snapshot.busy)
@@ -589,22 +634,63 @@ impl Outgoing {
     }
 
     /// Whether `snapshot` shows a message that arrived since this one went,
-    /// in the transcript or among those held for later.
+    /// in the transcript or among those held for later. Codex and Oh My Pi
+    /// don't list one steered into their turn, so another queued behind it
+    /// says nothing of it: only a steered one does, or this very message, put
+    /// off to a turn of its own.
     fn reached(&self, snapshot: &Snapshot, items: bool) -> bool {
         (items && self.newer_user_message_in(snapshot))
-            || held_messages(snapshot).any(|id| !self.held.iter().any(|held| held == id))
+            || snapshot.queued_messages.iter().any(|message| {
+                !self.held.contains(&message.id)
+                    && (self.mode != PromptMode::Steer
+                        || message.delivery != chat::QueueDelivery::NextTurn
+                        || self.is_held_as(message, snapshot))
+            })
     }
 
-    /// Whether `snapshot` shows the provider gone, or its turn failed, before
-    /// this message, steered into that turn, had its place in it.
+    /// Whether `message`, held for later, reads as this one does: as it was
+    /// written, or with its skills spelled as they were sent.
+    fn is_held_as(&self, message: &chat::QueuedMessage, snapshot: &Snapshot) -> bool {
+        let text = self.prompt.text().trim();
+        let reads = |text: &str| match message.cut_text() {
+            Some(beginning) => text.starts_with(beginning.trim()),
+            None => message.text.trim() == text,
+        };
+        reads(text) || reads(&completion::invocations(text, &snapshot.skills))
+    }
+
+    /// Whether `snapshot` shows the provider gone before this message had its
+    /// place in the conversation, or the turn it was steered into failed. A
+    /// provider can take a message, and even begin its turn, before it keeps
+    /// it: Codex does. One held for later comes back with the others held.
     fn went_down_in(&self, snapshot: &Snapshot, items: bool) -> bool {
-        self.mode == PromptMode::Steer
-            && !self.reached(snapshot, items)
-            && (snapshot.exited
-                || (snapshot.generation > self.generation
-                    && !snapshot.busy
-                    && snapshot.error.is_some()
-                    && snapshot.error != self.error))
+        if self.reached(snapshot, items) {
+            return false;
+        }
+        match self.mode {
+            PromptMode::Steer => {
+                snapshot.exited
+                    || (snapshot.generation > self.generation
+                        && !snapshot.busy
+                        && snapshot.error.is_some()
+                        && snapshot.error != self.error)
+            }
+            PromptMode::Send => {
+                snapshot.exited
+                    && snapshot.generation > self.generation
+                    && !self.turn_over_in(snapshot)
+            }
+            PromptMode::Queue => false,
+        }
+    }
+
+    /// Whether `snapshot`, of a provider that is gone, shows that the turn
+    /// this message started was over by then. A long turn leaves the message
+    /// before the window, so the items alone can't tell. A provider is parked
+    /// only with nothing in hand, and a turn cut off has no finish.
+    fn turn_over_in(&self, snapshot: &Snapshot) -> bool {
+        snapshot.provider_parked
+            || (snapshot.turn_generation > self.turns && snapshot.finished_at.is_some())
     }
 
     /// The command that sends this message.
@@ -677,7 +763,7 @@ impl Outgoing {
         let held = snapshot
             .queued_messages
             .iter()
-            .any(|message| !self.held.contains(&message.id) && message.text.trim() == text);
+            .any(|message| !self.held.contains(&message.id) && self.is_held_as(message, snapshot));
         let told = !self.in_transcript()
             || snapshot.turn_generation > self.turns
             || (self.from_end
@@ -711,10 +797,9 @@ impl Outgoing {
                 && self.newer_user_message_in(snapshot)
                 && newest_user_message(snapshot).is_some_and(|(_, shown)| shown.trim() == text)
         } else {
-            snapshot
-                .queued_messages
-                .iter()
-                .any(|message| !self.held.contains(&message.id) && message.text.trim() == text)
+            snapshot.queued_messages.iter().any(|message| {
+                !self.held.contains(&message.id) && self.is_held_as(message, snapshot)
+            })
         }
     }
 }
@@ -724,6 +809,17 @@ fn held_messages(snapshot: &Snapshot) -> impl Iterator<Item = &str> {
         .queued_messages
         .iter()
         .map(|message| message.id.as_str())
+}
+
+/// Whether `service` and `current` name the same running daemon process.
+/// Daemons without a turn take a fresh proof on every start, so matching
+/// proof names the same run when either side carries no turn.
+fn same_daemon_run(service: &DaemonRun, current: &DaemonRun) -> bool {
+    service.proof == current.proof
+        && match (service.turn, current.turn) {
+            (Some(sent), Some(now)) => sent == now,
+            (None, _) | (_, None) => true,
+        }
 }
 
 /// Whether `snapshot`'s items reach the end of the conversation.
@@ -752,6 +848,8 @@ fn newest_user_message(snapshot: &Snapshot) -> Option<(&str, &str)> {
 enum Effect {
     Outgoing(Outgoing),
     Choice(Choice),
+    /// The permission settings of a conversation that reported none yet.
+    PermissionSettings,
 }
 
 struct Settling {
@@ -773,6 +871,16 @@ impl Settling {
             || snapshot.exited
             || (snapshot.generation > self.after
                 && (snapshot.error != self.error || self.accepted.elapsed() >= CHOICE_PATIENCE))
+    }
+
+    /// Whether permission settings the provider was asked for are no longer
+    /// to be waited for: `snapshot` reports them, or an error since, or they
+    /// have had their time to come.
+    fn permission_settings_settled_by(&self, snapshot: &Snapshot) -> bool {
+        snapshot.permissions.is_some()
+            || snapshot.exited
+            || (snapshot.error.is_some() && snapshot.error != self.error)
+            || self.accepted.elapsed() >= CHOICE_PATIENCE
     }
 }
 
@@ -802,9 +910,21 @@ pub(super) struct Commands {
     unconfirmed: Vec<Unconfirmed>,
     /// Whether a look back at those still being delivered is on its way.
     asks_delivering: bool,
+    /// The held provider command that went last, until its turn has begun.
+    turn_after: Option<TurnAfter>,
     /// Whether the messages [`Self::accepted`], which are saved, changed
     /// since [`Self::take_accepted_changed`].
     accepted_changed: bool,
+}
+
+/// A turn that a held provider command may start. Codex answers `/goal
+/// resume`, and shows it, before it starts the goal's turn.
+struct TurnAfter {
+    /// The turns there were when the command went.
+    turns: u64,
+    went: Instant,
+    /// The chat that looks again once [`TURN_PATIENCE`] is over.
+    looking: Option<Target>,
 }
 
 /// Where a message not confirmed stands, as its row says.
@@ -821,7 +941,7 @@ pub(super) enum Standing {
 /// A message the provider may or may not have taken.
 pub(super) struct Unconfirmed {
     pub(super) outgoing: Outgoing,
-    command: Command,
+    pub(super) command: Command,
     doubt: Doubt,
 }
 
@@ -887,7 +1007,7 @@ impl Commands {
 
     /// Notes that the message in flight as `id` goes to the daemon at
     /// `service`.
-    pub(super) fn goes_to(&mut self, id: u64, service: HostSessionProof) {
+    pub(super) fn goes_to(&mut self, id: u64, service: DaemonRun) {
         if let Some(pending) = self.in_flight.as_mut().filter(|pending| pending.id == id)
             && pending.request.is_none()
             && let Some(message) = pending.outgoing.as_mut().or(pending.carried.as_mut())
@@ -924,6 +1044,30 @@ impl Commands {
     pub(super) fn age(&mut self, by: Duration) {
         for settling in &mut self.settling {
             settling.accepted = settling.accepted.checked_sub(by).unwrap();
+        }
+        if let Some(after) = &mut self.turn_after {
+            after.went = after.went.checked_sub(by).unwrap();
+        }
+    }
+
+    /// Tells `mark` where each message stands that
+    /// [`Self::unconfirmed_to_save`] or [`Self::unsent_to_save`] may save.
+    pub(super) fn mark_unsent(&self, mark: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        for pending in self.iter() {
+            (pending.id, &pending.followups, pending.request.is_some()).hash(mark);
+            pending.queued.is_some().hash(mark);
+            for outgoing in [&pending.outgoing, &pending.carried] {
+                outgoing.as_ref().map(Outgoing::standing).hash(mark);
+            }
+        }
+        self.in_flight.as_ref().map(|pending| pending.id).hash(mark);
+        for outgoing in self.accepted() {
+            outgoing.standing().hash(mark);
+        }
+        self.unconfirmed.len().hash(mark);
+        for unconfirmed in &self.unconfirmed {
+            unconfirmed.outgoing.standing().hash(mark);
         }
     }
 
@@ -976,12 +1120,17 @@ impl Commands {
             .any(|pending| pending.request.as_deref() == Some(request))
     }
 
-    /// The requests whose answer has left for the provider.
-    pub(super) fn sent_answers(&self) -> impl Iterator<Item = &str> {
+    /// Whether an answer to `question` is on its way.
+    pub(super) fn answering_field(&self, question: &AskedField) -> bool {
+        self.iter().any(|pending| pending.asked.contains(question))
+    }
+
+    /// The questions whose answer has left for the provider.
+    pub(super) fn sent_answers(&self) -> impl Iterator<Item = &AskedField> {
         self.in_flight
             .iter()
             .chain(&self.ahead)
-            .filter_map(|pending| pending.request.as_deref())
+            .flat_map(|pending| &pending.asked)
     }
 
     /// Whether a command is carrying held follow-ups to the provider.
@@ -1070,6 +1219,53 @@ impl Commands {
             })
     }
 
+    /// What waits for the turn that the held command before it may start,
+    /// where `snapshot` doesn't show that turn and it may still begin.
+    pub(super) fn wait_for_command_turn(
+        &mut self,
+        target: Target,
+        snapshot: &Snapshot,
+    ) -> Option<Task<Message>> {
+        let after = self.turn_after.as_mut()?;
+        let left = TURN_PATIENCE.saturating_sub(after.went.elapsed());
+        if snapshot.turn_generation != after.turns || left.is_zero() {
+            self.turn_after = None;
+            return None;
+        }
+        if after.looking.replace(target) == Some(target) {
+            return Some(Task::none());
+        }
+        Some(cosmic::task::future(async move {
+            tokio::time::sleep(left).await;
+            Message::ChatUi(Action::DispatchQueued(target))
+        }))
+    }
+
+    /// Whether a permission mode chosen here has yet to reach the provider,
+    /// or was taken so lately that its report may still be on its way.
+    pub(super) fn permission_mode_coming(&self) -> bool {
+        self.iter()
+            .any(|pending| matches!(pending.choice, Some(Choice::PermissionMode(_))))
+            || self.settling.iter().any(|settling| {
+                matches!(settling.effect, Effect::Choice(Choice::PermissionMode(_)))
+                    && settling.accepted.elapsed() < CHOICE_PATIENCE
+            })
+    }
+
+    /// Whether the provider's permission settings were asked for, or a change
+    /// to them, and a conversation that shows none has yet to report them.
+    pub(super) fn permission_settings_coming(&self) -> bool {
+        self.iter().any(|pending| {
+            pending
+                .repeat
+                .as_ref()
+                .is_some_and(reports_permission_settings)
+        }) || self
+            .settling
+            .iter()
+            .any(|settling| matches!(settling.effect, Effect::PermissionSettings))
+    }
+
     /// Whether the message in flight is one the provider answers from
     /// within a turn: one for the running turn or its queue, or one whose
     /// turn has begun. Stop and an answer need not wait for that. They wait
@@ -1119,6 +1315,30 @@ impl Commands {
             )
         });
         self.waiting.extend(later);
+        withdrawn
+    }
+
+    /// Withdraws the waiting answers whose request's ID is another's among
+    /// `requests`, those open now. One whose request is gone still goes, and
+    /// the provider says so.
+    pub(super) fn withdraw_misdirected(
+        &mut self,
+        requests: &[chat::Request],
+    ) -> Vec<PendingCommand> {
+        let mut withdrawn = Vec::new();
+        for (pending, command) in std::mem::take(&mut self.waiting) {
+            let misdirected = pending.answered.as_ref().is_some_and(|read| {
+                requests
+                    .iter()
+                    .find(|open| open.id == read.id)
+                    .is_some_and(|open| !unsent_answers::takes_answer(read, open, &command))
+            });
+            if misdirected {
+                withdrawn.push(pending);
+            } else {
+                self.waiting.push_back((pending, command));
+            }
+        }
         withdrawn
     }
 
@@ -1189,6 +1409,7 @@ impl Commands {
             for outgoing in pending.outgoing.iter_mut().chain(&mut pending.carried) {
                 outgoing.leaves_after(snapshot, items);
             }
+            pending.turns = snapshot.turn_generation;
             let (id, saw) = (pending.id, pending.saw);
             let delivery = pending.delivery();
             if delivery.is_some() {
@@ -1343,6 +1564,12 @@ impl Commands {
         );
     }
 
+    /// Takes every command still waiting locally behind an in-flight command
+    /// or a settling turn, as when the connection they waited for drops.
+    fn drain_waiting(&mut self) -> Vec<(PendingCommand, Command)> {
+        std::mem::take(&mut self.waiting).into_iter().collect()
+    }
+
     /// Forgets every command, as when the connection they went over is
     /// gone. Returns the messages that had not been accepted, in order, with
     /// the changes to a plan an answer carried.
@@ -1406,6 +1633,14 @@ impl Commands {
         if let Some(choice) = pending.choice.clone() {
             self.settling.push(settling(Effect::Choice(choice)));
         }
+        if snapshot.permissions.is_none()
+            && pending
+                .repeat
+                .as_ref()
+                .is_some_and(reports_permission_settings)
+        {
+            self.settling.push(settling(Effect::PermissionSettings));
+        }
     }
 
     /// Lets go of what `snapshot` now shows. A choice the provider took
@@ -1422,6 +1657,11 @@ impl Commands {
             match settling.effect {
                 Effect::Choice(ref choice) => {
                     if !settling.choice_settled_by(choice, snapshot) {
+                        self.settling.push(settling);
+                    }
+                }
+                Effect::PermissionSettings => {
+                    if !settling.permission_settings_settled_by(snapshot) {
                         self.settling.push(settling);
                     }
                 }
@@ -1464,14 +1704,45 @@ impl Commands {
     }
 
     /// Keeps the messages the provider took that the conversation has yet to
-    /// show, where the computer has restarted since and now runs as `boot`.
-    pub(super) fn keep_accepted_before_restart(&mut self, boot: Option<&BootId>) {
+    /// show, where the provider could not have outlived the change to
+    /// `current`: any provider after a computer restart, or a non-retained
+    /// provider after a same-boot daemon restart.
+    pub(super) fn keep_accepted_before_restart(
+        &mut self,
+        current: Option<&DaemonRun>,
+        retains_provider: bool,
+    ) {
         for settling in std::mem::take(&mut self.settling) {
             match settling.effect {
-                Effect::Outgoing(outgoing) if outgoing.before_restart(boot) => {
+                Effect::Outgoing(outgoing)
+                    if outgoing.provider_lost_in(current, retains_provider) =>
+                {
                     self.keep_lost(outgoing);
                 }
                 _ => self.settling.push(settling),
+            }
+        }
+    }
+
+    /// Marks unconfirmed messages whose provider could not have outlived the
+    /// change to `current` as lost so a later `Became::Taken` on a successor
+    /// (such as a replacement retained actor after its helper died, or a
+    /// non-retained chat after a same-boot daemon restart) cannot silently
+    /// discard them.
+    pub(super) fn mark_unconfirmed_lost_before_restart(
+        &mut self,
+        current: Option<&DaemonRun>,
+        retains_provider: bool,
+    ) {
+        for unconfirmed in &mut self.unconfirmed {
+            if !unconfirmed.outgoing.lost
+                && unconfirmed
+                    .outgoing
+                    .provider_lost_in(current, retains_provider)
+            {
+                unconfirmed.outgoing.lost = true;
+                unconfirmed.doubt = Doubt::Unknown;
+                self.accepted_changed = true;
             }
         }
     }
@@ -1566,14 +1837,15 @@ impl Commands {
     /// Takes the daemon's answer about the message sent under `key`. Returns
     /// it where it never arrived, and never can: it is the reader's again.
     /// A copy of one that may have arrived gives way to that one instead.
-    /// One sent before the computer restarted, which now runs as `boot`, went
+    /// One sent to a provider that could not have outlived `current` went
     /// down with what took it, unless the conversation shows it: the daemon
-    /// knows no more, even where its own record was cut short.
+    /// knows no more, even where its own record says it was taken.
     pub(super) fn became(
         &mut self,
         key: chat::DeliveryKey,
         became: chat::sent::Became,
-        boot: Option<&BootId>,
+        current: Option<&DaemonRun>,
+        retains_provider: bool,
     ) -> Option<Outgoing> {
         use chat::sent::Became;
         let index = self
@@ -1581,13 +1853,16 @@ impl Commands {
             .iter()
             .position(|unconfirmed| unconfirmed.outgoing.delivery == key)?;
         match became {
-            Became::Pending => self.unconfirmed[index].doubt = Doubt::Delivering,
-            Became::Taken | Became::Unknown
-                if self.unconfirmed[index].outgoing.before_restart(boot) =>
+            Became::Taken | Became::Unknown | Became::Pending
+                if self.unconfirmed[index].outgoing.lost
+                    || self.unconfirmed[index]
+                        .outgoing
+                        .provider_lost_in(current, retains_provider) =>
             {
                 self.unconfirmed[index].doubt = Doubt::Unknown;
                 self.unconfirmed[index].outgoing.lost = true;
             }
+            Became::Pending => self.unconfirmed[index].doubt = Doubt::Delivering,
             // An earlier question can fail after a later one was answered.
             Became::Unknown if self.unconfirmed[index].doubt == Doubt::Delivering => {}
             Became::Unknown => self.unconfirmed[index].doubt = Doubt::Unknown,
@@ -1603,6 +1878,29 @@ impl Commands {
                 }
                 self.return_unconfirmed(outgoing, command);
             }
+        }
+        None
+    }
+
+    /// Handles a delivery-check answer that arrived while no live connection
+    /// is attached: `Became::NotSent` can only come from the original daemon
+    /// run and is safe to apply immediately, while other answers stay
+    /// `Doubt::ToAsk` until the chat reconnects with its new daemon run.
+    pub(super) fn defer_unconfirmed(
+        &mut self,
+        key: chat::DeliveryKey,
+        became: chat::sent::Became,
+    ) -> Option<Outgoing> {
+        if became == chat::sent::Became::NotSent {
+            return self.became(key, became, None, false);
+        }
+        if let Some(unconfirmed) = self
+            .unconfirmed
+            .iter_mut()
+            .find(|unconfirmed| unconfirmed.outgoing.delivery == key)
+            && !unconfirmed.outgoing.lost
+        {
+            unconfirmed.doubt = Doubt::ToAsk;
         }
         None
     }
@@ -1716,7 +2014,7 @@ impl Commands {
             .iter()
             .filter_map(|settling| match &settling.effect {
                 Effect::Outgoing(outgoing) => Some(outgoing),
-                Effect::Choice(_) => None,
+                Effect::Choice(_) | Effect::PermissionSettings => None,
             })
     }
 
@@ -1731,7 +2029,7 @@ impl Commands {
             .iter_mut()
             .filter_map(|settling| match &mut settling.effect {
                 Effect::Outgoing(outgoing) => Some(outgoing),
-                Effect::Choice(_) => None,
+                Effect::Choice(_) | Effect::PermissionSettings => None,
             })
             .chain(
                 self.in_flight
@@ -1820,7 +2118,7 @@ impl Commands {
                     .rev()
                     .filter_map(|settling| match &settling.effect {
                         Effect::Choice(choice) => Some(choice),
-                        Effect::Outgoing(_) => None,
+                        Effect::Outgoing(_) | Effect::PermissionSettings => None,
                     }),
             )
             .find(|choice| matches!(choice, Choice::Model { .. }) == model)
@@ -1842,6 +2140,94 @@ impl Commands {
 }
 
 impl Runtime {
+    /// Which run of the daemon this chat is connected to, or its saved proof
+    /// when no live handle is attached.
+    pub(super) fn current_daemon_run(&self) -> Option<DaemonRun> {
+        self.handle()
+            .map(|handle| handle.run())
+            .or_else(|| self.session.proof.clone().map(DaemonRun::from))
+    }
+
+    /// Drops commands still waiting locally when the live connection goes
+    /// away, returning unsent messages to the composer or back to unconfirmed
+    /// so a settling turn that will never report on the dead connection cannot
+    /// block reconnect or automatic reattach.
+    ///
+    /// Returns whether any draft or unconfirmed state changed.
+    pub(super) fn abandon_waiting_commands(&mut self) -> bool {
+        let waiting = self.commands.drain_waiting();
+        if waiting.is_empty() {
+            return false;
+        }
+        let mut unsent = Vec::new();
+        let mut changed = false;
+        for (mut pending, command) in waiting {
+            if pending.stops_scheduled() {
+                self.schedule_stops.clear();
+            }
+            if pending.stops_turn() {
+                self.followups_go = None;
+                self.stopped_turn = None;
+            }
+            if let Some(id) = &pending.recall {
+                self.recalling.retain(|recall| &recall.message.id != id);
+                if let Some(batch) = &self.recall_batch
+                    && !self
+                        .recalling
+                        .iter()
+                        .any(|recall| recall.batch.is_some_and(|member| member.batch == batch.id))
+                {
+                    self.recall_batch = None;
+                }
+            }
+            if let Some(Choice::PermissionMode(mode)) = &pending.choice
+                && self.mode_to_remember.as_ref() == Some(mode)
+            {
+                self.mode_to_remember = None;
+            }
+            if pending.page == Some(view::Page::Latest) {
+                self.scroll_memory.release(scroll::Edge::Latest);
+                self.scroll_memory.cancel_preserve(pending.id);
+            }
+            if pending.page.is_some() || pending.seeks() {
+                self.page_request = None;
+                self.earlier_asked = None;
+                self.later_asked = None;
+                self.sought = None;
+                self.scroll_memory.no_window_comes();
+                if self.deferred_page != Some(HistoryNavigation::Seek) {
+                    self.scroll_memory.release(scroll::Edge::Start);
+                    self.scroll_memory.cancel_landing();
+                    self.scroll_memory.give_up_return();
+                    if self.deferred_page == Some(HistoryNavigation::ContinueSeek) {
+                        self.deferred_page = None;
+                    }
+                }
+            }
+            if !pending.asked.is_empty() {
+                self.answer_failed(&pending.asked, false);
+                changed |= std::mem::take(&mut self.draft_echo_settled);
+            }
+            if let Some(outgoing) = pending.take_unsent() {
+                if let Some(plan) = &pending.request {
+                    self.return_plan_changes(plan, outgoing);
+                    changed = true;
+                } else if !outgoing.again.is_empty() {
+                    self.commands.return_unconfirmed(outgoing, command);
+                    changed = true;
+                } else {
+                    unsent.push(outgoing);
+                }
+            }
+        }
+        if !unsent.is_empty() {
+            self.take_back_lined_up(unsent);
+            changed = true;
+        }
+        self.prepare_local_prompt();
+        changed
+    }
+
     /// Whether the conversation is running a turn, or a message on its way
     /// is about to start one. Either way a message written now does not
     /// start a turn of its own: it steers or waits for the next.
@@ -1870,10 +2256,7 @@ impl Runtime {
     /// it to write again, whatever becomes of it here. Returns whether
     /// follow-ups went.
     pub(super) fn let_go_as_unconfirmed(&mut self, pending: &mut PendingCommand) -> bool {
-        let before = self.followups.len();
-        self.followups
-            .retain(|followup| !pending.followups.contains(&followup.id));
-        let went = self.followups.len() != before;
+        let went = self.followups_went(pending);
         let first = match pending.queued {
             Some(QueuedStep::Prompt) => self.queued.take(),
             _ => None,
@@ -1892,6 +2275,36 @@ impl Runtime {
         }
         self.prepare_local_prompt();
         went
+    }
+
+    /// Lets go of the held follow-ups `pending` carried, which the provider
+    /// took or may have taken. Returns whether there were any.
+    pub(super) fn followups_went(&mut self, pending: &PendingCommand) -> bool {
+        let (went, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.followups)
+            .into_iter()
+            .partition(|followup| pending.followups.contains(&followup.id));
+        self.followups = left;
+        if went.is_empty() {
+            return false;
+        }
+        self.commands.turn_after = went
+            .iter()
+            .any(|followup| is_command(&followup.text, &self.snapshot))
+            .then(|| TurnAfter {
+                turns: pending.turns,
+                went: Instant::now(),
+                looking: None,
+            });
+        // The update stopped the turn before these. One stopped from here on
+        // is stopped by someone.
+        let mut held_for_update = false;
+        for followup in &mut self.followups {
+            held_for_update |= std::mem::take(&mut followup.held_for_update);
+        }
+        if held_for_update {
+            self.followups_go = Some(pending.turns);
+        }
+        true
     }
 
     /// Whether `unconfirmed` can be sent again now: nobody can say what
@@ -2168,8 +2581,9 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        KNOWN_THREAD, chat_runtime, chat_runtime_mut, composer_key_messages, live_chat,
-        live_chat_for_provider, permission_key, settle, texts, visible_text,
+        KNOWN_THREAD, answer_start, chat_runtime, chat_runtime_mut, composer_key_messages,
+        history_app_for, live_chat, live_chat_for_provider, permission_key, settle, texts,
+        visible_text,
     };
     use super::*;
 
@@ -2281,6 +2695,22 @@ mod tests {
                     assert!(chat_runtime(&app, card).commands.in_flight().is_none());
                 }
             });
+        }
+
+        #[test]
+        fn a_message_a_stop_kept_from_oh_my_pi_returns_without_a_chat_error() {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card =
+                live_chat_for_provider(&mut app, crate::agent::Provider::Omp, Some(KNOWN_THREAD));
+            sending(&mut app, card, "Check the docs");
+            let stopped = chat::failure::OMP_PROMPT_STOPPED;
+            settle(&mut app, card, Err(stopped.into()));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), "Check the docs");
+            assert!(runtime.commands.in_flight().is_none());
+            assert_eq!(runtime.composer_note(), Some(stopped));
+            assert_eq!(runtime.error, None);
+            assert!(runtime.failures.is_empty());
         }
 
         #[test]
@@ -3005,6 +3435,40 @@ mod tests {
         assert!(runtime.composer.text().trim().is_empty());
     }
 
+    /// Send again pressed as the connection ends, before the chat has heard
+    /// that it did, sends nothing: the message stays where it was and the
+    /// chat says so.
+    #[test]
+    fn a_message_that_cannot_go_again_stays_not_confirmed() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let target = sending(&mut app, card, "Only once");
+        settle(
+            &mut app,
+            card,
+            Err(chat::failure::delivery::UNACKNOWLEDGED_INPUT.into()),
+        );
+        nobody_knows(&mut app, card);
+        let runtime = chat_runtime(&app, card);
+        let [unconfirmed] = runtime.commands.unconfirmed() else {
+            panic!("it is not confirmed");
+        };
+        assert!(runtime.can_retry(unconfirmed));
+        let key = unconfirmed.outgoing.delivery;
+        runtime.handle().unwrap().disconnect_for_test();
+        drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.commands.find_unconfirmed(key).is_some());
+        assert!(
+            runtime
+                .composer_note()
+                .is_some_and(|note| note.contains("nothing was sent")),
+            "{:?}",
+            runtime.composer_note()
+        );
+    }
+
     /// Answers for the daemon, asked about `card`'s messages not confirmed,
     /// that it can't say what became of them.
     fn nobody_knows(app: &mut Cagents, card: CardId) {
@@ -3017,6 +3481,95 @@ mod tests {
             .map(|message| (message.outgoing.delivery, chat::sent::Became::Unknown))
             .collect();
         drop(app.update(Message::ChatUi(Action::UnconfirmedBecame(target, answers))));
+    }
+
+    /// Another window can put the conversation in a new pane, which is
+    /// connected here already. A message of the old pane's that is still not
+    /// confirmed moves there, and the daemon is asked about it once from
+    /// there: the answer to the old pane's question finds no pane.
+    #[test]
+    fn a_message_moved_to_a_connected_pane_is_asked_about_from_there() {
+        use crate::workspace_model::views::{Pane, Scope, View};
+
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let old = live_chat(&mut app, Some(KNOWN_THREAD));
+        sending(&mut app, old, "Only once");
+        settle(
+            &mut app,
+            old,
+            Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+        );
+        let runtime = chat_runtime(&app, old);
+        let [asked] = runtime.commands.unconfirmed() else {
+            panic!("it is not confirmed");
+        };
+        let key = asked.outgoing.delivery;
+
+        // The new pane shows the same conversation, connected and idle.
+        let snapshot = runtime.snapshot.as_ref().clone();
+        let mut state = app.card_state(old).unwrap().clone();
+        state.id = CardId::new();
+        let new = state.id;
+        let CardKind::Chat(session) = &state.kind else {
+            panic!("the card holds a chat");
+        };
+        let target = Target {
+            card: new,
+            generation: 1,
+        };
+        let handle = Arc::new(ClientHandle::fixture(session.clone(), snapshot));
+        let runtime = Runtime::live_for_test(target, session.clone(), handle);
+        assert!(runtime.is_connected_live());
+        app.cards.insert(new, CardRuntime::Chat(Box::new(runtime)));
+        let pane = Pane::from_card(&state, None).unwrap();
+        let channel = crate::model::ChannelId::new();
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(state);
+        durable.channels.push(crate::model::ProjectChannel {
+            id: channel,
+            project_id: crate::model::ProjectId::new(),
+            title: "Shared chat".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            shared: true,
+            cards: vec![old, new],
+            focused: None,
+            checkout: None,
+        });
+        let mut view = View::empty(channel);
+        view.revision = 1;
+        view.panes.push(pane.clone());
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        app.workspace_model.views = vec![view];
+        app.shared_views
+            .initialize(Scope::Channel(channel), vec![pane]);
+        // The old pane was shared before the new one took its place. One that
+        // wasn't would be published as a pane of its own instead.
+        app.shared_views.attached.insert(old);
+
+        drop(app.reconcile_shared_views());
+        assert!(!app.cards.contains_key(&old), "the new pane took its place");
+        let moved = |app: &Cagents| {
+            let runtime = chat_runtime(app, new);
+            assert!(runtime.commands.is_idle(), "nothing is sent again");
+            let [kept] = runtime.commands.unconfirmed() else {
+                panic!("it moved once");
+            };
+            assert_eq!(kept.outgoing.delivery, key);
+            (kept.doubt, runtime.standing(kept))
+        };
+        assert_eq!(moved(&app), (Doubt::Asked, Standing::Checking));
+
+        // Not asked again while that question is out.
+        drop(app.reconcile_shared_views());
+        assert_eq!(moved(&app).0, Doubt::Asked);
+        let runtime = chat_runtime_mut(&mut app, new);
+        assert!(runtime.commands.ask_unconfirmed().is_empty());
+
+        nobody_knows(&mut app, new);
+        assert!(matches!(moved(&app).1, Standing::Unknown(_)));
+        drop(app.reconcile_shared_views());
+        assert!(matches!(moved(&app).1, Standing::Unknown(_)));
     }
 
     /// The daemon that was sent a message is asked what became of it, and
@@ -3034,7 +3587,7 @@ mod tests {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let card = live_chat(&mut app, Some(KNOWN_THREAD));
             let target = sending(&mut app, card, "Only once");
-            let service = chat_runtime(&app, card).handle().unwrap().proof();
+            let service = Some(chat_runtime(&app, card).handle().unwrap().run());
             settle(
                 &mut app,
                 card,
@@ -3178,11 +3731,14 @@ mod tests {
         let key = commands.unconfirmed()[0].outgoing.delivery;
         assert!(commands.ask_unconfirmed().is_empty(), "it went nowhere");
         assert_eq!(commands.unconfirmed()[0].doubt, Doubt::Unknown);
-        commands.unconfirmed[0].outgoing.service = Some(HostSessionProof {
-            host_session_id: crate::model::HostSessionId::new("host"),
-            boot_id: crate::model::BootId::new("boot"),
-            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
-        });
+        commands.unconfirmed[0].outgoing.service = Some(
+            HostSessionProof {
+                host_session_id: crate::model::HostSessionId::new("host"),
+                boot_id: crate::model::BootId::new("boot"),
+                host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+            }
+            .into(),
+        );
         commands.ask_all_unconfirmed_again();
         let questions = commands.ask_unconfirmed();
         assert_eq!(questions.len(), 1);
@@ -3215,17 +3771,17 @@ mod tests {
             earlier: Vec::new(),
         }]);
         assert!(!commands.schedule_delivering());
-        assert!(commands.became(key, Became::Pending, None).is_none());
+        assert!(commands.became(key, Became::Pending, None, false).is_none());
         assert!(commands.schedule_delivering());
         assert!(!commands.schedule_delivering(), "one is on its way");
-        assert!(commands.became(key, Became::Unknown, None).is_none());
+        assert!(commands.became(key, Became::Unknown, None, false).is_none());
         assert_eq!(commands.unconfirmed()[0].doubt, Doubt::Delivering);
         commands.ask_delivering_again();
         assert_eq!(commands.unconfirmed()[0].doubt, Doubt::ToAsk);
-        assert!(commands.became(key, Became::Pending, None).is_none());
+        assert!(commands.became(key, Became::Pending, None, false).is_none());
         assert!(commands.schedule_delivering());
         commands.retarget();
-        assert!(commands.became(key, Became::Pending, None).is_none());
+        assert!(commands.became(key, Became::Pending, None, false).is_none());
         assert!(
             commands.schedule_delivering(),
             "the other timer went to the old target"
@@ -3252,7 +3808,7 @@ mod tests {
             commands.hold_unconfirmed(copy, command);
         }
         while let Some(key) = keys.pop() {
-            let returned = commands.became(key, chat::sent::Became::NotSent, None);
+            let returned = commands.became(key, chat::sent::Became::NotSent, None, false);
             assert_eq!(returned.is_some(), keys.is_empty());
         }
         assert!(commands.unconfirmed().is_empty());
@@ -3289,6 +3845,29 @@ mod tests {
         assert!(!saved.chat_drafts.contains_key(&card));
     }
 
+    /// A message the conversation comes to show is no longer saved as not
+    /// confirmed, also where the answer to a request for the latest page is
+    /// what brings it.
+    #[test]
+    fn a_message_that_settles_with_the_latest_page_is_saved_so() {
+        for changed in [false, true] {
+            let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+            super::super::tests::publish(&mut app, target, &handle, |snapshot| {
+                snapshot.has_later = true;
+            });
+            drop(app.handle_chat_ui(Action::Latest(target)));
+            let commands = &mut app.chat_runtime_mut(target).unwrap().commands;
+            commands.accepted_changed = changed;
+            let sent = commands.in_flight.as_ref().unwrap();
+            assert_eq!(sent.page, Some(view::Page::Latest));
+            let id = sent.id;
+            app.navigation_save = None;
+            drop(app.handle_chat_ui(Action::CommandFinished(target, id, Ok(()))));
+            assert_eq!(app.navigation_save.is_some(), changed);
+            assert!(!chat_runtime(&app, card).commands.accepted_changed);
+        }
+    }
+
     /// A conversation in its third turn, with `texts` as the reader's
     /// messages.
     fn third_turn(texts: &[&str]) -> Snapshot {
@@ -3318,14 +3897,19 @@ mod tests {
     /// Steers `text` into the turn `snapshot` shows, which the provider takes
     /// in the computer's run "first".
     fn steered(text: &str, snapshot: &Snapshot) -> Commands {
+        taken(text, PromptMode::Steer, snapshot)
+    }
+
+    /// The same for a message that goes by `mode`.
+    fn taken(text: &str, mode: PromptMode, snapshot: &Snapshot) -> Commands {
         let mut commands = Commands::default();
-        let mut outgoing = Outgoing::new(text.into(), Vec::new(), PromptMode::Steer, snapshot);
+        let mut outgoing = Outgoing::new(text.into(), Vec::new(), mode, snapshot);
         outgoing.leaves_after(snapshot, true);
-        outgoing.service = Some(daemon_of("first"));
+        outgoing.service = Some(daemon_of("first").into());
         let command = Command::Prompt {
             text: text.into(),
             attachments: Vec::new(),
-            mode: PromptMode::Steer,
+            mode,
         };
         let mut pending = PendingCommand::new(1, &command);
         pending.outgoing = Some(outgoing);
@@ -3350,7 +3934,8 @@ mod tests {
     #[test]
     fn a_message_taken_before_the_computer_restarted_is_not_confirmed() {
         use chat::sent::Became;
-        let (first, second) = (BootId::from("first"), BootId::from("second"));
+        let first = DaemonRun::from(daemon_of("first"));
+        let second = DaemonRun::from(daemon_of("second"));
         let commands = steered("Leave the docs alone", &third_turn(&["Fix the tests"]));
         assert!(commands.unconfirmed_to_save(Leaving::Chat).is_empty());
 
@@ -3358,7 +3943,7 @@ mod tests {
         let mut same = next_window(&commands);
         let asked = same.ask_unconfirmed();
         assert!(
-            same.became(asked[0].key, Became::Taken, Some(&first))
+            same.became(asked[0].key, Became::Taken, Some(&first), true)
                 .is_none()
         );
         assert!(same.unconfirmed().is_empty());
@@ -3367,7 +3952,10 @@ mod tests {
         for became in [Became::Taken, Became::Unknown] {
             let mut next = next_window(&commands);
             let asked = next.ask_unconfirmed();
-            assert!(next.became(asked[0].key, became, Some(&second)).is_none());
+            assert!(
+                next.became(asked[0].key, became, Some(&second), true)
+                    .is_none()
+            );
             let mut later = next_window(&next);
             assert!(later.ask_unconfirmed().is_empty());
             later.ask_all_unconfirmed_again();
@@ -3424,6 +4012,119 @@ mod tests {
         }
     }
 
+    /// Codex takes a message, and may begin its turn, before it keeps it: a
+    /// Codex that goes down in between takes the message with it.
+    #[test]
+    fn a_sent_message_outlives_the_provider_that_took_it() {
+        let mut before = third_turn(&["Fix the tests"]);
+        before.busy = false;
+        for began in [false, true] {
+            for items in [true, false] {
+                let mut commands = taken("Now the docs", PromptMode::Send, &before);
+                let mut exited = before.clone();
+                exited.generation += 1;
+                exited.turn_generation += u64::from(began);
+                exited.exited = true;
+                assert!(commands.settle(&exited, items).failed.is_empty());
+                assert!(commands.take_accepted_changed());
+                assert_eq!(commands.accepted().count(), 0);
+                assert_eq!(commands.unconfirmed().len(), 1);
+                assert!(commands.unconfirmed()[0].outgoing.lost);
+                assert!(commands.ask_unconfirmed().is_empty());
+
+                // Let go of once the conversation shows it after all.
+                let mut shown = exited.clone();
+                shown.turn_generation = before.turn_generation + 1;
+                shown.items.push(user_text("u-1", "Now the docs"));
+                let _ = commands.settle(&shown, true);
+                assert!(commands.unconfirmed().is_empty());
+            }
+        }
+
+        // The turn it started was over before the provider went, and too long
+        // for the window to reach back to it.
+        let mut finished = before.clone();
+        finished.generation += 1;
+        finished.turn_generation += 1;
+        finished.exited = true;
+        finished.has_earlier = true;
+        finished.items.clear();
+        let mut parked = finished.clone();
+        parked.provider_parked = true;
+        finished.finished_at = Some(1);
+        for over in [parked, finished] {
+            for items in [true, false] {
+                let mut commands = taken("Now the docs", PromptMode::Send, &before);
+                assert!(commands.settle(&over, items).failed.is_empty());
+                assert_eq!(commands.accepted().count(), 0);
+                assert!(commands.unconfirmed().is_empty());
+            }
+        }
+
+        // Shown before the provider went, it is where it belongs.
+        let mut commands = taken("Now the docs", PromptMode::Send, &before);
+        let mut exited = before.clone();
+        exited.generation += 1;
+        exited.turn_generation += 1;
+        exited.exited = true;
+        exited.items.push(user_text("u-1", "Now the docs"));
+        let _ = commands.settle(&exited, true);
+        assert_eq!(commands.accepted().count(), 0);
+        assert!(commands.unconfirmed().is_empty());
+    }
+
+    /// Another message queued behind a steered one says nothing of whether the
+    /// agent read it: some providers list only what is queued.
+    #[test]
+    fn a_message_queued_behind_a_steered_one_does_not_stand_for_it() {
+        let mut before = third_turn(&["Fix the tests"]);
+        before.skills = vec![chat::Skill {
+            name: "commits".into(),
+            description: String::new(),
+            invocation: "$commits".into(),
+        }];
+        let long = "Leave the docs alone. ".repeat(1_000);
+        let listed = |text: &str, delivery| chat::QueuedMessage {
+            delivery,
+            ..chat::QueuedMessage::new("held-1".into(), text.into())
+        };
+        let next_turn = chat::QueueDelivery::NextTurn;
+        for (text, message, its_own) in [
+            ("Look here", listed("Then commit", next_turn), false),
+            // One that holds only files.
+            ("", listed("Then commit", next_turn), false),
+            // Put off to a turn of its own, whole or by its beginning.
+            ("Look here", listed("Look here", next_turn), true),
+            (long.as_str(), listed(&long, next_turn), true),
+            (
+                "/commits, then push",
+                listed("$commits, then push", next_turn),
+                true,
+            ),
+            // Listed as steered, however the provider words it.
+            (
+                "Look here",
+                listed("Look here now", chat::QueueDelivery::WithAgent),
+                true,
+            ),
+        ] {
+            let mut commands = steered(text, &before);
+            let mut queued = before.clone();
+            queued.generation += 1;
+            queued.queued_messages = vec![message];
+            let _ = commands.settle(&queued, true);
+            assert_eq!(commands.accepted().count(), usize::from(!its_own));
+
+            let mut exited = queued.clone();
+            exited.generation += 1;
+            exited.busy = false;
+            exited.exited = true;
+            let _ = commands.settle(&exited, true);
+            assert_eq!(commands.accepted().count(), 0);
+            assert_eq!(commands.unconfirmed().len(), usize::from(!its_own));
+        }
+    }
+
     /// The conversation can have shown the message after the last save. It is
     /// told by its words where none of the reader's read the same before.
     #[test]
@@ -3454,7 +4155,8 @@ mod tests {
         let before = third_turn(&["Fix the tests"]);
         for (boot, doubted) in [("first", false), ("second", true)] {
             let mut commands = steered("Leave the docs alone", &before);
-            commands.keep_accepted_before_restart(Some(&BootId::from(boot)));
+            let current = DaemonRun::from(daemon_of(boot));
+            commands.keep_accepted_before_restart(Some(&current), true);
             assert_eq!(commands.unconfirmed().len(), usize::from(doubted));
             assert_eq!(commands.accepted().count(), usize::from(!doubted));
             assert_eq!(commands.unconfirmed_to_save(Leaving::Window).len(), 1);
@@ -3496,7 +4198,7 @@ mod tests {
         assert_eq!(commands.unconfirmed().len(), 1);
         assert!(
             commands
-                .became(key, chat::sent::Became::Taken, None)
+                .became(key, chat::sent::Became::Taken, None, false)
                 .is_none()
         );
         assert!(commands.unconfirmed().is_empty());
@@ -4823,6 +5525,139 @@ mod tests {
         }
     }
 
+    const GOAL: &str = "/goal resume";
+
+    /// [`holding_for_the_next_turn`] with a provider that has `/goal`.
+    fn holding_a_goal(held: &[&str]) -> (Cagents, CardId) {
+        let (mut app, card, _) = holding_for_the_next_turn(held);
+        publish(&mut app, card, |snapshot| {
+            snapshot.commands = vec![chat::SlashCommand {
+                name: "goal".into(),
+                description: String::new(),
+            }];
+        });
+        (app, card)
+    }
+
+    fn held_texts(app: &Cagents, card: CardId) -> Vec<&str> {
+        chat_runtime(app, card)
+            .followups
+            .iter()
+            .map(|followup| followup.text.as_str())
+            .collect()
+    }
+
+    /// Joined with what was written around it, a command would take that for
+    /// its arguments or be read as words.
+    #[test]
+    fn a_held_command_goes_by_itself_in_its_turn() {
+        let (mut app, card) = holding_a_goal(&[
+            "Check the logs",
+            "and the build",
+            GOAL,
+            "also run the tests",
+        ]);
+        end_turn(&mut app, card, "Ready");
+        let turns = [
+            ("Check the logs\nand the build", 2),
+            (GOAL, 1),
+            ("also run the tests", 0),
+        ];
+        for (sent, left) in turns {
+            assert_eq!(going(chat_runtime(&app, card)), Some(sent));
+            settle(&mut app, card, Ok(()));
+            assert_eq!(held_texts(&app, card).len(), left);
+            let row = user_text(&format!("u-{left}"), sent);
+            // Codex shows a command it took before it starts the turn.
+            if sent == GOAL {
+                let row = row.clone();
+                publish(&mut app, card, |snapshot| snapshot.items.push(row));
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.commands.outgoing().count(), 0, "it is shown");
+                assert!(runtime.commands.in_flight().is_none(), "its turn is next");
+            }
+            publish(&mut app, card, |snapshot| {
+                snapshot.busy = true;
+                snapshot.turn_generation += 1;
+                if sent != GOAL {
+                    snapshot.items.push(row);
+                }
+            });
+            assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+            end_turn(&mut app, card, "Ready");
+        }
+        assert!(chat_runtime(&app, card).commands.is_idle());
+        assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
+    }
+
+    /// `/goal pause` starts no turn. What waits behind it goes all the same.
+    #[test]
+    fn what_waits_behind_a_command_without_a_turn_goes_in_the_end() {
+        let (mut app, card) = holding_a_goal(&["/goal pause", "also run the tests"]);
+        let target = chat_runtime(&app, card).target;
+        end_turn(&mut app, card, "Ready");
+        assert_eq!(going(chat_runtime(&app, card)), Some("/goal pause"));
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, card, |snapshot| {
+            snapshot.items.push(user_text("u-goal", "/goal pause"));
+        });
+        assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .commands
+            .age(TURN_PATIENCE);
+        drop(app.update(Message::ChatUi(Action::DispatchQueued(target))));
+        assert_eq!(going(chat_runtime(&app, card)), Some("also run the tests"));
+    }
+
+    /// The update stopped the turn before what it held, which goes on. The
+    /// turn that the first of it starts is the reader's to stop, wherever.
+    #[test]
+    fn a_stop_elsewhere_after_an_update_leaves_the_rest_to_the_reader() {
+        let (mut app, card) = holding_a_goal(&[GOAL, "also run the tests"]);
+        let target = chat_runtime(&app, card).target;
+        for followup in &mut app.chat_runtime_mut(target).unwrap().followups {
+            followup.held_for_update = true;
+        }
+        end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+        assert_eq!(going(chat_runtime(&app, card)), Some(GOAL));
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, card, |snapshot| {
+            snapshot.items.push(user_text("u-goal", GOAL));
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(!runtime.followups_wait_for_reader(), "nobody stopped it");
+
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+            snapshot.detail = "Working".into();
+        });
+        end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "nothing goes by itself");
+        assert!(runtime.followups_wait_for_reader());
+        assert_eq!(held_texts(&app, card), ["also run the tests"]);
+    }
+
+    /// The composer would make one message of a refused command and what
+    /// waits behind it, and so another command.
+    #[test]
+    fn a_refused_held_command_keeps_what_waits_behind_it_apart() {
+        let (mut app, card) = holding_a_goal(&[GOAL, "also run the tests"]);
+        end_turn(&mut app, card, "Ready");
+        assert_eq!(going(chat_runtime(&app, card)), Some(GOAL));
+        settle(&mut app, card, Err("No goal is set.".into()));
+        // Nothing goes until the reader says so.
+        publish(&mut app, card, |_| {});
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.followups_wait_for_reader());
+        assert!(runtime.composer.text().trim().is_empty());
+        assert_eq!(held_texts(&app, card), [GOAL, "also run the tests"]);
+    }
+
     /// Stop means nothing written before it starts work: what the window
     /// held for the next turn comes back above the draft, with its files, in
     /// the order written, and the end of the turn sends none of it.
@@ -5055,6 +5890,63 @@ mod tests {
         }
     }
 
+    /// Why something was refused goes once the conversation has gone on to
+    /// another turn, wherever that began, rather than marking each later
+    /// turn as ended with an error.
+    #[test]
+    fn a_refusal_goes_when_the_conversation_begins_another_turn() {
+        use super::super::tests::publish;
+        for shown in [true, false] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat(&mut app, Some(KNOWN_THREAD));
+            let target = sending(&mut app, card, "Look at the logs");
+            let refusal = "Codex is not answering";
+            settle(&mut app, card, Err(refusal.into()));
+            app.chat_runtime_mut(target).unwrap().show(shown);
+            let handle = chat_runtime(&app, card).handle().unwrap().clone();
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.detail = "Ready".into();
+            });
+            assert_eq!(chat_runtime(&app, card).error.as_deref(), Some(refusal));
+
+            // Such as from a phone, or as a background command ends.
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = true;
+                snapshot.turn_generation += 1;
+            });
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = false;
+                snapshot.finished_at = chat::now_ms();
+            });
+            app.chat_runtime_mut(target).unwrap().show(true);
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.error, None, "shown: {shown}");
+            assert_eq!(runtime.failure_ui.local_error, None);
+            assert_eq!(runtime.finished_outcome().label(), "Finished");
+        }
+    }
+
+    /// A command sent while messages wait here stays one: it isn't joined to
+    /// them as more words for the agent, and doesn't send them.
+    #[test]
+    fn a_command_does_not_join_the_messages_that_wait() {
+        let (mut app, card, target) = holding_for_the_next_turn(&["Then fix them"]);
+        end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+        publish(&mut app, card, |snapshot| {
+            snapshot.capabilities.compact = true;
+        });
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("/compact"));
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.followups.len(), 1);
+        assert_eq!(runtime.composer.text().trim_end(), "/compact");
+        let note = runtime.composer_note().unwrap();
+        assert!(note.contains("messages waiting here"), "{note}");
+    }
+
     /// A refused steer and a follow-up held for the next turn come back
     /// together in the order they were written, whichever was first.
     #[test]
@@ -5271,5 +6163,498 @@ mod tests {
         let runtime = app.chat_runtime_mut(target).unwrap();
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.commands.outgoing().count(), 0);
+    }
+
+    /// Disconnecting while an accepted message is settling and a follow-up
+    /// command waits for its turn must release the waiting command instead of
+    /// leaving Reconnect disabled and automatic reattach spinning.
+    #[test]
+    fn disconnecting_while_a_turn_is_settling_does_not_deadlock_reconnect() {
+        // Case 1: prompt 1 already moved to `settling`, prompt 2 waits behind
+        // `turn_coming`, then the connection drops.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        publish(&mut app, card, |snapshot| {
+            snapshot.capabilities.queue = true;
+            snapshot.capabilities.steer = true;
+        });
+        let target = sending(&mut app, card, "First prompt");
+        settle(&mut app, card, Ok(()));
+        assert!(
+            chat_runtime(&app, card)
+                .commands
+                .turn_coming(&chat_runtime(&app, card).snapshot)
+        );
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("Second prompt"));
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Queue))));
+        assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+        assert_eq!(chat_runtime(&app, card).commands.waiting(), 1);
+
+        drop(app.update(Message::ChatUi(Action::Wake(
+            target,
+            Wake::Disconnected("fixture: daemon went away".into()),
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.disconnected);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.commands.waiting(), 0);
+        assert_eq!(runtime.commands.accepted().count(), 1);
+        assert_eq!(runtime.composer.text().trim_end(), "Second prompt");
+        assert_eq!(
+            runtime.stopped(false, false).primary,
+            Some(("Reconnect now", stopped::Press::Reconnect, true))
+        );
+        assert!(app.chat_ui.reattach.waits(card));
+
+        // Case 2: prompt 1 is still in flight and prompt 2 waits behind it
+        // when disconnect arrives, then prompt 1's late `Ok(())` lands.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        publish(&mut app, card, |snapshot| {
+            snapshot.capabilities.steer = true;
+        });
+        let target = sending(&mut app, card, "First prompt");
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("Second prompt"));
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Steer))));
+        assert_eq!(chat_runtime(&app, card).commands.waiting(), 1);
+
+        drop(app.update(Message::ChatUi(Action::Wake(
+            target,
+            Wake::Disconnected("fixture: daemon went away".into()),
+        ))));
+        assert_eq!(chat_runtime(&app, card).commands.waiting(), 0);
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim_end(),
+            "Second prompt"
+        );
+        settle(&mut app, card, Ok(()));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.commands.accepted().count(), 1);
+        assert_eq!(
+            runtime.stopped(false, false).primary,
+            Some(("Reconnect now", stopped::Press::Reconnect, true))
+        );
+    }
+
+    /// On a same-boot daemon restart, a non-retained provider died with the
+    /// daemon even though `boot_id` did not change: neither `abandon()` nor
+    /// `Became::Taken` may silently drop its accepted/unconfirmed prompt,
+    /// while a retained provider still deduplicates cleanly.
+    #[test]
+    fn a_non_retained_message_is_doubted_after_same_boot_daemon_restart() {
+        use crate::model::DaemonTurn;
+        use chat::sent::Became;
+
+        let before = third_turn(&["Fix the tests"]);
+        let first_proof = daemon_of("same-boot");
+        let first_run = DaemonRun {
+            proof: first_proof.clone(),
+            turn: Some(DaemonTurn::FIRST),
+        };
+        let same_boot_new_incarnation = DaemonRun {
+            proof: HostSessionProof {
+                host_session_id: "second-host".into(),
+                boot_id: "same-boot".into(),
+                host_incarnation: "second-incarnation".into(),
+            },
+            turn: Some(DaemonTurn::FIRST.next()),
+        };
+        let same_proof_new_turn = DaemonRun {
+            proof: first_proof,
+            turn: Some(DaemonTurn::FIRST.next()),
+        };
+
+        let make_taken = || {
+            let mut commands = steered("Keep this prompt", &before);
+            for outgoing in commands.outgoing_mut() {
+                outgoing.service = Some(first_run.clone());
+            }
+            commands
+        };
+
+        // Non-retained: same run is not doubted; same-boot daemon restarts are.
+        let mut same = make_taken();
+        same.keep_accepted_before_restart(Some(&first_run), false);
+        assert!(same.unconfirmed().is_empty());
+        assert_eq!(same.accepted().count(), 1);
+
+        let mut same_next = next_window(&make_taken());
+        let asked = same_next.ask_unconfirmed();
+        assert!(
+            same_next
+                .became(asked[0].key, Became::Taken, Some(&first_run), false)
+                .is_none()
+        );
+        assert!(same_next.unconfirmed().is_empty());
+
+        for restarted in [&same_boot_new_incarnation, &same_proof_new_turn] {
+            // Live reconnect (`keep_accepted_before_restart` + `abandon()`).
+            let mut non_retained = make_taken();
+            non_retained.keep_accepted_before_restart(Some(restarted), false);
+            assert!(non_retained.abandon().is_empty());
+            assert_eq!(non_retained.unconfirmed().len(), 1);
+            assert!(non_retained.unconfirmed()[0].outgoing.lost);
+            assert_eq!(non_retained.unconfirmed()[0].doubt, Doubt::Unknown);
+
+            // Restarted window / delivery check (`Became::Taken`).
+            let mut restored = next_window(&make_taken());
+            let asked = restored.ask_unconfirmed();
+            assert!(
+                restored
+                    .became(asked[0].key, Became::Taken, Some(restarted), false)
+                    .is_none()
+            );
+            assert_eq!(restored.unconfirmed().len(), 1);
+            assert!(restored.unconfirmed()[0].outgoing.lost);
+            assert_eq!(restored.unconfirmed()[0].doubt, Doubt::Unknown);
+
+            // Retained provider survives same-boot daemon restart and
+            // deduplicates cleanly.
+            let mut retained = make_taken();
+            retained.keep_accepted_before_restart(Some(restarted), true);
+            assert!(retained.unconfirmed().is_empty());
+            assert_eq!(retained.accepted().count(), 1);
+
+            let mut retained_restored = next_window(&make_taken());
+            let asked = retained_restored.ask_unconfirmed();
+            assert!(
+                retained_restored
+                    .became(asked[0].key, Became::Taken, Some(restarted), true)
+                    .is_none()
+            );
+            assert!(retained_restored.unconfirmed().is_empty());
+        }
+    }
+
+    /// End-to-end check through `Action::Ready` and `Action::UnconfirmedBecame`:
+    /// reconnecting on the same boot to a new daemon incarnation preserves
+    /// accepted and `Became::Taken` prompts for `ReconnectOnly` chats while
+    /// retained chats still deduplicate cleanly.
+    #[test]
+    fn a_same_boot_reconnect_keeps_non_retained_accepted_and_unconfirmed_messages() {
+        let earlier_same_boot = DaemonRun::from(HostSessionProof {
+            host_session_id: "earlier-host".into(),
+            boot_id: "fixture-boot".into(),
+            host_incarnation: "earlier-incarnation".into(),
+        });
+
+        for (provider, retained) in [(Provider::Omp, false), (Provider::Claude, true)] {
+            // 1. Accepted in `settling` when live window reconnects (`Action::Ready`).
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat_for_provider(&mut app, provider, Some(KNOWN_THREAD));
+            let target = chat_runtime(&app, card).target;
+            if retained {
+                app.chat_runtime_mut(target)
+                    .unwrap()
+                    .session
+                    .native_continuity = chat::NativeContinuity::RetainedClaudeActor {
+                    protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+                };
+            }
+            sending(&mut app, card, "Survive same-boot crash");
+            settle(&mut app, card, Ok(()));
+            for outgoing in app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .commands
+                .outgoing_mut()
+            {
+                outgoing.service = Some(earlier_same_boot.clone());
+            }
+            drop(app.update(Message::ChatUi(Action::Wake(
+                target,
+                Wake::Disconnected("fixture: daemon killed".into()),
+            ))));
+            drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+            let attempt = app.chat_ui.attempt(card).expect("reconnect attempt");
+            let reconnected_target = attempt.target;
+            let reconnected_session = attempt.session.clone();
+            let handle = Arc::new(ClientHandle::fixture(
+                reconnected_session,
+                Snapshot {
+                    session_id: Some(KNOWN_THREAD.into()),
+                    ready: true,
+                    ..Snapshot::default()
+                },
+            ));
+            answer_start(&mut app, reconnected_target, Ok(handle));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.commands.unconfirmed().len(), usize::from(!retained));
+            if !retained {
+                assert!(runtime.commands.unconfirmed()[0].outgoing.lost);
+                assert_eq!(runtime.commands.unconfirmed()[0].doubt, Doubt::Unknown);
+            }
+
+            // 2. Unconfirmed prompt answered `Became::Taken` by restarted daemon.
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat_for_provider(&mut app, provider, Some(KNOWN_THREAD));
+            let target = chat_runtime(&app, card).target;
+            if retained {
+                app.chat_runtime_mut(target)
+                    .unwrap()
+                    .session
+                    .native_continuity = chat::NativeContinuity::RetainedClaudeActor {
+                    protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+                };
+            }
+            sending(&mut app, card, "Survive delivery check");
+            settle(
+                &mut app,
+                card,
+                Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+            );
+            let key = {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                runtime.commands.unconfirmed_mut()[0].outgoing.service =
+                    Some(earlier_same_boot.clone());
+                runtime.commands.unconfirmed()[0].outgoing.delivery
+            };
+            drop(app.update(Message::ChatUi(Action::UnconfirmedBecame(
+                target,
+                vec![(key, chat::sent::Became::Taken)],
+            ))));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.commands.unconfirmed().len(), usize::from(!retained));
+            if !retained {
+                assert!(runtime.commands.unconfirmed()[0].outgoing.lost);
+                assert_eq!(runtime.commands.unconfirmed()[0].doubt, Doubt::Unknown);
+            }
+        }
+    }
+
+    /// When a `ReconnectOnly` prompt fails with `LOST_DELIVERY_OUTCOME` on a
+    /// dead handle, delivery checks must not evaluate `Became::Taken` against
+    /// the dead handle's run before reconnect: the prompt stays preserved in
+    /// `unconfirmed` and is marked `lost` once `Action::Ready` reconnects on
+    /// the restarted same-boot daemon run.
+    #[test]
+    fn a_disconnected_delivery_check_waits_for_reconnect_before_evaluating_taken() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Omp, Some(KNOWN_THREAD));
+        let target = sending(&mut app, card, "Survive fast restart");
+
+        // Handle is closed (daemon died) before `CommandFinished` lands, so
+        // `current_daemon_run()` still returns the dead handle's run.
+        chat_runtime(&app, card)
+            .handle()
+            .unwrap()
+            .disconnect_for_test();
+        settle(
+            &mut app,
+            card,
+            Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+        );
+        let key = {
+            let runtime = chat_runtime(&app, card);
+            let [unconfirmed] = runtime.commands.unconfirmed() else {
+                panic!("expected unconfirmed prompt");
+            };
+            assert_eq!(unconfirmed.doubt, Doubt::ToAsk);
+            unconfirmed.outgoing.delivery
+        };
+
+        // Even if an earlier `UnconfirmedBecame(Taken)` arrives while the
+        // handle is dead (and still matches `outgoing.service`), it must not
+        // drop the prompt.
+        drop(app.update(Message::ChatUi(Action::UnconfirmedBecame(
+            target,
+            vec![(key, chat::sent::Became::Taken)],
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.commands.unconfirmed().len(), 1);
+        assert_eq!(runtime.commands.unconfirmed()[0].doubt, Doubt::ToAsk);
+        assert!(!runtime.commands.unconfirmed()[0].outgoing.lost);
+
+        // Now disconnect finishes and the chat reconnects on a new same-boot
+        // daemon incarnation (`fixture-incarnation` vs `earlier-incarnation`).
+        let earlier_same_boot = DaemonRun::from(HostSessionProof {
+            host_session_id: "earlier-host".into(),
+            boot_id: "fixture-boot".into(),
+            host_incarnation: "earlier-incarnation".into(),
+        });
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .commands
+            .unconfirmed_mut()[0]
+            .outgoing
+            .service = Some(earlier_same_boot);
+        drop(app.update(Message::ChatUi(Action::Wake(
+            target,
+            Wake::Disconnected("fixture: daemon killed".into()),
+        ))));
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        let attempt = app.chat_ui.attempt(card).expect("reconnect attempt");
+        let reconnected_target = attempt.target;
+        let handle = Arc::new(ClientHandle::fixture(
+            attempt.session.clone(),
+            Snapshot {
+                session_id: Some(KNOWN_THREAD.into()),
+                ready: true,
+                ..Snapshot::default()
+            },
+        ));
+        answer_start(&mut app, reconnected_target, Ok(handle));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.commands.unconfirmed().len(), 1);
+        assert_eq!(runtime.commands.unconfirmed()[0].doubt, Doubt::Asked);
+        assert!(!runtime.commands.unconfirmed()[0].outgoing.lost);
+
+        // Answering `Became::Taken` against the live restarted daemon run now
+        // marks the non-retained prompt lost rather than discarding it.
+        drop(app.update(Message::ChatUi(Action::UnconfirmedBecame(
+            reconnected_target,
+            vec![(key, chat::sent::Became::Taken)],
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.commands.unconfirmed().len(), 1);
+        assert!(runtime.commands.unconfirmed()[0].outgoing.lost);
+        assert_eq!(runtime.commands.unconfirmed()[0].doubt, Doubt::Unknown);
+
+        // Meanwhile, if the restarted daemon answers `Became::NotSent` from
+        // persisted refusal history, the prompt still returns to the composer.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Omp, Some(KNOWN_THREAD));
+        let target = sending(&mut app, card, "Refused before crash");
+        chat_runtime(&app, card)
+            .handle()
+            .unwrap()
+            .disconnect_for_test();
+        settle(
+            &mut app,
+            card,
+            Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+        );
+        let earlier_same_boot = DaemonRun::from(HostSessionProof {
+            host_session_id: "earlier-host".into(),
+            boot_id: "fixture-boot".into(),
+            host_incarnation: "earlier-incarnation".into(),
+        });
+        let key = {
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.commands.unconfirmed_mut()[0].outgoing.service = Some(earlier_same_boot);
+            runtime.commands.unconfirmed()[0].outgoing.delivery
+        };
+        drop(app.update(Message::ChatUi(Action::Wake(
+            target,
+            Wake::Disconnected("fixture: daemon killed".into()),
+        ))));
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        let attempt = app.chat_ui.attempt(card).expect("reconnect attempt");
+        let reconnected_target = attempt.target;
+        let handle = Arc::new(ClientHandle::fixture(
+            attempt.session.clone(),
+            Snapshot {
+                session_id: Some(KNOWN_THREAD.into()),
+                ready: true,
+                ..Snapshot::default()
+            },
+        ));
+        answer_start(&mut app, reconnected_target, Ok(handle));
+        assert_eq!(
+            chat_runtime(&app, card).commands.unconfirmed()[0].doubt,
+            Doubt::Asked
+        );
+        drop(app.update(Message::ChatUi(Action::UnconfirmedBecame(
+            reconnected_target,
+            vec![(key, chat::sent::Became::NotSent)],
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.unconfirmed().is_empty());
+        assert_eq!(runtime.composer.text().trim_end(), "Refused before crash");
+    }
+
+    /// Reconnecting onto a new retained successor when the original provider
+    /// did not survive (dead helper or `ReconnectOnly` upgraded to retained)
+    /// marks prior-run `unconfirmed` prompts as `lost` so a late `Became::Taken`
+    /// on the retained successor cannot silently delete them.
+    #[test]
+    fn a_dead_provider_marks_unconfirmed_prompts_lost_on_retained_successor() {
+        let earlier_same_boot = DaemonRun::from(HostSessionProof {
+            host_session_id: "earlier-host".into(),
+            boot_id: "fixture-boot".into(),
+            host_incarnation: "earlier-incarnation".into(),
+        });
+
+        // Direct check: `mark_unconfirmed_lost_before_restart` marks prior-run
+        // entries lost when `!retains_provider`, and `became(Taken)` with
+        // `retains_provider == true` never deletes an already-lost entry.
+        let before = third_turn(&["Fix the tests"]);
+        let mut commands = next_window(&steered("Keep across dead helper", &before));
+        commands.unconfirmed_mut()[0].outgoing.service = Some(earlier_same_boot.clone());
+        let key = commands.unconfirmed()[0].outgoing.delivery;
+        let new_run = DaemonRun::from(HostSessionProof {
+            host_session_id: "fixture-host".into(),
+            boot_id: "fixture-boot".into(),
+            host_incarnation: "fixture-incarnation".into(),
+        });
+        commands.mark_unconfirmed_lost_before_restart(Some(&new_run), true);
+        assert!(!commands.unconfirmed()[0].outgoing.lost);
+        assert!(!commands.take_accepted_changed());
+
+        commands.mark_unconfirmed_lost_before_restart(Some(&new_run), false);
+        assert!(commands.unconfirmed()[0].outgoing.lost);
+        assert_eq!(commands.unconfirmed()[0].doubt, Doubt::Unknown);
+        assert!(commands.take_accepted_changed());
+        assert!(
+            commands
+                .became(key, chat::sent::Became::Taken, Some(&new_run), true)
+                .is_none()
+        );
+        assert_eq!(commands.unconfirmed().len(), 1);
+        assert!(commands.unconfirmed()[0].outgoing.lost);
+
+        // End-to-end: a `ReconnectOnly` chat reconnects on a new same-boot run
+        // with a `RetainedClaudeActor` session; its prior-run unconfirmed prompt
+        // is marked `lost` and survives `UnconfirmedBecame(Taken)`.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+        let target = sending(&mut app, card, "Upgrade after crash");
+        settle(
+            &mut app,
+            card,
+            Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+        );
+        let key = {
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.commands.unconfirmed_mut()[0].outgoing.service = Some(earlier_same_boot);
+            runtime.commands.unconfirmed()[0].outgoing.delivery
+        };
+        drop(app.update(Message::ChatUi(Action::Wake(
+            target,
+            Wake::Disconnected("fixture: daemon killed".into()),
+        ))));
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        let attempt = app.chat_ui.attempt(card).expect("reconnect attempt");
+        let reconnected_target = attempt.target;
+        let mut upgraded = attempt.session.clone();
+        upgraded.native_continuity = chat::NativeContinuity::RetainedClaudeActor {
+            protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
+        let handle = Arc::new(ClientHandle::fixture(
+            upgraded,
+            Snapshot {
+                session_id: Some(KNOWN_THREAD.into()),
+                ready: true,
+                ..Snapshot::default()
+            },
+        ));
+        answer_start(&mut app, reconnected_target, Ok(handle));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.commands.unconfirmed().len(), 1);
+        assert!(runtime.commands.unconfirmed()[0].outgoing.lost);
+        assert_eq!(runtime.commands.unconfirmed()[0].doubt, Doubt::Unknown);
+
+        drop(app.update(Message::ChatUi(Action::UnconfirmedBecame(
+            reconnected_target,
+            vec![(key, chat::sent::Became::Taken)],
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.commands.unconfirmed().len(), 1);
+        assert!(runtime.commands.unconfirmed()[0].outgoing.lost);
     }
 }

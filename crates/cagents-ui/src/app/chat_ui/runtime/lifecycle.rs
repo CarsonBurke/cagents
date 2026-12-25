@@ -13,6 +13,7 @@ impl Runtime {
     }
 
     pub(in crate::app) fn restore_find_disclosures(&mut self) {
+        self.find_navigation.revealed = None;
         self.restore_failure_find();
         let mut collapsed =
             self.find_disclosure
@@ -121,14 +122,59 @@ impl Runtime {
     pub(in crate::app) fn is_visible(&self) -> bool {
         self.visible.load(Ordering::Relaxed)
     }
+    /// This chat, where it is on screen with messages of the provider's
+    /// `conversation` that Find can go through.
+    pub(in crate::app) fn shows_conversation(&self, conversation: &str) -> Option<Target> {
+        (self.is_visible()
+            && self.session.launch.session_id.as_deref() == Some(conversation)
+            && self.selected_subagent.is_none()
+            && !self.awaiting_admission()
+            && !self.snapshot.items.is_empty()
+            && self.can_page())
+        .then_some(self.target)
+    }
 
-    pub(in crate::app) fn set_disconnected(&mut self, disconnected: bool) {
+    pub(in crate::app) fn set_disconnected(&mut self, disconnected: bool) -> bool {
+        let was_disconnected = self.disconnected;
         self.disconnected = disconnected;
         if disconnected {
             self.deferred_hold = false;
+            // Reconnecting comes before any other send.
+            self.withdraw_send_answer();
+            if !was_disconnected {
+                return self.abandon_waiting_commands();
+            }
         } else {
             self.saved_view = None;
             self.connect = saved_view::Connect::default();
+        }
+        false
+    }
+
+    /// The conversation's own transcript goes out of the reader's sight, with
+    /// the chat or behind a subagent's.
+    pub(super) fn look_away(&self) {
+        if let Some(last) = self.snapshot.items.last() {
+            self.scroll_memory.look_away(Some(scroll::Seen {
+                last: last.id.clone(),
+                token: ChangeToken::of(&last.content),
+                later: view::later_history(&self.snapshot),
+            }));
+        }
+    }
+
+    /// Where the reader sees all there is of that transcript, what comes next
+    /// comes in their sight. How its turns end is said behind a subagent's
+    /// transcript too.
+    pub(super) fn look_back(&self) {
+        if self.is_visible()
+            && self.reader().is_some_and(|handle| !handle.is_behind())
+            && self.shows_publication()
+        {
+            self.ending.borrow_mut().catch_up();
+            if self.selected_subagent.is_none() && self.kept_place.is_none() {
+                self.scroll_memory.look_away(None);
+            }
         }
     }
 
@@ -138,23 +184,26 @@ impl Runtime {
             // Rows that are no longer drawn hear no pointer leave them, so
             // the hold the pointer took on them ends here instead.
             self.agents_hold = None;
-            self.find_navigation.cancel_all();
+            self.find_navigation.hide();
             self.preparation.clear_local();
             self.forget_local_presentations();
+            // Whoever comes back is told of nothing that is there already.
+            *self.ending.get_mut() = Default::default();
+            self.own_message_said.1 = None;
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
-        if changed && !visible {
-            self.find_navigation.reader_moved();
+        if changed && visible {
+            self.forget_heard_limit();
         }
-        if changed
-            && !visible
-            && let Some(last) = self.snapshot.items.last()
-        {
-            self.scroll_memory.look_away(Some(scroll::Seen {
-                last: last.id.clone(),
-                token: ChangeToken::of(&last.content),
-                later: view::later_history(&self.snapshot),
-            }));
+        if !visible {
+            self.drop_kept_place();
+        }
+        if changed && !visible {
+            self.find_navigation.reader_left();
+            // Behind a subagent's transcript it was out of sight already.
+            if self.selected_subagent.is_none() {
+                self.look_away();
+            }
         }
         let rewarmed = visible && self.warm.take().is_some();
         if !visible && changed && self.warm.is_none() && self.keeps_warm() {
@@ -163,10 +212,11 @@ impl Runtime {
         images::sync(self);
         let result = self.present();
         if visible {
+            let mut pass = TranscriptPass::Skipped;
             if changed {
                 // Times read while it was hidden may have moved on.
                 self.relabel_times(&crate::ui_controls::Calendar::now());
-                self.refresh();
+                pass = self.refresh_transcript();
                 if self.presentation_evicted
                     && (self.snapshot.error.is_some() || self.error.is_some())
                 {
@@ -176,10 +226,14 @@ impl Runtime {
                 }
                 self.observe_visible_limit();
             }
-            if rewarmed {
-                // Work that waited while hidden: items still loading when the
-                // chat hid, and a syntax theme changed meanwhile. Everything
-                // else is already prepared, so this only revisits the window.
+            if rewarmed
+                && (self.folded_report_unprepared()
+                    || pass == TranscriptPass::Skipped && self.owes_return_pass())
+            {
+                // Work that waited while hidden, such as items still loading
+                // when the chat hid or a syntax theme changed meanwhile.
+                // Everything else is already prepared, and what was published
+                // meanwhile was prepared as it was installed.
                 let snapshot = self.snapshot.clone();
                 drop(self.prepare_transcript_cache(&snapshot));
             }
@@ -241,7 +295,48 @@ impl Runtime {
 
     /// Whether something here acts on the chat's metadata while it is hidden.
     pub(in crate::app) fn sends_while_hidden(&self) -> bool {
-        self.queued.is_some() || !self.followups.is_empty()
+        // A message asked back returns only on the provider's word, and what
+        // woke the chat goes once its provider is ready.
+        self.queued.is_some()
+            || !self.followups.is_empty()
+            || self.awaits_recall()
+            || self.idle_resume.is_some()
+            || self.send_under_way()
+    }
+
+    /// Whether a message the person sent has yet to leave this window because
+    /// it waits: for an account, for a look at what its start would use, for
+    /// an attachment or the last dictated words, or for its chat's provider.
+    /// It goes by itself wherever the chat is, but not without this window.
+    /// One edited while its provider comes up no longer goes.
+    pub(in crate::app) fn send_under_way(&self) -> bool {
+        self.send_waits
+            || self.draft_permission.checking_start.is_some()
+            || self.attachment_inserts.admission.has_pending_send()
+            || self.has_deferred_dictation_send()
+            || self.send_waits_for_provider()
+            || self.holds_until_connected()
+    }
+
+    /// Whether the message in the composer goes once the start under way has
+    /// brought its chat's provider up.
+    pub(in crate::app::chat_ui) fn send_waits_for_provider(&self) -> bool {
+        matches!(
+            self.idle_resume,
+            Some((_, IdleResumeAction::Submit { revision, .. })) if revision == self.revision
+        )
+    }
+
+    /// Takes what waits for the start `attempted` to have its provider up.
+    pub(in crate::app::chat_ui) fn take_idle_resume(
+        &mut self,
+        attempted: Target,
+    ) -> Option<IdleResumeAction> {
+        let (_, pending) = self
+            .idle_resume
+            .take_if(|(waits_for, _)| *waits_for == Some(attempted))?;
+        let _ = self.present();
+        Some(pending)
     }
 
     /// Whether this chat's presentation stays in place while it is hidden.
@@ -307,6 +402,7 @@ impl Runtime {
             // read subscriptions. A connected socket need not own its actor.
             self.release_transcript_caches();
             self.logical_prose.release();
+            self.saved_shown = None;
             self.history.release_if_idle();
             tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
                 resident_bytes = self.snapshot.transcript_bytes(), cache_entries = 0usize,
@@ -383,7 +479,8 @@ impl Runtime {
         self.release_transcript_caches();
         self.held_results = Default::default();
         self.logical_prose.release();
-        Arc::make_mut(&mut self.snapshot).evict_transcript();
+        self.saved_shown = None;
+        Snapshot::evict_shared_transcript(&mut self.snapshot);
         self.prose_layout = Arc::default();
         self.history.release_if_idle();
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
@@ -400,10 +497,12 @@ impl Runtime {
 
     pub(in crate::app) fn freeze_resume_source(&mut self) {
         self.resume_source_pinned = true;
+        self.drop_kept_place();
         // The frozen snapshot is already the visible logical projection.
         // Raw parts, complete-read budgets and their subscriptions no longer
         // belong to an actor Resume can retire before its reply arrives.
         self.logical_prose.release();
+        self.saved_shown = None;
         self.history.release_if_idle();
         // Dropping the old client's interest also drops its resident body
         // synchronously. A concurrent disconnect is handled by Resume itself.
@@ -420,10 +519,7 @@ impl Runtime {
             {
                 *status = logical_prose::MissingPrefix::Unavailable;
             }
-            if self.visible.load(Ordering::Relaxed) {
-                let snapshot = self.snapshot.clone();
-                self.prepare_transcript_cache(&snapshot);
-            }
+            self.prepare_again();
         }
     }
 
@@ -514,10 +610,12 @@ impl Runtime {
     }
 
     pub(in crate::app) fn show(&mut self, visible: bool) {
+        let shown_already = self.is_visible();
         if let Err(error) = self.set_visible(visible) {
             self.error = Some(error);
         }
-        if visible {
+        // Coming into view already refreshed it.
+        if visible && shown_already {
             self.refresh();
         }
     }
@@ -596,6 +694,13 @@ impl Runtime {
                 .clone()
                 .unwrap_or_else(|| card_control_id(self.target.card, control)),
         )
+    }
+
+    /// What the window calls the computer the conversation runs on.
+    pub(in crate::app::chat_ui) fn computer(&self) -> String {
+        self.files_elsewhere
+            .clone()
+            .unwrap_or_else(conversation_place)
     }
 
     /// The source this runtime can identify, including provider identity
@@ -693,17 +798,35 @@ impl Runtime {
     /// it and a returning runtime restores it, so typing a single character no
     /// longer makes the card impossible to leave. Attached files and managed
     /// image receipts are stashed alongside it, and so are the messages that
-    /// wait here for their turn. An image with a malformed receipt and
-    /// half-entered request answers still need this runtime.
+    /// wait here for their turn. An image with a malformed receipt still needs
+    /// this runtime, and so does an answer begun, since a choice or a secret
+    /// is nothing a draft can keep.
     pub(in crate::app) fn transition_blocker(&self) -> Option<&'static str> {
+        self.pending_blocker().or_else(|| {
+            self.answer_begun()
+                .then_some("Submit or clear the answer you started first.")
+        })
+    }
+    /// What only this runtime has, beside the answers begun.
+    fn pending_blocker(&self) -> Option<&'static str> {
         if self.choosing_attachments() {
-            Some("Finish or cancel the file chooser first.")
+            self.unfinished_input()
         } else if self.attachment_inserts.count() != 0 {
             Some("Wait for the image attachment to finish first.")
         } else if !self.commands.is_idle() {
             Some("Wait for the pending chat command to finish first.")
         } else if self.queued.is_some() {
             Some(QUEUED_BLOCKER)
+        } else {
+            self.unfinished_input()
+        }
+    }
+
+    /// The part of [`Self::transition_blocker`] that stays until the reader
+    /// deals with it, beside the answers begun.
+    pub(in crate::app) fn unfinished_input(&self) -> Option<&'static str> {
+        if self.choosing_attachments() {
+            Some("Finish or cancel the file chooser first.")
         } else if self
             .attachments
             .iter()
@@ -721,15 +844,20 @@ impl Runtime {
             })
         {
             Some("Send or remove the attached images first.")
-        } else if self
-            .answers
-            .values()
-            .any(|answers| answers.iter().any(|answer| !answer.is_empty()))
-        {
-            Some("Submit or clear the answer you started first.")
         } else {
             None
         }
+    }
+    /// Whether a permission mode chosen here is still on its way to the
+    /// provider, so that a terminal could start in the one before it.
+    fn permission_blocker(&self) -> Option<&'static str> {
+        (self.connected() && self.commands.permission_mode_coming()).then_some(PERMISSION_BLOCKER)
+    }
+    /// Why this chat cannot be replaced by a terminal right now, where the
+    /// daemon has no conversation of it to hand over.
+    pub(in crate::app) fn local_return_blocker(&self) -> Option<&'static str> {
+        self.transition_blocker()
+            .or_else(|| self.permission_blocker())
     }
     /// Why this chat cannot give its conversation back to its terminal right
     /// now.
@@ -737,8 +865,11 @@ impl Runtime {
     /// A Codex thread keeps running across the handoff, with whatever command
     /// it was answering, so only a first message still waiting for its
     /// conversation, or a queued one on its way, holds it back; the terminal
-    /// would never send it.
+    /// would never send it. So does a permission change on its way.
     pub(in crate::app) fn handoff_blocker(&self) -> Option<&'static str> {
+        if let Some(reason) = self.permission_blocker() {
+            return Some(reason);
+        }
         if self.session.launch.provider == Provider::Codex {
             if self.queued.is_some() {
                 Some(QUEUED_BLOCKER)
@@ -753,16 +884,47 @@ impl Runtime {
     }
     /// Why this chat cannot survive the process restarting.
     ///
-    /// Composer text, attached files, managed image receipts and the messages
-    /// waiting for their turn are included in the workspace snapshot flushed
-    /// before the window goes. An image whose
-    /// receipt is malformed, answers, in-flight work and what a device didn't
-    /// receive still need a live UI.
+    /// Beside what [`Self::unfinished_blocker`] waits for, an attachment only
+    /// this window can still send to a device needs a live UI.
     pub(in crate::app) fn restart_blocker(&self) -> Option<&'static str> {
-        self.transition_blocker().or_else(|| {
+        self.unfinished_blocker().or_else(|| {
             self.attachment_inserts
                 .owes_device()
-                .then_some(attachment_inserts::UNSENT_BLOCKER)
+                .then_some(UNSENT_ATTACHMENT_BLOCKER)
+        })
+    }
+    /// As [`Self::restart_blocker`], for an update after which the window has
+    /// what it `carries` of the attachments.
+    pub(in crate::app) fn update_blocker(
+        &self,
+        carries: impl Fn(&attachment_inserts::Owed<'_>) -> bool,
+    ) -> Option<&'static str> {
+        self.unfinished_blocker().or_else(|| {
+            let owed = self.owed_to_device()?;
+            (!carries(&owed)).then_some(UNSENT_ATTACHMENT_BLOCKER)
+        })
+    }
+    /// What is under way here that a restart would cut off.
+    ///
+    /// Composer text, attached files, managed image receipts, the messages
+    /// waiting for their turn and the answers begun are included in the
+    /// workspace snapshot flushed before the window goes. For a chat behind
+    /// its terminal, what was typed as an answer is in the draft kept for that
+    /// terminal, and what was chosen is with the other answers. A secret is in
+    /// neither. It and an image whose receipt is malformed still need a live
+    /// UI, as does in-flight work: a message on its way out would come back as
+    /// an unsent draft, and the text of one on its way back would be lost.
+    pub(in crate::app) fn unfinished_blocker(&self) -> Option<&'static str> {
+        self.pending_blocker().or_else(|| {
+            if self.send_under_way() {
+                Some("Wait for your message to be sent first.")
+            } else if self.text_returning() {
+                Some("Wait for the message you took back first.")
+            } else if self.secret_answer_begun() {
+                Some(SECRET_ANSWER_BLOCKER)
+            } else {
+                None
+            }
         })
     }
 }

@@ -757,7 +757,7 @@ impl Cagents {
             .shown
             .as_ref()
             .filter(|shown| shown.surface == surface && self.shows_open(shown.shows));
-        match shown {
+        let content = match shown {
             Some(Shown {
                 shows: Shows::Popup(popup),
                 ui_scale,
@@ -795,7 +795,8 @@ impl Cagents {
                     .unwrap_or_else(|| iced::widget::Space::new().into()),
             ),
             None => iced::widget::Space::new().into(),
-        }
+        };
+        self.carried.watching_places(content)
     }
 
     /// After an update's `task`, takes the shown surface down once what it
@@ -1037,11 +1038,18 @@ impl Cagents {
         self.chrome_popup.overlay_was_shown
     }
 
+    /// Notes that the rename opens with a draft of the reader's own, which
+    /// isn't selected to be typed over.
+    pub(super) fn keep_overlay_draft(&mut self) {
+        self.chrome_popup.overlay_was_shown = true;
+    }
+
     /// Text typed into the palette's or a rename's field while its surface
     /// is still opening, which nothing in it can take yet: it goes into the
     /// field as it would have. The rename's title, selected to be typed
     /// over, is replaced by the first of it. The Space that pressed the
-    /// control which opened it isn't typing, however long it is held.
+    /// control which opened it isn't typing, however long it is held. Nor is
+    /// text typed at a dialog over them, which hides their surface.
     pub(super) fn window_overlay_type_ahead(
         &mut self,
         event: &keyboard::Event,
@@ -1066,7 +1074,7 @@ impl Cagents {
                 .shown
                 .as_ref()
                 .is_none_or(|shown| shown.shows != Shows::Overlay || !shown.opened);
-        if !typed || !opening {
+        if !typed || !opening || self.modal_is_open() {
             return None;
         }
         if let Some(task) = self.command_run_type_ahead(text) {
@@ -1332,6 +1340,90 @@ pub(super) mod tests {
         drop(app.update_palette(PaletteAction::Open));
         assert!(app.window_overlay_type_ahead(&typed("t")).is_some());
         assert_eq!(app.palette.query(), Some("t"));
+        app.device_ui.open = true;
+        assert!(
+            app.window_overlay_type_ahead(&typed("a")).is_none(),
+            "text typed at a dialog is the dialog's"
+        );
+        assert_eq!(app.palette.query(), Some("t"));
+    }
+
+    /// Space held on a menu's Rename types nothing over the title while the
+    /// rename's surface opens. Once let go, a Space is typed as any letter is.
+    #[test]
+    fn a_space_held_on_a_menus_rename_keeps_the_title() {
+        use crate::app::tests::KeyPress;
+        use iced::advanced::{clipboard, mouse, widget::operation::focusable};
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        use keyboard::key::Named;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Rename;
+        impl widget::menu::Action for Rename {
+            type Message = ();
+            fn message(&self) {}
+        }
+
+        let _surfaces = WithSurfaces::on();
+        let mut app = surface_app();
+        let row = widget::Id::new("channel");
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut menu = UserInterface::build(
+            crate::interaction::window_input(
+                crate::interaction::context_menu(
+                    widget::button::custom(iced::widget::Space::new().width(100).height(40))
+                        .id(row.clone())
+                        .on_press(()),
+                    widget::menu::items(
+                        &HashMap::new(),
+                        vec![widget::menu::Item::Button("Rename", None, Rename)],
+                    ),
+                ),
+                true,
+            ),
+            iced::Size::new(400.0, 400.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        menu.operate(&renderer, &mut focusable::focus::<()>(row));
+        let mut chosen = Vec::new();
+        let mut send = |event| {
+            let _ = menu.update(
+                &[event],
+                mouse::Cursor::Available(iced::Point::new(390.0, 390.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut chosen,
+            );
+            chosen.len()
+        };
+        let key = |press: KeyPress| iced::Event::Keyboard(press.event());
+        send(key(KeyPress::named(Named::ContextMenu)));
+        send(iced::Event::Window(window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        )));
+        send(key(KeyPress::named(Named::ArrowDown)));
+        assert_eq!(send(key(KeyPress::character(" "))), 1, "Rename is chosen");
+
+        open_rename(&mut app);
+        show_overlay(&mut app);
+        let title = app.chrome_ui.rename_draft().map(str::to_owned);
+        assert!(title.as_ref().is_some_and(|title| !title.is_empty()));
+        assert_eq!(send(key(KeyPress::character(" ").repeat(true))), 1);
+        assert!(app.window_overlay_type_ahead(&typed(" ")).is_none());
+        assert_eq!(app.chrome_ui.rename_draft(), title.as_deref());
+
+        send(iced::Event::Keyboard(keyboard::Event::KeyReleased {
+            key: keyboard::Key::Character(" ".into()),
+            modified_key: keyboard::Key::Character(" ".into()),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        }));
+        assert!(app.window_overlay_type_ahead(&typed(" ")).is_some());
+        assert_eq!(app.chrome_ui.rename_draft(), Some(" "));
     }
 
     /// A palette command that opens a rename keeps the one surface, which
@@ -2036,7 +2128,9 @@ pub(super) mod tests {
     }
 
     /// Every open dialog has something to show, so its surface is never an
-    /// invisible one over the window, taking its presses.
+    /// invisible one over the window, taking its presses. A screen reader is
+    /// told it is a dialog, which gives its surface the reader's focus from
+    /// its first frame, before the keyboard moves into it.
     #[test]
     fn an_open_dialog_has_a_view() {
         let opens: [(&str, fn(&mut Cagents)); 4] = [
@@ -2055,7 +2149,18 @@ pub(super) mod tests {
             let mut app = sized_app();
             open(&mut app);
             assert!(app.modal_is_open(), "{name} opens a dialog");
-            assert!(app.modal_view().is_some(), "the {name} dialog has a view");
+            let mut view = app
+                .modal_view()
+                .unwrap_or_else(|| panic!("the {name} dialog has a view"));
+            let modals = crate::app::tests::accessible_nodes(
+                &mut view,
+                &crate::app::tests::headless_renderer(),
+                iced::Size::new(1600.0, 1000.0),
+            )
+            .iter()
+            .filter(|node| node.node().is_modal())
+            .count();
+            assert_eq!(modals, 1, "the {name} dialog says it is one");
         }
     }
 

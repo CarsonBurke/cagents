@@ -119,14 +119,14 @@ fn inherited_store_maintenance_forwards_reservation_to_matched_daemon() {
     }
 }
 
-struct WorkspaceDaemon;
+pub(super) struct WorkspaceDaemon;
 
 fn daemon_log() -> String {
     fs::read_to_string("fixture-daemon.log").unwrap_or_default()
 }
 
 impl WorkspaceDaemon {
-    fn start(
+    pub(super) fn start(
         guard: Option<&UiUpdateGuard>,
         candidate: bool,
         lease: Option<&LeaseHandoff>,
@@ -164,6 +164,18 @@ impl WorkspaceDaemon {
         let socket = RuntimePaths::discover().unwrap().socket;
         let mut client = ControlClient::connect(&socket).unwrap();
         client.authenticate(Authority::default()).unwrap();
+        // It answers before the workspace is open. A candidate only answers
+        // once it has everything, which is what its tests look at.
+        let deadline = Instant::now() + WAIT;
+        while !candidate
+            && matches!(
+                client.startup_state().unwrap(),
+                StartupState::Restoring { .. }
+            )
+        {
+            assert!(Instant::now() < deadline, "{}", daemon_log());
+            thread::sleep(Duration::from_millis(20));
+        }
         (daemon, client)
     }
 }
@@ -448,7 +460,7 @@ fn a_failed_strip_repair_keeps_the_managed_workspace_usable() {
     assert_eq!(receipt["outcome"]["state"], "usable");
 }
 
-fn install_claude_fixture(root: &Path) -> (PathBuf, PathBuf) {
+pub(super) fn install_claude_fixture(root: &Path) -> (PathBuf, PathBuf) {
     let bin = root.join("bin");
     let provider = bin.join("claude");
     let config = root.join("home/.claude");
@@ -502,7 +514,7 @@ fn retained_chat(root: &Path, socket: &Path) -> ClientHandle {
     chat
 }
 
-fn start_managed_chat(client: &mut ControlClient, directory: &Path) -> Agent {
+pub(super) fn start_managed_chat(client: &mut ControlClient, directory: &Path) -> Agent {
     let request = |operation| ClientRequest::Agent {
         authority: Authority::default(),
         operation,
@@ -626,13 +638,10 @@ fn begin_chat(chat: &ClientHandle) {
     chat.send(prompt("Begin the original conversation"))
         .unwrap();
     wait_for_chat(chat, "fixture approval", |snapshot| {
-        snapshot
-            .requests
-            .iter()
-            .any(|request| request.id == "console-approval")
+        !snapshot.requests.is_empty()
     });
     chat.send(chat::Command::Answer {
-        request_id: "console-approval".into(),
+        request_id: chat.snapshot().requests[0].id.clone(),
         action: "allow".into(),
         answers: Vec::new(),
     })
@@ -666,7 +675,7 @@ fn newly_confirmed_chat(client: &mut ControlClient) -> chat::Session {
     }
 }
 
-fn confirmed_chat(client: &mut ControlClient) -> chat::Session {
+pub(super) fn confirmed_chat(client: &mut ControlClient) -> chat::Session {
     let chat = listed_chat(client);
     assert!(
         chat.launch.session_id.is_some(),
@@ -752,7 +761,7 @@ fn start_terminal(client: &mut ControlClient, root: &Path) -> TerminalId {
     terminal
 }
 
-fn holder_owner(
+pub(super) fn holder_owner(
     id: TerminalId,
     kind: holder_registry::Kind,
 ) -> Result<Option<holder_registry::Record>, String> {
@@ -1058,7 +1067,8 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     chat.set_visible(true).unwrap();
     let locked_prompt = prompt("Continue while the workspace is locked");
     let delivery = uuid::Uuid::new_v4();
-    chat.send_once(locked_prompt.clone(), delivery).unwrap();
+    chat.send_from(chat.place(), locked_prompt.clone(), Some(delivery))
+        .unwrap();
     wait_for_reply(&chat, "CONSOLE_RESULT_2");
     assert_eq!(
         managed_chat_authority(&lock, agent.id, original.id),
@@ -1115,7 +1125,8 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     terminal_exchange(&mut client, terminal, "after unlock");
     // A prompt can be retried after reconnection. Its original acceptance
     // must survive the transition from the locked workspace to its writer.
-    chat.send_once(locked_prompt, delivery).unwrap();
+    chat.send_from(chat.place(), locked_prompt, Some(delivery))
+        .unwrap();
     chat.send(prompt("Continue after the workspace reopens"))
         .unwrap();
     wait_for_reply(&chat, "CONSOLE_RESULT_3");

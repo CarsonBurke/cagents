@@ -447,6 +447,7 @@ fn with_connection<C, T>(
 /// another daemon took over and told it to go first.
 fn closed(error: &ControlError) -> bool {
     match error {
+        ControlError::NotSent(error) => closed(error),
         ControlError::ConnectionClosed
         | ControlError::ConnectionRejected { .. }
         | ControlError::UnexpectedMessage { .. } => true,
@@ -1498,6 +1499,11 @@ impl Cagents {
         self.automation_approval.proposal.is_some()
     }
 
+    /// The request the open review is about.
+    pub(super) fn automation_approval_asking(&self) -> Option<uuid::Uuid> {
+        self.automation_approval.proposal.as_ref().map(Proposal::id)
+    }
+
     fn approval_action_is_current(&self, id: uuid::Uuid, revision: u64, generation: u64) -> bool {
         !self.window_exit.update_prepared
             && self.update_ui.confirmation.is_none()
@@ -1520,13 +1526,7 @@ impl Cagents {
         if self.window_exit.update_prepared || self.update_ui.confirmation.is_some() {
             return Task::none();
         }
-        iced::widget::operation::focus(
-            self.workspace
-                .focused()
-                .map(|card| self.card_keyboard_focus(card))
-                .unwrap_or_else(|| widget::Id::new(TOOLBAR_FOCUS_ID)),
-        )
-        .map(cosmic::Action::App)
+        self.focus_after_closing(ModalLayer::AutomationApproval)
     }
 
     pub(super) fn update_automation_approval(&mut self, action: Action) -> Task<Message> {
@@ -1872,7 +1872,7 @@ impl Cagents {
             return None;
         }
         let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
-            return Some(Task::none());
+            return None;
         };
         if !self.approval_action_is_current(
             proposal.id(),
@@ -1895,20 +1895,19 @@ impl Cagents {
                 self.automation_approval.focus,
             ));
         }
-        if *key == Named::Escape
-            || (*key == Named::Enter
-                && !captured
-                && !modifiers.control()
-                && !modifiers.alt()
-                && !modifiers.logo()
-                // Only an Enter pressed on this approval answers it, not
-                // one held from the approval it replaced.
-                && self.input_focus.held_key.admits(
-                    event,
-                    held_key::Surface::AutomationApproval(self.automation_approval.generation),
-                ))
+        if *key == Named::Enter
+            && !captured
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            // Only an Enter pressed on this approval answers it, not one
+            // held from the approval it replaced.
+            && self.input_focus.held_key.admits(
+                event,
+                held_key::Surface::AutomationApproval(self.automation_approval.generation),
+            )
         {
-            let action = if *key == Named::Escape || self.automation_approval.focus == 0 {
+            let action = if self.automation_approval.focus == 0 {
                 Action::Dismiss {
                     id: proposal.id(),
                     revision: proposal.revision(),
@@ -2123,7 +2122,7 @@ fn approval_control_at(generation: u64, index: usize) -> widget::Id {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     mod authority;
 
     use super::*;
@@ -2134,6 +2133,11 @@ mod tests {
             Definition, DirectoryIdentity, Schedule, SchedulePattern, SessionMode, When,
         },
     };
+
+    /// Asks `app` to approve an automation.
+    pub(in crate::app) fn ask(app: &mut Cagents) {
+        app.automation_approval.proposal = Some(Proposal::from(proposal()));
+    }
 
     fn proposal() -> crate::automations::Proposal {
         let definition = Definition {
@@ -3295,6 +3299,31 @@ mod tests {
                 vec![Proposal::from(proposal)]
             );
         }
+    }
+
+    /// Escape leaves the keyboard on the row the request was opened from,
+    /// which kept it beneath the dialog.
+    #[test]
+    fn a_dismissed_approval_returns_the_keyboard_to_the_row_it_was_opened_from() {
+        let (mut app, _) = reviewing();
+        let focus = app.automation_approval_focus().unwrap();
+        let dismissed = dialog_ui::tests::press(
+            &mut app,
+            focus,
+            dialog_ui::tests::key_press(keyboard::key::Named::Escape),
+        );
+        assert!(!app.automation_approval_open());
+        let row = widget::Id::new("fixture.sidebar.request");
+        let control = |id: widget::Id| widget::text_input("", "").id(id).into();
+        let window = widget::column::with_children(vec![
+            control(widget::Id::new(TOOLBAR_FOCUS_ID)),
+            control(row.clone()),
+        ]);
+        let held = iced::widget::operation::focus(row.clone()).map(cosmic::Action::App);
+        assert_eq!(
+            super::super::tests::focused_element(window.into(), held.chain(dismissed)),
+            Some(row)
+        );
     }
 
     #[test]

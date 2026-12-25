@@ -1,6 +1,8 @@
 //! Private, disk-backed transcript. Stable provider IDs and byte-addressed chunks
 //! keep both long conversations and a single enormous message pageable, and
 //! let one enormous tool result be shown as an excerpt and copied whole.
+mod asked;
+mod edits;
 mod file_changes;
 mod find;
 #[cfg(test)]
@@ -9,7 +11,8 @@ mod text_copy;
 mod unread;
 use super::observed_at;
 use crate::chat::{
-    Command, CommandAction, Event, Item, ItemContent, Phase, Role, ToolSettlementDetail, ToolStatus,
+    Command, CommandAction, DeliveryKind, Event, Item, ItemContent, Phase, Role,
+    ToolSettlementDetail, ToolStatus,
 };
 use crate::digest::sha256_hex;
 use base64::Engine as _;
@@ -26,6 +29,16 @@ use std::{
     },
 };
 pub use unread::Unread;
+
+/// How soon a reader who asked the provider for an earlier page asks again
+/// when they are passing through it rather than reading it.
+const ASKS_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long pages are read on for such a reader, unless they ask again.
+const READ_AHEAD: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long pages wait once the window a reader moved to was built. A page
+/// moves every index, so a reader whose index was already behind needs the
+/// ones they are shown to hold until they have asked again.
+const SEEK_SETTLES: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Outcome of applying a transcript pagination command against the cached store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +280,7 @@ impl PendingAppend {
 
 struct ItemWrite {
     id: String,
+    replaced_id: Option<String>,
     ordinal: i64,
     inserted: bool,
     copy_invalidated: bool,
@@ -308,6 +322,64 @@ pub(super) struct Window {
     pub has_earlier: bool,
     pub has_later: bool,
     pub history: crate::chat::HistoryExtent,
+    /// Whether it can hold no more, however much history there is.
+    full: bool,
+}
+
+/// How much of the conversation a window holds.
+#[derive(Clone, Copy)]
+struct Extent {
+    rows: usize,
+    /// The most a window of its kind can hold.
+    most: usize,
+    bytes: usize,
+}
+impl Extent {
+    /// What the window readers share holds.
+    const SHARED: Self = Self {
+        rows: WINDOW_ITEMS,
+        most: WINDOW_ITEMS,
+        bytes: WINDOW_BYTES,
+    };
+}
+
+/// Where a window of one reader's own is read from.
+#[derive(Clone, Copy)]
+enum Place {
+    /// Back from the conversation's end.
+    Newest,
+    /// Back from right before a row.
+    Before(Cursor),
+    /// On from a row.
+    From(Cursor),
+}
+
+/// The most rows and bytes a window of one reader's own holds. A reply
+/// carries one whole, along with the rest of the conversation's state.
+const OWN_WINDOW_ITEMS: usize = 1024;
+const OWN_WINDOW_BYTES: usize = 4 * 1024 * 1024;
+
+/// Everything about the window readers share that building one reads or
+/// changes. A window built for one reader sets all of it aside, so a field
+/// of [`Store`] that a build uses belongs here too.
+struct SharedWindow {
+    dirty: bool,
+    end: Option<Cursor>,
+    first: Option<Cursor>,
+    newest: Option<Cursor>,
+    reaches_end: bool,
+    middle: Option<Cursor>,
+    forward: Option<Cursor>,
+    slide: Option<Slide>,
+    paging: bool,
+    seeking: bool,
+    reading: Reading,
+    cached_earlier: bool,
+    room: bool,
+    window_rank: HistoryRank,
+    changed: Option<HashSet<String>>,
+    copy_projection: Vec<Option<crate::chat::TextCopySource>>,
+    presented_cursors: Vec<Cursor>,
 }
 
 /// Where the earlier page that [`Store::fill`] asks for, which no reader
@@ -324,6 +396,9 @@ enum Fill {
     /// The provider failed a history request. Nothing asks again until a
     /// page arrives, as with a page the reader asks for.
     Unanswered,
+    /// It takes far more reading than a page, which is only done for someone
+    /// who asks for it.
+    PutOff,
 }
 
 struct CacheDirectory {
@@ -384,8 +459,24 @@ pub struct Store {
     reading: Reading,
     cached_earlier: bool,
     provider_earlier: bool,
-    /// Until when a search wants the provider's earlier pages.
-    find_until: Option<std::time::Instant>,
+    /// Until when the provider's earlier pages are read one after another,
+    /// for a search or for a reader on the way back.
+    read_on_until: Option<std::time::Instant>,
+    /// A reader moved the window to an item, and it has not been built since.
+    seeking: bool,
+    /// Until when the window last built for such a reader keeps its place in
+    /// the conversation ([`SEEK_SETTLES`]).
+    settles_until: Option<std::time::Instant>,
+    /// When a reader last came to the oldest cached item.
+    asked_provider: Option<std::time::Instant>,
+    /// Whether the provider answers a request for a page later, as Codex
+    /// does, rather than at once, as Claude's saved file does. The window
+    /// holds much back while a page is on its way, so those are asked for one
+    /// at a time, each once a reader was shown the last. A Claude chat opened
+    /// on its end is read whole for its first page, and has the others at hand.
+    answers_later: bool,
+    /// Whether a page the provider answers later is on its way.
+    page_awaited: bool,
     /// How many items the provider said it holds before its latest page,
     /// when it can tell.
     provider_unfetched: Option<u64>,
@@ -405,14 +496,22 @@ pub struct Store {
     room: bool,
     /// The earlier page [`Store::fill`] asked for, if any.
     fill: Fill,
+    /// A reader's own window ([`Store::own_into`]) ran out of cached history,
+    /// and no page was asked for since.
+    own_short: bool,
     latest_boundary: Option<LatestBoundary>,
     /// The end of the opening history page, even if that row is retracted.
     opening_history_end: Option<(String, i64)>,
     pub dirty: bool,
     /// Dirty identities are bounded even while the conversation is hidden.
     changed: Option<std::collections::HashSet<String>>,
+    /// What changed since a reader last read a window of its own.
+    edits: edits::Edits,
     /// What changed since the conversation's follower last read it.
     following: unread::Following,
+    /// How many reads a follower in another process has had once it receives
+    /// the last one; see [`Self::unread_after`].
+    unread_served: u64,
     pub presented_generation: Option<u64>,
     pub presentation: Option<crate::chat::presentation::Presentation>,
     pub presented_children: std::collections::HashMap<String, Vec<std::sync::Arc<Item>>>,
@@ -909,7 +1008,12 @@ impl Store {
                 reading: Reading::Newest,
                 cached_earlier: false,
                 provider_earlier: false,
-                find_until: None,
+                read_on_until: None,
+                seeking: false,
+                settles_until: None,
+                asked_provider: None,
+                answers_later: false,
+                page_awaited: false,
                 provider_unfetched: None,
                 provider_floor: None,
                 item_count: 0,
@@ -919,12 +1023,15 @@ impl Store {
                 pending_pivot: None,
                 room: false,
                 fill: Fill::Idle,
+                own_short: false,
                 latest_boundary: None,
                 opening_history_end: None,
                 startup_receipt_retries: HashSet::new(),
                 dirty: true,
                 changed: Some(Default::default()),
+                edits: edits::Edits::new(),
                 following: Default::default(),
+                unread_served: 0,
                 presented_generation: None,
                 presentation: None,
                 presented_children: Default::default(),
@@ -981,9 +1088,9 @@ impl Store {
             .map_err(StoreError::from)
     }
     /// Every unbounded field becomes a byte-addressed chunk, so the serialized item
-    /// holds identity alone. Returns a non-fatal warning instead of an error when an
-    /// item's identity still cannot be cached intact: a single unrepresentable item
-    /// must never end the conversation.
+    /// holds identity alone. Oversized identity metadata is shortened in place, or
+    /// replaced with an inline notice when it still cannot fit, without failing the
+    /// conversation. Returns a non-fatal warning for unreadable inline media.
     pub(super) fn put(&mut self, item: Item, older: bool) -> Result<Option<String>, String> {
         self.put_inner(item, older).map_err(String::from)
     }
@@ -1008,6 +1115,9 @@ impl Store {
             if let Some(error) = write.index_error {
                 return Err(error);
             }
+            if let Some(replaced) = &write.replaced_id {
+                self.changed(replaced);
+            }
             self.changed(&write.id);
             self.dirty = true;
             #[cfg(test)]
@@ -1029,18 +1139,32 @@ impl Store {
         assigned: Option<i64>,
     ) -> Result<(Option<String>, Option<ItemWrite>), StoreError> {
         let older = origin != ItemOrigin::Live;
-        let previous: Option<(i64, Vec<u8>, i64)> = self
+        let previous: Option<(String, i64, Vec<u8>, i64)> = match self
             .db
             .query_row(
                 "SELECT ordinal,metadata,len0 FROM items WHERE id=?1",
                 [&item.id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .optional()?;
+            .optional()?
+        {
+            Some((ordinal, metadata, len0)) => Some((item.id.clone(), ordinal, metadata, len0)),
+            None => {
+                let notice_id = uncached_notice_id(&item.id);
+                self.db
+                    .query_row(
+                        "SELECT ordinal,metadata,len0 FROM items WHERE id=?1",
+                        [&notice_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?
+                    .map(|(ordinal, metadata, len0)| (notice_id, ordinal, metadata, len0))
+            }
+        };
         if origin == ItemOrigin::RecognizedReceipt && previous.is_none() {
             return Ok((None, None));
         }
-        if older && let Some((_, metadata, input_bytes)) = &previous {
+        if older && let Some((_, _, metadata, input_bytes)) = &previous {
             let cached: Item = postcard::from_bytes(metadata)?;
             // Completing the pending saved record supplies an outcome for a
             // call whose status was provisional when the transcript opened.
@@ -1094,33 +1218,35 @@ impl Store {
             item.started_at = item.at;
         }
         let mut preserve_input = false;
-        if let Some((_, metadata, _)) = &previous {
+        if let Some((previous_id, _, metadata, _)) = &previous {
             let old: Item = postcard::from_bytes(metadata)?;
-            // A reader's message the provider repeats keeps the place in its
-            // turn it had when it first arrived.
-            if !older && old.reader_message() && item.reader_message() {
-                item.set_steered(old.steered());
-            }
             item.started_at = old.started_at.or(old.at).or(item.started_at);
-            if older {
-                item.at = item.at.or(old.at);
-            } else if matches!(old.content, ItemContent::Delivery { .. })
-                && matches!(item.content, ItemContent::Delivery { .. })
-            {
-                // A delivery arrives once. Its row rewritten later, as a
-                // report whose text the provider gives after its heading,
-                // still arrived when it first did.
-                item.at = old.at.or(item.at);
-            }
-            if let (
-                ItemContent::Tool { name, input, .. },
-                ItemContent::Tool { name: old_name, .. },
-            ) = (&mut item.content, old.content)
-            {
-                if name.is_empty() {
-                    *name = old_name;
+            if *previous_id == item.id {
+                // A reader's message the provider repeats keeps the place in its
+                // turn it had when it first arrived.
+                if !older && old.reader_message() && item.reader_message() {
+                    item.set_steered(old.steered());
                 }
-                preserve_input = input.is_empty();
+                if older {
+                    item.at = item.at.or(old.at);
+                } else if matches!(old.content, ItemContent::Delivery { .. })
+                    && matches!(item.content, ItemContent::Delivery { .. })
+                {
+                    // A delivery arrives once. Its row rewritten later, as a
+                    // report whose text the provider gives after its heading,
+                    // still arrived when it first did.
+                    item.at = old.at.or(item.at);
+                }
+                if let (
+                    ItemContent::Tool { name, input, .. },
+                    ItemContent::Tool { name: old_name, .. },
+                ) = (&mut item.content, old.content)
+                {
+                    if name.is_empty() {
+                        *name = old_name;
+                    }
+                    preserve_input = input.is_empty();
+                }
             }
         }
         let mut warning = None;
@@ -1142,7 +1268,7 @@ impl Store {
         // length is kept beside it so that a part of the body can be given
         // back to the files it belongs to.
         let mut spans: Vec<usize> = Vec::new();
-        let (mut body0, body1, body2) = match &mut item.content {
+        let (mut body0, mut body1, mut body2) = match &mut item.content {
             ItemContent::Text { text, .. } => (std::mem::take(text), String::new(), String::new()),
             // A delivery's body is as unbounded as prose; who sent it is identity.
             ItemContent::Delivery { body, .. } => {
@@ -1180,13 +1306,6 @@ impl Store {
                 std::mem::take(path),
             ),
         };
-        let ordinal = match &previous {
-            Some((ordinal, _, _)) => *ordinal,
-            None => match assigned {
-                Some(ordinal) => ordinal,
-                None => self.edge_ordinals(older, 1)?[0],
-            },
-        };
         let mut metadata = postcard::to_stdvec(&item)?;
         let shortened = metadata.len() > METADATA_LIMIT;
         if shortened {
@@ -1199,10 +1318,12 @@ impl Store {
                 body0.truncate(spans.iter().sum());
             }
             metadata = postcard::to_stdvec(&item)?;
-            warning = Some(format!(
-                "Provider item {} exceeded the 64 KiB identity budget and was shortened to fit",
-                brief(&item.id)
-            ));
+            if metadata.len() <= METADATA_LIMIT {
+                tracing::debug!(
+                    item = brief(&item.id),
+                    "Shortened an oversized transcript item to fit"
+                );
+            }
         }
         if metadata.len() > METADATA_LIMIT {
             if matches!(&item.content, ItemContent::Changes { .. }) {
@@ -1211,16 +1332,31 @@ impl Store {
                     store.files_removed(std::slice::from_ref(&item.id))
                 })?;
             }
-            return Ok((
-                Some(format!(
-                    "Provider item {} exceeds the 64 KiB identity budget and was not cached",
-                    brief(&item.id)
-                )),
-                None,
-            ));
+            tracing::debug!(
+                item = brief(&item.id),
+                "Replaced an oversized transcript item with an inline notice"
+            );
+            let notice_id = uncached_notice_id(&item.id);
+            if previous.as_ref().is_some_and(|(id, ..)| *id == notice_id) {
+                return Ok((warning, None));
+            }
+            item = uncached_notice(notice_id, &item);
+            body0.clear();
+            body1.clear();
+            body2.clear();
+            spans.clear();
+            preserve_input = false;
+            metadata = postcard::to_stdvec(&item)?;
         }
+        let ordinal = match &previous {
+            Some((_, ordinal, _, _)) => *ordinal,
+            None => match assigned {
+                Some(ordinal) => ordinal,
+                None => self.edge_ordinals(older, 1)?[0],
+            },
+        };
         let len0 = if preserve_input {
-            previous.as_ref().map_or(0, |(_, _, length)| *length)
+            previous.as_ref().map_or(0, |(_, _, _, length)| *length)
         } else {
             body0.len() as i64
         };
@@ -1238,7 +1374,23 @@ impl Store {
             Some((_, body)) => self.copy_parent_prefix(&item.id, body)?,
             None => false,
         };
+        let replaced_id = previous
+            .as_ref()
+            .map(|(id, ..)| id)
+            .filter(|id| id.as_str() != item.id.as_str())
+            .cloned();
         let (copy_invalidated, indexed) = self.with_file_index(|store| {
+            let mut copy_invalidated = false;
+            if let Some(previous_id) = &replaced_id {
+                store.files_removed(std::slice::from_ref(previous_id))?;
+                copy_invalidated |= store
+                    .db
+                    .execute("DELETE FROM copy_sources WHERE item=?1", [previous_id])?
+                    > 0;
+                store
+                    .db
+                    .execute("DELETE FROM items WHERE id=?1", [previous_id])?;
+            }
             let db = &store.db;
             let encoded_spans = postcard::to_stdvec(&spans)?;
             db.execute("INSERT INTO items VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata,len0=excluded.len0,len1=excluded.len1,len2=excluded.len2,spans=excluded.spans", params![item.id,ordinal,metadata,len0,body1.len() as i64,body2.len() as i64,encoded_spans])?;
@@ -1250,7 +1402,7 @@ impl Store {
             }
             insert_body(db, &item.id, 1, 0, &body1)?;
             insert_body(db, &item.id, 2, 0, &body2)?;
-            let copy_invalidated = Self::copy_parent_put(
+            copy_invalidated |= Self::copy_parent_put(
                 db,
                 &item.id,
                 copy_body.map(|(field, body)| (field, body.len())),
@@ -1274,6 +1426,7 @@ impl Store {
         })?;
         let write = ItemWrite {
             id: item.id,
+            replaced_id,
             ordinal,
             inserted: previous.is_none(),
             copy_invalidated,
@@ -1327,6 +1480,18 @@ impl Store {
             .query_row([id], |row| row.get(0))
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// The database row representing provider item `id`: the item itself if
+    /// cached under `id`, or its inline notice under [`uncached_notice_id`].
+    fn stored_ordinal(&self, id: &str) -> Result<Option<(String, i64)>, StoreError> {
+        if let Some(ordinal) = self.ordinal(id)? {
+            return Ok(Some((id.to_owned(), ordinal)));
+        }
+        let notice_id = uncached_notice_id(id);
+        Ok(self
+            .ordinal(&notice_id)?
+            .map(|ordinal| (notice_id, ordinal)))
     }
 
     fn spaced(left: Option<i64>, right: Option<i64>, count: usize) -> Option<Vec<i64>> {
@@ -1386,7 +1551,9 @@ impl Store {
         }
         for _ in 0..2 {
             let bounds = if let Some(id) = before {
-                let right = self.ordinal(id)?.ok_or("History anchor disappeared")?;
+                let (_, right) = self
+                    .stored_ordinal(id)?
+                    .ok_or("History anchor disappeared")?;
                 let left = self.db.query_row(
                     "SELECT MAX(ordinal) FROM items WHERE ordinal<?1",
                     [right],
@@ -1394,8 +1561,8 @@ impl Store {
                 )?;
                 (left, Some(right))
             } else {
-                let left = self
-                    .ordinal(after.unwrap())?
+                let (_, left) = self
+                    .stored_ordinal(after.unwrap())?
                     .ok_or("History anchor disappeared")?;
                 let right = self.db.query_row(
                     "SELECT MIN(ordinal) FROM items WHERE ordinal>?1",
@@ -1536,6 +1703,7 @@ impl Store {
         self.opening_history_end = opening_history_end;
         self.provider_floor = provider_floor;
         self.window_rank = HistoryRank::default();
+        self.edits.all();
         self.provider_rank = HistoryRank::default();
         self.dirty = true;
         Ok(())
@@ -1551,20 +1719,20 @@ impl Store {
         let mut run = Vec::new();
         let mut warnings = Vec::new();
         for item in items {
-            if let Some(ordinal) = self.ordinal(&item.id)? {
+            if let Some((stored_id, ordinal)) = self.stored_ordinal(&item.id)? {
                 // A recovered result can update a tool invoked well before
                 // the tail. New rows from that record still belong at the tail.
                 if !matches!(origin, ItemOrigin::RecoveredTail { .. }) {
                     if !run.is_empty() {
                         let ordinals =
-                            self.history_ordinals(Some(&item.id), after.as_deref(), run.len())?;
+                            self.history_ordinals(Some(&stored_id), after.as_deref(), run.len())?;
                         for (item, ordinal) in run.drain(..).zip(ordinals) {
                             if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
                                 warnings.push(warning);
                             }
                         }
                     }
-                    after = Some(item.id.clone());
+                    after = Some(stored_id);
                 }
                 // Keep the existing ordinal even when the recovered tail
                 // settles a tool or replay classifies a fallback row.
@@ -1604,8 +1772,8 @@ impl Store {
         }
         let stops = stop_evidence(&append.items);
         let after = if let Some(id) = append.after {
-            if self.ordinal(&id)?.is_some() {
-                Some(id)
+            if let Some((stored_id, _)) = self.stored_ordinal(&id)? {
+                Some(stored_id)
             } else if let Some((_, ordinal)) = self
                 .opening_history_end
                 .as_ref()
@@ -1708,17 +1876,22 @@ impl Store {
         after: Option<&str>,
         ids: Vec<String>,
     ) -> Result<(), StoreError> {
-        let anchor = after.map(|id| self.ordinal(id)).transpose()?.flatten();
-        let after = after.filter(|_| anchor.is_some());
-        let anchor = anchor.unwrap_or(i64::MIN);
+        let anchor_row = after
+            .map(|id| self.stored_ordinal(id))
+            .transpose()?
+            .flatten();
+        let after = anchor_row.as_ref().map(|(id, _)| id.as_str());
+        let anchor = anchor_row
+            .as_ref()
+            .map_or(i64::MIN, |(_, ordinal)| *ordinal);
         let mut seen = HashSet::new();
         let mut rows = Vec::new();
         for id in &ids {
-            if seen.insert(id)
-                && let Some(ordinal) = self.ordinal(id)?
+            if let Some((stored_id, ordinal)) = self.stored_ordinal(id)?
+                && seen.insert(stored_id.clone())
                 && ordinal > anchor
             {
-                rows.push((id, ordinal));
+                rows.push((stored_id, ordinal));
             }
         }
         let following = self
@@ -1788,9 +1961,10 @@ impl Store {
             Slide::Later { from } => Slide::Later { from: remap(from) },
         });
         self.window_rank = HistoryRank::default();
+        self.edits.all();
         self.provider_rank = HistoryRank::default();
         for (id, _) in rows {
-            self.changed(id);
+            self.changed(&id);
         }
         self.dirty = true;
         Ok(())
@@ -1892,6 +2066,9 @@ impl Store {
             .into_iter()
             .map(|write| {
                 self.account_item_write(&write);
+                if let Some(replaced) = &write.replaced_id {
+                    self.changed(replaced);
+                }
                 self.changed(&write.id);
                 self.dirty = true;
                 write.id
@@ -2058,6 +2235,15 @@ impl Store {
         {
             self.fill = Fill::Unanswered;
         }
+        match &event {
+            Event::HistoryLoading(true) => {
+                self.answers_later = true;
+                self.page_awaited = true;
+            }
+            Event::HistoryLoading(false) => self.page_awaited = false,
+            Event::History { .. } => self.answers_later &= self.page_awaited,
+            _ => {}
+        }
         match event {
             Event::OutputDelta { id, offset, delta } => {
                 let cached: Option<(Vec<u8>, usize, usize)> = self
@@ -2069,13 +2255,13 @@ impl Store {
                     )
                     .optional()?;
                 let Some((metadata, len0, len1)) = cached else {
-                    // Oversized identities are deliberately refused by put_at
-                    // without terminating the provider. Their later appends
-                    // must preserve that same nonfatal cache boundary.
-                    out.push(nonfatal(format!(
-                        "Output for uncached provider item {} was not cached",
-                        brief(&id)
-                    )));
+                    // Oversized identities are replaced with a notice by
+                    // write_item_at without failing the chat. Ignore their
+                    // later output appends too.
+                    tracing::debug!(
+                        item = brief(&id),
+                        "Ignored output delta for uncached transcript item"
+                    );
                     return Ok(out);
                 };
                 let mut item: Item = postcard::from_bytes(&metadata)?;
@@ -2219,6 +2405,9 @@ impl Store {
                 if has_earlier || !items.is_empty() {
                     self.set_file_history_incomplete(true)?;
                 }
+                if self.provider_earlier != has_earlier {
+                    self.edits.all();
+                }
                 self.provider_earlier |= has_earlier;
                 self.fill = Fill::Idle;
                 let mut seen = std::collections::BTreeSet::new();
@@ -2232,12 +2421,13 @@ impl Store {
                     .map(|item| item.id.clone());
                 let warnings = self.merge_history(items, earlier, None, ItemOrigin::History)?;
                 if let Some(id) = opening_end {
-                    self.opening_history_end = self.ordinal(&id)?.map(|ordinal| (id, ordinal));
+                    self.opening_history_end =
+                        self.stored_ordinal(&id)?.map(|(_, ordinal)| (id, ordinal));
                 }
                 self.set_file_history_incomplete(has_earlier)?;
                 self.provider_earlier = has_earlier;
                 if let Some(oldest) = oldest {
-                    self.provider_floor = self.ordinal(&oldest)?;
+                    self.provider_floor = self.stored_ordinal(&oldest)?.map(|(_, ordinal)| ordinal);
                 }
                 self.provider_unfetched = unfetched.filter(|_| has_earlier);
                 if !earlier {
@@ -2302,13 +2492,26 @@ impl Store {
                             .db
                             .execute("DELETE FROM copy_sources WHERE item=?1", [&id])?
                             > 0;
-                        removed += store.db.execute("DELETE FROM items WHERE id=?1", [&id])?;
+                        let deleted = store.db.execute("DELETE FROM items WHERE id=?1", [&id])?;
+                        if deleted > 0 {
+                            removed += deleted;
+                        } else {
+                            let notice_id = uncached_notice_id(&id);
+                            invalidated |= store
+                                .db
+                                .execute("DELETE FROM copy_sources WHERE item=?1", [&notice_id])?
+                                > 0;
+                            removed += store
+                                .db
+                                .execute("DELETE FROM items WHERE id=?1", [&notice_id])?;
+                        }
                     }
                     Ok((invalidated, removed))
                 })?;
                 if removed > 0 {
                     self.item_count -= removed as u64;
                     self.window_rank = HistoryRank::default();
+                    self.edits.all();
                     self.provider_rank = HistoryRank::default();
                 }
                 if copy_invalidated {
@@ -2346,12 +2549,14 @@ impl Store {
                 self.provider_floor = None;
                 self.item_count = 0;
                 self.window_rank = HistoryRank::default();
+                self.edits.all();
                 self.provider_rank = HistoryRank::default();
                 self.cached_earlier = false;
                 self.pending_earlier = None;
                 self.pending_pivot = None;
                 self.room = false;
                 self.fill = Fill::Idle;
+                self.own_short = false;
                 self.latest_boundary = None;
                 self.opening_history_end = None;
                 self.dirty = true;
@@ -2463,7 +2668,8 @@ impl Store {
                 self.append_text(&append.id, role, thinking, &append.body)
             }
             AppendKind::ToolInput { offset } => {
-                self.append_tool_input(&append.id, offset, &append.body, append.at)
+                self.append_tool_input(&append.id, offset, &append.body, append.at)?;
+                Ok(None)
             }
         }
     }
@@ -2474,17 +2680,18 @@ impl Store {
         offset: usize,
         delta: &str,
         at: Option<u64>,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<(), StoreError> {
         let cached: Option<(Vec<u8>, usize)> = self
             .db
             .prepare_cached("SELECT metadata,len0 FROM items WHERE id=?1")?
             .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         let Some((metadata, length)) = cached else {
-            return Ok(Some(format!(
-                "Input for uncached provider item {} was not cached",
-                brief(id)
-            )));
+            tracing::debug!(
+                item = brief(id),
+                "Ignored input delta for uncached transcript item"
+            );
+            return Ok(());
         };
         let mut item: Item = postcard::from_bytes(&metadata)?;
         if !matches!(
@@ -2497,7 +2704,7 @@ impl Store {
         {
             // A complete item can supersede its stream before a late
             // continuation arrives. Leave that item intact.
-            return Ok(None);
+            return Ok(());
         }
         item.started_at = item.started_at.or(item.at).or(at);
         item.at = at;
@@ -2521,7 +2728,7 @@ impl Store {
         transaction.commit()?;
         self.changed(id);
         self.trim_wal();
-        Ok(None)
+        Ok(())
     }
 
     fn append_text(
@@ -2533,6 +2740,13 @@ impl Store {
     ) -> Result<Option<String>, StoreError> {
         let mut warning = None;
         if !self.exists(id)? {
+            if self.exists(&uncached_notice_id(id))? {
+                tracing::debug!(
+                    item = brief(id),
+                    "Ignored text delta for uncached transcript item"
+                );
+                return Ok(None);
+            }
             warning = self.put_inner(
                 Item {
                     id: id.into(),
@@ -2590,29 +2804,53 @@ impl Store {
     /// Slide the window toward earlier history. It keeps the older half of
     /// what is displayed, where a reader paging back is, and fills the rest
     /// from before it.
+    ///
+    /// A reader who comes to the oldest cached item again within
+    /// [`ASKS_AGAIN`] is on the way back through the conversation, as Home
+    /// and a long scroll are. The provider's pages are then read on without
+    /// waiting to be asked for each, if it has them at hand: a page is a
+    /// hundred records, and a long conversation has a thousand pages.
     pub fn earlier(&mut self) -> Result<PageResult, String> {
+        let page = self.earlier_page()?;
+        let now = std::time::Instant::now();
+        // They have seen where the window went, and go on from there.
+        self.seeking = false;
+        self.settles_until = None;
+        let on_the_way = if page == PageResult::AskProvider {
+            self.asked_provider
+                .replace(now)
+                .is_some_and(|last| now.duration_since(last) < ASKS_AGAIN)
+        } else {
+            self.reading_on()
+        };
+        if on_the_way && !self.answers_later {
+            self.read_on(READ_AHEAD);
+        }
+        Ok(page)
+    }
+    fn earlier_page(&mut self) -> Result<PageResult, String> {
         // The reader's own request follows, and its error is theirs.
         if self.fill == Fill::Ended {
             self.fill = Fill::Unanswered;
         }
-        // A page that arrived since the window was built, as one `fill` asked
-        // for may have, is shown by building the window again: one with room
-        // grows into it.
-        if self.room
-            && self.dirty
-            && let Some((ordinal, _)) = self.first
-            && self
+        // A page can have arrived since the window was built, as one `fill`
+        // asked for may have.
+        let arrived = match self.first {
+            Some((ordinal, _)) if self.dirty => self
                 .db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM items WHERE ordinal<?1)",
                     [ordinal],
                     |row| row.get::<_, bool>(0),
                 )
-                .map_err(|e| e.to_string())?
-        {
+                .map_err(|e| e.to_string())?,
+            _ => false,
+        };
+        // Building the window again shows it: one with room grows into it.
+        if self.room && arrived {
             return Ok(PageResult::Cached);
         }
-        if self.cached_earlier {
+        if self.cached_earlier || arrived {
             if let Some(first) = self.first {
                 self.slide_earlier(first, self.middle);
             }
@@ -2649,7 +2887,8 @@ impl Store {
     /// rows: a run of tool calls, or attachments and bookkeeping records the
     /// transcript does not show. The window is filled to its budget from such
     /// pages before a reader has to ask, one page at a time, and only once the
-    /// last window built is current. A conversation whose window nobody reads
+    /// last window built is current, unless they are read on
+    /// ([`Store::read_on`]). A conversation whose window nobody reads
     /// after it changes fetches nothing more, and the actor asks only while
     /// someone has the conversation shown, so the host's own snapshots fetch
     /// nothing. One that is read fetches at most the pages that fill its
@@ -2663,6 +2902,7 @@ impl Store {
             return false;
         }
         self.fill = Fill::Requested;
+        self.own_short = false;
         true
     }
     /// Hands the page [`Store::fill`] asked for, still on its way, to a
@@ -2684,12 +2924,40 @@ impl Store {
         self.pending_earlier = None;
         self.pending_pivot = None;
     }
+    /// The page takes more reading than a window with room for it is worth.
+    /// It waits until someone asks for it.
+    pub(super) fn history_put_off(&mut self) {
+        self.history_failed();
+        self.fill = Fill::PutOff;
+    }
+    /// Whether someone asks for the page [`Store::fill`] would, rather than
+    /// the window having room for it.
+    pub(super) fn fill_is_asked_for(&self) -> bool {
+        self.own_short || self.reading_on()
+    }
+    /// Has the provider's earlier pages read one after another for the next
+    /// `time`, whether or not anyone reads the window meanwhile.
+    fn read_on(&mut self, time: std::time::Duration) {
+        self.read_on_until = self
+            .read_on_until
+            .max(Some(std::time::Instant::now() + time));
+    }
+    /// Whether pages are read on now. They wait for a reader who has just
+    /// moved the window to be shown where it went.
+    fn reading_on(&self) -> bool {
+        let now = std::time::Instant::now();
+        !self.seeking
+            && self.settles_until.is_none_or(|until| until <= now)
+            && self.read_on_until.is_some_and(|until| now < until)
+    }
     /// Whether [`Store::fill`] would ask for a page now.
     pub(super) fn wants_fill(&self) -> bool {
-        (self.room || self.finding())
+        let wanted = self.own_short
+            || (self.room && !self.dirty)
+            || (self.reading_on() && (!self.dirty || !self.answers_later));
+        wanted
             && self.provider_earlier
-            && self.fill == Fill::Idle
-            && !self.dirty
+            && (self.fill == Fill::Idle || (self.fill == Fill::PutOff && self.fill_is_asked_for()))
             && self.pending_earlier.is_none()
     }
     /// End the next window at `pivot`, or at `first` when the window has no
@@ -2811,6 +3079,11 @@ impl Store {
             (WINDOW_BYTES / 4).min(WINDOW_BYTES.saturating_sub(row)),
         )?;
         self.forward = Some((before.1.unwrap_or(ordinal), 0));
+        // A page read before this window is shown would put other items at
+        // its indexes. The reader's next request reads on from there, and a
+        // search does once the window has settled.
+        self.read_on_until = None;
+        self.seeking = true;
         self.end = None;
         self.slide = None;
         self.paging = false;
@@ -2984,6 +3257,7 @@ impl Store {
     }
     fn changed(&mut self, id: &str) {
         self.following.changed(id);
+        self.edits.changed(id);
         if let Some(changed) = &mut self.changed {
             changed.insert(id.into());
             if changed.len() > WINDOW_ITEMS * 2 {
@@ -2999,9 +3273,213 @@ impl Store {
     pub(crate) fn items_for_test(&mut self) -> Vec<Arc<Item>> {
         self.window().unwrap().items
     }
+    /// Fills `snapshot` with the newest window of the conversation, as a
+    /// reader at its end is shown, wherever the window readers share was
+    /// moved to. That window, what changed since it was last read and the
+    /// page it waits for stay as they are.
+    pub(super) fn newest_into(
+        &mut self,
+        snapshot: &mut crate::chat::Snapshot,
+    ) -> Result<(), String> {
+        self.apart(snapshot, Place::Newest, Extent::SHARED)
+            .map(|_| ())
+    }
+    /// Fills `snapshot` with a window of one reader's own, which leaves the
+    /// one readers share as [`Self::newest_into`] does. It ends with the
+    /// conversation, or right before the row `ask.before` names, and holds
+    /// at least `ask.rows` rows as far as it can. Everything from `ask.from`
+    /// on is in it, except the newest rows once they no longer fit. Returns
+    /// whether it can hold no more, and what the provider has before it when
+    /// the cached history ran out first. Then [`Store::fill`] asks for one
+    /// more page.
+    pub(super) fn own_into(
+        &mut self,
+        snapshot: &mut crate::chat::Snapshot,
+        ask: &crate::chat::own_window::Ask,
+        live: bool,
+    ) -> Result<(bool, crate::chat::find::Earlier), String> {
+        use crate::chat::find::Earlier;
+        self.flush_append()?;
+        let place = |row: &Option<String>| match row {
+            Some(row) => self.place(row).map_err(String::from),
+            None => Ok(None),
+        };
+        let extent = |rows| Extent {
+            rows,
+            most: OWN_WINDOW_ITEMS,
+            bytes: OWN_WINDOW_BYTES,
+        };
+        let rows = (ask.rows as usize).clamp(1, OWN_WINDOW_ITEMS);
+        // A row that is gone leaves the reader the newest messages.
+        let before = place(&ask.before)?;
+        if before.is_none()
+            && let Some(from) = place(&ask.from)?
+        {
+            let (full, _) = self.apart(snapshot, Place::From(from), extent(OWN_WINDOW_ITEMS))?;
+            if snapshot.has_later || snapshot.items.len() >= rows {
+                return Ok((full, Earlier::None));
+            }
+            // Read back from the end, a window of more rows than that has
+            // them all.
+        }
+        let place = before.map_or(Place::Newest, Place::Before);
+        let (full, all) = self.apart(snapshot, place, extent(rows))?;
+        let short = !full && all && snapshot.items.len() < rows;
+        let earlier = if !short || !self.provider_earlier {
+            Earlier::None
+        } else if !live {
+            Earlier::NeedsResume
+        } else if matches!(self.fill, Fill::Unanswered | Fill::Ended) && !ask.more {
+            Earlier::Failed
+        } else {
+            if matches!(self.fill, Fill::Unanswered | Fill::Ended) {
+                self.fill = Fill::Idle;
+            }
+            // The page on its way may be enough.
+            self.own_short = self.fill != Fill::Requested;
+            Earlier::Loading
+        };
+        Ok((full, earlier))
+    }
+    /// Which state of the rows a window of one reader's own shows now.
+    pub(super) fn own_rows(&self) -> u64 {
+        self.edits.revision()
+    }
+    /// Whether every row up to the latest one `held` names is as it was when
+    /// the reader was given them, with none before it added or gone.
+    pub(super) fn still_holds(
+        &mut self,
+        held: &crate::chat::own_window::Held,
+    ) -> Result<bool, String> {
+        self.flush_append()?;
+        let Some((last, _)) = self.place(&held.last)? else {
+            return Ok(false);
+        };
+        let Some(changed) = self.edits.since(held.rows) else {
+            return Ok(false);
+        };
+        for id in changed {
+            if self.ordinal(id)?.is_none_or(|at| at <= last) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// Whether the window readers share is the one at the conversation's end,
+    /// following it, so that a reader who wants the newest can have that.
+    pub(super) fn follows_newest(&self) -> bool {
+        self.reading == Reading::Newest && self.end.is_none() && self.forward.is_none()
+    }
+    /// Where a row that was presented is now.
+    fn place(&self, row: &str) -> Result<Option<Cursor>, StoreError> {
+        if let Some(ordinal) = self.ordinal(row)? {
+            return Ok(Some((ordinal, 0)));
+        }
+        match crate::chat::TranscriptPart::parse(row) {
+            Some(part) => Ok(self
+                .ordinal(part.item)?
+                .map(|ordinal| (ordinal, part.index))),
+            None => Ok(None),
+        }
+    }
+    /// Fills `snapshot` with a window read from `place`, with the shared one
+    /// set aside meanwhile. Returns whether it can hold no more, and whether
+    /// it starts where the cached history does.
+    fn apart(
+        &mut self,
+        snapshot: &mut crate::chat::Snapshot,
+        place: Place,
+        extent: Extent,
+    ) -> Result<(bool, bool), String> {
+        self.flush_append()?;
+        let shared = self.set_window_aside();
+        match place {
+            Place::Newest => {}
+            Place::Before(row) => self.end = Some(row),
+            Place::From(row) => self.forward = Some(row),
+        }
+        let read = self.window_within(&mut Vec::new(), extent).map(|window| {
+            self.publish_copy_sources(snapshot);
+            snapshot.items = window.items;
+            snapshot.has_earlier = window.has_earlier;
+            snapshot.has_later = window.has_later;
+            snapshot.history = window.history;
+            (window.full, !self.cached_earlier)
+        });
+        self.put_window_back(shared);
+        read
+    }
+    /// Leaves the state of a window that follows the conversation's end and
+    /// was never built.
+    fn set_window_aside(&mut self) -> SharedWindow {
+        SharedWindow {
+            dirty: self.dirty,
+            end: self.end.take(),
+            first: self.first.take(),
+            newest: self.newest.take(),
+            reaches_end: std::mem::take(&mut self.reaches_end),
+            middle: self.middle.take(),
+            forward: self.forward.take(),
+            slide: self.slide.take(),
+            paging: std::mem::take(&mut self.paging),
+            seeking: std::mem::take(&mut self.seeking),
+            reading: std::mem::replace(&mut self.reading, Reading::Newest),
+            cached_earlier: std::mem::take(&mut self.cached_earlier),
+            room: std::mem::take(&mut self.room),
+            window_rank: std::mem::take(&mut self.window_rank),
+            changed: self.changed.take(),
+            copy_projection: std::mem::take(&mut self.copy_projection),
+            presented_cursors: std::mem::take(&mut self.presented_cursors),
+        }
+    }
+    fn put_window_back(&mut self, shared: SharedWindow) {
+        let SharedWindow {
+            dirty,
+            end,
+            first,
+            newest,
+            reaches_end,
+            middle,
+            forward,
+            slide,
+            paging,
+            seeking,
+            reading,
+            cached_earlier,
+            room,
+            window_rank,
+            changed,
+            copy_projection,
+            presented_cursors,
+        } = shared;
+        self.dirty = dirty;
+        self.end = end;
+        self.first = first;
+        self.newest = newest;
+        self.reaches_end = reaches_end;
+        self.middle = middle;
+        self.forward = forward;
+        self.slide = slide;
+        self.paging = paging;
+        self.seeking = seeking;
+        self.reading = reading;
+        self.cached_earlier = cached_earlier;
+        self.room = room;
+        self.window_rank = window_rank;
+        self.changed = changed;
+        self.copy_projection = copy_projection;
+        self.presented_cursors = presented_cursors;
+    }
     pub(super) fn window_reusing(
         &mut self,
         previous: &mut Vec<std::sync::Arc<Item>>,
+    ) -> Result<Window, String> {
+        self.window_within(previous, Extent::SHARED)
+    }
+    fn window_within(
+        &mut self,
+        previous: &mut Vec<std::sync::Arc<Item>>,
+        extent: Extent,
     ) -> Result<Window, String> {
         self.flush_append()?;
         let mut copy_projection = Vec::new();
@@ -3016,17 +3494,20 @@ impl Store {
         let mut reused = std::collections::HashSet::new();
         let records = {
             let query = if self.forward.is_some() {
-                "SELECT id,ordinal,metadata,len0,len1,len2,spans FROM items WHERE ordinal>=?1 ORDER BY ordinal ASC LIMIT 129"
+                "SELECT id,ordinal,metadata,len0,len1,len2,spans FROM items WHERE ordinal>=?1 ORDER BY ordinal ASC LIMIT ?2"
             } else {
-                "SELECT id,ordinal,metadata,len0,len1,len2,spans FROM items WHERE ordinal<=?1 ORDER BY ordinal DESC LIMIT 129"
+                "SELECT id,ordinal,metadata,len0,len1,len2,spans FROM items WHERE ordinal<=?1 ORDER BY ordinal DESC LIMIT ?2"
             };
             let mut statement = self.db.prepare(query).map_err(|e| e.to_string())?;
             let rows = statement
                 .query_map(
-                    [self
-                        .forward
-                        .or(self.end)
-                        .map_or(i64::MAX, |cursor| cursor.0)],
+                    [
+                        self.forward
+                            .or(self.end)
+                            .map_or(i64::MAX, |cursor| cursor.0),
+                        // One more tells whether anything is left.
+                        extent.rows as i64 + 1,
+                    ],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
@@ -3053,6 +3534,8 @@ impl Store {
         let mut newest_parts = 0;
         // Whether the budget, rather than the cached history, ended the window.
         let mut full = false;
+        // Whether that was the budget for bytes, which more rows don't help.
+        let mut heavy = false;
         'records: for (id, ordinal, metadata, len0, len1, len2, spans) in records {
             let base: Item = postcard::from_bytes(&metadata).map_err(|e| e.to_string())?;
             let spans: Vec<usize> = postcard::from_bytes(&spans).map_err(|e| e.to_string())?;
@@ -3134,9 +3617,10 @@ impl Store {
                     0
                 };
                 let size = metadata.len() + shown + 128 + attached;
-                if !items.is_empty() && (bytes + size > WINDOW_BYTES || items.len() == WINDOW_ITEMS)
+                if !items.is_empty() && (bytes + size > extent.bytes || items.len() >= extent.rows)
                 {
                     full = true;
+                    heavy = bytes + size > extent.bytes;
                     break 'records;
                 }
                 let copy_source = if text_copy::copy_field(&base).is_some() {
@@ -3248,9 +3732,10 @@ impl Store {
                     }
                 }
                 let size = metadata.len() + shown + 128 + attached;
-                if !items.is_empty() && (bytes + size > WINDOW_BYTES || items.len() == WINDOW_ITEMS)
+                if !items.is_empty() && (bytes + size > extent.bytes || items.len() >= extent.rows)
                 {
                     full = true;
+                    heavy = bytes + size > extent.bytes;
                     break 'records;
                 }
                 if size > WINDOW_BYTES {
@@ -3279,7 +3764,7 @@ impl Store {
                 && newest == Some(cursor)
             {
                 self.forward = Some((cursor.0, cursor.1 + 1));
-                return self.window_reusing(previous);
+                return self.window_within(previous, extent);
             }
             if self.forward.is_none()
                 && let Some(cursor) = self.first
@@ -3287,7 +3772,7 @@ impl Store {
                 && self.end == Some((cursor.0, cursor.1 + 1))
             {
                 self.end = Some(cursor);
-                return self.window_reusing(previous);
+                return self.window_within(previous, extent);
             }
         }
         // A slide keeps half of what was displayed. When the history past
@@ -3302,7 +3787,7 @@ impl Store {
                         && self.end != Some((from.0, from.1 + 1)) =>
                 {
                     self.end = Some((from.0, from.1 + 1));
-                    return self.window_reusing(previous);
+                    return self.window_within(previous, extent);
                 }
                 Some(Slide::Later { from })
                     if self.forward.is_some()
@@ -3310,7 +3795,7 @@ impl Store {
                         && self.forward != Some(from) =>
                 {
                     self.forward = Some(from);
-                    return self.window_reusing(previous);
+                    return self.window_within(previous, extent);
                 }
                 _ => {}
             }
@@ -3323,13 +3808,13 @@ impl Store {
             && first.is_some_and(|first| first > from)
         {
             self.forward = Some(from);
-            return self.window_reusing(previous);
+            return self.window_within(previous, extent);
         }
         // A deleted tail can leave a forward window beyond every remaining
         // row. Recover the newest page before publishing an empty transcript.
         if items.is_empty() && self.forward.is_some() && self.item_count != 0 {
             self.latest();
-            return self.window_reusing(previous);
+            return self.window_within(previous, extent);
         }
         if self.forward.is_none() {
             items.reverse();
@@ -3339,7 +3824,7 @@ impl Store {
         // The UI measures the kept halves around the item at the same index
         // of the window (`scroll::Pivot`), so the two must agree.
         self.middle = cursors.get(cursors.len() / 2).copied();
-        self.room = !full && items.len() < WINDOW_ITEMS && self.forward.is_none();
+        self.room = !full && items.len() < extent.rows && self.forward.is_none();
         self.cached_earlier = match first {
             Some((ordinal, part)) => {
                 part > 0
@@ -3433,10 +3918,14 @@ impl Store {
         self.presented_cursors = cursors;
         previous.clear();
         self.dirty = false;
+        if std::mem::take(&mut self.seeking) {
+            self.settles_until = Some(std::time::Instant::now() + SEEK_SETTLES);
+        }
         self.paging = false;
         self.slide = None;
         self.changed = Some(Default::default());
         Ok(Window {
+            full: heavy || items.len() >= extent.most,
             items,
             changes,
             has_earlier: self.cached_earlier || self.provider_earlier,
@@ -3445,6 +3934,9 @@ impl Store {
         })
     }
 }
+/// Marks display text that was trimmed to stay within its cache budget.
+const SHORTENED: &str = "… (shortened)";
+
 /// Bounds the identity fields a provider can make arbitrarily large so an
 /// oversized item is shortened rather than lost. What lives in a vector
 /// shares one budget and the vector is cut where that budget runs out: a
@@ -3458,8 +3950,8 @@ fn shrink(content: &mut ItemContent) {
             working_directory,
             ..
         } => {
-            clamp(label, NAME_BYTES);
-            clamp(command, NAME_BYTES);
+            shorten(label, NAME_BYTES);
+            shorten(command, NAME_BYTES);
             clamp(working_directory, NAME_BYTES);
         }
         // The patches are already chunks, so the paths are all there is to
@@ -3486,21 +3978,21 @@ fn shrink(content: &mut ItemContent) {
             changes.truncate(kept);
         }
         ItemContent::WebSearch { query, results } => {
-            clamp(query, NAME_BYTES);
+            shorten(query, NAME_BYTES);
             let mut budget = BULK_BYTES;
             results.retain_mut(|result| {
-                clamp(&mut result.title, NAME_BYTES);
+                shorten(&mut result.title, NAME_BYTES);
                 clamp(&mut result.url, NAME_BYTES);
                 let spent = result.title.len() + result.url.len() + ELEMENT_BYTES;
                 let Some(room) = budget.checked_sub(spent) else {
                     return false;
                 };
-                clamp(&mut result.snippet, room);
+                shorten(&mut result.snippet, room);
                 budget = room - result.snippet.len();
                 true
             });
         }
-        ItemContent::Tool { name, .. } => clamp(name, NAME_BYTES),
+        ItemContent::Tool { name, .. } => shorten(name, NAME_BYTES),
         ItemContent::Delivery {
             from,
             sender,
@@ -3509,12 +4001,25 @@ fn shrink(content: &mut ItemContent) {
         } => {
             clamp(from, NAME_BYTES);
             clamp(sender, NAME_BYTES);
-            clamp(summary, NAME_BYTES);
+            shorten(summary, NAME_BYTES);
         }
         // Prose and attachments keep nothing but their role and ID here; their
         // text was already taken out into chunks.
         ItemContent::Text { .. } | ItemContent::Image { .. } => {}
     }
+}
+/// Truncates display text to at most `limit` bytes without splitting a UTF-8
+/// sequence, ending with [`SHORTENED`] when trimmed and `limit` has room.
+fn shorten(text: &mut String, limit: usize) {
+    if text.len() <= limit {
+        return;
+    }
+    let Some(keep) = limit.checked_sub(SHORTENED.len()) else {
+        clamp(text, limit);
+        return;
+    };
+    clamp(text, keep);
+    text.push_str(SHORTENED);
 }
 /// Truncates to at most `limit` bytes without splitting a UTF-8 sequence.
 fn clamp(text: &mut String, limit: usize) {
@@ -3526,6 +4031,39 @@ fn clamp(text: &mut String, limit: usize) {
         end -= 1;
     }
     text.truncate(end);
+}
+/// Bounded, deterministic ID for the inline notice that replaces an item whose
+/// identity metadata still exceeds [`METADATA_LIMIT`] after [`shrink`].
+fn uncached_notice_id(id: &str) -> String {
+    format!("cagents-uncached:{}", sha256_hex(id.as_bytes()))
+}
+/// Plain-language transcript notice placed where an uncacheable item was,
+/// instead of failing the conversation.
+fn uncached_notice(id: String, original: &Item) -> Item {
+    let summary = match &original.content {
+        ItemContent::Command { .. } | ItemContent::Tool { .. } => {
+            "A tool call here was too large to show"
+        }
+        ItemContent::Changes { .. } => "An edit here was too large to show",
+        ItemContent::WebSearch { .. } => "A web search here was too large to show",
+        ItemContent::Image { .. } => "An image here was too large to show",
+        ItemContent::Text { .. } | ItemContent::Delivery { .. } => {
+            "A message here was too large to show"
+        }
+    };
+    Item {
+        id,
+        role: Role::System,
+        content: ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: summary.into(),
+            body: String::new(),
+        },
+        started_at: original.started_at,
+        at: original.at,
+    }
 }
 /// A caching shortfall degrades presentation; it never terminates the provider.
 fn nonfatal(message: String) -> Event {

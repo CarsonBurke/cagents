@@ -5,7 +5,10 @@
 //! names the revision it was made from, so that of the daemon, about to ask a
 //! conversation to go on, and the person, who ends its work, only one wins.
 
-use super::{Cause, Registry};
+use super::{
+    Cause, Registry,
+    records::{over_stored, readable},
+};
 use crate::{
     account::AccountId,
     agent_execution::Lineage,
@@ -13,7 +16,7 @@ use crate::{
     model::{RunId, TerminalId},
     update::in_flight::ResumePoint,
 };
-use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,6 +83,9 @@ pub(in crate::host) struct WaitsFor {
     pub until_ms: Option<u64>,
     /// When the accounts were last known to be out.
     pub seen_ms: u64,
+    /// The accounts its saved history can't go to, whatever room they have.
+    #[serde(default)]
+    pub closed: Vec<AccountId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,7 +122,7 @@ pub(in crate::host) struct LimitWait {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::host) struct AutomationWait {
     pub cause: Cause,
-    /// When a provider without capacity is asked again.
+    /// When a provider without capacity, or out of reach, is asked again.
     pub again_ms: Option<u64>,
 }
 
@@ -152,6 +158,13 @@ impl LimitWait {
             .is_none_or(|automation| automation.cause == Cause::Usage)
     }
 
+    /// Whether it goes on under its own account whatever the others have left,
+    /// as what stopped it would stop it under any.
+    pub(in crate::host) fn stays_on_account(&self) -> bool {
+        self.automation
+            .is_some_and(|automation| automation.cause == Cause::Connection)
+    }
+
     /// When the conversation can go on, as far as that is known.
     pub(in crate::host) fn until_ms(&self) -> Option<u64> {
         self.waits_for.as_ref()?.until_ms
@@ -183,26 +196,32 @@ fn decode((revision, record): (u64, String)) -> Result<LimitWait, String> {
     Ok(LimitWait { revision, ..wait })
 }
 
+fn read(db: &Connection, lineage: Lineage) -> Result<Option<LimitWait>, String> {
+    db.prepare_cached("SELECT revision, record FROM chat_limit_waits WHERE lineage = ?1")
+        .and_then(|mut statement| {
+            statement
+                .query_row([lineage.to_string()], columns)
+                .optional()
+        })
+        .map_err(sql)?
+        .map(decode)
+        .transpose()
+}
+
 impl Registry {
     /// Every stopped conversation, the one that can go on first first.
     pub(in crate::host) fn limit_waits(&self) -> Result<Vec<LimitWait>, String> {
         let rows = self
             .db
-            .prepare_cached("SELECT revision, record FROM chat_limit_waits")
+            .prepare_cached("SELECT revision, record, lineage FROM chat_limit_waits")
             .map_err(sql)?
-            .query_map([], columns)
+            .query_map([], |row| Ok((row.get::<_, String>(2)?, columns(row)?)))
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(sql)?;
         // One this daemon can't read must not keep the others from going on.
         let mut waits: Vec<_> = rows
             .into_iter()
-            .filter_map(|row| match decode(row) {
-                Ok(wait) => Some(wait),
-                Err(error) => {
-                    tracing::warn!(%error, "cannot read how a limited conversation goes on");
-                    None
-                }
-            })
+            .filter_map(|(lineage, row)| readable("chat_limit_waits", &lineage, decode(row)))
             .collect();
         waits.sort_by_key(|wait| (wait.until_ms().unwrap_or(0), wait.stopped_ms, wait.lineage));
         Ok(waits)
@@ -221,16 +240,7 @@ impl Registry {
         &self,
         lineage: Lineage,
     ) -> Result<Option<LimitWait>, String> {
-        self.db
-            .prepare_cached("SELECT revision, record FROM chat_limit_waits WHERE lineage = ?1")
-            .and_then(|mut statement| {
-                statement
-                    .query_row([lineage.to_string()], columns)
-                    .optional()
-            })
-            .map_err(sql)?
-            .map(decode)
-            .transpose()
+        read(&self.db, lineage)
     }
 
     /// The row of the conversation `chat` belongs to.
@@ -241,7 +251,8 @@ impl Registry {
         self.limit_wait(self.session_lineage(chat)?.unwrap_or(Lineage(chat)))
     }
 
-    /// Follows a new stop, in place of whatever the conversation had.
+    /// Follows a new stop, in place of whatever the conversation had. Fails
+    /// where that can't be read, rather than lose what a later release saved.
     pub(in crate::host) fn follow_limit_stop(
         &mut self,
         mut wait: LimitWait,
@@ -252,6 +263,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
+        read(&tx, wait.lineage)?;
         wait.revision = tx
             .query_row(
                 "INSERT INTO chat_limit_waits(lineage, revision, record) VALUES (?1, 1, ?2)
@@ -278,12 +290,18 @@ impl Registry {
         &mut self,
         wait: &mut LimitWait,
     ) -> Result<bool, String> {
+        let record = over_stored(
+            &self.db,
+            "SELECT record FROM chat_limit_waits WHERE lineage = ?1",
+            wait.lineage,
+            wait,
+        )?;
         let changed = self
             .db
             .execute(
                 "UPDATE chat_limit_waits SET revision = revision + 1, record = ?3
                  WHERE lineage = ?1 AND revision = ?2",
-                params![wait.lineage.to_string(), wait.revision, encode(wait)?],
+                params![wait.lineage.to_string(), wait.revision, record],
             )
             .map_err(sql)?
             > 0;

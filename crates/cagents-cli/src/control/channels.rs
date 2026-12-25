@@ -1,6 +1,6 @@
 use super::*;
 use cagents::{
-    model::{CardId, CardKind},
+    model::{CardId, CardKind, id_prefix},
     terminal_ipc::named::RemoveAgentName,
     workspace_model::{
         PaneDestination, PaneMove,
@@ -64,16 +64,14 @@ fn current_agent_pane(agent: &cagents::agent_execution::Agent, pane: &Pane) -> b
             }))
 }
 
-fn find_pane<'a>(
+/// The open agent `target` names, if it names one.
+fn requested_agent<'a>(
     model: &'a WorkspaceModel,
     target: &str,
-) -> Result<(&'a View, &'a Pane), AppError> {
+) -> Result<Option<&'a cagents::agent_execution::Agent>, AppError> {
     let target = target.trim().to_ascii_lowercase();
     if target.is_empty() {
-        return Err(AppError::new(
-            "not_found",
-            "A pane or agent handle is empty",
-        ));
+        return Ok(None);
     }
     let open = model
         .agents
@@ -96,20 +94,40 @@ fn find_pane<'a>(
         named
     } else if !exact.is_empty() {
         exact
-    } else {
+    } else if let Some(prefix) = id_prefix(&target) {
         open.into_iter()
-            .filter(|agent| agent.id.to_string().starts_with(&target))
+            .filter(|agent| agent.id.to_string().starts_with(&prefix))
             .collect()
+    } else {
+        Vec::new()
     };
     if agents.len() > 1 {
         return Err(AppError::new(
             "ambiguous",
-            "The agent handle is ambiguous; use its full ID",
+            format!(
+                "{target:?} matches agents {}; use one of those IDs",
+                agents
+                    .iter()
+                    .map(|agent| agent.id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         ));
+    }
+    Ok(agents.first().copied())
+}
+
+fn find_pane<'a>(
+    model: &'a WorkspaceModel,
+    target: &str,
+) -> Result<(&'a View, &'a Pane), AppError> {
+    let target = target.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return Err(AppError::new("not_found", "Name a pane, session or agent"));
     }
     // An agent spelling identifies only its authenticated canonical display.
     // A replaced or absent canonical card must not redirect it to a console.
-    let requested_agent = agents.first().copied();
+    let requested_agent = requested_agent(model, &target)?;
     let target = target.as_str();
     let mut matches = model.views.iter().flat_map(|view| {
         view.panes.iter().filter_map(move |pane| {
@@ -123,16 +141,42 @@ fn find_pane<'a>(
             matches.then_some((view, pane))
         })
     });
-    let found = matches
-        .next()
-        .ok_or_else(|| AppError::new("not_found", format!("No shared pane matches {target:?}")))?;
-    if matches.next().is_some() {
+    let found = matches.next().ok_or_else(|| {
+        AppError::new(
+            "not_found",
+            format!(
+                "No open pane matches {target:?}; `{} ls --all` lists the sessions",
+                format::program()
+            ),
+        )
+    })?;
+    if let Some((_, another)) = matches.next() {
         return Err(AppError::new(
             "ambiguous",
-            "More than one pane matches; use the pane's full ID",
+            format!(
+                "{target:?} is in more than one pane, such as {} and {}; use one of those IDs",
+                found.1.id, another.id
+            ),
         ));
     }
     Ok(found)
+}
+
+/// The pane `target` names, as [`find_pane`] finds it or by the start of its
+/// session's ID, as `sessions` prints it.
+fn open_pane(
+    client: &mut ControlClient,
+    model: &WorkspaceModel,
+    target: &str,
+) -> Result<CardId, AppError> {
+    let found = match find_pane(model, target) {
+        Err(error) if error.kind == "not_found" => {
+            let session = live_session(client, model, target)?.ok_or(error)?;
+            find_pane(model, &session.to_string())
+        }
+        found => found,
+    };
+    found.map(|(_, pane)| pane.id)
 }
 
 /// Moves the named pane, or with no name the calling agent session's own,
@@ -150,11 +194,8 @@ pub(super) fn move_pane(
                 Ok((_, pane)) => Some(pane.id),
                 // A session no saved pane shows, or one named by the prefix
                 // `sessions` prints: the daemon moves its pane or gives it one.
-                Err(error) if error.kind == "not_found" && !target.trim().is_empty() => {
-                    let session = match live_chat(client, target)? {
-                        None => live_terminal(client, target)?.ok_or(error)?,
-                        Some(session) => session,
-                    };
+                Err(error) if error.kind == "not_found" => {
+                    let session = live_session(client, &model, target)?.ok_or(error)?;
                     Some(CardId::from_uuid(session.as_uuid()))
                 }
                 Err(error) => return Err(error),
@@ -165,7 +206,10 @@ pub(super) fn move_pane(
     let moved = client.move_pane(pane, to).map_err(|error| match error {
         ControlError::UnsupportedVersion { .. } => AppError::new(
             "unsupported",
-            "The running background service is older than this command and can't make a channel in another project. Restart cagents to update it, or move the pane with `--to CHANNEL`",
+            format!(
+                "{} Or move the pane to an existing channel with `--to CHANNEL`.",
+                older_service("The running background service is older than this command and can't make a channel in another project.")
+            ),
         ),
         error => refusal(error),
     })?;
@@ -219,7 +263,7 @@ pub(super) fn execute_pane(
             match (agent_name, pane) {
                 (true, Some(pane)) => {
                     let model = client.read_workspace_model().map_err(protocol_error)?;
-                    let pane = find_pane(&model, &pane)?.1.id;
+                    let pane = open_pane(&mut client, &model, &pane)?;
                     remove_agent_name(&mut client, RemoveAgentName::Pane(pane))
                 }
                 (_, pane) => rename_pane(&mut client, pane.as_deref(), &name.unwrap_or_default()),
@@ -234,9 +278,9 @@ pub(super) fn execute_pane(
         } => {
             let mut client = context.connect(true)?;
             let model = client.read_workspace_model().map_err(protocol_error)?;
-            let id = |handle: &str| find_pane(&model, handle).map(|(_, pane)| pane.id);
+            let mut id = |handle: &str| open_pane(&mut client, &model, handle);
             let own = pane.is_none();
-            let pane = pane.as_deref().map(id).transpose()?;
+            let pane = pane.as_deref().map(&mut id).transpose()?;
             let place = place(before, after, first)
                 .map(|anchor| id(&anchor))
                 .transpose()?;
@@ -248,7 +292,7 @@ pub(super) fn execute_pane(
             let pane = match pane {
                 Some(handle) => {
                     let model = client.read_workspace_model().map_err(protocol_error)?;
-                    Some(find_pane(&model, &handle)?.1.id)
+                    Some(open_pane(&mut client, &model, &handle)?)
                 }
                 None => None,
             };
@@ -270,6 +314,9 @@ pub(super) fn execute_pane(
                 )
             })?;
             let mut client = context.connect(true)?;
+            let channel = channel
+                .map(|channel| channel_id(&mut client, channel))
+                .transpose()?;
             open_file(&mut client, &here, target, channel)
         }
     }
@@ -307,7 +354,7 @@ pub(super) fn arrange(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
+                older_service("The running background service is older than this command."),
             )
         })?;
     let human = arranged_line(&arranged, kind, own, width);
@@ -384,7 +431,7 @@ pub(super) fn remove_agent_name(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
+                older_service("The running background service is older than this command."),
             )
         })?;
     let (command, which) = match target {
@@ -411,8 +458,9 @@ pub(super) fn remove_agent_name(
     })
 }
 
-/// Opens `target`, read from `here`, in an editor pane beside the calling
-/// session's own, or in `channel`.
+/// Opens `target`, read from `here`, in an editor pane in `channel`, or else
+/// in the calling session's own, which the answer names: it needn't show a
+/// pane of the session.
 fn open_file(
     client: &mut ControlClient,
     here: &std::path::Path,
@@ -429,18 +477,15 @@ fn open_file(
         .map_err(versioned_refusal)?;
     let file = opened.path.display();
     let at = line.map_or_else(String::new, |line| format!(" at line {line}"));
+    let channel = channel_name(&opened.channel);
     let human = if opened.opened {
-        let place = match channel {
-            None => "right of your pane".to_owned(),
-            Some(_) => format!("in channel {}", channel_name(&opened.channel)),
-        };
-        format!("Opened {file}{at} in a pane {place}.")
+        format!("Opened {file}{at} in a pane in channel {channel}.")
     } else if let Some(line) = line {
         format!(
-            "{file} was already open there; it goes to line {line} unless the user is typing in it."
+            "{file} was already open in channel {channel}; it goes to line {line} unless the user is typing in it."
         )
     } else {
-        format!("{file} was already open there.")
+        format!("{file} was already open in channel {channel}.")
     };
     Ok(CommandOutput {
         command: "pane.open",
@@ -476,7 +521,7 @@ fn rename_pane(
     let pane = match target {
         Some(target) => {
             let model = client.read_workspace_model().map_err(protocol_error)?;
-            Some(find_pane(&model, target)?.1.id)
+            Some(open_pane(client, &model, target)?)
         }
         None => None,
     };
@@ -600,61 +645,199 @@ fn versioned_refusal(error: ControlError) -> AppError {
     match error {
         ControlError::UnsupportedVersion { .. } => AppError::new(
             "unsupported",
-            "The running background service is older than this command. Restart cagents to update it",
+            older_service("The running background service is older than this command."),
         ),
         error => refusal(error),
     }
 }
 
-/// The live conversation `target` names by its full ID or by a prefix
+/// Whether `target`, which no pane matches, may be the start of a session's
+/// ID. An agent's name or ID never is, even when that agent has no pane: it
+/// must not reach another session.
+fn may_name_a_session(model: &WorkspaceModel, target: &str) -> Result<bool, AppError> {
+    Ok(starts_an_id(target.trim()) && requested_agent(model, target)?.is_none())
+}
+
+/// The live chat or terminal `target` names by its full ID or by a prefix
 /// shared with no other, as `sessions` prints it.
-fn live_chat(client: &mut ControlClient, target: &str) -> Result<Option<TerminalId>, AppError> {
-    let target = target.trim().to_ascii_lowercase();
+fn live_session(
+    client: &mut ControlClient,
+    model: &WorkspaceModel,
+    target: &str,
+) -> Result<Option<TerminalId>, AppError> {
+    if !may_name_a_session(model, target)? {
+        return Ok(None);
+    }
     let directory =
         super::sessions::read_with(client, cagents::agent_execution::directory::Scope::All)?;
-    let mut found = directory
+    let chats = directory
         .caller
         .iter()
         .chain(&directory.sessions)
         .map(|member| &member.session)
-        .filter(|entry| {
-            entry.surface == cagents::agent_execution::directory::Surface::Chat
-                && entry.id.to_string().starts_with(&target)
-        })
+        .filter(|entry| entry.surface == cagents::agent_execution::directory::Surface::Chat)
         .map(|entry| entry.id);
-    let session = found.next();
-    if found.next().is_some() {
-        return Err(AppError::new(
-            "ambiguous",
-            "More than one chat starts with that; use more of its ID",
-        ));
-    }
-    Ok(session)
+    let terminals = client.list().map_err(protocol_error)?;
+    let terminals = terminals.into_iter().map(|terminal| terminal.session.id);
+    only_id(chats.chain(terminals), target, "session")
 }
 
 /// The running terminal `target` names by its full ID or by a prefix shared
 /// with no other, such as one `cagents terminal spawn` started.
 fn live_terminal(client: &mut ControlClient, target: &str) -> Result<Option<TerminalId>, AppError> {
-    let target = target.trim().to_ascii_lowercase();
-    // Only what can start an ID, and no shorter than a listing's handles, so
-    // a name or a stray letter finds nothing.
-    if target.len() < 4 || !target.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+    // Only what can start an ID, so a name or a stray letter finds nothing.
+    if !starts_an_id(target.trim()) {
         return Ok(None);
     }
-    let mut found = client
-        .list()
-        .map_err(protocol_error)?
-        .into_iter()
-        .map(|terminal| terminal.session.id)
-        .filter(|id| id.to_string().starts_with(&target));
-    let terminal = found.next();
-    if found.next().is_some() {
-        return Err(AppError::new(
-            "ambiguous",
-            "More than one terminal starts with that; use more of its ID",
-        ));
+    let terminals = client.list().map_err(protocol_error)?;
+    only_id(
+        terminals.into_iter().map(|terminal| terminal.session.id),
+        target,
+        "terminal",
+    )
+}
+
+/// The one ID among `ids` that starts with `target`; `what` they identify.
+fn only_id(
+    ids: impl Iterator<Item = TerminalId>,
+    target: &str,
+    what: &str,
+) -> Result<Option<TerminalId>, AppError> {
+    let target = target.trim().to_ascii_lowercase();
+    let mut found: Vec<TerminalId> = Vec::new();
+    for id in ids {
+        if id.to_string().starts_with(&target) && !found.contains(&id) {
+            found.push(id);
+        }
     }
-    Ok(terminal)
+    match found.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(Some(*id)),
+        several => Err(AppError::new(
+            "ambiguous",
+            format!(
+                "More than one {what}'s ID starts with {target:?}; use more of one: {}",
+                several
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
+}
+
+/// The terminal `handle` names. A whole ID is taken as it is; only the start
+/// of one is looked up.
+pub(super) fn terminal_id(
+    client: &mut ControlClient,
+    handle: Handle<TerminalId>,
+) -> Result<TerminalId, AppError> {
+    match handle {
+        Handle::Id(id) => Ok(id),
+        Handle::Named(target) => live_terminal(client, &target)?.ok_or_else(|| {
+            AppError::new(
+                "not_found",
+                format!(
+                    "No terminal's ID starts with {target:?}; `{} terminal list --all` lists them",
+                    super::format::program()
+                ),
+            )
+        }),
+    }
+}
+
+/// The channel `handle` names. A whole ID is taken as it is; anything else is
+/// looked up in the shared model.
+pub(super) fn channel_id(
+    client: &mut ControlClient,
+    handle: Handle<ChannelId>,
+) -> Result<ChannelId, AppError> {
+    let model = match &handle {
+        Handle::Id(_) => None,
+        Handle::Named(_) => Some(client.read_workspace_model().map_err(protocol_error)?),
+    };
+    channel_in(model.as_ref(), handle)
+}
+
+/// The channel `handle` names, with its record from the shared model when it is
+/// open there. A whole ID absent from the model still returns its ID so a keyed
+/// retry or the daemon itself can judge it.
+pub(super) fn channel_with_record(
+    client: &mut ControlClient,
+    handle: Handle<ChannelId>,
+) -> Result<(ChannelId, Option<ModelChannel>), AppError> {
+    let model = client.read_workspace_model().map_err(protocol_error)?;
+    let id = channel_in(Some(&model), handle)?;
+    let channel = model.channel(id).cloned();
+    Ok((id, channel))
+}
+
+/// The channel `handle` names among those of `model`: the only one with that
+/// title, or else the only one whose ID starts so.
+pub(super) fn channel_in(
+    model: Option<&WorkspaceModel>,
+    handle: Handle<ChannelId>,
+) -> Result<ChannelId, AppError> {
+    let named = match handle {
+        Handle::Id(id) => return Ok(id),
+        Handle::Named(named) => named,
+    };
+    let channels = || model.into_iter().flat_map(|model| &model.channels);
+    let title = named.to_lowercase();
+    // Listings leave an automation's own channels out, so their titles can't
+    // be what the caller read.
+    let mut found: Vec<_> = channels()
+        .filter(|channel| {
+            !title.is_empty() && !channel.internal && channel.title.trim().to_lowercase() == title
+        })
+        .collect();
+    if found.is_empty() && starts_an_id(&title) {
+        found = channels()
+            .filter(|channel| channel.id.to_string().starts_with(&title))
+            .collect();
+    }
+    match found.as_slice() {
+        [channel] => Ok(channel.id),
+        [] => Err(AppError::new(
+            "not_found",
+            format!(
+                "No channel has the title {named:?} or an ID that starts so; `{} channel list` lists them",
+                super::format::program()
+            ),
+        )),
+        several => Err(AppError::new(
+            "ambiguous",
+            format!(
+                "{named:?} fits more than one channel; name one by its ID: {}",
+                several
+                    .iter()
+                    .map(|channel| {
+                        format!(
+                            "{} {:?} in {}",
+                            channel.id,
+                            channel.title,
+                            super::format::project_location(&channel.repository)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
+}
+
+/// The channel `--channel` scopes a listing or a resume to: the caller's own
+/// when it is given without one.
+pub(super) fn named_scope(channel: &str) -> Result<Option<ChannelId>, AppError> {
+    if channel.is_empty() {
+        return Ok(None);
+    }
+    let Ok(handle) = channel.parse::<Handle<ChannelId>>();
+    match handle {
+        Handle::Id(id) => Ok(Some(id)),
+        named => channel_id(&mut super::control_daemon_client()?, named).map(Some),
+    }
 }
 
 /// One line saying where a session that no saved pane showed now does.
@@ -857,7 +1040,7 @@ mod tests {
             ])
             .unwrap();
             assert!(
-                matches!(cli.command, TopCommand::Channel { command: ChannelCommand::Move { target: Some(asked), to: Some(destination), new: None, project: None } } if asked == target && destination == to)
+                matches!(cli.command, TopCommand::Channel { command: ChannelCommand::Move { target: Some(asked), to: Some(destination), new: None, project: None } } if asked == target && destination == Handle::Id(to))
             );
             assert_eq!(find_pane(&model, &target).unwrap().1, &pane);
         }
@@ -933,6 +1116,41 @@ mod tests {
     }
 
     #[test]
+    fn a_session_prefix_never_stands_in_for_an_agent() {
+        let (mut model, _, _) = fixture();
+        model.agents[0].id = "1a2b3c4d-0000-4000-8000-000000000001".parse().unwrap();
+        // The agent's main pane is gone, so nothing it is called finds a pane.
+        model.views[0].panes.clear();
+        for target in ["worker", "1a2b3c4d", " 1A2B "] {
+            assert_eq!(find_pane(&model, target).unwrap_err().kind, "not_found");
+            assert!(!may_name_a_session(&model, target).unwrap(), "{target}");
+        }
+        // Even a name that reads like the start of an ID.
+        model.agents[0].name = Some("beef".into());
+        assert!(!may_name_a_session(&model, "beef").unwrap());
+        // Too short, or no ID at all.
+        for target in ["", " ", "b", "9f8", "absent"] {
+            assert!(!may_name_a_session(&model, target).unwrap(), "{target}");
+        }
+        for target in ["9f8e", "9f8e7d6c", "9F8E7D6C-0000-4000-8000-000000000003"] {
+            assert!(may_name_a_session(&model, target).unwrap(), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_session_prefix_has_to_fit_one_session() {
+        let first: TerminalId = "9f8e7d6c-0000-4000-8000-000000000003".parse().unwrap();
+        let second: TerminalId = "9f8e1111-0000-4000-8000-000000000004".parse().unwrap();
+        let find = |target| only_id([first, second, first].into_iter(), target, "session");
+        assert_eq!(find(" 9F8E7D6C ").unwrap(), Some(first));
+        assert_eq!(find("9f8effff").unwrap(), None);
+        let several = find("9f8e").unwrap_err();
+        assert_eq!(several.kind, "ambiguous");
+        assert!(several.message.contains(&first.to_string()));
+        assert!(several.message.contains(&second.to_string()));
+    }
+
+    #[test]
     fn agent_handles_require_unique_prefixes_and_prefer_exact_names() {
         let (mut model, mut pane, _) = fixture();
         model.agents[0].id = "1a2b3c4d-0000-4000-8000-000000000001".parse().unwrap();
@@ -960,13 +1178,15 @@ mod tests {
                 .1,
             &pane
         );
-        for missing in ["1a2bffff", "0000-4000-8000", "work", " "] {
+        for missing in ["1a2bffff", "0000-4000-8000", "work", " ", "1a2", "1"] {
             assert_eq!(find_pane(&model, missing).unwrap_err().kind, "not_found");
         }
         model.agents[1].name = Some("1a2b".into());
         assert_eq!(find_pane(&model, "1a2b").unwrap().1, &other_pane);
         model.agents[1].closed = true;
         assert_eq!(find_pane(&model, "1a2b").unwrap().1, &pane);
+        // One open agent's ID starts with it, but nothing is named that.
+        assert_eq!(find_pane(&model, "1a2").unwrap_err().kind, "not_found");
     }
 
     #[test]
@@ -1173,7 +1393,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            TopCommand::Channel { command: ChannelCommand::Rename { name: Some(name), channel: Some(id), clear: false, agent_name: false } } if name == "Release" && id == channel
+            TopCommand::Channel { command: ChannelCommand::Rename { name: Some(name), channel: Some(id), clear: false, agent_name: false } } if name == "Release" && id == Handle::Id(channel)
         ));
         assert!(parse(&["channel", "rename"]).is_err());
         // The person removes an agent's name only with a clear and a target.
@@ -1193,7 +1413,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            TopCommand::Channel { command: ChannelCommand::Rename { name: None, channel: Some(id), clear: true, agent_name: true } } if id == channel
+            TopCommand::Channel { command: ChannelCommand::Rename { name: None, channel: Some(id), clear: true, agent_name: true } } if id == Handle::Id(channel)
         ));
         assert!(parse(&["pane", "rename", "--agent-name", "--pane", "abc"]).is_err());
         assert!(parse(&["pane", "rename", "--clear", "--agent-name"]).is_err());
@@ -1527,27 +1747,28 @@ mod tests {
         assert_eq!(error.kind, "protocol");
         assert_eq!(error.details.unwrap()["retryable"], true);
 
-        // Neither a pane nor a live session: the model and the session list
-        // are read, and nothing moves.
-        let (model, _, to) = fixture();
-        let (mut client, server) = serve(
-            move |request| match request {
-                ClientRequest::ReadWorkspaceModel => ServerMessage::Response {
-                    response: ServerResponse::WorkspaceModel {
-                        model: model.clone(),
+        // Neither a pane's name nor enough of an ID: no session is looked for
+        // by it, and nothing moves.
+        for handle in ["absent", "1a2"] {
+            let (model, _, to) = fixture();
+            let (mut client, server) = serve(
+                move |request| match request {
+                    ClientRequest::ReadWorkspaceModel => ServerMessage::Response {
+                        response: ServerResponse::WorkspaceModel {
+                            model: model.clone(),
+                        },
                     },
+                    other => panic!("{handle} is taken for an ID: {other:?}"),
                 },
-                ClientRequest::Agent { .. } => sessions_reply(vec![]),
-                other => panic!("an unknown handle sends no move: {other:?}"),
-            },
-            2,
-        );
-        let error = move_pane(&mut client, Some("absent"), PaneDestination::Channel(to))
-            .err()
-            .unwrap();
-        drop(client);
-        server.join().unwrap();
-        assert_eq!(error.kind, "not_found");
+                1,
+            );
+            let error = move_pane(&mut client, Some(handle), PaneDestination::Channel(to))
+                .err()
+                .unwrap();
+            drop(client);
+            server.join().unwrap();
+            assert_eq!(error.kind, "not_found");
+        }
 
         // Nor does a terminal that has gone.
         let (model, _, to) = fixture();
@@ -1678,6 +1899,12 @@ mod tests {
                     ClientRequest::Agent { .. } => {
                         sessions_reply(vec![super::super::sessions::tests::live(entry.clone())])
                     }
+                    ClientRequest::ListPage { after: None } => ServerMessage::Response {
+                        response: ServerResponse::ListedPage {
+                            terminals: Vec::new(),
+                            complete: true,
+                        },
+                    },
                     ClientRequest::MovePane {
                         pane, destination, ..
                     } => {
@@ -1722,7 +1949,7 @@ mod tests {
                     }
                     other => panic!("unexpected request {other:?}"),
                 },
-                3,
+                4,
             );
             let output =
                 move_pane(&mut client, Some(&target), PaneDestination::Channel(to)).unwrap();
@@ -1819,7 +2046,7 @@ mod tests {
         let channel = ChannelId::new();
         assert_eq!(
             target(&["pane", "open", "a.rs:3", "--channel", &channel.to_string()]),
-            ("a.rs".into(), Some(3), Some(channel))
+            ("a.rs".into(), Some(3), Some(Handle::Id(channel)))
         );
         assert!(parse(&["pane", "open"]).is_err());
         assert!(parse(&["pane", "open", ""]).is_err());
@@ -1857,7 +2084,7 @@ mod tests {
         assert_eq!(output.command, "pane.open");
         assert_eq!(
             output.human,
-            "Opened src/lib.rs at line 120 in a pane right of your pane."
+            format!("Opened src/lib.rs at line 120 in a pane in channel \"channel\" ({to}).")
         );
         assert_eq!(output.data["opened"], json!(true));
         assert_eq!(output.data["line"], json!(120));
@@ -1880,7 +2107,9 @@ mod tests {
         server.join().unwrap();
         assert_eq!(
             output.human,
-            "src/lib.rs was already open there; it goes to line 120 unless the user is typing in it."
+            format!(
+                "src/lib.rs was already open in channel \"channel\" ({to}); it goes to line 120 unless the user is typing in it."
+            )
         );
 
         let served = model.clone();
@@ -1971,13 +2200,13 @@ mod tests {
         assert!(matches!(
             cli.command,
             TopCommand::Channel { command: ChannelCommand::Order { channel: None, before: Some(before), .. } }
-                if before == channel
+                if before == Handle::Id(channel)
         ));
         assert!(parse(&["channel", "order", &channel.to_string(), "--first"]).is_err());
         assert!(matches!(
             parse(&["channel", "order", "--channel", &channel.to_string(), "--first"]).unwrap().command,
             TopCommand::Channel { command: ChannelCommand::Order { channel: Some(named), first: true, .. } }
-                if named == channel
+                if named == Handle::Id(channel)
         ));
         assert!(matches!(
             parse(&["project", "order", "/work/a", "--first"])
@@ -2009,7 +2238,9 @@ mod tests {
         };
         assert_eq!(error.kind, "unsupported");
         assert!(
-            error.message.contains("Restart cagents"),
+            error
+                .message
+                .starts_with("The running background service is older than this command."),
             "{}",
             error.message
         );

@@ -110,7 +110,8 @@ fn what_the_permission_reviewer_kept_is_carried_over() {
         legacy.settled,
         vec![Settled {
             session: answered,
-            request: request("fresh"),
+            request_id: "fresh".into(),
+            request: SettledRequest::Whole(Box::new(request("fresh"))),
             at_ms: now - 1_000,
         }]
     );
@@ -487,6 +488,37 @@ fn a_built_in_added_at_a_git_directory_is_not_enabled_without_its_checkout() {
         crate::project_location::NO_MAIN_CHECKOUT
     );
     assert!(!reviewer(&host).enabled);
+}
+
+#[test]
+fn an_automation_saved_at_a_git_directory_is_enabled_only_once_moved_to_the_checkout() {
+    if crate::host::agent_execution::tests::isolated(
+        "host::automations::builtins::tests::an_automation_saved_at_a_git_directory_is_enabled_only_once_moved_to_the_checkout",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, key, checkout) = seeded_at_a_git_directory();
+    // As a submodule's Git directory names its checkout.
+    git(&checkout, &["config", "core.worktree", "../work"]);
+    let added = reviewer(&host);
+    assert_eq!(added.definition.agent.target.directory, key);
+    let refusal = service::enabled(&host, added.id, added.revision, true, true, None).unwrap_err();
+    assert!(
+        refusal.contains(&checkout.display().to_string()),
+        "{refusal}"
+    );
+    assert!(!reviewer(&host).enabled);
+
+    let mut definition = added.definition;
+    definition.agent.target.directory = checkout;
+    let moved = service::edit(&host, added.id, added.revision, definition).unwrap();
+    // Only the person's consent is missing now.
+    assert_eq!(
+        service::enabled(&host, moved.id, moved.revision, true, false, None).unwrap_err(),
+        crate::automations::CONFIRM_ENABLING
+    );
 }
 
 /// An update may have just handed the Permission reviewer's conversation to

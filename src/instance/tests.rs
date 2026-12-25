@@ -338,17 +338,21 @@ fn window_ownership_cannot_combine_different_descriptors() {
 #[test]
 fn opaque_editor_identity_preserves_editors_without_blocking_unrelated_hardened_processes() {
     let process = tempfile::tempdir().unwrap();
-    for (name, editor) in [
-        ("unrelated-daemo", false),
-        ("ceditor", true),
-        ("ceditor-develop", true),
-    ] {
-        fs::write(process.path().join("comm"), format!("{name}\n")).unwrap();
+    let names: [(&[u8], bool); 5] = [
+        (b"unrelated-daemo", false),
+        // Linux cuts a name at 15 bytes, which can split a character.
+        (b"unrelated-da\xe2\x82", false),
+        (b"ceditor\xe2\x82", false),
+        (b"ceditor", true),
+        (b"ceditor-develop", true),
+    ];
+    for (name, editor) in names {
+        fs::write(process.path().join("comm"), [name, b"\n"].concat()).unwrap();
         let result = editor_executable(
             process.path(),
             Err(io::Error::from(io::ErrorKind::PermissionDenied)),
         );
-        assert_eq!(result.is_err(), editor, "{name}");
+        assert_eq!(result.is_err(), editor, "{name:?}");
         if !editor {
             assert!(result.unwrap().is_none());
         }
@@ -410,7 +414,7 @@ fn automatic_cleanup_preserves_older_and_unregistered_independent_editors() {
     assert!(verified_editors_in(runtime.path(), processes.path()).is_err());
 }
 
-fn guard_in(runtime: &Path) -> UiUpdateGuard {
+pub(crate) fn guard_in(runtime: &Path) -> UiUpdateGuard {
     UiUpdateGuard {
         lock: Some(
             owned_lock(
@@ -1104,6 +1108,35 @@ fn update_guard_sees_no_windows_without_mistaking_its_own_fence_for_a_legacy_ui(
 
 #[cfg(target_os = "linux")]
 #[test]
+fn an_update_lets_go_of_the_launch_fence_and_takes_it_back() {
+    let runtime = tempdir().unwrap();
+    let guard = guard_in(runtime.path());
+    let fence = daemon_admission::fence_path_in(runtime.path());
+    let held = || exclusive_lock_is_held(&open_owned_lock(&fence).unwrap()).unwrap();
+
+    let held_meanwhile = guard.while_free(Duration::ZERO, || io::Result::Ok(held()));
+    assert!(!held_meanwhile.unwrap());
+    assert!(held());
+
+    // Somebody opened a window and hasn't let go yet.
+    let open_window = || owned_lock(&fence, libc::LOCK_SH | libc::LOCK_NB).unwrap();
+    let opening = guard.while_free(Duration::ZERO, || io::Result::Ok(open_window()));
+    let error = opening.err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+
+    // Why the update can't go on is what a person wants to know.
+    let mut window = None;
+    let failed = guard.while_free(Duration::ZERO, || {
+        window = Some(open_window());
+        Err::<(), _>(io::Error::other("the new window didn't open"))
+    });
+    let error = failed.err().unwrap();
+    assert_eq!(error.to_string(), "the new window didn't open");
+    drop(window);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn desktop_capture_uses_the_two_verified_window_owners() {
     let runtime = LingeringWindow::runtime();
     let mut guard = guard_in(runtime.path());
@@ -1295,9 +1328,7 @@ fn recovery_guard_relaunch_and_drop_keep_attachment_policy_out_of_ordinary_launc
         // argv or environment policy to inherit.
         launch_window_at(
             &executable,
-            false,
-            Some(PRIMARY_WINDOW),
-            None,
+            PRIMARY_WINDOW,
             WindowRestorePolicy::Ordinary,
             #[cfg(target_os = "linux")]
             None,
@@ -1854,6 +1885,31 @@ fn device_window_relaunch_retains_target_and_missing_identity_fails_closed() {
 }
 
 #[test]
+fn a_running_window_tells_which_device_it_shows() {
+    let runtime = tempdir().unwrap();
+    let lease = |slot: &str| runtime.path().join(slot_lock_name(slot));
+    let slot = crate::device::scoped_window_slot("build-host", "primary");
+    assert_eq!(device_shown_by(&lease("primary")), None);
+    assert_eq!(
+        device_shown_by(&lease(&slot)).as_deref(),
+        Some("another computer"),
+        "a name that can't be read doesn't make it a window of this computer"
+    );
+    owned_lock(
+        &runtime.path().join(device_identity_file_name(&slot)),
+        libc::LOCK_EX,
+    )
+    .unwrap()
+    .file_mut()
+    .write_all(b"build-host")
+    .unwrap();
+    assert_eq!(
+        device_shown_by(&lease(&slot)).as_deref(),
+        Some("build-host")
+    );
+}
+
+#[test]
 fn saved_window_enumeration_retains_inactive_stores_and_refuses_excess() {
     let root = tempdir().unwrap();
     let primary = root.path().join("sessions.sqlite3");
@@ -1937,6 +1993,40 @@ fn update_launch_fence_blocks_new_windows_and_retains_old_version_fence() {
     assert!(WindowLease::acquire_in(runtime.path(), true, None).is_ok());
 }
 
+/// Two running windows, of which the second refuses to be prepared for an
+/// update each time. Each ends with the requests it was sent, up to its
+/// release.
+pub(crate) fn two_windows_one_refusing(
+    runtime: &Path,
+    reason: &'static str,
+) -> Vec<std::thread::JoinHandle<Vec<String>>> {
+    [(PRIMARY_WINDOW, false), ("window-2", true)]
+        .into_iter()
+        .map(|(slot, veto)| {
+            let lease = owned_lock(&runtime.join(slot_lock_name(slot)), libc::LOCK_EX).unwrap();
+            let listener = crate::descriptor::bind(runtime.join(slot_socket_name(slot))).unwrap();
+            std::thread::spawn(move || {
+                let _lease = lease;
+                let mut actions = Vec::<String>::new();
+                while actions
+                    .last()
+                    .is_none_or(|action| action != "update-cancel")
+                {
+                    let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+                    let action = read_capped_line(&stream).unwrap();
+                    if veto && action == "update-prepare" {
+                        writeln!(&stream, "error: {reason}").unwrap();
+                    } else {
+                        writeln!(&stream, "ok").unwrap();
+                    }
+                    actions.push(action);
+                }
+                actions
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn one_window_veto_cancels_every_prepared_window_before_any_close() {
     let runtime = tempdir().unwrap();
@@ -1948,28 +2038,7 @@ fn one_window_veto_cancels_every_prepared_window_before_any_close() {
     )
     .unwrap();
     let legacy = owned_lock(&runtime.path().join(APPLICATION_LOCK_FILE), libc::LOCK_SH).unwrap();
-    let mut workers = Vec::new();
-    for (slot, veto) in [(PRIMARY_WINDOW, false), ("window-2", true)] {
-        let lease = owned_lock(&runtime.path().join(slot_lock_name(slot)), libc::LOCK_EX).unwrap();
-        let listener =
-            crate::descriptor::bind(runtime.path().join(slot_socket_name(slot))).unwrap();
-        workers.push(std::thread::spawn(move || {
-            let _lease = lease;
-            let mut actions = Vec::new();
-            for _ in 0..2 {
-                let (stream, _) = crate::descriptor::accept(&listener).unwrap();
-                let action = read_capped_line(&stream).unwrap();
-                let response = if veto && action == "update-prepare" {
-                    "error: unsaved editor"
-                } else {
-                    "ok"
-                };
-                writeln!(&stream, "{response}").unwrap();
-                actions.push(action);
-            }
-            actions
-        }));
-    }
+    let workers = two_windows_one_refusing(runtime.path(), "unsaved editor");
     let mut guard = UiUpdateGuard {
         lock: Some(lock),
         _legacy_fence: legacy,
@@ -1991,6 +2060,170 @@ fn one_window_veto_cancels_every_prepared_window_before_any_close() {
     for worker in workers {
         assert_eq!(worker.join().unwrap(), ["update-prepare", "update-cancel"]);
     }
+}
+
+#[test]
+fn a_window_that_isnt_ready_is_asked_again_and_one_that_closes_is_left_out() {
+    let runtime = tempdir().unwrap();
+    let lock = owned_lock(
+        &runtime
+            .path()
+            .join(format!("{APPLICATION_LOCK_FILE}.update")),
+        libc::LOCK_EX | libc::LOCK_NB,
+    )
+    .unwrap();
+    let legacy = owned_lock(&runtime.path().join(APPLICATION_LOCK_FILE), libc::LOCK_SH).unwrap();
+    let mut workers = Vec::new();
+    for (slot, answers) in [
+        (PRIMARY_WINDOW, vec!["error: Close the dialog.", "ok", "ok"]),
+        ("window-2", vec!["error: Close the dialog."]),
+    ] {
+        let lease = owned_lock(&runtime.path().join(slot_lock_name(slot)), libc::LOCK_EX).unwrap();
+        let listener =
+            crate::descriptor::bind(runtime.path().join(slot_socket_name(slot))).unwrap();
+        workers.push(std::thread::spawn(move || {
+            let mut actions = Vec::new();
+            for answer in answers {
+                let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+                actions.push(read_capped_line(&stream).unwrap());
+                writeln!(&stream, "{answer}").unwrap();
+            }
+            drop(listener);
+            drop(lease);
+            actions
+        }));
+    }
+    let mut guard = UiUpdateGuard {
+        lock: Some(lock),
+        _legacy_fence: legacy,
+        runtime: runtime.path().into(),
+        prepared: Vec::new(),
+        closed: Vec::new(),
+        close: CloseEvidence::default(),
+        fallback_executable: None,
+        restore_policy: WindowRestorePolicy::Ordinary,
+    };
+    let mut reasons = Vec::new();
+    let slots = guard
+        .prepare_windows_waiting(Duration::from_secs(10), |reason| {
+            reasons.push(reason.to_owned());
+            Ok::<_, io::Error>(())
+        })
+        .unwrap();
+    assert_eq!(slots, [PRIMARY_WINDOW]);
+    assert_eq!(reasons, ["Close the dialog."; 2]);
+    drop(guard);
+    let asked = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        asked[0],
+        ["update-prepare", "update-prepare", "update-cancel"]
+    );
+    assert_eq!(asked[1], ["update-prepare"]);
+}
+
+/// Asked again close to the deadline, a window may have no time left to
+/// answer. What it said before is still why the update can't go on; an answer
+/// that went wrong in another way isn't.
+#[test]
+fn a_window_that_runs_out_of_time_after_refusing_still_says_why() {
+    for hangs_up in [false, true] {
+        let runtime = tempdir().unwrap();
+        let path = runtime.path();
+        let lease = owned_lock(&path.join(slot_lock_name(PRIMARY_WINDOW)), libc::LOCK_EX).unwrap();
+        let listener =
+            crate::descriptor::bind(path.join(slot_socket_name(PRIMARY_WINDOW))).unwrap();
+        let window = std::thread::spawn(move || {
+            let _lease = lease;
+            let mut refused = false;
+            let mut unanswered = Vec::new();
+            loop {
+                let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+                if read_capped_line(&stream).unwrap() == "update-cancel" {
+                    writeln!(&stream, "ok").unwrap();
+                    break;
+                }
+                if !refused {
+                    writeln!(&stream, "error: Close the dialog.").unwrap();
+                    refused = true;
+                } else if !hangs_up {
+                    unanswered.push(stream);
+                }
+            }
+        });
+        let mut guard = guard_in(path);
+        let error = guard
+            .prepare_windows_waiting(Duration::from_secs(2), |_| Ok::<_, io::Error>(()))
+            .unwrap_err();
+        let refusal = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<WindowRefusal>())
+            .map(|refusal| refusal.reason.as_str());
+        assert_eq!(
+            refusal,
+            (!hangs_up).then_some("Close the dialog."),
+            "{error}"
+        );
+        drop(guard);
+        window.join().unwrap();
+    }
+}
+
+/// The windows before it can use up nearly all of the wait.
+#[test]
+fn a_window_first_asked_near_the_deadline_has_time_to_answer() {
+    let runtime = tempdir().unwrap();
+    let path = runtime.path();
+    let windows = [(PRIMARY_WINDOW, 150), ("window-2", 250)].map(|(slot, saves_for)| {
+        let lease = owned_lock(&path.join(slot_lock_name(slot)), libc::LOCK_EX).unwrap();
+        let listener = crate::descriptor::bind(path.join(slot_socket_name(slot))).unwrap();
+        std::thread::spawn(move || {
+            let _lease = lease;
+            for (action, takes) in [("update-prepare", saves_for), ("update-cancel", 0)] {
+                let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+                assert_eq!(read_capped_line(&stream).unwrap(), action);
+                std::thread::sleep(Duration::from_millis(takes));
+                writeln!(&stream, "ok").unwrap();
+            }
+        })
+    });
+    let mut guard = guard_in(path);
+    let slots = guard
+        .prepare_windows_waiting(Duration::from_millis(200), |_| Ok::<_, io::Error>(()))
+        .unwrap();
+    assert_eq!(slots, [PRIMARY_WINDOW, "window-2"]);
+    drop(guard);
+    for window in windows {
+        window.join().unwrap();
+    }
+}
+
+/// A window takes its slot some time before it can be asked anything.
+#[test]
+fn a_window_that_is_just_opening_is_asked_once_it_listens() {
+    let runtime = tempdir().unwrap();
+    let path = runtime.path();
+    let lease = owned_lock(&path.join(slot_lock_name(PRIMARY_WINDOW)), libc::LOCK_EX).unwrap();
+    let socket = path.join(slot_socket_name(PRIMARY_WINDOW));
+    let window = std::thread::spawn(move || {
+        let _lease = lease;
+        std::thread::sleep(Duration::from_millis(100));
+        let listener = crate::descriptor::bind(socket).unwrap();
+        for action in ["update-prepare", "update-cancel"] {
+            let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+            assert_eq!(read_capped_line(&stream).unwrap(), action);
+            writeln!(&stream, "ok").unwrap();
+        }
+    });
+    let mut guard = guard_in(path);
+    let slots = guard
+        .prepare_windows_waiting(Duration::from_secs(10), |_| Ok::<_, io::Error>(()))
+        .unwrap();
+    assert_eq!(slots, [PRIMARY_WINDOW]);
+    drop(guard);
+    window.join().unwrap();
 }
 
 #[test]

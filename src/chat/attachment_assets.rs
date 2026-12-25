@@ -54,7 +54,6 @@ pub fn is_staging_refusal(error: &str) -> bool {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Registry {
     version: u8,
     device: Uuid,
@@ -62,7 +61,6 @@ struct Registry {
     images: BTreeMap<Uuid, Receipt>,
 }
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Receipt {
     reference: ImageReference,
     extension: String,

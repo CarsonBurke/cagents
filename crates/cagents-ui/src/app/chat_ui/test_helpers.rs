@@ -164,11 +164,18 @@ pub(in crate::app) fn refused_switch_message(
     card: CardId,
     message: &str,
 ) -> Message {
+    failed_chat_start_message(app, card, chat::StartFailure::retry(message))
+}
+
+#[cfg(test)]
+pub(in crate::app) fn failed_chat_start_message(
+    app: &Cagents,
+    card: CardId,
+    failure: chat::StartFailure,
+) -> Message {
     Message::ChatUi(Action::Ready(
         pending_switch_target(app, card),
-        Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
-            message,
-        )))))),
+        Ready(Arc::new(Mutex::new(Some(Err(failure))))),
     ))
 }
 
@@ -208,6 +215,15 @@ pub(in crate::app) fn ready_message_for_pending_switch(
         attempt.target,
         Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
     ))
+}
+
+/// What Find looks for in the chat in `card`, while it is open.
+#[cfg(test)]
+pub(in crate::app) fn found_for_test(app: &Cagents, card: CardId) -> Option<&str> {
+    match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) => runtime.find.as_deref(),
+        _ => panic!("the card holds a chat"),
+    }
 }
 
 #[cfg(test)]

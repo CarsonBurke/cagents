@@ -42,6 +42,25 @@ impl Cagents {
             })
     }
 
+    /// Whether the service that runs `card`'s agent, on whichever device
+    /// that is, can't say for now what the agent does: it can't be reached,
+    /// or it doesn't speak this window's protocol.
+    pub(super) fn card_service_unavailable(&self, card: CardId) -> bool {
+        let registry = crate::device::registry();
+        match self.card_endpoint(card) {
+            Ok(endpoint) if endpoint == registry.primary() => {
+                self.daemon_health_ui.health.unavailable()
+            }
+            // One nothing has asked yet isn't known to be.
+            Ok(endpoint) => registry
+                .key_of(endpoint)
+                .and_then(|device| self.daemon_health_ui.devices.get(&device))
+                .is_some_and(State::unavailable),
+            // It isn't connected to this window.
+            Err(_) => true,
+        }
+    }
+
     /// Each device's health changed. One that answers again, or for the
     /// first time, has its lost terminals, and the releases owed to it,
     /// asked for now, and the stops of conversations closed meanwhile sent
@@ -61,7 +80,10 @@ impl Cagents {
                 // One that was stopping comes back as another service.
                 None
                 | Some(
-                    State::Unreachable { .. } | State::Incompatible { .. } | State::Stopping { .. },
+                    State::Away { .. }
+                    | State::Unreachable { .. }
+                    | State::Incompatible { .. }
+                    | State::Stopping { .. },
                 ) => Some((*device, true)),
                 Some(State::Unresponsive { .. }) => Some((*device, false)),
                 Some(State::Responsive) => None,

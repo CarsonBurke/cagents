@@ -12,7 +12,26 @@ pub(super) fn terminal_occupied(session: &TerminalSession) -> bool {
     !terminal_ended(session) && !matches!(session.continuity, TerminalContinuity::Failed { .. })
 }
 
+/// Whether the turn the agent works on was asked to stop. Only a chat on
+/// screen has a current snapshot: another's may tell of a stop that is long
+/// over.
+fn stopping(runtime: &CardRuntime) -> bool {
+    matches!(runtime, CardRuntime::Chat(runtime)
+        if runtime.is_hydrated_live() && runtime.stopping_turn())
+}
+
 impl Cagents {
+    /// Has the sidebar count the agents that are stopping as such.
+    pub(super) fn mark_stopping(&mut self) {
+        let cards = self
+            .cards
+            .iter()
+            .filter(|(_, runtime)| stopping(runtime))
+            .map(|(card, _)| *card)
+            .collect();
+        self.sidebar_state.set_stopping(cards);
+    }
+
     /// The agent in `card` and what it is doing, or `None` for a pane that
     /// holds none.
     pub(super) fn card_agent(&self, card: &CardState) -> Option<(Provider, Standing)> {
@@ -22,8 +41,10 @@ impl Cagents {
             CardKind::Chat(session) => {
                 let runtime = self.cards.get(&card.id);
                 // An automatic attempt to reconnect starts nothing: until it
-                // succeeds, nobody can say what the agent does.
-                let lost = self.chat_out_of_reach(card.id);
+                // succeeds, nobody can say what the agent does. For the moment
+                // that it takes as a rule, what it did last stands.
+                let quiet = self.chat_reconnects_quietly(card.id);
+                let lost = !quiet && self.chat_out_of_reach(card.id);
                 // A chat reports an unknown state once its provider ended,
                 // and before it started. Its last snapshot still says so once
                 // the connection went too.
@@ -37,20 +58,17 @@ impl Cagents {
                     && (matches!(runtime, None | Some(CardRuntime::Loading))
                         || self.chat_awaiting_admission(card.id)
                             && self.chat_opens_by_itself(card.id));
-                let starting = !lost && (opening || self.chat_start_pending(card.id));
+                let starting = !lost && !quiet && (opening || self.chat_start_pending(card.id));
                 let connected = matches!(runtime, Some(CardRuntime::Chat(runtime))
                     if runtime.is_connected_live());
-                // Only a chat on screen has a current snapshot: another's may
-                // tell of a stop that is long over.
-                let stopping = matches!(runtime, Some(CardRuntime::Chat(runtime))
-                    if runtime.is_hydrated_live() && runtime.stopping_turn());
                 (
                     session.launch.provider,
                     Evidence {
-                        stopping,
+                        stopping: runtime.is_some_and(stopping),
                         starting,
                         ended,
-                        out_of_reach: lost || known.activity.is_none() && !ended && !connected,
+                        out_of_reach: lost
+                            || known.activity.is_none() && !ended && !connected && !quiet,
                         ..known
                     },
                 )

@@ -335,7 +335,7 @@ fn a_device_window_inspects_its_devices_daemon_without_starting_it() {
     assert!(
         notice
             .message
-            .contains("run `cagents daemon stop` on build-host and reopen cagents here."),
+            .contains("run `cagents daemon stop` on build-host and reopen cagents here, which also closes the new ones."),
         "{}",
         notice.message
     );
@@ -688,6 +688,282 @@ fn delayed_retained_cannot_override_current_readiness_or_save_completion() {
     }
 }
 
+/// The app menu starts every window with the launch handshake. One whose
+/// settings.toml can't be read opens all the same, says so, saves its panes
+/// and leaves the file as it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launched_window_opens_and_saves_with_a_settings_file_it_cannot_read() {
+    const CHILD: &str = "CAGENTS_TEST_UNREADABLE_SETTINGS_LAUNCH";
+    let Ok(case) = std::env::var(CHILD) else {
+        for case in ["mistyped", "linked"] {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::startup_gate::tests::a_launched_window_opens_and_saves_with_a_settings_file_it_cannot_read",
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .env(instance::UI_LAUNCH_HANDSHAKE_ENV, "1")
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("XDG_STATE_HOME", root.path().join("state"))
+                .env("XDG_RUNTIME_DIR", root.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{case}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+
+    let path = settings::default_path().unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let kept = if case == "linked" {
+        let target = path.with_file_name("dotfiles.toml");
+        std::fs::write(&target, "schema_version = 3\n").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        "schema_version = 3\n"
+    } else {
+        std::fs::write(&path, "ui_scale =\n").unwrap();
+        "ui_scale =\n"
+    };
+
+    let bootstrap = Cagents::load_startup(false, true, false).unwrap().bootstrap;
+    assert_eq!(bootstrap.settings, AppSettings::default());
+    let [notice]: [TransientNotice; 1] = bootstrap
+        .status
+        .into_iter()
+        .map(StartupFailure::notice)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(notice.key, Some(NoticeKey::SettingsFile));
+    assert!(notice.message.contains("settings.toml"));
+
+    let (mut app, cards) = waiting(1);
+    app.session = bootstrap.session;
+    app.settings_path = bootstrap.settings_path;
+    app.settings_write_blocked = bootstrap.settings_write_blocked;
+    end_terminals(&mut app, &cards);
+    let save = save_on_ready(&mut app);
+    let Message::StartupPanesSaved(settings, workspace) = saved_message(save) else {
+        unreachable!()
+    };
+    drop(app.startup_panes_saved(settings, workspace));
+    assert!(app.startup_gate.reported);
+    assert_eq!(app.startup_gate.reported_notice(), None);
+    let store = app.session.as_ref().unwrap().operation_store();
+    let saved = store.load_workspace(app.durable.id, None).unwrap().unwrap();
+    assert!(saved.cards.iter().any(|card| card.id == cards[0]));
+    drop(app);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), kept);
+    assert_eq!(path.is_symlink(), case == "linked");
+}
+
+/// A saved layout this version can't use costs the layout, not the window.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launched_window_opens_with_a_layout_it_cannot_use() {
+    const CHILD: &str = "CAGENTS_TEST_UNUSABLE_LAYOUT_LAUNCH";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::startup_gate::tests::a_launched_window_opens_with_a_layout_it_cannot_use",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(instance::UI_LAUNCH_HANDSHAKE_ENV, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_RUNTIME_DIR", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (session, _) = SessionRuntime::open_default().unwrap();
+    session
+        .operation_store()
+        .save_window_view("{\"sidebar_width\":\"wide\"}")
+        .unwrap();
+    drop(session);
+    let startup = Cagents::load_startup(false, true, false).unwrap();
+    assert!(startup.window_view.is_none());
+    assert!(startup.bootstrap.session.is_some());
+    assert!(
+        startup
+            .bootstrap
+            .status
+            .iter()
+            .any(|failure| failure.headline.contains("layout"))
+    );
+
+    // Saving this window's own layout leaves the one it couldn't read.
+    let store = startup
+        .bootstrap
+        .session
+        .as_ref()
+        .unwrap()
+        .operation_store();
+    store.save_window_view("{}").unwrap();
+    let kept: String = rusqlite::Connection::open(SessionRuntime::default_database_path().unwrap())
+        .unwrap()
+        .query_row(
+            "SELECT value FROM metadata WHERE key = 'unread_window_view_v1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, "{\"sidebar_width\":\"wide\"}");
+}
+
+/// A layout this version can't use is replaced only once a copy of it is
+/// kept, however often the window saves its own meanwhile.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unread_layout_is_not_replaced_until_a_copy_is_kept() {
+    const CHILD: &str = "CAGENTS_TEST_UNKEPT_LAYOUT_LAUNCH";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::startup_gate::tests::an_unread_layout_is_not_replaced_until_a_copy_is_kept",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_RUNTIME_DIR", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    const UNREAD: &str = "{\"sidebar_width\":\"wide\"}";
+    let (session, _) = SessionRuntime::open_default().unwrap();
+    session.operation_store().save_window_view(UNREAD).unwrap();
+    drop(session);
+    let database =
+        rusqlite::Connection::open(SessionRuntime::default_database_path().unwrap()).unwrap();
+    database
+        .execute_batch("CREATE TRIGGER refuse_copy BEFORE INSERT ON metadata WHEN NEW.key = 'unread_window_view_v1' BEGIN SELECT RAISE(ABORT, 'fixture refused the copy'); END;")
+        .unwrap();
+    let saved = |key: &str| -> Option<String> {
+        database
+            .query_row("SELECT value FROM metadata WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .ok()
+    };
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.session = Cagents::load_startup(false, true, false)
+        .unwrap()
+        .bootstrap
+        .session;
+    for _ in 0..2 {
+        let refused = app.capture_window_view_save().unwrap().write();
+        assert!(refused.is_err());
+        drop(app.update(Message::WindowViewSaved(refused)));
+        assert_eq!(saved("window_view_v1").as_deref(), Some(UNREAD));
+    }
+    assert!(app.notices.recent().any(|entry| {
+        entry
+            .notice
+            .message
+            .contains("Couldn't save the window's layout")
+    }));
+
+    database.execute_batch("DROP TRIGGER refuse_copy;").unwrap();
+    for _ in 0..2 {
+        app.capture_window_view_save().unwrap().write().unwrap();
+        assert_eq!(saved("unread_window_view_v1").as_deref(), Some(UNREAD));
+        assert_ne!(saved("window_view_v1").as_deref(), Some(UNREAD));
+    }
+}
+
+/// A window that opens although its store can't be opened says why its panes
+/// are missing. One the launcher waits for hands the reason back instead.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_opened_without_its_store_says_why() {
+    const CHILD: &str = "CAGENTS_TEST_UNREADABLE_STORE_LAUNCH";
+    let Ok(launched) = std::env::var(CHILD) else {
+        for launched in ["0", "1"] {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::startup_gate::tests::a_window_opened_without_its_store_says_why",
+                    "--nocapture",
+                ])
+                .env(CHILD, launched)
+                .env(instance::UI_LAUNCH_HANDSHAKE_ENV, launched)
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("XDG_STATE_HOME", root.path().join("state"))
+                .env("XDG_RUNTIME_DIR", root.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{launched}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+
+    // A newer version's, which nothing is wrong with and so nothing replaces.
+    drop(SessionRuntime::open_default().unwrap());
+    rusqlite::Connection::open(SessionRuntime::default_database_path().unwrap())
+        .unwrap()
+        .pragma_update(None, "user_version", 1_000_000)
+        .unwrap();
+    let Err(refused) = SessionRuntime::open_default().map(drop) else {
+        panic!("the fixture store opened");
+    };
+    match Cagents::load_startup(false, true, false) {
+        Err(error) => {
+            assert_eq!(launched, "1");
+            assert!(error.contains(&refused.to_string()), "{error}");
+        }
+        Ok(startup) => {
+            assert_eq!(launched, "0");
+            assert!(startup.bootstrap.session.is_none());
+            let [failure] = startup.bootstrap.status.as_slice() else {
+                panic!("one failure is told");
+            };
+            assert!(failure.headline.contains("saved panes"));
+            assert_eq!(failure.cause, refused.to_string());
+        }
+    }
+}
+
 /// Answers the inspection the gate itself reserved, as its worker would.
 fn answer_reserved(app: &mut Cagents, state: Result<StartupState, String>) -> Task<Message> {
     let context = app
@@ -931,6 +1207,80 @@ fn ready_or_a_different_daemon_retires_the_late_inspection_without_a_retained_no
     }
 }
 
+/// A daemon that finishes restoring late has nothing left to report once the
+/// panes that waited for it have settled, whichever comes last.
+#[test]
+fn a_late_ready_withdraws_the_report_once_the_panes_have_settled() {
+    // The projects the pane waits for load, and it is found to have ended.
+    let settle_late = |app: &mut Cagents, card: CardId| {
+        app.shared_views.attached.remove(&card);
+        end_terminals(app, &[card]);
+        drop(app.update(Message::TerminalWake {
+            card,
+            generation: 0,
+        }));
+    };
+    let (mut app, card) = restore_past_deadline();
+    let ready = inspect_late(&app, fixture_proof(), StartupState::Ready);
+    drop(app.late_restore_inspected(ready));
+    assert!(
+        app.notice_stands(NoticeKey::StartupRecovery),
+        "a pane is still waiting"
+    );
+    settle_late(&mut app, card);
+    assert!(!app.notice_stands(NoticeKey::StartupRecovery));
+
+    let (mut app, card) = restore_past_deadline();
+    settle_late(&mut app, card);
+    assert!(
+        app.notice_stands(NoticeKey::StartupRecovery),
+        "the daemon is still restoring"
+    );
+    let ready = inspect_late(&app, fixture_proof(), StartupState::Ready);
+    drop(app.late_restore_inspected(ready));
+    assert!(!app.notice_stands(NoticeKey::StartupRecovery));
+}
+
+/// An ordinary launch passes the same gate as one after an update, so what it
+/// says of projects that load slowly mentions none, and goes once they load.
+#[test]
+fn projects_that_load_late_withdraw_their_report_which_names_no_update() {
+    use crate::app::workspace_model_sync::test_server;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let identity = uuid::Uuid::new_v4();
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
+    app.startup_gate = State::fixture_opened();
+    app.startup_gate.budget = Some(Duration::from_secs(60));
+    app.startup_gate.inspected = Some(Instant::now());
+    drop(app.verify_startup_gate());
+    elapse(&mut app, Duration::from_secs(61));
+    drop(app.verify_startup_gate());
+    let shown = reported(&app).unwrap();
+    assert!(shown.contains("projects did not finish loading"), "{shown}");
+    assert!(!shown.contains("update"), "{shown}");
+    assert!(
+        app.startup_gate
+            .reported_notice()
+            .unwrap()
+            .contains("The update has not been verified."),
+        "the updater's own report is recognized by it"
+    );
+
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
+        window::Id::RESERVED,
+        true,
+    ))));
+    assert!(app.notice_stands(NoticeKey::StartupRecovery));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        test_server::connected(crate::workspace_model::WorkspaceModel {
+            identity,
+            sequence: 1,
+            ..Default::default()
+        }),
+    ))));
+    assert!(!app.notice_stands(NoticeKey::StartupRecovery));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn window_retry_replies_from_the_current_workspace_after_an_incomplete_launch() {
@@ -1023,7 +1373,7 @@ fn window_retry_replies_from_the_current_workspace_after_an_incomplete_launch() 
     assert_eq!(app.startup_gave_up_caption(card), RETAINED_TERMINAL_CAPTION);
 
     job.phase = crate::update::UpdatePhase::Complete;
-    job.message = "Update installed; saved windows reopened after retry".into();
+    job.message = format!("Updated to cagents {}", job.version);
     drop(app.update(poll(Some(job.id.clone()), job)));
     assert!(!app.notices.has(NoticeKey::StartupRecovery));
     assert!(!app.notices.has(verification));

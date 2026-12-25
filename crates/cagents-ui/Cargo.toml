@@ -81,6 +81,7 @@ libc.workspace = true
 # picker; already in the resolved graph through regex.
 memchr.workspace = true
 notify.workspace = true
+percent-encoding = "2.3"
 postcard = { workspace = true, features = ["use-std"] }
 pulldown-cmark.workspace = true
 regex.workspace = true
@@ -106,6 +107,12 @@ raw-window-handle = "=0.6.2"
 wayland-client = { workspace = true, features = ["system"] }
 wayland-protocols = { version = "=0.32.13", features = ["client"] }
 wayland-server = { version = "=0.31.14", optional = true }
+# Draws over the connection a window keeper gave this program. The same
+# package that winit links.
+winit-wayland = { git = "https://github.com/pop-os/winit.git", tag = "cosmic-0.14", default-features = false }
+# Asks systemd for the window's scope; the same zbus the Secret Service client
+# and libcosmic use.
+zbus = { workspace = true, features = ["tokio"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS has no XDG portal, so libcosmic's file dialogs use the native panels.
 libcosmic = { workspace = true, features = ["rfd"] }

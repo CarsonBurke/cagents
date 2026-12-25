@@ -58,23 +58,11 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     let handle = &record.handle();
     let generation = handle.resident_generation();
     let outdated_actor = is_outdated_actor(record);
-    if state.held_followups.is_held(id)
-        || state
-            .services
-            .mailbox()
-            .is_some_and(|courier| courier.has_pending_compaction(id))
-        || state
-            .chat_work_instances
-            .get(&id)
-            .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance() && work.has_pending()
-            })
-        || !match record.session().launch.provider {
-            Provider::Claude | Provider::Antigravity => true,
-            Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
-            _ => false,
-        }
-        || !can_stop(state, id, record)
+    if !match record.session().launch.provider {
+        Provider::Claude | Provider::Antigravity => true,
+        Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
+        _ => false,
+    } || !can_stop(state, id, record)
         || (!outdated_actor && !handle.supports_provider_retirement())
         || handle.confirmed_session_id().is_none()
         || handle.failure().is_some()
@@ -114,17 +102,7 @@ fn exited_outdated_candidate(
         || state.native_closing.contains_key(&id)
         || state.chat_handoffs.contains_key(&id)
         || state.chat_close_reservations.contains_key(&id)
-        || state.held_followups.is_held(id)
-        || state
-            .services
-            .mailbox()
-            .is_some_and(|courier| courier.has_pending_compaction(id))
-        || state
-            .chat_work_instances
-            .get(&id)
-            .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance() && work.has_pending()
-            })
+        || input_waits(state, id, record)
         || handle.confirmed_session_id().is_none()
         || handle.failure().is_some()
     {
@@ -138,10 +116,11 @@ fn exited_outdated_candidate(
 }
 
 impl Candidate {
+    /// Whether the provider has been idle past its prompt cache. A helper from
+    /// another version waits as long as any other: after an update every helper
+    /// is one, and stopping them all then would have every chat start its
+    /// provider again for its next prompt.
     fn due(&self, state: &HostState, now: u64, observed_idle_at: u64) -> bool {
-        if self.outdated_actor {
-            return true;
-        }
         let cache_expires_at = if matches!(self.provider, Provider::Claude | Provider::Codex) {
             let (activity, context_tokens) = self.handle.prompt_cache();
             state
@@ -379,30 +358,14 @@ impl Retirement {
                 return false;
             }
         };
-        let supports_retirement = self.candidate.handle.supports_provider_retirement() && {
-            #[cfg(test)]
-            {
-                !super::outdated_test_override::forces_legacy_stop(id)
-            }
-            #[cfg(not(test))]
-            {
-                true
-            }
-        };
-        let handle = &self.candidate.handle;
-        let retired = super::ask_while_idle(handle, self.candidate.generation, |generation| {
-            if supports_retirement {
-                handle.try_retire_idle_provider(generation, detached)
-            } else {
-                // Older retained helpers (such as 0.2.9) predate
-                // `try_retire_idle_provider` but support `try_stop_if_idle`,
-                // which enforces all helper-side `IdleClose::Capacity` safety
-                // checks (background tasks, scheduled work, queued messages,
-                // pending inputs). Never fall back to `try_close_if_idle`,
-                // which skips them.
-                handle.try_stop_if_idle(generation, detached)
-            }
-        });
+        let retired = super::stop_while_idle(
+            id,
+            &self.candidate.handle,
+            self.candidate.generation,
+            true,
+            detached,
+        )
+        .map_err(chat::runtime::RetirementUnconfirmed::wait);
         if retired.is_err() {
             stopping.defer_until_settled();
         } else {
@@ -584,7 +547,33 @@ mod tests {
         }
     }
 
-    /// Sweeps until the outdated provider of chat `id` has stopped. The helper
+    /// Parks the provider of `handle` once the settings it confirmed settle.
+    fn park_after_settings(host: &SharedHost, handle: &Handle) {
+        let park_by = Instant::now() + Duration::from_secs(5);
+        while !handle.is_completed() {
+            // A snapshot can see setting replies before the daemon's
+            // resident state and the helper's input journal settle. Each
+            // test tick represents another collection after retry backoff.
+            handle.refresh_retained_state().unwrap();
+            Sweep::default().collect(host, u64::MAX);
+            if !handle.is_completed() {
+                assert!(
+                    Instant::now() < park_by,
+                    "the provider did not park after settings settled"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        assert!(handle.provider_parked());
+    }
+
+    /// A time by which any idle provider is due.
+    fn long_idle() -> u64 {
+        agent_execution::now() + Duration::from_secs(24 * 60 * 60).as_millis() as u64
+    }
+
+    /// Sweeps until the outdated provider of chat `id` has stopped, as if it had
+    /// been idle for long. The helper
     /// refuses a conversation that moved on since the daemon last read it, and
     /// the app then sweeps again later. One that doesn't answer is a failure.
     fn stop_outdated(host: &SharedHost, id: TerminalId, handle: &Handle) {
@@ -593,7 +582,7 @@ mod tests {
         loop {
             let mut sweep = Sweep::default();
             let started = Instant::now();
-            sweep.collect(host, agent_execution::now());
+            sweep.collect(host, long_idle());
             if handle.is_completed() {
                 return;
             }
@@ -952,6 +941,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             );
         }
         let session = if replace_daemon {
+            use crate::{
+                host::chat::codex_reconnect::CONFIRMING,
+                upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
+            };
             let prepare = || -> chat::Session {
                 let ServerResponse::ChatResumePrepared { session } = crate::host::chat::process(
                     &host,
@@ -965,7 +958,24 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 };
                 session
             };
+            // A long conversation: Codex is asked for the thread, and has not
+            // answered after the whole wait an update allows it.
+            let hold = home.join("fixture-hold-thread-resume");
+            std::fs::write(&hold, "").unwrap();
+            CONFIRMING.set(Some(Box::new(move |patience: Duration| {
+                assert_eq!(patience, crate::host::chat::OPENING_SAVED);
+                agent_execution::tests::eventually(
+                    || std::fs::read_to_string(&hold).unwrap() == format!("{thread}\n"),
+                    "Codex was not asked for its original thread",
+                );
+                std::fs::remove_file(&hold).unwrap();
+                patience.saturating_sub(CODEX_RECONNECT_CONFIRMATION)
+            })));
             let reopened = prepare();
+            assert!(
+                CONFIRMING.take().is_none(),
+                "the reopening never waited for Codex"
+            );
             assert_ne!(reopened.proof, source.proof);
             assert_eq!(
                 prepare(),
@@ -1238,6 +1248,37 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             );
             thread::sleep(Duration::from_millis(10));
         }
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    /// Its provider couldn't start again before a newer version is back.
+    #[test]
+    fn an_agent_that_needs_a_newer_version_keeps_its_idle_provider() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, _) = confirmed_conversation(&host, &path, &accepted);
+        at_rest(&host, source.id);
+        agent_execution::registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .hold_for_newer(&accepted.agent.id.to_string());
+
+        Sweep::default().collect(&host, u64::MAX);
+        let (session, handle) = {
+            let state = host.lock().unwrap();
+            let record = &state.chats[&source.id];
+            (record.current_session(), record.handle())
+        };
+        assert!(handle.provider_process().unwrap().is_current());
+        // A window that opens the chat gets the one that runs.
+        crate::host::chat::process(&host, 17, ClientRequest::ChatAttach { session }).unwrap();
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
@@ -1667,8 +1708,14 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             let key = uuid::Uuid::new_v4();
             let message = MessageId::from_uuid(key);
             assert_eq!(
-                agent_execution::candidates::deliver_author(&host, &author, key, text.into())
-                    .unwrap(),
+                agent_execution::candidates::deliver_author(
+                    &host,
+                    &author,
+                    None,
+                    key,
+                    &agent_execution::candidates::FeedbackText::plain(text),
+                )
+                .unwrap(),
                 FeedbackDelivery::Sent { message },
             );
             message
@@ -1866,22 +1913,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             );
             thread::sleep(Duration::from_millis(10));
         }
-        let park_by = Instant::now() + Duration::from_secs(5);
-        while !handle.is_completed() {
-            // A snapshot can see setting replies before the daemon's
-            // resident state and the helper's input journal settle. Each
-            // test tick represents another collection after retry backoff.
-            handle.refresh_retained_state().unwrap();
-            Sweep::default().collect(&host, u64::MAX);
-            if !handle.is_completed() {
-                assert!(
-                    Instant::now() < park_by,
-                    "the provider did not park after settings settled"
-                );
-                thread::sleep(Duration::from_millis(25));
-            }
-        }
-        assert!(handle.provider_parked());
+        park_after_settings(&host, &handle);
         let frames = root.join("settings-frames");
         std::fs::write(&frames, "").unwrap();
 
@@ -1916,8 +1948,170 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
+    /// An Antigravity chat runs under its own copy of the account's tool
+    /// rules, so it goes on under that copy whatever the account allows by then.
     #[test]
-    fn outdated_idle_retained_actor_rotates_immediately_and_resumes_on_current_helper() {
+    fn a_parked_antigravity_chat_keeps_its_settings_when_its_account_allows_more() {
+        use agent_execution::tests::acp_mode;
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, mut request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let root = path.parent().unwrap();
+        acp_mode::install_fixture_scripts(root);
+        acp_mode::install_fixture_provider(root, "agy", "agy");
+        let account = crate::agent::antigravity::settings_path(None, &root.join("home"));
+        std::fs::create_dir_all(account.parent().unwrap()).unwrap();
+        std::fs::write(&account, r#"{"toolPermission":"strict"}"#).unwrap();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!();
+        };
+        spec.provider = Provider::Antigravity;
+        spec.permission_mode = Some("plan".into());
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        handle
+            .command(chat::Command::SetModel {
+                model: "gemini-3.8-flash".into(),
+                reasoning: Some("medium".into()),
+            })
+            .unwrap();
+        let has_its_settings = |handle: &Handle| {
+            let snapshot = handle.snapshot(None).unwrap();
+            snapshot.permission_mode.as_deref() == Some("plan")
+                && snapshot.selected_model.as_deref() == Some("gemini-3.8-flash")
+                && snapshot.reasoning.as_deref() == Some("medium")
+                && handle.delegation_restrictions()
+                    == [crate::agent_execution::permission::Restriction::StrictReview]
+        };
+        agent_execution::tests::eventually(
+            || has_its_settings(&handle),
+            "Antigravity did not confirm its settings",
+        );
+        park_after_settings(&host, &handle);
+
+        std::fs::write(&account, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        let (next, _) = agent_execution::prompt(
+            &host,
+            &authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Continue as before".into(),
+                idempotency_key: "keep-antigravity-settings".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+        let (reopened, resumed) = confirmed_conversation(&host, &path, &next);
+        assert_eq!(resumed, conversation);
+        let reopened = host.lock().unwrap().chats[&reopened.id].handle();
+        assert!(has_its_settings(&reopened));
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    /// A chat goes on under what its last helper ran it under. When that one was
+    /// killed it left no record, and an older helper's may allow more than the
+    /// person has allowed since.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn an_antigravity_chat_told_to_ask_still_asks_after_its_helper_was_killed() {
+        use agent_execution::tests::{acp_mode, eventually};
+
+        if isolated_retained() {
+            return;
+        }
+        // The helper saves the choice, and the daemon reads it.
+        chat::protocol::save_facts_in_this_test();
+        let (host, mut request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let root = path.parent().unwrap();
+        acp_mode::install_fixture_scripts(root);
+        acp_mode::install_fixture_provider(root, "agy", "agy");
+        let account = crate::agent::antigravity::settings_path(None, &root.join("home"));
+        std::fs::create_dir_all(account.parent().unwrap()).unwrap();
+        std::fs::write(&account, r#"{"toolPermission":"strict"}"#).unwrap();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!();
+        };
+        spec.provider = Provider::Antigravity;
+        spec.permission_mode = Some("acceptEdits".into());
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let in_mode = |handle: &Handle, mode: &str| {
+            handle.snapshot(None).unwrap().permission_mode.as_deref() == Some(mode)
+        };
+        let first = host.lock().unwrap().chats[&source.id].handle();
+        eventually(
+            || in_mode(&first, "acceptEdits"),
+            "Antigravity did not confirm its mode",
+        );
+        park_after_settings(&host, &first);
+
+        let go_on = |key: &str| {
+            let (next, _) = agent_execution::prompt(
+                &host,
+                &authority,
+                Submit {
+                    name: None,
+                    destination: Destination::Existing(accepted.agent.id),
+                    prompt: "Continue as before".into(),
+                    idempotency_key: key.into(),
+                },
+                false,
+            )
+            .unwrap();
+            assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+            let (session, resumed) = confirmed_conversation(&host, &path, &next);
+            assert_eq!(resumed, conversation);
+            host.lock().unwrap().chats[&session.id].handle()
+        };
+        let second = go_on("after-parking");
+        assert!(in_mode(&second, "acceptEdits"));
+        second
+            .command(chat::Command::SetPermissionMode {
+                mode: "default".into(),
+            })
+            .unwrap();
+        eventually(
+            || in_mode(&second, "default"),
+            "Antigravity did not go back to asking",
+        );
+
+        let helper = second.actor_identity().unwrap().record;
+        // SAFETY: the PID names this chat's own helper, which is still running
+        // until this signal ends it.
+        assert_eq!(unsafe { libc::kill(helper.holder.pid, libc::SIGKILL) }, 0);
+        eventually(
+            || !helper.holder.is_current() && !helper.root.is_current(),
+            "the helper and its provider never exited",
+        );
+        eventually(|| second.lost_helper(), "the loss was never noticed");
+        drop(second);
+        assert!(!crate::host::chat::retained_actor::settle_lost_helpers(
+            &host
+        ));
+
+        let third = go_on("after-the-kill");
+        assert!(in_mode(&third, "default"));
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    fn outdated_actor_stays_until_long_idle_then_rotates_and_resumes_on_current_helper() {
         if isolated_retained() {
             return;
         }
@@ -1944,9 +2138,9 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         at_rest(&host, source.id);
 
         // Even with stale terminal-origin metadata (no live terminal attached),
-        // an outdated idle actor is eligible immediately on startup. Restore
-        // the real helper's issued session before retiring so final receipt
-        // verification matches the helper's actual issued source.
+        // an outdated idle actor is eligible once it is due. Restore the real
+        // helper's issued session before retiring so final receipt verification
+        // matches the helper's actual issued source.
         {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&source.id).unwrap();
@@ -1964,7 +2158,12 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             let candidate = idle_candidate(&state, source.id, &state.chats[&source.id])
                 .expect("stale terminal-origin metadata must not pin an outdated idle actor");
             assert!(candidate.outdated_actor);
-            assert!(candidate.due(&state, agent_execution::now(), agent_execution::now()));
+            let now = agent_execution::now();
+            assert!(
+                !candidate.due(&state, now, now),
+                "an update must not stop a provider that just finished"
+            );
+            assert!(candidate.due(&state, long_idle(), now));
             state
                 .chats
                 .get_mut(&source.id)
@@ -1972,9 +2171,13 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 .set_terminal(saved_terminal);
         }
 
-        // Rotating at the current timestamp (no 30-minute idle wait) stops the
-        // provider, exits the outdated helper process, and records deliberate close.
+        // The sweep after an update leaves it running.
+        Sweep::default().collect(&host, agent_execution::now());
         assert!(!handle.is_completed());
+        assert!(provider.is_current());
+
+        // Once long idle, its provider stops, the outdated helper process exits,
+        // and the close is recorded as deliberate.
         stop_outdated(&host, source.id, &handle);
         assert!(handle.is_completed());
         assert!(
@@ -2090,7 +2293,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let _outdated = super::outdated_test_override::mark(source.id);
         assert_eq!(handle.requests().len(), 1);
 
-        Sweep::default().collect(&host, agent_execution::now());
+        Sweep::default().collect(&host, long_idle());
         assert!(
             handle.provider_process().unwrap().is_current(),
             "outdated actor with a pending permission must never be retired"

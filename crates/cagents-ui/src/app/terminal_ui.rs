@@ -91,6 +91,25 @@ mod tests {
         assert!(!find.truncated);
     }
 
+    #[test]
+    fn closing_find_stops_a_search_still_running() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let card = CardId::new();
+        let (handle, next_search) =
+            cagents_terminal_client::HostedTerminalHandle::queued_searches_for_test(
+                TerminalId::new(),
+            );
+        app.cards.insert(card, CardRuntime::Terminal(handle.into()));
+        drop(app.handle_terminal_find(Action::Open(card)));
+        drop(app.handle_terminal_find(Action::Query(card, "needle".into())));
+        let running = std::iter::from_fn(&next_search).last().unwrap();
+        assert_eq!(running.1, "needle");
+        drop(app.handle_terminal_find(Action::Close(card)));
+        let (request, query) = next_search().expect("closing supersedes the search");
+        assert_ne!(request, running.0);
+        assert!(query.is_empty());
+    }
+
     /// The terminal's menu is the native menu's rows, not accent text
     /// buttons that hug their labels (#3442): each row is as wide as the
     /// menu, Copy waits for a selection, and a link adds its own actions.
@@ -711,6 +730,79 @@ mod tests {
         );
     }
 
+    /// Whether the terminal in `window` keeps `key` from its program because
+    /// it rests.
+    fn ignored(
+        window: &mut super::super::tests::Keyboard<'_>,
+        key: super::super::tests::KeyPress,
+    ) -> bool {
+        let (messages, _) = window.deliver_event(key.event());
+        messages.iter().any(|message| {
+            matches!(
+                message,
+                Message::ChatUi(crate::app::chat_ui::Action::RequestKeyIgnored)
+            )
+        })
+    }
+
+    /// A dialog can close by itself, after typing or long after another key.
+    /// An Enter or Escape on its way to it isn't for the program behind it,
+    /// which may be asking for a permission. Typing is, and ends that.
+    #[test]
+    fn a_dialog_that_closed_by_itself_leaves_no_enter_or_escape_to_the_program() {
+        use super::super::tests::{KeyPress, Keyboard, live_codex_view_app};
+        use keyboard::key::Named;
+        for before in [Named::Tab, Named::Escape] {
+            let (mut app, card, _directory) = live_codex_view_app();
+            drop(app.workspace.resize_viewport(1600.0));
+            // A terminal has the keyboard only in a window that does.
+            app.refresh_ui.focused = true;
+            let terminal = app.card_keyboard_focus(card);
+            let mut window = Keyboard::new(&mut app);
+            // Pressed in the dialog, it doesn't reach the terminal.
+            drop(window.deliver(before));
+            crate::interaction::age_answer_key_for_test(crate::app::chat_ui::SECOND_PRESS);
+            window.focus(&terminal);
+            let returned = window.app.focus_after_dialog();
+            window.run(returned);
+            assert_eq!(window.focused(), Some(terminal), "{before:?}");
+            for key in [Named::Escape, Named::Enter] {
+                assert!(ignored(&mut window, KeyPress::named(key)), "{before:?}");
+            }
+
+            for key in [KeyPress::character("x"), KeyPress::named(Named::Enter)] {
+                assert!(!ignored(&mut window, key), "{before:?}");
+            }
+        }
+    }
+
+    /// The Escape that closed Find, held down or pressed twice, isn't for the
+    /// program in the terminal. Any other key is, and the next Escape.
+    #[test]
+    fn an_escape_that_closed_find_reaches_no_program_pressed_again() {
+        use super::super::tests::{KeyPress, Keyboard, live_codex_view_app};
+        use keyboard::key::Named;
+        let (mut app, card, _directory) = live_codex_view_app();
+        drop(app.workspace.resize_viewport(1600.0));
+        // A terminal has the keyboard only in a window that does.
+        app.refresh_ui.focused = true;
+        let terminal = app.card_keyboard_focus(card);
+        let mut window = Keyboard::new(&mut app);
+        window.update(Message::TerminalFind(Action::Open(card)));
+        window.focus(&input_id(card));
+        window.press(Named::Escape);
+        assert!(!window.app.terminal_ui.find[&card].open);
+        assert_eq!(window.focused(), Some(terminal));
+        for repeat in [true, false] {
+            let escape = KeyPress::named(Named::Escape).repeat(repeat);
+            assert!(ignored(&mut window, escape), "held {repeat}");
+        }
+
+        for key in [KeyPress::character("x"), KeyPress::named(Named::Escape)] {
+            assert!(!ignored(&mut window, key));
+        }
+    }
+
     #[test]
     fn clear_scrollback_local_refusal_preserves_selection_and_find() {
         for (refusal, notice) in [
@@ -796,14 +888,13 @@ mod tests {
                 let directory = tempfile::tempdir().unwrap();
                 let surface = super::super::tests::unconnected_surface(directory.path(), terminal);
                 if full {
-                    // Existing hosted::COMMAND_CAPACITY is 256. A missing
-                    // socket can carry exactly one extra command while it
-                    // retries, so observe all 257 admissions before asserting
-                    // Full. Stopping at the first Full would race that take.
+                    // While its daemon is away a terminal keeps 4096 commands,
+                    // and 256 more fit in the channel to it. Stopping at the
+                    // first Full would race the taking of one into the other.
                     let deadline = Instant::now() + Duration::from_secs(3);
                     let mut accepted = 0;
-                    while accepted < 257 {
-                        assert!(Instant::now() < deadline, "one carried command must settle");
+                    while accepted < 4096 + 256 {
+                        assert!(Instant::now() < deadline, "the terminal must take them");
                         match surface.input(b"queued".to_vec()) {
                             Ok(()) => accepted += 1,
                             Err(crate::terminal::TerminalSendError::Full) => {
@@ -1625,6 +1716,11 @@ impl Cagents {
                 find.open = false;
                 find.focused = false;
                 find.forget_place();
+                // A newer search stops one still reading a long history, which
+                // holds up the terminal's output and input until it ends.
+                find.request = find.request.wrapping_add(1);
+                let _ = handle.search(find.request, String::new(), false);
+                self.rest_after_answer_key(card);
                 return iced::widget::operation::focus(workspace_widget::card_focus_id(card))
                     .map(cosmic::Action::App);
             }

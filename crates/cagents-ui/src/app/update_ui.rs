@@ -1,10 +1,11 @@
 use super::*;
 use crate::model::ChannelId;
-use crate::update::{UpdateJob, UpdatePhase, UpdateState};
-use cagents_ui_settings::UpdateSummary;
+use crate::update::{UpdateJob, UpdatePhase, UpdateState, face::Button};
+use cagents_ui_settings::{UpdateFace, UpdateSummary};
 use cosmic::iced::futures::SinkExt;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
+mod face;
 mod notice;
 
 /// What started an update check.
@@ -31,6 +32,8 @@ pub(super) struct State {
     poll_retry: bool,
     listening_for_progress: Option<String>,
     review_deferred: bool,
+    /// Why the update waits for this window, as its notice last said.
+    awaits_window: Option<Cow<'static, str>>,
     /// Whether this window runs from an installation tree, the only place an
     /// install can leave it behind.
     watch_installation: bool,
@@ -40,8 +43,8 @@ pub(super) struct State {
     watch_review_fixture: bool,
     inspecting: bool,
     /// The installed UI executable this window has been left behind by.
-    superseded: Option<PathBuf>,
-    restarting: bool,
+    pub(super) superseded: Option<PathBuf>,
+    pub(super) restarting: bool,
     pub(super) confirmation: Option<crate::update::UpdateConfirmation>,
     submitted_confirmation: Option<String>,
     /// The conversations a confirmed update holds new turns in, by job.
@@ -65,6 +68,8 @@ pub(super) struct State {
     /// background check's failure is only logged: a laptop that starts
     /// offline has not failed to update anything.
     check_error: Option<String>,
+    /// Whether a notice reported `check_error`.
+    check_noticed: bool,
     /// What started the check in flight, which decides where its failure
     /// goes.
     check_origin: CheckOrigin,
@@ -75,6 +80,8 @@ pub(super) struct State {
     put_aside: Option<String>,
     /// On-demand diagnostic records for update notices, keyed by update job ID.
     notice_records: BTreeMap<String, notice::UpdateNoticeRecord>,
+    /// An update that the background service carries out by itself.
+    face: face::Face,
 }
 
 /// How often a focused installed window looks for an install that left it
@@ -298,6 +305,16 @@ pub enum Action {
     InspectInstallation,
     InstallationInspected(Option<PathBuf>),
     Restart,
+    /// The background service says where updates stand.
+    Stands(Box<crate::update::face::Status>),
+    /// Has the background service update to this version.
+    UpdateTo(String),
+    /// Has it go back to this one.
+    GoBack(String),
+    Answered {
+        pressed: Button,
+        answer: Result<Option<crate::update::direct::Answer>, String>,
+    },
 }
 
 #[derive(Clone, Hash)]
@@ -894,7 +911,7 @@ impl State {
             .filter(|job| job.phase == UpdatePhase::Failed)
     }
 
-    fn updating(&self) -> bool {
+    pub(super) fn updating(&self) -> bool {
         self.applying || self.active_job().is_some()
     }
 
@@ -1067,6 +1084,16 @@ impl Cagents {
         let terminal_input_waits = interruptions
             .as_ref()
             .is_some_and(|impact| impact.terminal_input_waits);
+        // What this window would refuse the update for comes before why
+        // another one did.
+        let held_back = self
+            .window_update_blocker()
+            .map(|reason| format!("This window isn't ready to update. {reason}"))
+            .or_else(|| {
+                let notice = self.update_ui.job.as_ref()?.review_notice()?;
+                Some(notice.to_owned())
+            });
+        body.extend(held_back.map(notice_warning));
         if let Some(impact) = interruptions {
             body.push(notice_body(interruption_choice_summary(impact)));
         }
@@ -1318,19 +1345,28 @@ impl Cagents {
         }
     }
 
-    pub(super) fn window_update_blocker(&self) -> Option<&'static str> {
+    pub(super) fn window_update_blocker(&self) -> Option<Cow<'static, str>> {
         if self.window_exit.window_close_save.is_some() {
-            return Some("Wait for the window to finish saving before updating.");
+            return Some("Wait for the window to finish saving before updating.".into());
         }
 
         if self.operation_recovery_pending() {
             return Some(
-                "A file change didn't finish. Wait for it, or choose Retry file recovery, before updating this window.",
+                "A file change didn't finish. Wait for it, or choose Retry file recovery, before updating this window."
+                    .into(),
+            );
+        }
+
+        if let Some(name) = self.running_worktree_creation() {
+            return Some(
+                format!(
+                    "The worktree {name} is still being made. Wait for it, or cancel it in the sidebar, before updating."
+                )
+                .into(),
             );
         }
 
         if self.other_modal_is_open()
-            || self.has_active_worktree_operations()
             || self.project_ui.deletion_running()
             || self.channel_ui.deletion_running()
             || self
@@ -1341,28 +1377,50 @@ impl Cagents {
             || !self.settings_ui.pending.is_empty()
             || self.chat_ui.transition_pending()
             || self.chat_ui.closing_in_background()
+            || self.terminal_closing_in_background()
         {
-            return Some("Finish pending operations and dialogs before updating.");
+            return Some("Finish pending operations and dialogs before updating.".into());
         }
-        if let Some(reason) = self.draft_blocker() {
-            return Some(reason);
+        if let Some(reason) = self.sending_blocker() {
+            return Some(reason.into());
         }
-        if let Some(reason) = self.parked_chat_restart_blocker() {
-            return Some(reason);
+        // Another form may have closed the dialog over it.
+        if self.device_ui.saving() {
+            return Some("Wait for the device file to be saved before updating.".into());
         }
-        for runtime in self.cards.values() {
-            if runtime.blocks_navigation() {
-                return Some("Save or discard open editor changes before updating.");
-            }
-            if let Some(reason) = runtime.restart_blocker() {
-                return Some(reason);
+        if let Some(reason) = self.parked_chat_update_blocker() {
+            return Some(reason.into());
+        }
+        for (card, runtime) in &self.cards {
+            let reason = match runtime {
+                // Closing asks about an editor's work by itself, so that isn't
+                // among [`CardRuntime::restart_blocker`]'s.
+                CardRuntime::Repository(editor) => editor.restart_blocker().or_else(|| {
+                    // The next process would show what another window put in
+                    // this one's place, or no pane at all.
+                    (editor.is_dirty() && self.shared_views.holds_editor(*card))
+                        .then_some("Save or discard open editor changes before updating.")
+                }),
+                _ => self.pane_update_blocker(runtime),
+            };
+            if let Some(reason) = reason {
+                return Some(reason.into());
             }
         }
         None
     }
 
+    /// What keeps this window from the update whose review is asked again.
+    /// The review would cover the very thing the person has to deal with, so
+    /// this window shows it only once that is done.
+    fn renewed_review_awaits_window(&self, job: &UpdateJob) -> Option<Cow<'static, str>> {
+        job.review_notice()
+            .and_then(|_| self.window_update_blocker())
+    }
+
     pub(super) fn has_update_control(&self) -> bool {
-        self.update_ui.updating()
+        self.update_ui.face.is_shown()
+            || self.update_ui.updating()
             || self.update_ui.superseded.is_some()
             || matches!(self.update_ui.result, Some(UpdateState::Available { .. }))
     }
@@ -1447,7 +1505,7 @@ impl Cagents {
             };
             Subscription::batch([release, worker, about])
         };
-        Subscription::batch([progress, installation])
+        Subscription::batch([progress, installation, self.update_news()])
     }
 
     /// Whether About coming into view should look for a release: automatic
@@ -1462,12 +1520,16 @@ impl Cagents {
 
     /// Whether a Settings pane the user can see shows the About page.
     fn about_visible(&self) -> bool {
-        self.settings_ui.category == SettingsCategory::About
-            && self.durable.cards.iter().any(|card| {
-                card.kind == CardKind::Settings
-                    && card.existence.is_open()
-                    && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-            })
+        self.settings_ui.category == SettingsCategory::About && self.settings_visible()
+    }
+
+    /// Whether the user can see a Settings pane.
+    pub(super) fn settings_visible(&self) -> bool {
+        self.durable.cards.iter().any(|card| {
+            card.kind == CardKind::Settings
+                && card.existence.is_open()
+                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+        })
     }
 
     /// Focus returning is when a stale window is about to be used again.
@@ -1567,6 +1629,9 @@ impl Cagents {
         if !self.has_update_control() {
             return 0.0;
         }
+        if let Some(width) = self.update_ui.face.width() {
+            return width;
+        }
         match self.idle_wait() {
             Some(wait) => {
                 let label = wait.label();
@@ -1649,6 +1714,13 @@ impl Cagents {
         .spacing(space::S);
         let summary = waiting_summary(wait.conversations() + wait.terminals(), wait.terminals());
         let mut body = vec![heading.into(), notice_body(summary)];
+        // Said while there is time to deal with it, as the update asks this
+        // window only once the wait is over.
+        body.extend(
+            self.window_update_blocker().map(|reason| {
+                notice_warning(format!("This window isn't ready to update. {reason}"))
+            }),
+        );
         if !remaining.is_empty() {
             let rows: Vec<Element<'_, Message>> = remaining
                 .into_iter()
@@ -1724,8 +1796,7 @@ impl Cagents {
     }
 
     /// The waiting popover's controls in the order it draws them.
-    pub(super) fn waiting_focus_ring(&self) -> Vec<std::borrow::Cow<'static, str>> {
-        use std::borrow::Cow;
+    pub(super) fn waiting_focus_ring(&self) -> Vec<Cow<'static, str>> {
         let Some(wait) = self.idle_wait() else {
             return vec![Cow::Borrowed(WAITING_CONTROL_ID)];
         };
@@ -1745,6 +1816,9 @@ impl Cagents {
     }
 
     pub(super) fn update_control(&self) -> Option<Element<'_, Message>> {
+        if let Some(control) = self.face_control() {
+            return Some(control);
+        }
         if let Some(wait) = self.idle_wait() {
             return Some(self.waiting_control(&wait, self.update_popup_is_open()));
         }
@@ -1802,7 +1876,7 @@ impl Cagents {
         )
         .then(|| self.window_update_blocker())
         .flatten();
-        let label = match blocker {
+        let label = match &blocker {
             Some(reason) => format!("{label} — {reason}"),
             None => label,
         };
@@ -1948,6 +2022,12 @@ impl Cagents {
             (None, true) => next_check_label(state.check_failures),
             (None, false) => "Automatic checks are off.".into(),
         };
+        // A failed update has a notice wherever the person is.
+        let noticed = failed
+            && match &state.check_error {
+                Some(_) => state.check_noticed,
+                None => failed_job.is_some(),
+            };
         // Automatic checks keep the page current; a button is offered only
         // to recover from a failure, or to check when they are off.
         // A failed update is recovered from its log, not by checking again.
@@ -1967,6 +2047,7 @@ impl Cagents {
         UpdateSummary {
             status,
             failed,
+            noticed,
             check_label,
             open_log,
             can_check: !development && !state.checking && !state.updating(),
@@ -1976,6 +2057,7 @@ impl Cagents {
             available,
             installer,
             detail,
+            face: self.face_summary(),
         }
     }
 
@@ -2018,11 +2100,73 @@ impl Cagents {
     }
 
     pub(super) fn resume_deferred_update_review(&mut self, task: Task<Message>) -> Task<Message> {
-        if !self.update_ui.review_deferred || self.other_modal_is_open() {
+        if !self.update_ui.review_deferred
+            || self.other_modal_is_open()
+            || self
+                .update_ui
+                .job
+                .as_ref()
+                .is_some_and(|job| self.renewed_review_awaits_window(job).is_some())
+        {
             return task;
         }
         self.update_ui.review_deferred = false;
+        self.say_update_awaits_window(None);
         Task::batch([task, self.update_update_ui(Action::Poll)])
+    }
+
+    /// Says that the update waits for this window because of `reason`, anew
+    /// when that changes, or takes it back.
+    fn say_update_awaits_window(&mut self, reason: Option<Cow<'static, str>>) {
+        if self.update_ui.awaits_window == reason {
+            return;
+        }
+        self.update_ui.awaits_window.clone_from(&reason);
+        match reason {
+            None => self.resolve_notice(NoticeKey::UpdateWaiting),
+            Some(reason) => self.say_update_waits(&reason),
+        }
+    }
+
+    /// Says once that an update waits for this window because of `reason`.
+    /// The update asks again for a while, and was confirmed in what may be
+    /// another window.
+    pub(super) fn say_update_waits(&mut self, reason: &str) {
+        let message = format!("An update is waiting for this window. {reason}");
+        if !self.notices.says(NoticeKey::UpdateWaiting, &message) {
+            self.report_notice(
+                TransientNotice::warning(Raised::Asked, message).with_key(NoticeKey::UpdateWaiting),
+            );
+        }
+    }
+
+    /// Withdraws that an update waits for this window, which it lets go. One
+    /// that couldn't be saved goes on saying why: the review leaves that to it.
+    pub(super) fn end_update_wait(&mut self) {
+        let unsaved = self
+            .notices
+            .recent()
+            .find(|entry| {
+                entry.notice.key == Some(NoticeKey::UpdateWaiting)
+                    && entry.notice.severity == NoticeSeverity::Error
+            })
+            .and_then(|entry| entry.notice.details.clone());
+        self.notices.resolve(NoticeKey::UpdateWaiting);
+        if let Some(error) = unsaved {
+            self.say_not_ready_for_update(&error);
+        }
+    }
+
+    /// Says that an update found this window unable to save itself.
+    pub(super) fn say_not_ready_for_update(&mut self, error: &str) {
+        self.status = Some(
+            TransientNotice::failure(
+                Raised::Background,
+                "This window wasn't ready for the update, so nothing was updated.",
+                error,
+            )
+            .with_key(NoticeKey::UpdatePreparation),
+        );
     }
 
     fn apply_update_action(&mut self, action: Action) -> Task<Message> {
@@ -2052,6 +2196,13 @@ impl Cagents {
                 }
                 _ => Task::none(),
             },
+            Action::Stands(status) => self.update_stands(*status),
+            Action::UpdateTo(version) => self.press_update(Button::Updating { version }),
+            Action::GoBack(version) => self.press_update(Button::GoingBack { version }),
+            Action::Answered { pressed, answer } => {
+                self.update_answered(&pressed, answer);
+                Task::none()
+            }
             Action::OpenReleaseNotes(url) => match Url::parse(&url) {
                 Ok(url) => self.open_external_url(url),
                 Err(error) => {
@@ -2093,6 +2244,7 @@ impl Cagents {
                             &error,
                         ));
                         self.update_ui.check_error = Some(error);
+                        self.update_ui.check_noticed = true;
                     }
                     // About shows its own failure; the background check's
                     // schedule and backoff stay its own. Keep passive About
@@ -2101,6 +2253,7 @@ impl Cagents {
                     Err(error) if origin == CheckOrigin::About => {
                         tracing::warn!(%error, "update check from About failed");
                         self.update_ui.check_error = Some(error);
+                        self.update_ui.check_noticed = false;
                     }
                     Err(error) => {
                         self.update_ui.check_failures =
@@ -2289,13 +2442,16 @@ impl Cagents {
                 // here so the reason reaches the user as a notice instead of
                 // an opaque asynchronous failure.
                 if let Some(reason) = self.window_update_blocker() {
-                    self.status = Some(TransientNotice::warning(Raised::Asked, reason.to_owned()));
+                    self.status = Some(TransientNotice::warning(Raised::Asked, reason));
                     return Task::none();
                 }
                 let Some(UpdateState::Available { release }) = &self.update_ui.result else {
                     return Task::none();
                 };
                 let cached = release.clone();
+                if let Some(asking) = self.ask_before_update_loses_changes(Action::Apply) {
+                    return asking;
+                }
                 self.update_ui.applying = true;
                 if !crate::update::discovers_releases() {
                     return Self::spawn_apply_release(*cached);
@@ -2315,7 +2471,7 @@ impl Cagents {
                 }
                 if let Some(reason) = self.window_update_blocker() {
                     self.update_ui.applying = false;
-                    self.status = Some(TransientNotice::warning(Raised::Asked, reason.to_owned()));
+                    self.status = Some(TransientNotice::warning(Raised::Asked, reason));
                     return Task::none();
                 }
                 if let Err(error) = &refreshed {
@@ -2503,17 +2659,21 @@ impl Cagents {
                                     != Some(&confirmation.nonce)
                                     && self.update_ui.set_aside.is_none()
                             });
-                        self.update_ui.review_deferred =
-                            confirmation.is_some() && self.other_modal_is_open();
+                        let awaits_window =
+                            confirmation.and_then(|_| self.renewed_review_awaits_window(&job));
+                        self.update_ui.review_deferred = confirmation.is_some()
+                            && (self.other_modal_is_open() || awaits_window.is_some());
                         self.update_ui.confirmation = confirmation
                             .filter(|_| !self.update_ui.review_deferred)
                             .cloned();
+                        self.say_update_awaits_window(awaits_window);
                         let offer = self.offer_update_resume(&job);
                         self.update_ui.job = Some(job);
                         return Task::batch([offer, followup]);
                     }
                     Ok(None) => {
                         self.update_ui.review_deferred = false;
+                        self.say_update_awaits_window(None);
                         self.update_ui.poll_retry = self.update_ui.updating();
                         if !self.update_ui.poll_retry {
                             self.withdraw_update_failure();
@@ -2575,6 +2735,9 @@ impl Cagents {
                     || self.window_update_blocker().is_some()
                 {
                     return Task::none();
+                }
+                if let Some(asking) = self.ask_before_update_loses_changes(Action::Restart) {
+                    return asking;
                 }
                 self.update_ui.restarting = true;
                 cosmic::task::future(async move {

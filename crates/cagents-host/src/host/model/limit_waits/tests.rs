@@ -54,6 +54,7 @@ fn until(until_ms: Option<u64>) -> Option<WaitsFor> {
         account: None,
         until_ms,
         seen_ms: HOUR,
+        closed: Vec::new(),
     })
 }
 
@@ -116,6 +117,32 @@ fn an_unreadable_wait_hides_no_other() {
         )
         .unwrap();
     assert_eq!(registry.limit_waits().unwrap(), [wait]);
+}
+
+/// Nor does a later stop take its place, as it can say more than this daemon
+/// knows of.
+#[test]
+fn an_unreadable_wait_is_not_replaced() {
+    let (mut registry, _directory) = registry();
+    let wait = registry.follow_limit_stop(stopped(HOUR)).unwrap();
+    let saved = |registry: &Registry| -> (u64, String) {
+        registry
+            .db
+            .query_row("SELECT revision, record FROM chat_limit_waits", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap()
+    };
+    registry
+        .db
+        .execute(
+            "UPDATE chat_limit_waits SET record = json_set(record, '$.phase', 'Later')",
+            [],
+        )
+        .unwrap();
+    let before = saved(&registry);
+    assert!(registry.follow_limit_stop(wait).is_err());
+    assert_eq!(saved(&registry), before);
 }
 
 #[test]

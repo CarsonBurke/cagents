@@ -9,6 +9,17 @@ pub(super) struct UpgradeRestart<'a> {
 /// The reader's window can't offer the choice, so this says how to get it.
 pub(super) const PROJECT_NOT_CHOSEN: &str = "This chat needs a project before it can start, and this window is too old to offer one. Reopen cagents, then choose its project. Nothing was started.";
 
+pub(in crate::host) struct LaunchFence<'a> {
+    pub(in crate::host) agent: crate::model::AgentId,
+    pub(in crate::host) run: crate::model::RunId,
+    pub(in crate::host) claim: &'a mut super::super::model::PreLaunchClaim,
+}
+
+pub(in crate::host) enum StartExecutionError {
+    Superseded,
+    Failed(ProtocolError),
+}
+
 pub(super) fn start_with_execution(
     host: &SharedHost,
     client: ClientId,
@@ -21,8 +32,42 @@ pub(super) fn start_with_execution(
     upgrade_restart: Option<UpgradeRestart<'_>>,
     pane: Option<crate::terminal_ipc::PaneChatStart>,
 ) -> Result<ServerResponse, ProtocolError> {
+    start_with_execution_fenced(
+        host,
+        client,
+        session,
+        source,
+        terminate_source,
+        selection,
+        execution_environment,
+        execution,
+        upgrade_restart,
+        pane,
+        None,
+    )
+    .map_err(|error| match error {
+        StartExecutionError::Failed(error) => error,
+        StartExecutionError::Superseded => {
+            unreachable!("unfenced start cannot report a superseded claim")
+        }
+    })
+}
+
+pub(super) fn start_with_execution_fenced(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+    source: Option<HostSessionProof>,
+    terminate_source: bool,
+    selection: Option<PendingBinding>,
+    execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    execution: Option<Arc<chat::protocol::ExecutionContext>>,
+    upgrade_restart: Option<UpgradeRestart<'_>>,
+    pane: Option<crate::terminal_ipc::PaneChatStart>,
+    launch_fence: Option<LaunchFence<'_>>,
+) -> Result<ServerResponse, StartExecutionError> {
     let id = session.id;
-    let start = start_publishing(
+    let start = start_publishing_fenced(
         host,
         client,
         session,
@@ -35,10 +80,14 @@ pub(super) fn start_with_execution(
         pane,
         None,
         None,
+        None,
+        launch_fence,
     )?;
     // Keep the startup reservation while clearing its receipt. A provider can
     // exit immediately after attachment, and the pane may then be replaced.
-    let (response, _published) = start.into_response(host)?;
+    let (response, _published) = start
+        .into_response(host)
+        .map_err(StartExecutionError::Failed)?;
     finish_start(host, id, &response);
     Ok(response)
 }
@@ -74,6 +123,81 @@ impl StartPublication {
 pub(super) fn start_publishing(
     host: &SharedHost,
     client: ClientId,
+    session: Session,
+    source: Option<HostSessionProof>,
+    terminate_source: bool,
+    selection: Option<PendingBinding>,
+    execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    execution: Option<Arc<chat::protocol::ExecutionContext>>,
+    upgrade_restart: Option<UpgradeRestart<'_>>,
+    pane: Option<crate::terminal_ipc::PaneChatStart>,
+    reconnect: Option<&codex_reconnect::Reconnect>,
+    direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
+    replacing_completed: Option<&CloseTarget>,
+) -> Result<StartPublication, ProtocolError> {
+    let mut superseded = false;
+    start_publishing_inner(
+        host,
+        client,
+        session,
+        source,
+        terminate_source,
+        selection,
+        execution_environment,
+        execution,
+        upgrade_restart,
+        pane,
+        reconnect,
+        direct_resume,
+        replacing_completed,
+        None,
+        &mut superseded,
+    )
+}
+
+pub(super) fn start_publishing_fenced(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+    source: Option<HostSessionProof>,
+    terminate_source: bool,
+    selection: Option<PendingBinding>,
+    execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    execution: Option<Arc<chat::protocol::ExecutionContext>>,
+    upgrade_restart: Option<UpgradeRestart<'_>>,
+    pane: Option<crate::terminal_ipc::PaneChatStart>,
+    reconnect: Option<&codex_reconnect::Reconnect>,
+    direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
+    replacing_completed: Option<&CloseTarget>,
+    launch_fence: Option<LaunchFence<'_>>,
+) -> Result<StartPublication, StartExecutionError> {
+    let mut superseded = false;
+    let result = start_publishing_inner(
+        host,
+        client,
+        session,
+        source,
+        terminate_source,
+        selection,
+        execution_environment,
+        execution,
+        upgrade_restart,
+        pane,
+        reconnect,
+        direct_resume,
+        replacing_completed,
+        launch_fence,
+        &mut superseded,
+    );
+    if superseded {
+        return Err(StartExecutionError::Superseded);
+    }
+    result.map_err(StartExecutionError::Failed)
+}
+
+fn start_publishing_inner(
+    host: &SharedHost,
+    client: ClientId,
     mut session: Session,
     source: Option<HostSessionProof>,
     terminate_source: bool,
@@ -84,6 +208,9 @@ pub(super) fn start_publishing(
     pane: Option<crate::terminal_ipc::PaneChatStart>,
     reconnect: Option<&codex_reconnect::Reconnect>,
     direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
+    replacing_completed: Option<&CloseTarget>,
+    launch_fence: Option<LaunchFence<'_>>,
+    superseded: &mut bool,
 ) -> Result<StartPublication, ProtocolError> {
     // Only a window from before this marker sends such a draft: it shows the
     // placeholder folder as if it were the chat's project.
@@ -95,8 +222,9 @@ pub(super) fn start_publishing(
     let parked_resume =
         direct_resume.is_some_and(|(_, resume, _)| resume.parked_settings.is_some());
     let parked_codex_direct = parked_resume && session.launch.provider == Provider::Codex;
-    let replacing_login =
-        direct_resume.and_then(|(owner, resume, _)| resume.login_refusal.then_some(owner));
+    let replacing_completed = direct_resume
+        .and_then(|(owner, resume, _)| resume.login_refusal.then_some(owner))
+        .or(replacing_completed);
     if let Some((original, _, _)) = direct_resume {
         original.require_current(host)?;
         direct_resume_account(&original.handle)?;
@@ -192,7 +320,8 @@ pub(super) fn start_publishing(
         &session,
         source.as_ref(),
         retrying,
-        replacing_login,
+        replacing_completed,
+        reconnect.is_some(),
     )?;
     if let Some(pane) = reconnect.and_then(|reconnect| reconnect.pane.as_ref()) {
         require_direct_resume_pane(host, pane)?;
@@ -370,7 +499,10 @@ pub(super) fn start_publishing(
             if fresh.is_some()
                 || restart.provider != session.launch.provider
                 || restart.session_id.as_deref() != Some(id.as_str())
-                || restart.terminal_recipe().as_ref() != Some(&recipe)
+                || (restart.terminal_recipe().as_ref() != Some(&recipe)
+                    // Its terminal leaves the thread its own permissions.
+                    && !(restart.provider == Provider::Codex
+                        && restart.resumes_in_terminal(&recipe)))
             {
                 return Err(error(
                     "Restored source differs from its exact confirmed restart recipe",
@@ -685,7 +817,7 @@ pub(super) fn start_publishing(
         &process_launch.recipe.unset_environment,
         false,
     )?;
-    let claude_settings = if !saved_history_only && source.is_none() && restart_launch.is_none() {
+    let kept = if !saved_history_only && source.is_none() && restart_launch.is_none() {
         retained_resume::settings_for_successor(
             host,
             &requested_source,
@@ -695,6 +827,41 @@ pub(super) fn start_publishing(
         .map_err(setup_error)?
     } else {
         None
+    };
+    let follows_unnamed = !saved_history_only
+        && source.is_none()
+        && restart_launch.is_none()
+        && process_launch.provider.speaks_acp()
+        && retained_resume::follows_unnamed(host, &requested_source).map_err(setup_error)?;
+    let mut keeps_model = false;
+    let (claude_settings, antigravity_policy) = match kept {
+        Some(retained_resume::SuccessorSettings::Claude(settings)) => {
+            (Some(settings), antigravity_policy)
+        }
+        Some(retained_resume::SuccessorSettings::Antigravity(settings)) => {
+            if !chat::apply_native_permission_mode(
+                &mut process_launch.recipe,
+                Provider::Antigravity,
+                settings.policy.mode(),
+            ) {
+                return Err(unavailable(
+                    "The stopped conversation's permission mode cannot be restored.",
+                ));
+            }
+            // One that never got ready reported no model, so its launch's own
+            // stays.
+            if settings.model.is_some() {
+                super::super::agent_execution::settings::apply_recorded_model_settings(
+                    &mut process_launch.recipe,
+                    Provider::Antigravity,
+                    settings.model.as_deref(),
+                    settings.reasoning.as_deref(),
+                );
+                keeps_model = true;
+            }
+            (None, Some(settings.policy))
+        }
+        None => (None, antigravity_policy),
     };
     if !saved_history_only
         && source.is_none()
@@ -708,6 +875,9 @@ pub(super) fn start_publishing(
             requested_source.id,
             process_launch.provider,
         )
+        // What was chosen for an agent is at least as new as what its last
+        // process left. One nothing was chosen for goes on with the latter.
+        && (!keeps_model || model.is_some() || effort.is_some())
     {
         super::super::agent_execution::settings::apply_recorded_model_settings(
             &mut process_launch.recipe,
@@ -716,6 +886,15 @@ pub(super) fn start_publishing(
             effort.as_deref(),
         );
     }
+    // The issued descriptor stays as it is: this start alone names the switch.
+    let assumes_sandbox = process_launch.provider == Provider::Antigravity
+        && super::super::agent_execution::sandbox::keep(
+            host,
+            [session.id, requested_source.id],
+            process_launch.session_id.as_deref(),
+            &mut process_launch.recipe,
+        )
+        .map_err(retryable_unavailable)?;
     let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
@@ -754,7 +933,8 @@ pub(super) fn start_publishing(
         execution.is_some(),
         &mut spec,
         adapter.as_mut(),
-    );
+    )
+    .map_err(error)?;
     let remote = retained_actor::enabled(session.launch.provider, &spec.transport);
     if direct_resume.is_some()
         && (remote
@@ -807,6 +987,11 @@ pub(super) fn start_publishing(
         chat::protocol::TransportSpec::History
             | chat::protocol::TransportSpec::UnixWebSocket { .. }
     ) {
+        super::super::agent_execution::holds::admit(
+            host,
+            [session.id, requested_source.id],
+            process_launch.session_id.as_deref(),
+        )?;
         check_launch_account(&session.launch)?;
     }
     // Provider-specific process fields derive from the prepared launch.
@@ -824,9 +1009,13 @@ pub(super) fn start_publishing(
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
+    let opening = untrusted
+        .into_iter()
+        .chain(assumes_sandbox.then(super::super::agent_execution::sandbox::notice))
+        .collect::<Vec<_>>();
     initial
         .events
-        .extend(untrusted.clone().map(chat::Event::Item));
+        .extend(opening.iter().cloned().map(chat::Event::Item));
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     if terminate_source && source.is_none() {
         return Err(error("Source termination requires an exact host proof"));
@@ -860,7 +1049,7 @@ pub(super) fn start_publishing(
                 ));
             }
             if record.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
+                && !replacing_completed.is_some_and(|owner| owner.replaces_completed(record))
             {
                 if record.session().launch.provider != session.launch.provider
                     || record.session().launch.recipe != session.launch.recipe
@@ -874,7 +1063,11 @@ pub(super) fn start_publishing(
                     "Chat already owns work; attach instead of starting another writer",
                 ));
             }
-            validate_proof(session.proof.as_ref(), state.proof())?;
+            // A reconnect names the earlier daemon's process, which it has
+            // proved ended, and only a saved transcript can stand here then.
+            if reconnect.is_none() || !record.handle().is_read_only_history() {
+                validate_proof(session.proof.as_ref(), state.proof())?;
+            }
             if record.session().launch.provider != session.launch.provider
                 || record.session().launch.recipe != session.launch.recipe
                 || record.handle().session_id() != session.launch.session_id
@@ -906,7 +1099,7 @@ pub(super) fn start_publishing(
             launch.session_id = record.handle().session_id();
             if same_conversation(&launch, &session.launch)
                 && record.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
+                && !replacing_completed.is_some_and(|owner| owner.replaces_completed(record))
             {
                 return Err(retryable_unavailable(
                     "This exact conversation already has a daemon writer or unconfirmed backend work; attach to its existing chat",
@@ -1150,6 +1343,7 @@ pub(super) fn start_publishing(
             reconnect.stop_previous()?;
         }
         let delegated_source = session.clone();
+        let mut authority_registered = false;
         // Capability is transient process context, never a public launch
         // recipe. A fresh provider may delegate only as its real session.
         if !matches!(
@@ -1165,6 +1359,7 @@ pub(super) fn start_publishing(
                     session.clone(),
                 ))
                 .map_err(retryable_unavailable)?;
+            authority_registered = true;
             if let Some(token) = authority.token() {
                 spec.environment
                     .insert(crate::agent_execution::AUTHORITY_ENV.into(), token.into());
@@ -1251,18 +1446,10 @@ pub(super) fn start_publishing(
         };
         let startup_source = session.clone();
         // Validate typed bootstrap admission before reserving a retained startup.
-        let prepared_identity = if remote && session.launch.provider == Provider::Claude {
-            Some(
-                adapter
-                    .provider_metadata()
-                    .prepared_claude_identity()
-                    .ok_or_else(|| {
-                        unavailable("Retained Claude adapter lacks its prepared launch identity")
-                    })?,
-            )
-        } else {
-            None
-        };
+        let prepared = remote
+            .then(|| chat::protocol::Prepared::of(&process_launch, adapter.as_ref()))
+            .transpose()
+            .map_err(unavailable)?;
         if remote {
             let context = execution
                 .clone()
@@ -1320,16 +1507,50 @@ pub(super) fn start_publishing(
                 session.launch.provider,
                 &session.launch.recipe,
             );
-        let handle = if remote {
+        if let Some(fence) = launch_fence {
+            let registry =
+                super::super::agent_execution::registry(host).map_err(retryable_unavailable)?;
+            let marked = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .mark_agent_launch_spawning(fence.agent, fence.run, fence.claim)
+                .map_err(retryable_unavailable)?;
+            if marked == super::super::model::ClaimCas::Superseded {
+                managed_startup = None;
+                if remote && let Some(context) = execution.as_ref() {
+                    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+                    if state
+                        .native_actor_startups
+                        .get(&id)
+                        .is_some_and(|pending| pending.matches_owner(&startup_source, context))
+                    {
+                        state.native_actor_startups.remove(&id);
+                    }
+                }
+                if authority_registered {
+                    let _ = registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .retire_agent_authority(&crate::agent_execution::HostedSession::Chat(
+                            delegated_source.clone(),
+                        ));
+                }
+                *superseded = true;
+                return Err(retryable_unavailable(
+                    "Agent launch claim was superseded before spawning",
+                ));
+            }
+        }
+        let handle = if let Some(prepared) = prepared {
             // The helper creates and owns the sole live reducer and Store, so
-            // it is told of the row that only `initial` here has.
+            // it is told of the rows that only `initial` here has.
             drop((adapter, initial, store));
             Handle::start_remote_owned(
                 spec,
                 session.clone(),
-                prepared_identity,
+                prepared,
                 recovery_environment,
-                untrusted,
+                opening,
                 notify,
             )
         } else {
@@ -1353,11 +1574,14 @@ pub(super) fn start_publishing(
                 .unwrap_or_else(|| retryable_unavailable(message))
         })?;
         if let Some(reconnect) = reconnect {
+            let patience = reconnect.patience;
+            #[cfg(test)]
+            let patience = codex_reconnect::confirming(patience);
             let confirmed = confirm_saved_conversation(
                 &handle,
                 reconnect.thread(),
                 true,
-                Instant::now() + crate::upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
+                Instant::now() + patience,
                 || {
                     crate::daemon::termination_requested()
                         || host
@@ -1497,6 +1721,20 @@ pub(super) fn start_publishing(
                     (**terminal).clone(),
                 ));
             }
+            // This start has reserved the chat's ID until it is published, so
+            // no other can take the run up meanwhile. One that did would have
+            // left a live session, which is neither the reader nor the ended
+            // one, so adoption refuses.
+            if source.is_none()
+                && let Ok(registry) = super::super::agent_execution::registry(host)
+                && let Some(finished) = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finished_run_source(&requested_source)
+                    .map_err(retryable_unavailable)?
+            {
+                aliases.push(crate::agent_execution::HostedSession::Chat(finished));
+            }
             session = retained_actor::publish_authenticated_source_for_start(
                 host,
                 &handle,
@@ -1518,6 +1756,9 @@ pub(super) fn start_publishing(
             .actor_identity()
             .map_or(execution_instance, |identity| identity.instance);
         let _ = owner_instance.set(execution_instance);
+        if let Some(previous) = host.chat_presentation().handle(id) {
+            handle.continue_from(previous.seen_generation());
+        }
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down() || require_unreserved_terminals(&state, &session).is_err() {
             let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
@@ -1583,6 +1824,7 @@ pub(super) fn start_publishing(
             .filter(|(_, _, origin)| login_registry.is_some() && origin.is_some())
             .and_then(|_| {
                 super::super::agent_execution::current_chat_limit(
+                    host,
                     record.session().launch.provider,
                     &record.handle(),
                 )
@@ -1603,7 +1845,7 @@ pub(super) fn start_publishing(
             &proof,
             reservation_id,
             &reservation,
-            replacing_login,
+            replacing_completed,
         ) {
             let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
@@ -1756,6 +1998,18 @@ pub(super) fn start_publishing(
             resume.execution = ResumeExecution::Reopened(execution_instance);
         } else {
             state.direct_chat_resumes.remove(&id);
+            // Its first prompt was given under the tool rules it had then.
+            if follows_unnamed
+                && remote
+                && (process_launch.provider != Provider::Antigravity
+                    || antigravity_policy
+                        .as_ref()
+                        .is_some_and(|policy| policy.preserves_tool_rules()))
+            {
+                state.unnamed_chat_resumes.insert(id, execution_instance);
+            } else {
+                state.unnamed_chat_resumes.remove(&id);
+            }
         }
         if let Some(((_, terminal), store)) =
             managed_handoff.as_ref().zip(publication_store.as_mut())
@@ -1767,12 +2021,16 @@ pub(super) fn start_publishing(
             let _ = record.handle().close();
             return Err(retryable_unavailable(failure));
         }
+        if let Some(previous) = state.chats.get(&id) {
+            record.carry_subscribers(previous, installed_handle.observe_next_update());
+        }
         let retired = state.chats.insert(id, record);
         if let Some(previous) = &retired {
             host.exited_queue_archive()
                 .forget_resident(previous.execution_instance());
-            // A phone that watched the paused provider is not attached to
-            // this one, and attaches again when told.
+            state.chat_presentation.announce_changed(id);
+            // A phone's watch ends with the provider it was made for, and the
+            // phone attaches again when told.
             state.mobile_chat_ended(id);
         }
         state.chat_added(id);

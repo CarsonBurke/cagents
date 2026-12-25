@@ -229,6 +229,44 @@ fn editing_saves_against_the_revision_read_and_reopens_unchanged() {
     assert_eq!((id, revision), (Uuid::from_u128(7), 4));
 }
 
+/// A command saved elsewhere meanwhile isn't replaced unasked, however often
+/// Save is pressed, and what was written is still there to replace it with.
+#[test]
+fn an_edit_of_a_command_changed_elsewhere_can_be_saved_over_it() {
+    let mut state = State::default();
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    type_name(&mut state, "Mine");
+    let save = state.update(Action::Save);
+    let Some(&Request::Edit { request: first, .. }) = requested(&save) else {
+        panic!("an edit saves as an edit");
+    };
+    let read = reply(
+        &mut state,
+        save,
+        Response::Refused(RunError::CommandChanged {
+            current_revision: 4,
+        }),
+    );
+    assert!(matches!(requested(&read), Some(Request::Show { .. })));
+    reply(
+        &mut state,
+        read,
+        Response::Command(Box::new(command("Theirs", 4))),
+    );
+    assert!(state.changed_bar().is_some());
+    assert!(state.update(Action::Save).is_none());
+    // Working on doesn't put the question away.
+    state.update(Action::Background(true));
+    assert!(state.changed_bar().is_some());
+    assert!(state.has_draft());
+    assert!(matches!(
+        sent(state.update(Action::SaveOver)),
+        Request::Edit { request, revision: 4, definition, .. }
+            if request != first && definition.name == "Mine"
+    ));
+}
+
 #[test]
 fn a_late_reply_to_an_earlier_choice_is_ignored() {
     let mut state = State::default();
@@ -348,11 +386,11 @@ fn routing_names_the_account_and_why_it_was_chosen() {
     // A safe account's own small chance of running out is not news.
     assert_eq!(
         routing_line(&capacity(true, 1_400), "Work"),
-        "Codex · Work · gpt-5 — most allowance likely to go unused: 35% left, about 12% expected for work in progress"
+        "Codex · Work · gpt-5 — most of its usage limit likely to go unused: 35% left, about 12% expected for work in progress"
     );
     assert_eq!(
         routing_line(&capacity(false, 4_000), "Work"),
-        "Codex · Work · gpt-5 — every account may run out; this one stalls the least work: 35% left, about 12% expected for work in progress, 40% likely to run out before the session allowance resets"
+        "Codex · Work · gpt-5 — every account may run out; this one stalls the least work: 35% left, about 12% expected for work in progress, 40% likely to run out before the session usage limit resets"
     );
     // An account the window does not list is never named by its ID.
     let other: AccountId = format!("claude/{}", Uuid::from_u128(9)).parse().unwrap();
@@ -604,6 +642,11 @@ fn a_past_run_says_what_it_ran_on_and_opens_its_agent() {
     assert_eq!(
         runs.iter().map(run_label).collect::<Vec<_>>(),
         ["Issue #12", "Only the tests", "app"]
+    );
+    // The page isn't read again as a run goes on, so it can't say "Queued".
+    assert_eq!(
+        run_state(crate::agent_execution::State::Accepted),
+        "Launch accepted"
     );
     let agent = runs[0].agent;
     let mut state = State::default();
@@ -961,4 +1004,46 @@ fn what_was_written_in_a_form_comes_back_with_it() {
     let mut state = reopened(&state);
     state.set_catalog(&[], Catalog::Read);
     assert!(state.unsent().is_empty());
+}
+
+#[test]
+fn the_form_that_was_open_opens_again_with_what_was_written() {
+    let next_window = |written: &State| {
+        let shown = serde_json::to_string(&written.shown()).unwrap();
+        let mut state = State::default();
+        state.restore_unsent(written.unsent());
+        state.show_again(serde_json::from_str(&shown).unwrap());
+        state
+    };
+    let mut state = State::default();
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    type_name(&mut state, "Review it");
+    // Ended once more before the daemon answered it.
+    let mut state = next_window(&next_window(&state));
+    let (step, left) = state.take_step().unwrap();
+    let read = state.update(step);
+    state.return_to(left);
+    assert!(state.take_step().is_none(), "it is being read");
+    let history = reply(
+        &mut state,
+        read,
+        Response::Command(Box::new(command("Review PR", 3))),
+    );
+    reply(&mut state, history, Response::History(Vec::new()));
+    let (step, left) = state.take_step().unwrap();
+    state.update(step);
+    state.return_to(left);
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.name, "Review it");
+    assert_eq!(draft.base, Some((command("", 3).id, 3)));
+    assert!(state.take_step().is_none());
+
+    let mut state = State::default();
+    state.start_new();
+    type_name(&mut state, "Triage");
+    let mut state = next_window(&state);
+    let (step, _) = state.take_step().unwrap();
+    state.update(step);
+    assert_eq!(state.draft.as_ref().unwrap().name, "Triage");
 }

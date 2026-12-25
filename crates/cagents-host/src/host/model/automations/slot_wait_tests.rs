@@ -99,7 +99,7 @@ fn a_firing_refused_for_the_agent_limit_waits_and_starts_once_a_slot_frees() {
     assert_eq!(
         waiting.diagnostic.as_deref(),
         Some(
-            "Waiting for an agent slot: 1 of the 1 agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed."
+            "Waiting for an agent slot: 1 of the 1 agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run whose process may still be running keeps its slot until its agent is closed."
         )
     );
     assert_eq!(waiting.state_label(), "Waiting for an agent slot");
@@ -325,8 +325,9 @@ fn disabling_an_automation_skips_its_firing_waiting_for_a_slot() {
         .create_automation(definition, 100, test_identity())
         .unwrap();
     let waiting = slot_wait_claim(&mut registry, automation.id, 200).firing;
+    let enabled = enable_fixture(&mut registry, &automation);
     registry
-        .set_automation_enabled(automation.id, automation.revision, None, false, 250)
+        .set_automation_enabled(automation.id, enabled.revision, None, false, 250)
         .unwrap();
 
     // The scheduler need not wait for a slot to end it.
@@ -397,8 +398,9 @@ fn enabling_an_automation_keeps_the_run_started_by_hand_while_it_was_paused() {
         .create_automation(definition, 100, test_identity())
         .unwrap();
     let waiting = slot_wait_claim(&mut registry, automation.id, 200).firing;
+    let enabled = enable_fixture(&mut registry, &automation);
     let paused = registry
-        .set_automation_enabled(automation.id, automation.revision, None, false, 250)
+        .set_automation_enabled(automation.id, enabled.revision, None, false, 250)
         .unwrap();
     let enabled = registry
         .set_automation_enabled(automation.id, paused.revision, Some(next), true, 260)
@@ -678,6 +680,41 @@ fn a_refused_run_is_tried_again_and_makes_one_notice_for_each_cause() {
     assert_eq!(started.diagnostic, None);
     assert_eq!(registry.wait_notices_over().unwrap().len(), 1);
     assert_eq!(registry.untold_wait(900_000).unwrap(), None);
+}
+
+/// The daemon ended with the notice in the journal and its receipt unread, and
+/// the run went on before the next one told of the wait again.
+#[test]
+fn a_wait_that_ends_before_its_notice_is_confirmed_ends_the_notice() {
+    let (mut registry, _directory, definition) = fixture();
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    slot_wait_refuse(&registry, "a cause");
+    let refused = slot_wait_claim(&mut registry, automation.id, 1_000);
+    let untold = registry.untold_wait(61_000).unwrap().expect("a notice");
+    registry.telling_of_wait(&untold).unwrap();
+    assert_eq!(
+        registry.untold_wait(61_000).unwrap(),
+        Some(untold.clone()),
+        "nobody was told yet"
+    );
+
+    registry
+        .db
+        .execute_batch("DROP TRIGGER temp.refuse_run")
+        .unwrap();
+    assert!(matches!(
+        registry
+            .retry_automation_slot(refused.firing.id, 70_000)
+            .unwrap(),
+        SlotRetry::Started(_)
+    ));
+    assert!(
+        registry
+            .automation_attention_resolved(automation.id, untold.sequence)
+            .unwrap()
+    );
 }
 
 #[test]

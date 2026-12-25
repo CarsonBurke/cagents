@@ -10,7 +10,9 @@ use std::{
 pub use cagents_repository::DEFAULT_MANAGED_WORKTREE_DIRECTORY;
 mod file;
 mod shortcuts;
-pub use file::{FileProblem, FileRead, UnusedValues, adopt_file, read_file, save_if_missing};
+pub use file::{
+    FileProblem, FileRead, UnusedValues, adopt_file, change_file, read_file, save_if_missing,
+};
 #[cfg(feature = "ui")]
 pub use file::{apply_changes, keep_copy, reset};
 use serde::{Deserialize, Serialize};
@@ -514,7 +516,9 @@ pub fn save_resume_sessions_after_reboot(
     let _lock = settings_lock(path)?;
     let mut settings = load_unlocked(path)?.settings;
     settings.resume_sessions_after_reboot = enabled;
-    save_unlocked(path, &settings)
+    save_chosen(path, &settings, &|path: &[Segment]| {
+        path == [Segment::Key("resume_sessions_after_reboot".into())]
+    })
 }
 
 const fn default_work_stale_after_days() -> u16 {
@@ -945,11 +949,10 @@ pub enum Experiment {
 impl Experiment {
     /// Every experiment this build offers, in the order Settings lists them.
     /// Settings hides its Experimental page when this is empty.
-    pub const ALL: &'static [Self] = &[
-        Self::MultiDeviceWindow,
-        Self::WorkspaceView,
-        Self::SidebarCheckouts,
-    ];
+    ///
+    /// `MultiDeviceWindow` is left out until its sidebar shows what the title
+    /// promises. A settings file that turns it on keeps it on.
+    pub const ALL: &'static [Self] = &[Self::WorkspaceView, Self::SidebarCheckouts];
 
     /// The experiment's stable name: its key under `[experiments]` in
     /// settings.toml. Never reuse a retired key for a different experiment.
@@ -1145,6 +1148,11 @@ pub struct AppSettings {
     pub sidebar_worktrees: SidebarWorktrees,
     #[serde(default)]
     pub sidebar_worktree_overrides: BTreeMap<crate::model::ProjectId, SidebarWorktrees>,
+    /// Optional branch-name prefix prepended to new worktree branches in a
+    /// project, keyed by project id (for example `agent/` or `feat/`). Empty
+    /// entries are omitted.
+    #[serde(default)]
+    pub worktree_branch_prefixes: BTreeMap<crate::model::ProjectId, String>,
     /// The visible mode [`Self::sidebar_worktrees`] last had, which showing
     /// checkouts again from the sidebar returns to. Never Hidden.
     #[serde(default)]
@@ -1315,6 +1323,10 @@ pub struct AppSettings {
     /// every few hours. A check the user asks for runs either way.
     #[serde(default = "default_check_for_updates")]
     pub check_for_updates: bool,
+    /// Whether this computer also takes new versions that are not offered to
+    /// everybody yet. For the ones a release is tried out on first.
+    #[serde(default)]
+    pub early_updates: bool,
     /// Schedule updates for provider CLIs enrolled in this cagents instance.
     #[serde(default = "default_check_for_updates")]
     pub update_providers_automatically: bool,
@@ -1615,6 +1627,7 @@ impl Default for AppSettings {
             worktree_sort: WorktreeSort::default(),
             sidebar_worktrees: default_sidebar_worktrees(),
             sidebar_worktree_overrides: BTreeMap::new(),
+            worktree_branch_prefixes: BTreeMap::new(),
             sidebar_worktrees_when_shown: SidebarWorktrees::default(),
             default_worktree_pane: DefaultPane::default(),
             default_channel_pane: DefaultPane::default(),
@@ -1657,6 +1670,7 @@ impl Default for AppSettings {
             trust_projects_in_chats: default_trust_projects_in_chats(),
             project_trust: BTreeMap::new(),
             check_for_updates: default_check_for_updates(),
+            early_updates: false,
             update_providers_automatically: default_check_for_updates(),
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
             work_stale_after_days: default_work_stale_after_days(),
@@ -1866,7 +1880,7 @@ struct V2TomlSettings {
 /// `shortcut_defaults_revision`; one without it predates the first change of
 /// defaults and is at revision 1. Loading a file at an older revision moves
 /// every action still bound to that revision's default onto this build's.
-pub const SHORTCUT_DEFAULTS_REVISION: u32 = 11;
+pub const SHORTCUT_DEFAULTS_REVISION: u32 = 12;
 
 /// The first revision, and the one a file without a recorded revision is at.
 const FIRST_SHORTCUT_DEFAULTS_REVISION: u32 = 1;
@@ -1881,8 +1895,10 @@ const FIRST_SHORTCUT_DEFAULTS_REVISION: u32 = 1;
 /// changed with this build's default.
 ///
 /// Revision 2 turned on `focus_follows_mouse`; revision 3 hid the sidebar's
-/// checkouts by default; revision 4 showed context usage as the share used.
-pub const PREFERENCE_DEFAULTS_REVISION: u32 = 4;
+/// checkouts by default; revision 4 showed context usage as the share used;
+/// revision 5 gave Candidates a pull request filter of its own, apart from the
+/// one it shared with Worktrees.
+pub const PREFERENCE_DEFAULTS_REVISION: u32 = 5;
 
 /// The revision a file without `preference_defaults_revision` is at.
 const FIRST_PREFERENCE_DEFAULTS_REVISION: u32 = 1;
@@ -1902,6 +1918,9 @@ const RETIRED_PREFERENCE_DEFAULTS: &[(&str, u32, RetiredPreference)] = &[
         RetiredPreference::String(AccountUsageDisplay::Left.key()),
     ),
 ];
+
+/// The first revision at which Candidates keeps its own pull request filter.
+const OWN_CANDIDATES_FILTER_REVISION: u32 = 5;
 
 /// A retired default, as the file wrote it.
 #[derive(Clone, Copy)]
@@ -1956,6 +1975,7 @@ struct RetiredShortcutDefault {
 /// Select All everywhere.
 /// Revision 11 adds `Ctrl+Shift+W` to close a pane, for a focused terminal,
 /// which now keeps `Ctrl+W`.
+/// Revision 12 adds `F7` and `Shift+F7` to step between diff changes.
 const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
     RetiredShortcutDefault {
         action: "new_terminal",
@@ -2067,6 +2087,16 @@ const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
         retired_in: 11,
         chords: &["Ctrl+W"],
     },
+    RetiredShortcutDefault {
+        action: "review_next_change",
+        retired_in: 12,
+        chords: &["Alt+J"],
+    },
+    RetiredShortcutDefault {
+        action: "review_previous_change",
+        retired_in: 12,
+        chords: &["Alt+K"],
+    },
 ];
 
 /// macOS's table first shipped with revision 6, so no file holds an earlier
@@ -2074,7 +2104,8 @@ const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
 /// replaces here, as Linux's history does.
 ///
 /// Revision 9 moves the account picker to `Cmd+A`, and revision 10 to
-/// `Cmd+E`, as on Linux.
+/// `Cmd+E`, as on Linux. Revision 12 adds `F7` and `Shift+F7` to step between
+/// diff changes.
 const MACOS_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
     RetiredShortcutDefault {
         action: "chat_account",
@@ -2085,6 +2116,16 @@ const MACOS_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
         action: "chat_account",
         retired_in: 10,
         chords: &["Cmd+A"],
+    },
+    RetiredShortcutDefault {
+        action: "review_next_change",
+        retired_in: 12,
+        chords: &["Cmd+Option+J"],
+    },
+    RetiredShortcutDefault {
+        action: "review_previous_change",
+        retired_in: 12,
+        chords: &["Cmd+Option+K"],
     },
 ];
 
@@ -3086,6 +3127,19 @@ impl AppSettings {
                 "managed_worktree_directory must be a nonempty path without control characters",
             ));
         }
+        for prefix in self.worktree_branch_prefixes.values_mut() {
+            let trimmed = prefix.trim();
+            if !is_valid_worktree_branch_prefix(trimmed) {
+                return Err(SettingsError::Invalid(
+                    "worktree_branch_prefixes entries must be valid Git branch prefixes",
+                ));
+            }
+            if trimmed.len() != prefix.len() {
+                *prefix = trimmed.to_owned();
+            }
+        }
+        self.worktree_branch_prefixes
+            .retain(|_, prefix| !prefix.is_empty());
         if !(1..=64).contains(&self.lsp_max_sessions) {
             return Err(SettingsError::Invalid(
                 "lsp_max_sessions must be between 1 and 64",
@@ -3105,6 +3159,40 @@ impl AppSettings {
         validate_language_servers(&self.language_servers)?;
         Ok(self)
     }
+
+    /// The trimmed branch prefix saved for `project_id`, or `None` when none is
+    /// configured.
+    pub fn worktree_branch_prefix(&self, project_id: crate::model::ProjectId) -> Option<&str> {
+        self.worktree_branch_prefixes
+            .get(&project_id)
+            .map(|prefix| prefix.trim())
+            .filter(|prefix| !prefix.is_empty())
+    }
+
+    /// Sets or clears the branch prefix saved for `project_id`.
+    pub fn set_worktree_branch_prefix(
+        &mut self,
+        project_id: crate::model::ProjectId,
+        prefix: &str,
+    ) {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            self.worktree_branch_prefixes.remove(&project_id);
+        } else {
+            self.worktree_branch_prefixes
+                .insert(project_id, prefix.to_owned());
+        }
+    }
+}
+
+/// Whether `prefix` is empty or a valid Git branch-name prefix.
+pub fn is_valid_worktree_branch_prefix(prefix: &str) -> bool {
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return true;
+    }
+    prefix.len() <= 128
+        && cagents_repository::git::ValidatedBranchName::parse(format!("{prefix}branch")).is_ok()
 }
 
 /// Validates the flattened language-server mapping. An empty list is valid and
@@ -3329,12 +3417,9 @@ pub fn save_merged_with_chat_preferences(
     } else {
         toml::Value::try_from(current)?
     };
-    merge_changed_fields(
-        &toml::Value::try_from(base)?,
-        &toml::Value::try_from(desired)?,
-        &mut current,
-        MergePolicy::Settings,
-    );
+    let base = toml::Value::try_from(base)?;
+    let changed = toml::Value::try_from(desired)?;
+    merge_changed_fields(&base, &changed, &mut current, MergePolicy::Settings);
     let mut merged = current.try_into::<AppSettings>()?;
     for preference in preferences {
         match preference {
@@ -3360,7 +3445,9 @@ pub fn save_merged_with_chat_preferences(
     merged
         .keyboard_shortcuts
         .yield_conflicts_to(&desired.keyboard_shortcuts);
-    save_unlocked(path, &merged.validate()?)
+    save_chosen(path, &merged.validate()?, &|path: &[Segment]| {
+        get(&base, path) != get(&changed, path)
+    })
 }
 
 fn copy_chat_preference<T: Clone>(
@@ -3468,6 +3555,27 @@ pub fn save(path: impl AsRef<Path>, settings: &AppSettings) -> Result<(), Settin
 }
 
 fn save_unlocked(path: &Path, settings: &AppSettings) -> Result<(), SettingsError> {
+    save_chosen(path, settings, &|_: &[Segment]| false)
+}
+
+/// [`save_unlocked`], where `chosen` says which settings the user has just set;
+/// see [`keep_foreign_settings`].
+fn save_chosen(
+    path: &Path,
+    settings: &AppSettings,
+    chosen: &dyn Fn(&[Segment]) -> bool,
+) -> Result<(), SettingsError> {
+    save_replacing(path, settings, &[], chosen)
+}
+
+/// [`save_chosen`], keeping nothing the file has under the names in
+/// `replaced`.
+fn save_replacing(
+    path: &Path,
+    settings: &AppSettings,
+    replaced: &[&str],
+    chosen: &dyn Fn(&[Segment]) -> bool,
+) -> Result<(), SettingsError> {
     let settings = settings.clone().validate()?;
     let parent = settings_parent(path)?;
     prepare_private_directory(parent)?;
@@ -3476,8 +3584,11 @@ fn save_unlocked(path: &Path, settings: &AppSettings) -> Result<(), SettingsErro
 
     let mut document = written(&settings)?;
     // Whatever a newer build wrote, and this one cannot represent, survives.
-    if let Some(current) = current_document(path)? {
-        keep_foreign_settings(&current, &mut document);
+    if let Some(mut current) = current_document(path)? {
+        for name in replaced {
+            current.remove(*name);
+        }
+        keep_foreign_settings(&current, &mut document, chosen);
     }
     let mut document = toml::to_string_pretty(&document)?;
     if !document.ends_with('\n') {
@@ -3669,6 +3780,19 @@ fn adopt_preference_defaults(table: &mut toml::Table) {
                 );
             }
         }
+    }
+    // Both views listed what `work_pull_request_filter` said, so work without
+    // a pull request was chosen for Candidates too. Later the same value is
+    // the Worktrees view's alone.
+    if revision < OWN_CANDIDATES_FILTER_REVISION
+        && let Some(filter) = table
+            .get("work_pull_request_filter")
+            .filter(|filter| filter.as_str() == Some("without"))
+            .cloned()
+    {
+        table
+            .entry("candidates_pull_request_filter")
+            .or_insert(filter);
     }
     table.insert(
         "preference_defaults_revision".to_owned(),
@@ -4123,12 +4247,17 @@ fn current_document(path: &Path) -> Result<Option<toml::Table>, SettingsError> {
 ///
 /// A setting this build replaced with its default keeps the file's value only
 /// while this build still holds that default: a user who then chose a value
-/// here meant it. A key inside a list entry follows the entry by its `id`, so
+/// here meant it. One who chose the default itself did too, which only `chosen`
+/// can tell. A key inside a list entry follows the entry by its `id`, so
 /// it survives entries being removed or reordered around it; an entry without
 /// one keeps its keys only while it is unchanged at the same position. A
 /// setting the file lacks stays out of it while this build still holds the
 /// plain default it filled in.
-fn keep_foreign_settings(current: &toml::Table, document: &mut toml::Value) {
+fn keep_foreign_settings(
+    current: &toml::Table,
+    document: &mut toml::Value,
+    chosen: &dyn Fn(&[Segment]) -> bool,
+) {
     // What this build made of the file, as it would write it: `document`
     // differs from it exactly where a setting has changed since.
     let (baseline, decoded) = match decode_current(current.clone())
@@ -4144,6 +4273,15 @@ fn keep_foreign_settings(current: &toml::Table, document: &mut toml::Value) {
     let kept: Vec<(Vec<Segment>, toml::Value)> = decoded
         .foreign
         .iter()
+        .filter(|setting| {
+            // An entry's position in a list may name another one to the caller.
+            setting.reason == ForeignReason::UnknownKey
+                || setting
+                    .path
+                    .iter()
+                    .any(|segment| matches!(segment, Segment::Index(_)))
+                || !chosen(&setting.path)
+        })
         .filter_map(|setting| {
             let value = get(&current, &setting.path)?.clone();
             let target = locate(&baseline, document, &setting.path)?;

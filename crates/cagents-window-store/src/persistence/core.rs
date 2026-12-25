@@ -8,7 +8,10 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -21,11 +24,11 @@ use thiserror::Error;
 
 use crate::{
     model::{
-        BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, Cards,
-        ChannelId, Existence, HostSessionProof, KeptChatDraft, OperationId, ProjectChannel,
-        ProjectId, ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession,
-        Tombstone, TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState,
-        WorktreeId, WorktreeState, normalize_project_channels,
+        BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, ChannelId,
+        Existence, HostSessionProof, KeptChatDraft, OperationId, ProjectChannel, ProjectId,
+        ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession, Tombstone,
+        TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState, WorktreeId,
+        WorktreeState, normalize_project_channels,
     },
     secure_file::{
         migrate_existing_private_file, prepare_private_directory, validate_and_privatize_open_file,
@@ -35,6 +38,9 @@ use crate::{
 
 pub use crate::project_sessions::SavedSessionOwner;
 pub use crate::repository::{PendingOperation, PendingOperationStatus};
+pub use carried::{Carried, CarriedBarrier, CarriedKey, CarriedState};
+#[cfg(feature = "ui")]
+pub(crate) use damaged::replace_damaged;
 pub use project_owners::{add_saved_owners, read_project_session_owners};
 #[cfg(feature = "ui")]
 pub use pull_request_memory::{PullRequestMemoryStore, RememberedList};
@@ -1048,6 +1054,13 @@ pub struct StateStore {
     path: PathBuf,
     boot_id: BootId,
     recovery: RecoveryReport,
+    /// Whether the saved window view is one this build can't read and has
+    /// not kept a copy of; see [`Self::keep_unread_window_view`].
+    unread_window_view: AtomicBool,
+    /// Device and inode of the `-wal` file whose parent directory entry has
+    /// already been synced, kept outside `inner` so `sync_log` never contends
+    /// with readers or writers on the happy path.
+    synced_wal_inode: Mutex<Option<(u64, u64)>>,
 }
 
 impl StateStore {
@@ -1061,7 +1074,10 @@ impl StateStore {
     /// Copies a live store through SQLite's transactionally consistent VACUUM
     /// snapshot. The source is never startup-reconciled or checkpointed here.
     /// What was typed and not sent stays with the window it was typed in: in
-    /// both, it could be sent from both.
+    /// both, it could be sent from both. So does a message waiting in a chat,
+    /// which goes by itself: the copy would send it after this window had, or
+    /// after its reader took it back here. One stored in the chat's draft (see
+    /// `held_queue`) is copied as that draft, which only its reader sends.
     pub fn copy_snapshot(source: &Path, destination: &Path) -> Result<()> {
         enforce_private_database(source)?;
         let parent = destination
@@ -1088,8 +1104,12 @@ impl StateStore {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?
         .execute(
-            "DELETE FROM metadata WHERE key LIKE ?1",
-            [unsent_text_key("%")],
+            "DELETE FROM metadata WHERE key LIKE ?1 OR key LIKE ?2 OR key LIKE ?3",
+            [
+                unsent_text_key("%"),
+                "workspace:%:navigation:chat_update_held".into(),
+                "workspace:%:navigation:chat_reader_held".into(),
+            ],
         )?;
         temporary.as_file().sync_all()?;
         temporary
@@ -1099,10 +1119,49 @@ impl StateStore {
         Ok(())
     }
 
+    /// The generation `workspace` is stored at, and what the save that made it
+    /// says of [`Carried`].
+    fn carried_mark(&self, workspace: WorkspaceId) -> Result<(u64, Option<CarriedMark>)> {
+        let mut inner = self.lock_inner()?;
+        ensure_open(&inner)?;
+        // Both of the same save.
+        let transaction = inner.connection.transaction()?;
+        let workspace = workspace.to_string();
+        let generation = transaction
+            .query_row(
+                "SELECT generation FROM workspaces WHERE workspace_id = ?1",
+                [&workspace],
+                |row| row.get(0),
+            )
+            .optional()?
+            .map_or(Ok(0), |generation| {
+                i64_to_u64(generation, "stored generation")
+            })?;
+        Ok((generation, CarriedMark::read(&transaction, &workspace)?))
+    }
+
+    fn set_carried_mark(&self, workspace: WorkspaceId, mark: CarriedMark) -> Result<()> {
+        let mut inner = self.lock_inner()?;
+        ensure_open(&inner)?;
+        let transaction = inner
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        mark.write(&transaction, &workspace.to_string())?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn load_window_view(&self) -> Result<Option<String>> {
         let inner = self.lock_inner()?;
         ensure_open(&inner)?;
         metadata(&inner.connection, "window_view_v1")
+    }
+
+    /// Says that this build can't read the saved window view. The next save
+    /// keeps it beside the one that replaces it, or saves nothing. Only the
+    /// latest such view is kept.
+    pub fn keep_unread_window_view(&self) {
+        self.unread_window_view.store(true, Ordering::Release);
     }
 
     pub fn load_dismissed_update(&self) -> Result<Option<String>> {
@@ -1131,8 +1190,19 @@ impl StateStore {
         let transaction = inner
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if self.unread_window_view.load(Ordering::Acquire) {
+            // Copied by SQLite, since it may not even be text to read.
+            transaction.execute(
+                "INSERT INTO metadata (key, value)
+                 SELECT 'unread_window_view_v1', value FROM metadata
+                 WHERE key = 'window_view_v1'
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )?;
+        }
         set_metadata(&transaction, "window_view_v1", value)?;
         transaction.commit()?;
+        self.unread_window_view.store(false, Ordering::Release);
         Ok(())
     }
     pub fn open(path: impl AsRef<Path>, boot_id: BootId) -> Result<Self> {
@@ -1177,6 +1247,8 @@ impl StateStore {
             path: path.to_path_buf(),
             boot_id,
             recovery,
+            unread_window_view: AtomicBool::new(false),
+            synced_wal_inode: Mutex::new(None),
         })
     }
 
@@ -1451,6 +1523,7 @@ impl StateStore {
         )?
         .generation;
         let generation = next_generation(base.workspace, "workspace", workspace)?;
+        CarriedMark::follow(&transaction, &workspace_id, base.workspace, generation)?;
         transaction.execute(
             "UPDATE workspaces SET generation=?1,updated_at_unix_ms=?2 WHERE workspace_id=?3",
             params![
@@ -2156,6 +2229,7 @@ impl StateStore {
         }
         set_metadata(&transaction, &receipt_key, &digest)?;
         let next = next_generation(generation, "workspace", copy.workspace)?;
+        CarriedMark::follow(&transaction, &workspace, generation, next)?;
         transaction.execute("UPDATE workspaces SET generation = ?1, updated_at_unix_ms = ?2 WHERE workspace_id = ?3", params![u64_to_i64(next, "workspace generation")?, now_unix_ms(), &workspace])?;
         let mut card_generations = existing
             .into_iter()
@@ -2559,7 +2633,9 @@ impl StateStore {
     /// the content that could not be decoded, which a later build that can
     /// decode it restores. The window never held the card, so a snapshot that
     /// leaves it out has not closed it, and the save path does not tombstone
-    /// it. Where it sits in the workspace is not kept: the window's channels
+    /// it. What was written in such a chat and not sent stays stored with it,
+    /// and is in the state returned for a pane that shows the chat again.
+    /// Where it sits in the workspace is not kept: the window's channels
     /// no longer list it. A copy of the card offered later, such as the pane a
     /// shared view still holds, replaces the record as an ordinary write
     /// against the generation reported in [`RestoredWorkspace::unrestored`].
@@ -2665,6 +2741,7 @@ impl StateStore {
             schema_version: manifest.schema_version,
             id: manifest.id,
             generation: manifest.generation,
+            carried: None,
             existence: manifest.existence,
             cards: cards.into(),
             focused: manifest.focused,
@@ -2703,74 +2780,11 @@ impl StateStore {
             pending_chat_admissions: manifest.pending_chat_admissions,
             pending_terminal_creations: manifest.pending_terminal_creations,
         };
-        let open_chats = open_chat_sessions(&state.cards);
-        state.chat_draft_deliveries.retain(|id, delivery| {
-            open_chats
-                .get(id)
-                .is_some_and(|session| delivery.matches_session(session))
-                && state
-                    .chat_drafts
-                    .get(id)
-                    .is_some_and(|text| delivery.matches_draft(text))
-                && state
-                    .chat_draft_attachments
-                    .get(id)
-                    .is_none_or(Vec::is_empty)
-        });
-        state.chat_drafts_sending.retain(|id, _| {
-            open_chats.contains_key(id)
-                && (state.chat_drafts.contains_key(id)
-                    || state.chat_draft_attachments.contains_key(id))
-        });
-
+        let open_chats = state.cards.open_chats();
         state
             .pending_chat_admissions
             .retain(|id, source| open_chats.get(id).is_some_and(|open| **open == *source));
-        state
-            .chat_update_held
-            .retain(|id, held| open_chats.contains_key(id) && !held.is_empty());
-        state
-            .chat_unconfirmed
-            .retain(|id, messages| open_chats.contains_key(id) && !messages.is_empty());
-        state.chat_waiting_messages.retain(|id, queue| {
-            let Some(source) = open_chats.get(id) else {
-                return false;
-            };
-            queue.restored = queue
-                .restored
-                .take()
-                .filter(|receipt| receipt.source == source.id);
-            !queue.is_empty()
-        });
-        // A choice applies only to the draft it was made in. A replacement
-        // committed before the snapshot that would have dropped the choice
-        // does not inherit it.
-        state.chat_draft_models.retain(|id, model| {
-            open_chats
-                .get(id)
-                .is_some_and(|session| model.applies_to(session))
-        });
-        for (origin, draft) in &mut state.kept_chat_drafts {
-            if draft
-                .confirmed_waiting
-                .as_ref()
-                .and_then(|proof| proof.receipt_key())
-                .is_some_and(|receipt| {
-                    state
-                        .returned_chat_queues
-                        .get(origin)
-                        .is_some_and(|queues| queues.contains_key(&receipt))
-                })
-            {
-                draft.confirmed_waiting = None;
-                draft.waiting.clear();
-            }
-        }
-        // A closed chat's draft waits for that chat to reopen as another card.
-        state
-            .kept_chat_drafts
-            .retain(|id, draft| !open_chats.contains_key(id) || draft.keeps_queue_at_origin());
-        crate::model::KeptChatDraft::retain_recent(&mut state.kept_chat_drafts, now_unix_ms());
+        state.settle_unsent(|card| unrestored.contains_key(card), now_unix_ms());
         if !warnings.is_empty() {
             retarget_dropped_cards(&mut state);
         }
@@ -2944,6 +2958,8 @@ impl StateStore {
             ],
         )?;
         transaction.commit()?;
+        drop(inner);
+        self.sync_log()?;
         Ok(())
     }
 
@@ -2977,6 +2993,8 @@ impl StateStore {
                 "operation {id} is missing or already resolved"
             ));
         }
+        drop(inner);
+        self.sync_log()?;
         Ok(())
     }
 
@@ -2997,6 +3015,8 @@ impl StateStore {
                 "operation {id} is not an applied worktree creation"
             ));
         }
+        drop(inner);
+        self.sync_log()?;
         Ok(())
     }
 
@@ -3027,6 +3047,8 @@ impl StateStore {
         if changed != 1 {
             return Err(invalid_state!("stale or resolved operation {id}"));
         }
+        drop(inner);
+        self.sync_log()?;
         Ok(())
     }
 
@@ -3107,22 +3129,72 @@ impl StateStore {
     pub fn shutdown(&self) -> Result<()> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
-        let transaction = inner
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        set_metadata(&transaction, "clean_shutdown", "1")?;
-        set_metadata(
-            &transaction,
-            "last_shutdown_unix_ms",
-            &now_unix_ms().to_string(),
-        )?;
-        transaction.commit()?;
+        mark_clean_shutdown(&mut inner.connection)?;
         // Fold the WAL back into the database and reset it to zero length.
         // Without this the sidecar keeps its high-water mark forever — a 400 KB
-        // database was shipping a 4 MB WAL — and a checkpoint failure is not
-        // worth failing a clean shutdown over, so it only warns.
-        checkpoint_wal(&inner.connection);
+        // database was shipping a 4 MB WAL — and when another reader blocks
+        // the checkpoint, the uncheckpointed WAL frames (including the clean
+        // shutdown marker) still have to be synced so they survive power loss.
+        let checkpointed = checkpoint_wal(&inner.connection);
         inner.closed = true;
+        drop(inner);
+        if !checkpointed {
+            self.sync_log()?;
+        }
+        Ok(())
+    }
+
+    /// Waits until everything committed so far would survive a power loss.
+    ///
+    /// Holds neither this store's lock nor any of SQLite's, which are on the
+    /// database and its shared memory rather than on the log. So a slow disk
+    /// keeps only the caller waiting. A checkpoint that restarts the log
+    /// meanwhile has synced it, then the database, before it does.
+    pub fn sync_log(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let log = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(sqlite_sidecar_path(&self.path, "-wal"))
+        {
+            // Folded into the database, which is synced as that is done.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Ok(mut synced) = self.synced_wal_inode.lock() {
+                    *synced = None;
+                }
+                return Ok(());
+            }
+            log => log?,
+        };
+        let metadata = log.metadata()?;
+        let wal_id = (metadata.dev(), metadata.ino());
+        log.sync_data().map_err(|error| {
+            // The kernel reports a failed write once and may take the lost
+            // pages for written, so syncing again would prove nothing. Folding
+            // the log into the database writes them anew.
+            if let Ok(inner) = self.lock_inner()
+                && !inner.closed
+            {
+                let _ = checkpoint_wal(&inner.connection);
+            }
+            StoreError::Io(error)
+        })?;
+        let needs_parent_sync = {
+            let synced = self
+                .synced_wal_inode
+                .lock()
+                .map_err(|_| StoreError::MutexPoisoned)?;
+            *synced != Some(wal_id)
+        };
+        if needs_parent_sync {
+            sync_parent_directory(&self.path)?;
+            let mut synced = self
+                .synced_wal_inode
+                .lock()
+                .map_err(|_| StoreError::MutexPoisoned)?;
+            *synced = Some(wal_id);
+        }
         Ok(())
     }
 
@@ -3143,7 +3215,7 @@ impl StateStore {
         }
         let inner = self.lock_inner()?;
         ensure_open(&inner)?;
-        checkpoint_wal(&inner.connection);
+        let _ = checkpoint_wal(&inner.connection);
         Ok(true)
     }
 
@@ -3265,7 +3337,7 @@ impl Drop for StateStore {
             return;
         };
         if !inner.closed {
-            checkpoint_wal(&inner.connection);
+            let _ = checkpoint_wal(&inner.connection);
         }
     }
 }
@@ -3281,13 +3353,12 @@ impl Drop for StateStore {
 const WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Folds the WAL back into the database and resets it to zero length,
-/// reporting rather than propagating failure.
+/// returning whether every WAL frame was checkpointed without contention.
 ///
-/// Checkpointing is pure housekeeping: every commit is already durable in the
-/// WAL, so a checkpoint that loses a race with another connection's reader must
-/// not turn into a save or shutdown error. `PRAGMA wal_checkpoint` reports that
+/// Checkpointing is housekeeping when a caller has already synced the WAL, or
+/// will sync it on a `false` return: `PRAGMA wal_checkpoint` reports a reader
 /// race in its `busy` column instead of failing, which is why the row is read.
-fn checkpoint_wal(connection: &Connection) {
+fn checkpoint_wal(connection: &Connection) -> bool {
     let outcome = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -3296,8 +3367,9 @@ fn checkpoint_wal(connection: &Connection) {
         ))
     });
     match outcome {
-        Ok((0, frames, checkpointed)) => {
+        Ok((0, frames, checkpointed)) if frames >= 0 && checkpointed >= frames => {
             tracing::debug!(frames, checkpointed, "checkpointed the session WAL");
+            true
         }
         Ok((_, frames, checkpointed)) => {
             tracing::warn!(
@@ -3305,9 +3377,11 @@ fn checkpoint_wal(connection: &Connection) {
                 checkpointed,
                 "session WAL checkpoint was blocked by another reader; the WAL was left in place"
             );
+            false
         }
         Err(error) => {
             tracing::warn!(%error, "session WAL checkpoint failed");
+            false
         }
     }
 }
@@ -3329,6 +3403,16 @@ const COMPACT_TERMINAL_ARCHIVE: &str = "kind_tag = 'terminal'
         AND json_type(content_json, '$.launch') IS NULL
         AND json_type(content_json, '$.continuity') IS NULL
     ELSE 0 END";
+
+/// Whether SQLite found the file itself damaged, rather than something wrong
+/// with what is stored in it.
+pub(crate) fn is_damaged(error: &StoreError) -> bool {
+    match error {
+        StoreError::Card { error, .. } => is_damaged(error),
+        StoreError::Sqlite(error) => crate::damaged_database::is_damage(error),
+        _ => false,
+    }
+}
 
 fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let mut sidecar = path.as_os_str().to_os_string();
@@ -3364,6 +3448,18 @@ fn enforce_sqlite_sidecars(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn sync_parent_directory(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)?
+        .sync_all()
+}
+
 fn prepare_private_database(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
@@ -3379,7 +3475,20 @@ fn prepare_private_database(path: &Path) -> io::Result<()> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         validate_and_privatize_open_file(path, &file)?;
+        sync_parent_directory(path)?;
     }
+    Ok(())
+}
+
+fn mark_clean_shutdown(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    set_metadata(&transaction, "clean_shutdown", "1")?;
+    set_metadata(
+        &transaction,
+        "last_shutdown_unix_ms",
+        &now_unix_ms().to_string(),
+    )?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -3396,11 +3505,11 @@ fn configure_connection(connection: &Connection, busy_timeout: Duration) -> Resu
     // `NORMAL` is the documented companion to WAL, and deliberately not `FULL`.
     // Under WAL a commit is durable across an application crash either way: the
     // committed frames are already in the WAL file and the next open replays
-    // them. `FULL` only additionally survives a kernel panic or power loss, and
-    // it buys that by forcing an fsync on every single commit — which this
-    // application performs as often as every 250 ms while the user is simply
-    // interacting with the UI. Losing the last quarter second of window layout
-    // to a power cut is the right trade; do not "fix" this back to FULL.
+    // them. `FULL` additionally survives a kernel panic or power loss, by
+    // forcing an fsync on every commit while this store and SQLite's write lock
+    // are held, so that a slow disk would keep everyone who reads waiting. The
+    // window's writer syncs the log itself after each save, holding neither:
+    // see `StateStore::sync_log`. Do not "fix" this back to FULL.
     //
     // The two pragmas are coupled: `NORMAL` is only this safe *because* the
     // journal is WAL, so both are verified below rather than assumed.

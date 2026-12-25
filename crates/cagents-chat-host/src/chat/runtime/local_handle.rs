@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Why a command sent to a chat whose provider ended is refused.
+const PROCESS_ENDED: &str = "Provider process exited; explicitly recover the exact session";
+
 impl LocalHandle {
     #[cfg(test)]
     pub(super) fn idle_frame_buffer_capacity(&self) -> usize {
@@ -297,13 +300,18 @@ impl LocalHandle {
         }));
         let visible = Arc::new(AtomicBool::new(false));
         let observe_next = Arc::new(AtomicBool::new(true));
-        let record_observer = spec.followed.then(|| Arc::new(AtomicBool::new(false)));
+        let record_observer = spec
+            .followed
+            .then(|| Arc::new(super::RecordObserver::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
         let exited_recovery_queue = Arc::new(Mutex::new(None));
         let stopped_continuity = Arc::new(Mutex::new(
             super::super::protocol::StoppedContinuity::default(),
         ));
+        let unanswered_mode = Arc::new(Mutex::new(None));
+        let may_begin = Arc::new(AtomicBool::new(false));
+        let server_gone = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref())));
@@ -314,7 +322,7 @@ impl LocalHandle {
         let agent_addresses = AgentAddresses::default();
         let prompt_cache = PromptCache::default();
         let compaction_pending = Arc::new(AtomicBool::new(false));
-        let courier_steerable = Arc::new(AtomicBool::new(false));
+        let courier_steering = Arc::new(CourierSteering::default());
         let compaction_receipts = Arc::new(Mutex::new(CompactionReceipts::default()));
         let preserve_native = Arc::new(AtomicBool::new(false));
         let release_native = Arc::new(AtomicBool::new(false));
@@ -359,7 +367,7 @@ impl LocalHandle {
             agent_addresses: agent_addresses.clone(),
             prompt_cache: prompt_cache.clone(),
             compaction_pending: compaction_pending.clone(),
-            courier_steerable: courier_steerable.clone(),
+            courier_steering: courier_steering.clone(),
             compaction_receipts: compaction_receipts.clone(),
             visible: visible.clone(),
             observe_next: observe_next.clone(),
@@ -368,6 +376,9 @@ impl LocalHandle {
             completed: completed.clone(),
             exited_recovery_queue: exited_recovery_queue.clone(),
             stopped_continuity: stopped_continuity.clone(),
+            unanswered_mode: unanswered_mode.clone(),
+            may_begin: may_begin.clone(),
+            server_gone: server_gone.clone(),
             draining: draining.clone(),
             failure: failure.clone(),
             worker: Mutex::new(None),
@@ -392,6 +403,8 @@ impl LocalHandle {
             native_installed: native_installed.clone(),
             #[cfg(target_os = "linux")]
             native_exit_pending: native_exit_pending.clone(),
+            #[cfg(target_os = "linux")]
+            holder_releases: Default::default(),
             history_only: matches!(spec.transport, TransportSpec::History),
             provider_process: provider_process.clone(),
             provider_policy: provider_policy.clone(),
@@ -435,7 +448,7 @@ impl LocalHandle {
                     agent_addresses,
                     prompt_cache,
                     compaction_pending,
-                    courier_steerable,
+                    courier_steering,
                     compaction_receipts,
                     tracked_compaction: None,
                     pending_scheduled_turn: false,
@@ -474,6 +487,7 @@ impl LocalHandle {
                     history_error: None,
                     login_recovery: None,
                     change_files: Default::default(),
+                    request_ids: request_ids::RequestIds::new(),
                     login_probe,
                     dirty: false,
                     activity: ActivityState::Idle,
@@ -491,6 +505,7 @@ impl LocalHandle {
                     published_commands: Vec::new(),
                     published_error: None,
                     last_present: Instant::now(),
+                    reads_on: false,
                     first_frame: false,
                     stdout_noise: spec.stdout_noise,
                     started: Instant::now(),
@@ -514,21 +529,27 @@ impl LocalHandle {
                         let child = if actor.native_holder.is_some() {
                             Ok(None)
                         } else {
-                            spawn_provider(
-                                &spec,
-                                &actor.stop,
-                                scope_wake,
-                                actor.adapter.needs_private_temp(),
-                            )
+                            actor
+                                .adapter
+                                .place_private_files(&mut spec.arguments)
+                                .and_then(|()| {
+                                    spawn_provider(
+                                        &spec,
+                                        &actor.stop,
+                                        scope_wake,
+                                        actor.adapter.needs_private_temp(),
+                                    )
+                                })
                         };
                         let child = child.and_then(|child| {
                             if let Some(child) = &child {
-                                *provider_process.lock().unwrap_or_else(|p| p.into_inner()) = Some(
-                                    crate::daemon::holder_registry::Process::read(
-                                        child.child.id() as i32
-                                    )
-                                    .map_err(|error| error.to_string())?,
-                                );
+                                let process = crate::daemon::holder_registry::Process::read(
+                                    child.child.id() as i32,
+                                )
+                                .map_err(|error| error.to_string())?;
+                                actor.request_ids.follow(&process);
+                                *provider_process.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(process);
                             }
                             Ok(child)
                         });
@@ -576,17 +597,34 @@ impl LocalHandle {
                 // take seconds. Reject commands now so a caller is told the provider
                 // exited instead of waiting out an acknowledgement nobody will send.
                 let cancelled = actor.stop.load(Ordering::Acquire);
-                {
+                let worked = {
                     let mut state = actor.state.lock().unwrap_or_else(|p| p.into_inner());
                     let worked = !state.has_finished();
                     state.worked_at_exit = Some(worked);
-                }
+                    worked
+                };
                 draining.store(true, Ordering::Release);
+                // Those it never took up certainly did nothing, so they are
+                // refused too: their senders may give them again.
+                actor.refuse_queued(if cancelled {
+                    "Chat is closing"
+                } else {
+                    PROCESS_ENDED
+                });
                 let held = actor.native_holder.as_ref().filter(|_| !cancelled);
                 let memory = held.is_some_and(Holder::memory_exit);
                 let exit = held.and_then(Holder::provider_exit);
-                // How a server ended changes what is said, not what becomes
-                // of its holder: that follows from the connection alone.
+                // A lost connection alone proves nothing about the server: a slow
+                // or handed over one keeps its holder. Only the end of the
+                // confirmed server itself does, never that of its launcher.
+                let server_ended =
+                    (memory || exit.is_some()) && held.is_some_and(Holder::server_ended);
+                // What a server does after its connection was lost isn't
+                // known here, such as giving itself a goal in its turn.
+                may_begin.store(
+                    actor.adapter.may_begin_by_itself() || (worked && !server_ended),
+                    Ordering::Release,
+                );
                 let unexpected_loss = !cancelled && (result.is_err() || memory);
                 let result = match exit {
                     // One that ended in order with nothing left to do.
@@ -635,16 +673,33 @@ impl LocalHandle {
                         || (unexpected_loss && native_installed.load(Ordering::Acquire)))
                         && !release_native.load(Ordering::Acquire)
                         || (adopted_native && !native_installed.load(Ordering::Acquire)));
-                #[cfg(target_os = "linux")]
                 let abandoned_holder = preserve_holder
                     && unexpected_loss
                     && native_installed.load(Ordering::Acquire)
                     && !preserve_native.load(Ordering::Acquire)
                     && actor.native_holder.as_mut().is_some_and(|holder| {
-                        matches!(holder.retire_after_transport_loss(), Ok(NativeExit::Exited))
+                        #[cfg(target_os = "linux")]
+                        if matches!(holder.retire_after_transport_loss(), Ok(NativeExit::Exited)) {
+                            server_gone.store(true, Ordering::Release);
+                            return true;
+                        }
+                        // Everything the server sent has been read by now. A
+                        // holder that can't be released is kept, as for a
+                        // connection that was only lost.
+                        server_ended
+                            && match detached_work
+                                .release_ended(holder, retain_cleanup_receipt.load(Ordering::Acquire))
+                            {
+                                Ok(()) => {
+                                    server_gone.store(true, Ordering::Release);
+                                    true
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "could not release the holder of a server that ended");
+                                    false
+                                }
+                            }
                     });
-                #[cfg(target_os = "macos")]
-                let abandoned_holder = false;
                 let preserve_holder = preserve_holder && !abandoned_holder;
                 if let Err(error) = result {
                     // A lost local actor does not prove that the retained
@@ -733,6 +788,9 @@ impl LocalHandle {
                         *retained_native.lock().unwrap_or_else(|p| p.into_inner()) = Some(holder);
                         false
                     } else {
+                        if unexpected_loss {
+                            server_gone.store(true, Ordering::Release);
+                        }
                         true
                     }
                 } else {
@@ -832,6 +890,12 @@ impl LocalHandle {
                 if parked {
                     actor.state.lock().unwrap_or_else(|p| p.into_inner()).provider_parked = true;
                 }
+                if closed
+                    && let Some(notice) = actor.adapter.unkept_change_at_exit()
+                    && let Err(error) = actor.record_note(notice)
+                {
+                    tracing::warn!(%error, "a settings change lost at exit could not be noted");
+                }
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
                 });
@@ -861,6 +925,8 @@ impl LocalHandle {
                 ) {
                     *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
                 }
+                *unanswered_mode.lock().unwrap_or_else(|p| p.into_inner()) =
+                    actor.adapter.unanswered_permission_mode();
                 completed.store(native_closed && direct_closed, Ordering::Release);
                 if native_closed && direct_closed {
                     // Completion can leave a detached daemon with no other
@@ -959,12 +1025,12 @@ impl LocalHandle {
 
     #[cfg(test)]
     pub fn command(&self, command: Command) -> Result<(), String> {
-        self.submit_command(None, command, false)
+        self.submit_command(None, command, false, false)
             .map_err(String::from)
     }
 
     pub(crate) fn try_command(&self, command: Command) -> Result<(), Rejection> {
-        self.submit_command(None, command, false)
+        self.submit_command(None, command, false, false)
     }
     /// Rechecks courier eligibility on the actor, immediately before preparing
     /// the prompt. A caller's earlier idle observation is only a hint. Refusal
@@ -997,11 +1063,24 @@ impl LocalHandle {
         })?;
         // An answer is sent before the command, and with it `written`, is
         // dropped, so either way the answer is in hand if there is one.
+        // If a deferred steer fails before flushing, `written` is dropped
+        // while `reply` stays open until actor exit settles it.
         crossbeam_channel::select! {
             recv(reply) -> outcome => Ok(CourierAnswer::answered(
                 outcome.unwrap_or_else(|_| Err(unacknowledged_command())),
             )),
-            recv(deferred) -> _ => Ok(CourierAnswer::pending(reply, true)),
+            recv(deferred) -> signal => match signal {
+                Ok(()) => Ok(CourierAnswer::pending(reply, true)),
+                Err(_) => match reply.try_recv() {
+                    Ok(outcome) => Ok(CourierAnswer::answered(outcome)),
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        Ok(CourierAnswer::answered(Err(unacknowledged_command())))
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => {
+                        Ok(CourierAnswer::pending(reply, false))
+                    }
+                },
+            },
             // A prompt the actor has yet to reach still gets its answer.
             default(wait) => Ok(CourierAnswer::pending(reply, false)),
         }
@@ -1035,13 +1114,19 @@ impl LocalHandle {
         run: crate::model::RunId,
         command: Command,
     ) -> Result<(), Rejection> {
-        self.submit_command(Some(run), command, false)
+        self.submit_command(Some(run), command, false, false)
     }
 
-    /// Resolve only a current refusal, checked by the provider actor itself.
+    /// Resolve only a current refusal an agent gives, checked by the provider
+    /// actor itself. Any agent may refuse, also what only a person may allow.
     pub(crate) fn decline_answer(&self, command: Command) -> Result<(), String> {
-        self.submit_command(None, command, true)
+        self.submit_command(None, command, true, false)
             .map_err(String::from)
+    }
+
+    /// See [`super::Handle::answer_by_agent`].
+    pub(crate) fn answer_by_agent(&self, command: Command) -> Result<(), Rejection> {
+        self.submit_command(None, command, false, true)
     }
 
     /// Answers in the person's place only while the exact request is still
@@ -1092,6 +1177,7 @@ impl LocalHandle {
         run: Option<crate::model::RunId>,
         command: Command,
         decline_only: bool,
+        by_agent: bool,
     ) -> Result<(), Rejection> {
         if matches!(
             &command,
@@ -1130,6 +1216,7 @@ impl LocalHandle {
             run,
             command,
             decline_only,
+            by_agent,
         })
     }
 
@@ -1155,6 +1242,7 @@ impl LocalHandle {
                             run: None,
                             command,
                             decline_only: false,
+                            by_agent: false,
                         }),
                         Some(settled),
                     ),
@@ -1180,9 +1268,7 @@ impl LocalHandle {
         command: ActorCommand,
     ) -> Result<delivery::Reply, Rejection> {
         if self.is_completed() || self.0.draining.load(Ordering::Acquire) {
-            return Err(Rejection::Refused(
-                "Provider process exited; explicitly recover the exact session".into(),
-            ));
+            return Err(Rejection::Refused(PROCESS_ENDED.into()));
         }
         if self.0.stop.load(Ordering::Acquire) {
             return Err(Rejection::Refused("Chat is closing".into()));
@@ -1358,6 +1444,16 @@ impl LocalHandle {
             .map_err(|error| format!("Provider update readiness was not acknowledged: {error}"))
     }
 
+    /// What a permission mode the person chose waits for, and what they can
+    /// do about it, where that can take long.
+    pub(crate) fn mode_wait(&self) -> Result<Option<String>, String> {
+        let (reply, response) = crossbeam_channel::bounded(1);
+        self.ownership_command(ActorCommand::ModeWait(reply))?;
+        response
+            .try_recv()
+            .map_err(|error| format!("What the permission mode waits for was not said: {error}"))
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn verify_update_release(&self) -> Result<(), String> {
         self.ownership_command(ActorCommand::VerifyUpdateRelease)
@@ -1477,11 +1573,25 @@ impl LocalHandle {
         self.0.observe_next.store(true, Ordering::Release);
         state.generation
     }
+    /// See [`super::Handle::continue_from`]. What was presented so far is no
+    /// base for changes: a reader of the actor before this one can hold a
+    /// generation of the same number.
+    pub(super) fn continue_from(&self, generation: u64) {
+        let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.generation = state.generation.max(generation).saturating_add(1);
+        store.presented_generation = None;
+    }
     pub(crate) fn file_query(
         &self,
         command: &Command,
     ) -> Result<Option<super::super::FileChangeReply>, String> {
         self.0.cache_reader.file_query(command)
+    }
+    /// Whether the actor still gives earlier messages: from its provider, or
+    /// from the saved conversation it reads.
+    fn live(&self) -> bool {
+        !self.0.completed.load(Ordering::Acquire) && !self.0.stop.load(Ordering::Acquire)
     }
     /// Finds text in the cached conversation, off the actor and its store.
     /// A search that comes to the oldest cached item has the provider's
@@ -1499,10 +1609,7 @@ impl LocalHandle {
             None => matches!(request.from, Start::After(_)),
         };
         if found.done && !later {
-            let live = !self.0.history_only
-                && !self.0.completed.load(Ordering::Acquire)
-                && !self.0.stop.load(Ordering::Acquire);
-            found.earlier = store().earlier_for_find(live, request.retry);
+            found.earlier = store().earlier_for_find(self.live(), request.retry);
             // The last of them may have arrived behind this search.
             if had_earlier && found.earlier == Earlier::None {
                 found.earlier = Earlier::Loading;
@@ -1512,6 +1619,20 @@ impl LocalHandle {
             }
         }
         Ok(found)
+    }
+    /// What the person wrote in the cached conversation after `since`, off
+    /// the actor and its store.
+    pub(crate) fn asked(&self, since: u64) -> Result<crate::chat::asked::Asked, String> {
+        // Read first: a page that arrives meanwhile only makes this say less.
+        let earlier = self
+            .0
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_provider_earlier();
+        let mut asked = self.0.cache_reader.asked(since)?;
+        asked.opening &= !earlier;
+        Ok(asked)
     }
     /// A diagnostic backing may need to clear itself on failure. Its
     /// caller must let that read run with the owning store.
@@ -1580,6 +1701,17 @@ impl LocalHandle {
             .permission_mode
             .clone()
     }
+    /// See [`Handle::delegation_restrictions`](super::Handle::delegation_restrictions).
+    pub(super) fn delegation_restrictions(
+        &self,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
+        self.0
+            .provider_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .delegation_restrictions
+            .clone()
+    }
     pub(crate) fn waiting_content(&self) -> Option<crate::notifications::Content> {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         super::super::notification::waiting_content(state.title.as_deref(), state.open_requests())
@@ -1597,14 +1729,34 @@ impl LocalHandle {
     /// follows the conversation without presenting it; `again` names items
     /// to serve once more. See [`store::Unread`].
     pub fn unread(&self, again: &[String]) -> Result<(store::Unread, bool), String> {
+        self.follow(|store| store.unread(again))
+    }
+    /// [`Self::unread`], for a follower in another process that `received`
+    /// so many reads; see [`Store::unread_after`].
+    pub(super) fn unread_after(
+        &self,
+        received: u64,
+        again: &[String],
+    ) -> Result<(store::Unread, bool), String> {
+        self.follow(|store| store.unread_after(received, again))
+    }
+    fn follow(
+        &self,
+        read: impl FnOnce(&mut Store) -> Result<store::Unread, String>,
+    ) -> Result<(store::Unread, bool), String> {
         // Arm before reading, so a write racing this read still signals.
         if let Some(observer) = &self.0.record_observer {
-            observer.store(true, Ordering::Release);
+            observer.arm();
         }
         let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
-        let unread = store.unread(again)?;
+        let unread = read(&mut store)?;
         let busy = self.0.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
         Ok((unread, busy))
+    }
+    /// How often the record changed for a follower that had read it.
+    pub(super) fn record_changes(&self) -> u64 {
+        let observer = self.0.record_observer.as_ref();
+        observer.map_or(0, |observer| observer.changes())
     }
     /// What the leading pending request asks ([`crate::chat::leading_request`]),
     /// in a line, with one-tap answers as the provider reads each action,
@@ -1681,6 +1833,94 @@ impl LocalHandle {
             self.wake();
         }
         Some(snapshot)
+    }
+    /// The conversation with its newest messages, wherever its readers have
+    /// moved the window they share. That window and what was last published
+    /// of it stay as they are.
+    pub(crate) fn newest(&self) -> Result<Snapshot, String> {
+        let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshot = self.unwindowed(&mut store);
+        store.newest_into(&mut snapshot)?;
+        snapshot.sampled_at = observed_at();
+        Ok(snapshot)
+    }
+    /// The conversation's state, for a window that is not the shared one to
+    /// be read into.
+    fn unwindowed(&self, store: &mut Store) -> Snapshot {
+        let mut snapshot = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Err(error) = store.publish_files(&mut snapshot) {
+            snapshot.error = Some(format!("Cannot read reported edits: {error}"));
+        }
+        snapshot
+    }
+    /// What `ask` wants to be shown. The shared window answers while it shows
+    /// just that, with only what changed where it can. Any other window is
+    /// built for this read and is whole, so what the reader holds of one is
+    /// never the base of a change to the other. It is not built while the
+    /// rows the reader holds of it stand.
+    pub(crate) fn own_window(
+        &self,
+        ask: &crate::chat::own_window::Ask,
+    ) -> Result<
+        (
+            crate::chat::own_window::Scope,
+            crate::terminal_ipc::ServerResponse,
+        ),
+        String,
+    > {
+        use crate::{
+            chat::{find::Earlier, own_window::Scope},
+            terminal_ipc::ServerResponse,
+        };
+        let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        if ask.opening() && store.follows_newest() {
+            let response = self
+                .presentation_locked(ask.chat, ask.after, store, |_| {})
+                .unwrap_or(ServerResponse::ChatSnapshot {
+                    chat_id: ask.chat,
+                    snapshot: None,
+                });
+            return Ok((Scope::Shared, response));
+        }
+        let mut snapshot = self.unwindowed(&mut store);
+        if let Some(held) = &ask.held
+            && store.still_holds(held)?
+        {
+            drop(store);
+            snapshot.items.clear();
+            snapshot.text_copy_sources.conversation.clear();
+            snapshot.sampled_at = observed_at();
+            return Ok((
+                Scope::Kept,
+                ServerResponse::ChatSnapshot {
+                    chat_id: ask.chat,
+                    snapshot: Some(snapshot),
+                },
+            ));
+        }
+        let (full, earlier) = store.own_into(&mut snapshot, ask, self.live())?;
+        let rows = store.own_rows();
+        drop(store);
+        if earlier == Earlier::Loading {
+            self.wake();
+        }
+        snapshot.sampled_at = observed_at();
+        Ok((
+            Scope::Own {
+                full,
+                earlier,
+                rows,
+            },
+            ServerResponse::ChatSnapshot {
+                chat_id: ask.chat,
+                snapshot: Some(snapshot),
+            },
+        ))
     }
     /// The last publication is retained for other readers of the same revision.
     /// Readers that missed it receive the authoritative full snapshot instead.
@@ -1902,7 +2142,7 @@ impl LocalHandle {
             .retained_native
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let mut detached = self
+        let detached = self
             .0
             .detached_native
             .lock()
@@ -1918,14 +2158,66 @@ impl LocalHandle {
                 self.0.native_exit_pending.store(false, Ordering::Release);
                 return NativeExit::Unobservable;
             }
+            Ok(NativeExit::HolderLeft(pin)) => {
+                if let Some(owner) = detached.as_ref()
+                    && self.release_left_holder(owner.clone())
+                {
+                    return NativeExit::Pending;
+                }
+                return NativeExit::Waiting(pin);
+            }
             Ok(exit) => return exit,
             Err(_) => return NativeExit::Pending,
         }
-        retained.take();
-        detached.take();
+        let ended = detached.as_ref().map(|owner| owner.exit_reports());
+        drop(detached);
+        drop(retained);
+        self.publish_lost_exit(worker, ended);
+        NativeExit::Exited
+    }
+
+    /// The server of a lost connection and its holder are gone: nothing of it
+    /// still counts as running, and the chat says how it `ended`, as
+    /// [`Detached::exit_reports`](super::super::native_holder::Detached) does.
+    #[cfg(target_os = "linux")]
+    fn publish_lost_exit(
+        &self,
+        worker: std::sync::MutexGuard<'_, Option<JoinHandle<()>>>,
+        ended: Option<(String, String)>,
+    ) {
+        // However it was found: a release whose answer was lost counts too.
+        self.0.server_gone.store(true, Ordering::Release);
+        self.0
+            .retained_native
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        self.0
+            .detached_native
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Err(error) = self
+            .0
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stop_running_steps()
+        {
+            tracing::warn!(%error, "steps left running could not be marked stopped");
+        }
+        let error = ended.map(|(failure, error)| {
+            *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(failure);
+            error
+        });
         let generation = {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
             state.native_continuity = super::super::NativeContinuity::ReconnectOnly;
+            stop_snapshot_subagents(&mut state);
+            stop_snapshot_steps(&mut state);
+            if let Some(error) = error {
+                state.error = Some(error);
+            }
             state.generation += 1;
             state.generation
         };
@@ -1933,14 +2225,54 @@ impl LocalHandle {
         // Do not recover the actor's last unconfirmed copy of that input.
         self.0.completed.store(true, Ordering::Release);
         self.0.native_exit_pending.store(false, Ordering::Release);
-        drop(detached);
-        drop(retained);
         drop(worker);
         (self.0.notify)(Update::Observed { generation });
         if self.0.visible.load(Ordering::Acquire) {
             (self.0.notify)(Update::Presentation);
         }
-        NativeExit::Exited
+    }
+
+    /// Releases, off this thread, the exact holder left by a server that ended
+    /// after its connection was lost. The release holds the worker's lock, so
+    /// an explicit Close waits for it and settling again doesn't. Answers
+    /// whether a release was started; after a few that fail, the holder is
+    /// left to Close.
+    #[cfg(target_os = "linux")]
+    fn release_left_holder(&self, owner: super::super::native_holder::Detached) -> bool {
+        const ATTEMPTS: u8 = 3;
+        let attempts = &self.0.holder_releases;
+        if attempts.load(Ordering::Acquire) >= ATTEMPTS {
+            return false;
+        }
+        attempts.fetch_add(1, Ordering::AcqRel);
+        let handle = self.clone();
+        std::thread::Builder::new()
+            .name("cagents-holder-release".into())
+            .spawn(move || {
+                let worker = handle.0.worker.lock().unwrap_or_else(|p| p.into_inner());
+                // Closed, or handed to an update, in the meantime.
+                if !handle.native_exit_pending() {
+                    return;
+                }
+                // The holder takes its note of the end along.
+                let ended = owner.exit_reports();
+                match owner.close_with(
+                    handle.0.retain_cleanup_receipt.load(Ordering::Acquire),
+                    handle.0.detached_work.after_exit(),
+                ) {
+                    // Its answer settles the chat, also where work it spared
+                    // runs on. That can be used only once.
+                    Ok(()) => {
+                        handle.publish_lost_exit(worker, Some(ended));
+                        crate::daemon::wake();
+                    }
+                    Err(error) => {
+                        drop(worker);
+                        tracing::warn!(%error, "could not release the holder of a server that ended");
+                    }
+                }
+            })
+            .is_ok()
     }
 
     pub(super) fn exited_recovery_queue(&self) -> Option<Arc<[super::super::QueuedMessage]>> {
@@ -1951,6 +2283,30 @@ impl LocalHandle {
             .clone()
     }
 
+    pub(super) fn unanswered_permission_mode(&self) -> Option<String> {
+        self.0
+            .unanswered_mode
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(super) fn ended_by_itself(&self) -> bool {
+        self.is_completed()
+            && !self.0.stop.load(Ordering::Acquire)
+            && !self.0.provider_parked.load(Ordering::Acquire)
+    }
+
+    pub(super) fn may_begin_when_reopened(&self) -> bool {
+        // Read first: it ends only once the other is set.
+        #[cfg(target_os = "linux")]
+        let settling = self.native_exit_pending();
+        #[cfg(not(target_os = "linux"))]
+        let settling = false;
+        (settling || self.0.server_gone.load(Ordering::Acquire))
+            && self.0.may_begin.load(Ordering::Acquire)
+    }
+
     pub(super) fn stopped_claude_settings(
         &self,
     ) -> Option<super::super::protocol::claude::ResumeSettings> {
@@ -1959,6 +2315,34 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .claude_settings()
+    }
+    /// None too where the provider ended in a mode it had not confirmed.
+    pub(super) fn stopped_antigravity_settings(
+        &self,
+    ) -> Option<super::super::protocol::acp::antigravity::ResumeSettings> {
+        let policy = self
+            .0
+            .stopped_continuity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .antigravity_policy()?;
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        Some(super::super::protocol::acp::antigravity::ResumeSettings {
+            policy,
+            model: state.selected_model.clone(),
+            reasoning: state.reasoning.clone(),
+        })
+    }
+    /// Whether the provider runs under permission rules of its own, which it
+    /// can be started with again, rather than under the account's.
+    pub(super) fn preserves_tool_rules(&self) -> bool {
+        self.0
+            .provider_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .antigravity_startup
+            .as_ref()
+            .is_some_and(|policy| policy.preserves_tool_rules())
     }
     /// When the latest turn and its delegated work finished, in daemon Unix
     /// milliseconds; absent while a turn runs or before the first one ends.
@@ -2066,6 +2450,7 @@ impl LocalHandle {
             generation: state.turn_generation,
             scheduled: Some(state.scheduled_turn),
             running: !self.is_completed() && !idle,
+            outcome: state.turn_outcome,
         }
     }
 
@@ -2101,7 +2486,11 @@ impl LocalHandle {
 
     /// Whether the actor last published that the courier may steer.
     pub(crate) fn courier_steerable(&self) -> bool {
-        self.0.courier_steerable.load(Ordering::Acquire)
+        self.0.courier_steering.now.load(Ordering::Acquire)
+    }
+    /// See [`Handle::takes_courier_steers`](handle::Handle::takes_courier_steers).
+    pub(crate) fn takes_courier_steers(&self) -> bool {
+        self.0.courier_steering.turns.load(Ordering::Acquire) && self.can_admit_work()
     }
     /// Pending questions and approvals, read without loading the transcript.
     pub(crate) fn requests(&self) -> Vec<super::super::Request> {

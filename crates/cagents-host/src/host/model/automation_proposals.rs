@@ -1,11 +1,17 @@
 //! Immutable consent requests. Activation and the exact approval receipt are
 //! committed together; no pending record participates in scheduler claims.
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
-use super::{Registry, automations::create_requested_automation_in};
+use super::{
+    Registry,
+    automations::create_requested_automation_in,
+    records::{over_stored, read_list},
+};
 use crate::{
-    agent_execution::Origin,
+    agent_execution::{Lineage, Origin},
     automations::{
         Definition, DirectoryIdentity, Occurrence, Proposal, ProposalState, ProposalSummary,
     },
@@ -115,6 +121,57 @@ impl Registry {
             .map(|(_, id, asks)| (id, asks)))
     }
 
+    /// Whether the request `id` to schedule work or save a command still waits
+    /// to be decided.
+    pub(in crate::host) fn awaits_decision(&self, id: Uuid) -> Result<bool, String> {
+        self.db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM automation_proposals WHERE id=?1 AND pending=1)
+                OR EXISTS(SELECT 1 FROM command_proposals WHERE id=?1 AND pending=1)",
+            )
+            .and_then(|mut query| query.query_row([id.to_string()], |row| row.get(0)))
+            .map_err(|error| error.to_string())
+    }
+
+    /// The conversations whose requests made since `since_ms` nobody has
+    /// decided.
+    pub(in crate::host) fn undecided_askers(
+        &self,
+        since_ms: u64,
+    ) -> Result<BTreeSet<Lineage>, String> {
+        let owners = |sql: &str| {
+            self.db
+                .prepare(sql)
+                .and_then(|mut query| {
+                    query
+                        .query_map([since_ms], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                })
+                .map_err(|error| error.to_string())
+        };
+        let mut askers = BTreeSet::new();
+        for owner in owners(
+            "SELECT owner FROM automation_proposals
+            WHERE pending=1 AND json_extract(record,'$.created_ms')>=?1",
+        )? {
+            if let Origin::Child { parent } =
+                serde_json::from_str(&owner).map_err(|error| error.to_string())?
+            {
+                askers.insert(parent);
+            }
+        }
+        for owner in owners(
+            "SELECT owner FROM command_proposals
+            WHERE pending=1 AND json_extract(record,'$.proposal.created_ms')>=?1",
+        )? {
+            let session = owner
+                .parse()
+                .map_err(|_| "Stored command proposal owner is invalid".to_owned())?;
+            askers.insert(Lineage(session));
+        }
+        Ok(askers)
+    }
+
     /// Oldest first, a page at a time: `after` is the last proposal of the
     /// page before, which may have been resolved since.
     pub(crate) fn pending_automation_proposals(
@@ -126,28 +183,23 @@ impl Registry {
         let mut query = self
             .db
             .prepare(
-                "SELECT summary FROM automation_proposals
+                "SELECT id,summary FROM automation_proposals
             WHERE pending=1 AND repository=?1 AND (?2 IS NULL OR
                 (json_extract(record,'$.created_ms'),id)>
                 (SELECT json_extract(record,'$.created_ms'),id
                     FROM automation_proposals WHERE id=?2))
-            ORDER BY json_extract(record,'$.created_ms'),id LIMIT ?3",
+            ORDER BY json_extract(record,'$.created_ms'),id",
             )
             .map_err(|error| error.to_string())?;
-        let rows = query
-            .query_map(
-                params![
-                    super::repository_key(repository)?,
-                    after.map(|id| id.to_string()),
-                    limit.clamp(1, crate::automations::MAX_HISTORY_PAGE)
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(|error| error.to_string())?;
-        rows.map(|record| {
-            let record = record.map_err(|error| error.to_string())?;
-            serde_json::from_str(&record).map_err(|error| error.to_string())
-        })
+        read_list(
+            "automation_proposals",
+            &mut query,
+            params![
+                super::repository_key(repository)?,
+                after.map(|id| id.to_string())
+            ],
+        )?
+        .take(limit.clamp(1, crate::automations::MAX_HISTORY_PAGE))
         .collect()
     }
 
@@ -275,9 +327,15 @@ impl Registry {
         } else {
             ProposalState::Declined
         };
+        let record = over_stored(
+            &tx,
+            "SELECT record FROM automation_proposals WHERE id=?1",
+            current.id,
+            &current,
+        )?;
         tx.execute(
             "UPDATE automation_proposals SET pending=0,record=?2 WHERE id=?1",
-            params![current.id.to_string(), encode(&current)?],
+            params![current.id.to_string(), record],
         )
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
@@ -323,6 +381,15 @@ pub(super) fn published_fixture_from_rows(source: &Registry, version: u32) -> st
         .unwrap();
     super::schema::downgrade(&converted, super::schema::OLDEST_DOWNGRADE).unwrap();
     let converted = Connection::open(&converted).unwrap();
+    // A published store has no settings that the way back left in a request
+    // for the next upgrade.
+    converted
+        .execute(
+            "UPDATE agent_runs SET request = json_remove(request, '$.sandbox')
+             WHERE json_type(request, '$.sandbox') IS NOT NULL",
+            [],
+        )
+        .unwrap();
     let mut legacy = Connection::open(&path).unwrap();
     legacy.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     let tx = legacy.transaction().unwrap();
@@ -419,7 +486,7 @@ mod tests {
     use super::*;
     use crate::{
         agent::Provider,
-        agent_execution::{Lineage, Spec, Surface, Target},
+        agent_execution::{Spec, Surface, Target},
         automations::{Schedule, SchedulePattern, SessionMode, Trigger},
         model::{ChannelId, ChannelTitleSource, ProjectKind, TerminalId},
         workspace_model::ModelEdit,
@@ -543,6 +610,42 @@ mod tests {
             .resolve_automation_proposal(&scheduled, None, 200)
             .unwrap();
         assert_eq!(asked(&registry), None);
+    }
+
+    #[test]
+    fn a_new_daemon_finds_who_asked_lately_and_what_was_decided() {
+        let (_root, mut registry, scheduled) = fixture();
+        let Origin::Child { parent } = scheduled.owner else {
+            unreachable!()
+        };
+        let command = Uuid::new_v4();
+        let other = Lineage(TerminalId::new());
+        registry
+            .db
+            .execute(
+                "INSERT INTO command_proposals(id,owner,pending,record,summary) VALUES(?1,?2,1,?3,'')",
+                params![
+                    command.to_string(),
+                    other.to_string(),
+                    r#"{"proposal":{"created_ms":101}}"#,
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            registry.undecided_askers(100),
+            Ok(BTreeSet::from([parent, other]))
+        );
+        assert_eq!(registry.undecided_askers(101), Ok(BTreeSet::from([other])));
+        assert_eq!(registry.undecided_askers(102), Ok(BTreeSet::new()));
+        assert_eq!(registry.awaits_decision(command), Ok(true));
+        assert_eq!(registry.awaits_decision(scheduled.id), Ok(true));
+        assert_eq!(registry.awaits_decision(Uuid::new_v4()), Ok(false));
+
+        registry
+            .resolve_automation_proposal(&scheduled, None, 200)
+            .unwrap();
+        assert_eq!(registry.awaits_decision(scheduled.id), Ok(false));
+        assert_eq!(registry.undecided_askers(0), Ok(BTreeSet::from([other])));
     }
 
     #[test]

@@ -1049,8 +1049,13 @@ impl PendingRestart {
         &self,
         store: &Store,
     ) -> Result<Vec<crate::upgrade::handoff::Chat>, UpdateError> {
-        let recovered = store.recovered_chats().map_err(invalid)?;
-        Ok(recovered.reconnectable_codex(&self.original.chats, &self.intent.successor))
+        store
+            .reconnectable_codex(
+                &self.intent.job,
+                &self.original.chats,
+                &self.intent.successor,
+            )
+            .map_err(invalid)
     }
 
     fn startup_allowance(&self) -> Result<Duration, UpdateError> {
@@ -1228,7 +1233,7 @@ pub(super) fn finish(
     match finished {
         Ok(()) => {
             job.phase = UpdatePhase::Complete;
-            job.message = "Update installed; saved windows reopened".into();
+            job.message = updated(&job);
         }
         Err(ref error) => {
             job.phase = UpdatePhase::Failed;
@@ -1333,6 +1338,7 @@ mod tests {
             proof: selected.source.clone(),
             phase: Phase::Restoring,
             digest: "c".repeat(64),
+            promises_terminals: false,
         };
         let eligible = |intent: &Intent, checkpoint: &CheckpointStatus| {
             checkpoint_retirement_matches(state, intent, checkpoint).unwrap()

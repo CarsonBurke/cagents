@@ -1,15 +1,23 @@
 //! Durable records and transitions for hosted agent execution.
 
 mod admission;
+pub(super) mod holds;
 pub(super) mod limits;
+pub(super) mod sandbox;
 pub(super) mod saved_conversation;
 
 pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
-pub(in crate::host) use limits::{Cause, HeldRun};
+pub(in crate::host) use limits::{Cause, CutRun, HeldRun};
 
-use super::{Registry, repository_key};
+use super::super::chat::{CodexListenerRoots, replays};
+use super::{
+    Registry,
+    native_actor_retirement::names_unknown_provider,
+    records::{agent_over_stored, read_list, readable, run_over_stored},
+    repository_key,
+};
 use crate::{
     account::{AccountId, routing::Hold},
     agent::Provider,
@@ -17,14 +25,23 @@ use crate::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement,
         ResultSummary, Run, State, Submit, Update, WAITS_FOR_SLOT,
     },
-    model::{AgentId, CardKind, ChannelId, RunId, TerminalId},
+    model::{
+        AgentId, BootId, CardKind, ChannelId, HostIncarnation, HostSessionId, HostSessionProof,
+        RunId, TerminalId,
+    },
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 /// Prefixes the key of the run that sends an agent's first prompt again after
 /// its provider asked it to sign in; the first run's ID follows.
 pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
+
+/// How the diagnostic begins of a run that another agent than its owner
+/// stopped; that agent's session follows.
+const STOPPED_BY_ANOTHER: &str = "Another agent stopped this run, from session ";
 
 // Archived automation agents keep their records and session IDs for Run
 // history. The view excludes them before any live inventory or limit is read.
@@ -264,6 +281,27 @@ pub(in crate::host) struct PaneIdentityWriteback {
 /// See [`crate::chat::is_confirmed_identity_update`]; the daemon names it by
 /// what it authorizes here.
 pub(in crate::host) use crate::chat::is_confirmed_identity_update as confirmed_identity_update;
+
+/// [`confirmed_identity_update`], also for a Codex chat from before a listener
+/// was recorded beside the recipe naming it. The directory in that recipe is
+/// this chat's alone, so the thread served there is its own. The caller has
+/// matched `source` to an update's checkpoint.
+pub(super) fn checkpoint_identity_update(
+    source: &crate::chat::Session,
+    replacement: &crate::chat::Session,
+) -> bool {
+    let with_listener = |session: &crate::chat::Session| {
+        let mut session = session.clone();
+        if let Some(socket) = session.recorded_codex_socket()
+            && let Some(root) = socket.ancestors().nth(2)
+            && let Some(allocator) = session.proof.clone()
+        {
+            session.claim_owned_codex_listener(root, &allocator);
+        }
+        session
+    };
+    confirmed_identity_update(&with_listener(source), &with_listener(replacement))
+}
 
 /// The host proves this actor state before inspecting or retiring authority.
 #[derive(Clone, Copy)]
@@ -666,6 +704,58 @@ fn requeues_unstarted(tx: &Transaction<'_>, run: &Run) -> Result<bool, Execution
     Ok(!agent.closed && !matches!(agent.origin, Origin::Automation { .. }))
 }
 
+/// Host-private claim sidecar stored under `agent_runs.request -> '$.pre_launch_claim'`.
+/// Tracks whether a claimed dispatch has crossed the irreversible provider spawn
+/// or prompt-send boundaries so a restarted daemon can recover provably unsent
+/// work without ever double-starting or double-sending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::host) struct PreLaunchClaim {
+    pub(in crate::host) claim_id: Uuid,
+    pub(in crate::host) host_session_id: HostSessionId,
+    pub(in crate::host) host_incarnation: HostIncarnation,
+    pub(in crate::host) boot_id: BootId,
+    pub(in crate::host) revision: u64,
+    pub(in crate::host) stage: ClaimStage,
+    #[serde(default)]
+    pub(in crate::host) session_id: Option<TerminalId>,
+}
+
+impl PreLaunchClaim {
+    pub(in crate::host) fn has_valid_proof(&self) -> bool {
+        !self.host_session_id.as_str().is_empty()
+            && !self.host_incarnation.as_str().is_empty()
+            && !self.boot_id.as_str().is_empty()
+    }
+
+    pub(in crate::host) fn matches_proof(&self, proof: &HostSessionProof) -> bool {
+        self.host_session_id == proof.host_session_id
+            && self.host_incarnation == proof.host_incarnation
+            && self.boot_id == proof.boot_id
+    }
+
+    pub(in crate::host) fn proof(&self) -> HostSessionProof {
+        HostSessionProof {
+            host_session_id: self.host_session_id.clone(),
+            boot_id: self.boot_id.clone(),
+            host_incarnation: self.host_incarnation.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::host) enum ClaimStage {
+    PreLaunch,
+    Spawning,
+    PreSend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::host) enum ClaimCas {
+    Applied,
+    Superseded,
+}
+
 /// Takes `run` back into its agent's queue under the same ID, in its place,
 /// either to carry on the turn an update stopped or, as an ordinary unsent
 /// run, to be sent as though no dispatcher had claimed it.
@@ -679,9 +769,10 @@ fn take_back_in(tx: &Transaction<'_>, mut run: Run, carry_on: bool) -> Result<Ru
         .ok_or("Agent run revision exhausted")?;
     let id = run.id.to_string();
     tx.execute(
-        "UPDATE agent_runs SET state = 'accepted', revision = ?2, record = ?3, stop_asked = 0
+        "UPDATE agent_runs SET state = 'accepted', revision = ?2, record = ?3, stop_asked = 0,
+             request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
          WHERE id = ?1",
-        params![id, run.revision, encode(&run)?],
+        params![id, run.revision, run_over_stored(tx, &run)?],
     )?;
     let resumption =
         carry_on.then_some("INSERT OR IGNORE INTO agent_run_update_resumptions(run) VALUES (?1)");
@@ -788,6 +879,32 @@ impl Registry {
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(Some(run))
+    }
+
+    /// Has the run under way in `chat` go on, although an update killed the
+    /// service its provider ended with, and its agent keep the permission
+    /// `mode` it had there.
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn continue_ended_agent(
+        &mut self,
+        chat: crate::model::TerminalId,
+        mode: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let Some(agent) = self.agent_for_session(chat)? else {
+            return Ok(());
+        };
+        let Some(run) = self.mark_update_suspension(agent.id, now_ms)? else {
+            return Ok(());
+        };
+        let Some(mode) = mode else {
+            return Ok(());
+        };
+        self.choose_agent_mode(agent.id, Some(mode))
+            .or_else(|error| {
+                self.clear_update_suspension(run)?;
+                Err(error)
+            })
     }
 
     /// Withdraws [`Self::mark_update_suspension`]'s mark when the provider
@@ -975,6 +1092,7 @@ impl Registry {
     }
     /// Target directories of durable agent work that is running, or accepted
     /// and yet to launch. Removing one would pull it out from under that work.
+    #[cfg(test)]
     pub(crate) fn active_agent_directories(&self) -> Result<Vec<std::path::PathBuf>, String> {
         Ok(self
             .active_agents()?
@@ -982,8 +1100,9 @@ impl Registry {
             .map(|agent| agent.spec.target.directory)
             .collect())
     }
-    /// The agents [`Self::active_agent_directories`] is about, among them the
-    /// ones a daemon stop ended, whose conversations can still resume.
+    /// Durable agent work that is running, or accepted and yet to launch,
+    /// among them the ones a daemon stop ended, whose conversations can still
+    /// resume.
     pub(crate) fn active_agents(&self) -> Result<Vec<Agent>, String> {
         let mut query = self
             .db
@@ -1021,7 +1140,10 @@ impl Registry {
     /// a busy conversation under either policy, and a lead whose team keeps
     /// messaging it might never let the update start. Nor does an automation's
     /// run that is tried again, which its scheduler does after the update, or
-    /// a new agent's that waits for an agent slot, which the update defers.
+    /// a new agent's that waits for an agent slot, which the update defers, or
+    /// for the later version an update brings. Nor does an agent this version
+    /// can't read: nothing here runs its work, and an update may bring back the
+    /// version that does.
     pub(crate) fn agent_update_holds(
         &self,
         session: Option<TerminalId>,
@@ -1035,16 +1157,17 @@ impl Registry {
             .db
             .prepare(&format!(
                 "SELECT a.record, a.session_id,
-                 EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id)
+                 EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id), a.id
              FROM live_agents a WHERE (
                  EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id)
                  OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
                      ((r.state = 'accepted' AND (NOT ({UNSENT})
                          OR (a.session_id IS NULL AND NOT ({SCHEDULED})
-                             AND NOT ({awaits_slot}))))
+                             AND NOT ({awaits_slot}) AND NOT {newer})))
                       OR (a.session_id IS NULL AND r.state IN ('running', 'waiting'))))
              ) {target} ORDER BY a.id LIMIT ?1",
                 awaits_slot = admission::awaits_slot(),
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?;
         let records = query
@@ -1058,18 +1181,19 @@ impl Registry {
                         row.get::<_, String>(0)?,
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, bool>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
-        let mut holds = records
+        let mut holds: Vec<_> = records
             .iter()
             .take(MAX_UPDATE_HOLDS)
-            .map(|(record, session, launching)| {
-                let agent: Agent = decode(record)?;
-                Ok(AgentUpdateHold {
+            .filter_map(|(record, session, launching, id)| {
+                let agent: Agent = readable("agents", id, decode(record))?;
+                Some(AgentUpdateHold {
                     session: session
                         .as_deref()
                         .filter(|_| !launching)
@@ -1081,7 +1205,7 @@ impl Registry {
                     ),
                 })
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect();
         if records.len() > MAX_UPDATE_HOLDS {
             holds.push(AgentUpdateHold {
                 session: None,
@@ -1092,8 +1216,9 @@ impl Registry {
     }
 
     /// Sessions whose accepted prompts can wait for the successor. A matching
-    /// older run with an unproved outcome disables automatic dispatch even
-    /// when its accepted successor is now the latest directory row.
+    /// older run with an unproved outcome that nobody acknowledged disables
+    /// automatic dispatch even when its accepted successor is now the latest
+    /// directory row.
     pub(in crate::host) fn agent_queues_ready_for_update(
         &self,
     ) -> Result<BTreeSet<TerminalId>, String> {
@@ -1104,7 +1229,7 @@ impl Registry {
                  WHERE a.session_id IS NOT NULL
                    AND EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND {UNSENT})
                    AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
-                       (r.state IN ('running', 'waiting', 'interrupted')
+                       (r.state IN ('running', 'waiting') OR ({UNACKNOWLEDGED_INTERRUPTION})
                         OR (r.state = 'accepted' AND NOT ({UNSENT}))))"
             ))
             .map_err(|error| error.to_string())?;
@@ -1137,7 +1262,8 @@ impl Registry {
                 "SELECT a.record, active.id, EXISTS(SELECT 1 FROM agent_runs r
                    WHERE r.agent = a.id AND {UNSENT}
                    AND substr(r.idempotency_key, 1, length(?1)) <> ?1),
-                   EXISTS(SELECT 1 FROM agent_policies p WHERE p.agent = a.id AND p.interactive = 1)
+                   EXISTS(SELECT 1 FROM agent_policies p WHERE p.agent = a.id AND p.interactive = 1),
+                   a.id
                  FROM agent_runs active JOIN live_agents a ON a.id = active.agent
                  WHERE active.state IN ('running', 'waiting')
                    AND a.session_id IS NOT NULL {target}"
@@ -1155,15 +1281,18 @@ impl Registry {
                         row.get::<_, String>(1)?,
                         row.get::<_, bool>(2)?,
                         row.get::<_, bool>(3)?,
+                        row.get::<_, String>(4)?,
                     ))
                 },
             )
             .map_err(|error| error.to_string())?;
         let mut risks = BTreeMap::new();
         for record in records {
-            let (record, run, queued_prompts, interactive) =
+            let (record, run, queued_prompts, interactive, id) =
                 record.map_err(|error| error.to_string())?;
-            let agent: Agent = decode(&record)?;
+            let Some(agent) = readable("agents", &id, decode::<Agent>(&record)) else {
+                continue;
+            };
             // As [`continues_after_update`] decides once the turn stops.
             let continues = !interactive && !matches!(agent.origin, Origin::Automation { .. });
             if let Some(HostedSession::Chat(chat)) = agent.session {
@@ -1191,32 +1320,42 @@ impl Registry {
         retained: &[HostedSession],
         successor: &HostedSession,
     ) -> Result<bool, String> {
-        self.adopt_authenticated_agent_session_inner(retained, successor, None)
-    }
-
-    pub(in crate::host) fn adopt_authenticated_console_session(
-        &mut self,
-        retained: &[HostedSession],
-        successor: &HostedSession,
-        replacement: &super::console_relaunch::ConsoleRelaunch,
-    ) -> Result<bool, String> {
-        self.adopt_authenticated_agent_session_inner(retained, successor, Some(replacement))
-    }
-
-    fn adopt_authenticated_agent_session_inner(
-        &mut self,
-        retained: &[HostedSession],
-        successor: &HostedSession,
-        replacement: Option<&super::console_relaunch::ConsoleRelaunch>,
-    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let changed =
-            Self::adopt_authenticated_agent_session_in(&tx, retained, successor, replacement)?;
+        let changed = Self::adopt_authenticated_agent_session_in(&tx, retained, successor, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(changed)
+    }
+
+    /// Adopt an authenticated retained native actor's durable agent/authority
+    /// binding (and any released or replaced console) together with its
+    /// `Installed` census ownership in one `BEGIN IMMEDIATE` transaction.
+    /// Callers prepare `prepared` before locking the registry so account-home
+    /// revalidation never holds the registry mutex or SQLite write lock.
+    pub(in crate::host) fn adopt_and_register_native_actor(
+        &mut self,
+        retained: &[HostedSession],
+        release_console: bool,
+        replacement: Option<&super::console_relaunch::ConsoleRelaunch>,
+        prepared: &super::native_actor_retirement::PreparedNativeActorOwnership,
+    ) -> Result<bool, String> {
+        let source = prepared.source();
+        let successor = HostedSession::Chat(source.clone());
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let released = release_console
+            && replacement.is_none()
+            && Self::drop_released_console_in(&tx, retained, source)?;
+        let adopted =
+            Self::adopt_authenticated_agent_session_in(&tx, retained, &successor, replacement)?
+                || released;
+        super::native_actor_retirement::register_native_actor_phase_in(&tx, prepared)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(adopted)
     }
 
     /// Commit the learned ACP identity and its previously unsent first
@@ -1355,7 +1494,7 @@ impl Registry {
                 };
                 tx.execute(
                     "UPDATE agents SET record = ?2 WHERE id = ?1",
-                    params![agent.id.to_string(), encode(&agent)?],
+                    params![agent.id.to_string(), agent_over_stored(tx, &agent)?],
                 )
                 .map_err(|error| error.to_string())?;
             } else {
@@ -1574,16 +1713,12 @@ impl Registry {
             let mut query = self
                 .db
                 .prepare(
-                    "SELECT a.record FROM live_agents a JOIN panes p
+                    "SELECT a.id, a.record FROM live_agents a JOIN panes p
                      ON p.kind = 'chat' AND p.resource = a.session_id
                      WHERE p.provider_session IS NULL",
                 )
                 .map_err(|error| error.to_string())?;
-            let rows = query
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|error| error.to_string())?;
-            rows.map(|row| decode(&row.map_err(|error| error.to_string())?))
-                .collect()
+            read_list("agents", &mut query, [])?.collect()
         })();
         let candidates = match candidates {
             Ok(candidates) => candidates,
@@ -1614,6 +1749,7 @@ impl Registry {
     pub(in crate::host) fn save_checkpoint_identities(
         &mut self,
         chats: &[crate::upgrade::handoff::Chat],
+        listeners: &CodexListenerRoots,
     ) -> IdentityWriteback {
         let mut outcome = IdentityWriteback::default();
         for chat in chats {
@@ -1634,7 +1770,7 @@ impl Registry {
                 continue;
             }
             // One chat's failure leaves the others to be saved.
-            match self.save_checkpoint_identity(chat.source.id, &issued, confirmed) {
+            match self.save_checkpoint_identity(&chat.source, &issued, confirmed, listeners) {
                 Ok(Some(true)) => outcome.written.push(chat.source.id),
                 Ok(Some(false)) => {}
                 Ok(None) => outcome.unrecoverable.push(chat.source.id),
@@ -1648,22 +1784,34 @@ impl Registry {
     /// ID, `None` when one shows a different process with none.
     fn save_checkpoint_identity(
         &mut self,
-        id: crate::model::TerminalId,
+        source: &crate::chat::Session,
         issued: &[crate::chat::Session],
         confirmed: &str,
+        listeners: &CodexListenerRoots,
     ) -> Result<Option<bool>, String> {
+        let id = source.id;
+        let named = |current: &crate::chat::Session| {
+            let mut named = current.clone();
+            named.launch.session_id = Some(confirmed.to_owned());
+            named
+        };
         let learn = |current: &crate::chat::Session| {
-            let mut learned = current.clone();
-            learned.launch.session_id = Some(confirmed.to_owned());
-            (issued.contains(current) && confirmed_identity_update(current, &learned))
+            let learned = named(current);
+            // Another server's socket says nothing about whose thread it is.
+            let ours = current.owned_codex_listener.is_some()
+                || current
+                    .recorded_codex_socket()
+                    .is_none_or(|socket| listeners.allocates(id, &socket));
+            (ours && issued.contains(current) && checkpoint_identity_update(current, &learned))
                 .then_some(learned)
         };
         // A pane showing another process leaves the agent unnamed too, rather
         // than saving an ID the chat is then reported unable to use.
-        if let Some(current) = super::views::chat_pane_session(&self.db, id)?
-            && current.launch.session_id.is_none()
-            && learn(&current).is_none()
-        {
+        let pane = super::views::chat_pane_session(&self.db, id)?;
+        let unnamed = pane
+            .as_ref()
+            .is_none_or(|current| current.launch.session_id.is_none());
+        if unnamed && pane.is_some_and(|current| learn(&current).is_none()) {
             return Ok(None);
         }
         let mut changed = false;
@@ -1675,10 +1823,29 @@ impl Registry {
             let Some(learned) = learn(&bound) else {
                 return Ok(None);
             };
-            changed |= self.adopt_authenticated_agent_session(
-                &[HostedSession::Chat(bound)],
-                &HostedSession::Chat(learned),
-            )?;
+            // The agent may still show what an earlier daemon issued.
+            let replayed = |issued: &HostedSession| {
+                matches!(issued, HostedSession::Chat(started)
+                    if [&learned, &named(source)]
+                        .into_iter()
+                        .any(|saved| replays(started, saved, listeners)))
+            };
+            let mut retained = vec![HostedSession::Chat(bound)];
+            // Replaying the update issues its chats a new capability before
+            // anything else, so a start that then failed left only that
+            // changed. Any other capability was issued to a conversation
+            // started since, or to one nothing here can identify.
+            if let Some(issued) = self.retained_agent_authority_source(id)?
+                && !retained.contains(&issued)
+                && !matches!(&issued, HostedSession::Chat(issued) if *issued == learned)
+            {
+                if !unnamed || !replayed(&issued) {
+                    return Ok(None);
+                }
+                retained.push(issued);
+            }
+            changed |=
+                self.adopt_authenticated_agent_session(&retained, &HostedSession::Chat(learned))?;
         }
         // A pane no agent owns, or an agent's pane that did not rotate with it.
         let tx = self
@@ -1704,6 +1871,64 @@ impl Registry {
         };
         tx.commit().map_err(|error| error.to_string())?;
         Ok(Some(changed || pane))
+    }
+
+    /// Saves a terminal's resume hint that exists only in an abandoned
+    /// update's checkpoint to the pane still showing the exact process the
+    /// checkpoint issued it for. A pane that holds a hint keeps it unless the
+    /// process has just `ended` with that update, whose hint, read as the
+    /// daemon stopped, is then the later one. Returns whether the pane
+    /// changed; repeating this changes nothing.
+    pub(in crate::host) fn save_checkpoint_hint(
+        &mut self,
+        source: &crate::model::TerminalSession,
+        previous: &[crate::model::TerminalSession],
+        ended: bool,
+    ) -> Result<bool, String> {
+        use crate::{
+            model::agent_recovery::observed_hint_from_launch,
+            workspace_model::{ModelEdit, views::Change},
+        };
+        // Recovery derives a launch's own hint from the pane's command.
+        let launched = observed_hint_from_launch(&source.launch);
+        if source.resume_hint.is_none() || source.resume_hint == launched {
+            return Ok(false);
+        }
+        let Some(id) = super::views::store::terminal_pane(&self.db, source.id)? else {
+            return Ok(false);
+        };
+        let Some(scope) = super::views::owner(&self.db, id)? else {
+            return Ok(false);
+        };
+        let view = super::views::read(&self.db, &scope)?;
+        if view.retired.contains(&id) {
+            return Ok(false);
+        }
+        let Some(before) = view.panes.into_iter().find(|pane| pane.id == id) else {
+            return Ok(false);
+        };
+        let CardKind::Terminal(saved) = &before.kind else {
+            return Ok(false);
+        };
+        let issued = previous
+            .iter()
+            .chain([source])
+            .any(|issued| same_authenticated_terminal(saved, issued));
+        let keeps = !ended && saved.resume_hint.is_some() && saved.resume_hint != launched;
+        if !issued || keeps || saved.resume_hint == source.resume_hint {
+            return Ok(false);
+        }
+        let mut session = saved.clone();
+        session.resume_hint = source.resume_hint.clone();
+        let mut pane = before.clone();
+        pane.kind = CardKind::Terminal(session);
+        self.apply_delta(&ModelEdit::ChangeView {
+            scope,
+            expected_revision: view.revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        })?;
+        Ok(true)
     }
 
     /// Archive a completed execution reference from a kernel boot that cannot
@@ -1786,7 +2011,11 @@ impl Registry {
                         "Historical cleanup ownership census exceeds its metadata bound".into(),
                     );
                 }
-                let entry: super::NativeActorOwnership = decode(&encoded)?;
+                let entry: super::NativeActorOwnership = match decode(&encoded) {
+                    Ok(entry) => entry,
+                    Err(_) if names_unknown_provider(&encoded) => continue,
+                    Err(error) => return Err(error),
+                };
                 if entry.actor().is_nil() || entry.actor().to_string() != actor {
                     return Err("Historical cleanup census key changed its actor identity".into());
                 }
@@ -1900,7 +2129,11 @@ impl Registry {
         agent.closed = true;
         tx.execute(
             "UPDATE agents SET closed=1,record=?2 WHERE id=?1 AND record=?3 AND closed=0",
-            params![agent.id.to_string(), encode(&agent)?, record],
+            params![
+                agent.id.to_string(),
+                agent_over_stored(&tx, &agent)?,
+                record
+            ],
         )
         .map_err(|error| error.to_string())?;
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
@@ -2031,6 +2264,104 @@ impl Registry {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Atomically reserves a pre-launch session for a staged claim while
+    /// keeping `stage = ClaimStage::PreLaunch`. Returns `ClaimCas::Superseded`
+    /// without mutating SQLite if another daemon has already reclaimed the run.
+    pub(in crate::host) fn reserve_agent_launch_for_claim(
+        &mut self,
+        agent: AgentId,
+        run: RunId,
+        claim: &mut PreLaunchClaim,
+        source: &HostedSession,
+    ) -> Result<ClaimCas, String> {
+        if claim.stage != ClaimStage::PreLaunch || claim.session_id.is_some() {
+            return Ok(ClaimCas::Superseded);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !claim_matches_in(&tx, run, claim, ClaimStage::PreLaunch)?
+            || read_agent_run(&tx, run)?.agent != agent
+        {
+            return Ok(ClaimCas::Superseded);
+        }
+        let current = read_agent(&tx, agent)?;
+        if !is_live_agent(&tx, agent)? || current.session.is_some() {
+            return Err("Agent already has a hosted session".into());
+        }
+        require_placement(&tx, &current.placement, &current.spec.target.repository)?;
+        if let Some(saved) = saved_conversation::of(&tx, agent)? {
+            saved_conversation::require_unopened(
+                &tx,
+                current.spec.provider,
+                &saved.conversation,
+                Some(agent),
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO agent_launches(agent, session_id, source) VALUES (?1, ?2, ?3)",
+            params![agent.to_string(), source.id().to_string(), encode(source)?],
+        )
+        .map_err(|error| error.to_string())?;
+        let mut next = claim.clone();
+        next.session_id = Some(source.id());
+        tx.execute(
+            "UPDATE agent_runs SET request = json_set(request, '$.pre_launch_claim', json(?2)) WHERE id = ?1",
+            params![run.to_string(), encode(&next)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        *claim = next;
+        Ok(ClaimCas::Applied)
+    }
+
+    /// Durable pre-spawn fence committed immediately before creating the
+    /// provider process. Once this commits, restart will never retract the run
+    /// without an adopted helper proving the launch succeeded without taking input.
+    pub(in crate::host) fn mark_agent_launch_spawning(
+        &mut self,
+        agent: AgentId,
+        run: RunId,
+        claim: &mut PreLaunchClaim,
+    ) -> Result<ClaimCas, String> {
+        let Some(sid) = claim.session_id else {
+            return Ok(ClaimCas::Superseded);
+        };
+        if claim.stage != ClaimStage::PreLaunch {
+            return Ok(ClaimCas::Superseded);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !claim_matches_in(&tx, run, claim, ClaimStage::PreLaunch)?
+            || read_agent_run(&tx, run)?.agent != agent
+        {
+            return Ok(ClaimCas::Superseded);
+        }
+        let has_launch: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_launches WHERE agent = ?1 AND session_id = ?2)",
+                params![agent.to_string(), sid.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if !has_launch {
+            return Ok(ClaimCas::Superseded);
+        }
+        let mut next = claim.clone();
+        next.stage = ClaimStage::Spawning;
+        tx.execute(
+            "UPDATE agent_runs SET request = json_set(request, '$.pre_launch_claim', json(?2)) WHERE id = ?1",
+            params![run.to_string(), encode(&next)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        *claim = next;
+        Ok(ClaimCas::Applied)
+    }
+
     /// Whether the pane `card` is a managed agent's, whose pane shares its
     /// agent's ID and is titled after the agent rather than its conversation.
     pub(crate) fn is_agent_card(&self, card: crate::model::CardId) -> Result<bool, String> {
@@ -2082,14 +2413,46 @@ impl Registry {
         }
     }
 
-    /// An agent that another agent started in the provider's `conversation`,
-    /// closed or not. Reopened from the provider's history, a conversation has
+    /// An open agent that another agent started in the provider's
+    /// `conversation`. Reopened from the provider's history, a conversation has
     /// a session no agent is in. A chat's record names its conversation. A
     /// terminal's names one it was started to resume; one seen in it later is
     /// known to its pane alone.
-    pub(in crate::host) fn agent_started_with(
+    pub(in crate::host) fn open_agent_started_with(
         &self,
         conversation: &str,
+    ) -> Result<Option<Agent>, String> {
+        self.agent_started_in(conversation, false)
+    }
+
+    /// [`Self::open_agent_started_with`], or else the closed agent that had
+    /// the conversation last. Closing an agent ends what it may do but not the
+    /// sandbox its conversation runs in.
+    pub(in crate::host) fn open_or_closed_agent_started_with(
+        &self,
+        conversation: &str,
+    ) -> Result<Option<Agent>, String> {
+        self.agent_started_in(conversation, true)
+    }
+
+    fn agent_started_in(
+        &self,
+        conversation: &str,
+        or_closed: bool,
+    ) -> Result<Option<Agent>, String> {
+        let among = if or_closed { "1" } else { "closed = 0" };
+        self.agent_in(conversation, among, |agent| {
+            matches!(agent.origin, Origin::Child { .. })
+        })
+    }
+
+    /// The first `wanted` agent in the provider's `conversation`, open ones
+    /// first, `among` those whose rows meet that condition.
+    fn agent_in(
+        &self,
+        conversation: &str,
+        among: &str,
+        wanted: impl Fn(&Agent) -> bool,
     ) -> Result<Option<Agent>, String> {
         let conversation = conversation.to_lowercase();
         if conversation.is_empty() {
@@ -2097,14 +2460,16 @@ impl Registry {
         }
         let candidates = self
             .db
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "WITH seen(session) AS MATERIALIZED (
                      SELECT resource FROM panes
                      WHERE kind = 'terminal' AND instr(lower(descriptor), ?1) > 0
                  )
                  SELECT record, session_id IS NOT NULL AND session_id IN seen AS shown
-                 FROM agents WHERE shown OR instr(lower(record), ?1) > 0",
-            )
+                 FROM agents
+                 WHERE {among} AND (shown OR instr(lower(record), ?1) > 0)
+                 ORDER BY closed, closed * rowid DESC"
+            ))
             .and_then(|mut query| {
                 query
                     .query_map([&conversation], |row| {
@@ -2116,7 +2481,7 @@ impl Registry {
         for (record, shown) in candidates {
             let agent: Agent = decode(&record)?;
             // A prompt may name a conversation too, so only the session counts.
-            if matches!(agent.origin, Origin::Child { .. })
+            if wanted(&agent)
                 && (shown
                     || encode(&agent.session)?
                         .to_lowercase()
@@ -2151,17 +2516,43 @@ impl Registry {
         id: AgentId,
         source: &HostedSession,
     ) -> Result<(), String> {
-        self.db
-            .execute(
-                "DELETE FROM agent_launches WHERE agent = ?1 AND source = ?2",
-                params![id.to_string(), encode(source)?],
-            )
-            .map_err(|e| e.to_string())?;
+        self.remove_of_source(
+            "SELECT source FROM agent_launches WHERE agent = ?1",
+            "DELETE FROM agent_launches WHERE agent = ?1 AND source = ?2",
+            &id.to_string(),
+            source,
+        )
+    }
+
+    /// Runs `remove` for `key` and what `select` finds saved under it, if that
+    /// is exactly `source` as this version reads it. A later release may have
+    /// saved more of it.
+    fn remove_of_source(
+        &self,
+        select: &str,
+        remove: &str,
+        key: &str,
+        source: &HostedSession,
+    ) -> Result<(), String> {
+        let stored: Option<String> = self
+            .db
+            .query_row(select, [key], |row| row.get(0))
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if let Some(stored) = stored
+            && decode::<HostedSession>(&stored).is_ok_and(|kept| kept == *source)
+        {
+            self.db
+                .execute(remove, [key, &stored])
+                .map_err(|error| error.to_string())?;
+        }
         Ok(())
     }
+
     /// A post-commit once-only fence, shared by interactive and scheduled
     /// dispatch. The caller performs no launch/send until this commit returns.
     /// An accepted-but-unproved run is never redispatched after a restart.
+    #[cfg(test)]
     pub(crate) fn claim_agent_dispatch(
         &mut self,
         accepted: &Accepted,
@@ -2201,11 +2592,18 @@ impl Registry {
         // has taken one, whoever accepted it.
         if already_claimed
             || limits::is_held(&tx, accepted.run.id)?
+            || holds::waits_for_newer(&tx, accepted.run.id)?
             || admission::run_waits_for_slot(&tx, accepted.run.id)?
         {
             return Ok(false);
         }
-        if !Self::automation_dispatch_allowed_in(&tx, accepted, &agent, now_ms)? {
+        if !Self::automation_dispatch_allowed_in(
+            &tx,
+            &self.validated_schema_cookie,
+            accepted,
+            &agent,
+            now_ms,
+        )? {
             tx.commit().map_err(|error| error.to_string())?;
             return Ok(false);
         }
@@ -2217,8 +2615,166 @@ impl Registry {
             )
             .map_err(|error| error.to_string())?
             == 1;
+        if claimed {
+            tx.execute(
+                "UPDATE agent_runs
+                 SET request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+                 WHERE id = ?1",
+                [accepted.run.id.to_string()],
+            )
+            .map_err(|error| error.to_string())?;
+        }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(claimed)
+    }
+
+    /// Staged variant of [`Self::claim_agent_dispatch`] that records a
+    /// host-private [`PreLaunchClaim`] sidecar in the same transaction so a
+    /// restarted daemon can safely retract provably pre-launch or pre-send runs.
+    pub(in crate::host) fn claim_agent_dispatch_staged(
+        &mut self,
+        accepted: &Accepted,
+        proof: &HostSessionProof,
+        now_ms: u64,
+    ) -> Result<Option<PreLaunchClaim>, String> {
+        if !accepted.created || accepted.run.state != State::Accepted {
+            return Ok(None);
+        }
+        if !proof.is_complete() {
+            return Err("Staged dispatch claim requires a complete host proof".into());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let stored: String = tx
+            .query_row(
+                "SELECT record FROM agent_runs WHERE id = ?1",
+                [accepted.run.id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let run: Run = decode(&stored)?;
+        let agent = read_agent(&tx, accepted.agent.id)?;
+        if run != accepted.run
+            || run.revision != accepted.run.revision
+            || !same_dispatch_agent(&agent, &accepted.agent)
+            || !is_live_agent(&tx, agent.id)?
+        {
+            return Err(
+                "The accepted agent run changed before dispatch; nothing was submitted".into(),
+            );
+        }
+        let already_claimed: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_dispatches WHERE run=?1)",
+                [accepted.run.id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if already_claimed
+            || limits::is_held(&tx, accepted.run.id)?
+            || holds::waits_for_newer(&tx, accepted.run.id)?
+            || admission::run_waits_for_slot(&tx, accepted.run.id)?
+        {
+            return Ok(None);
+        }
+        if !Self::automation_dispatch_allowed_in(
+            &tx,
+            &self.validated_schema_cookie,
+            accepted,
+            &agent,
+            now_ms,
+        )? {
+            tx.commit().map_err(|error| error.to_string())?;
+            return Ok(None);
+        }
+        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        let claimed = tx
+            .execute(
+                "INSERT OR IGNORE INTO agent_dispatches(run, claimed_at) VALUES (?1, ?2)",
+                params![accepted.run.id.to_string(), now_ms],
+            )
+            .map_err(|error| error.to_string())?
+            == 1;
+        if !claimed {
+            tx.commit().map_err(|error| error.to_string())?;
+            return Ok(None);
+        }
+        let claim = PreLaunchClaim {
+            claim_id: Uuid::new_v4(),
+            host_session_id: proof.host_session_id.clone(),
+            host_incarnation: proof.host_incarnation.clone(),
+            boot_id: proof.boot_id.clone(),
+            revision: run.revision,
+            stage: if agent.session.is_none() {
+                ClaimStage::PreLaunch
+            } else {
+                ClaimStage::PreSend
+            },
+            session_id: agent.session.as_ref().map(HostedSession::id),
+        };
+        tx.execute(
+            "UPDATE agent_runs SET request = json_set(request, '$.pre_launch_claim', json(?2)) WHERE id = ?1",
+            params![accepted.run.id.to_string(), encode(&claim)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Some(claim))
+    }
+
+    /// Read check verifying `claim` still owns `run` at [`ClaimStage::PreSend`]
+    /// before performing side effects such as spawning a console.
+    pub(in crate::host) fn validate_pre_send_claim(
+        &self,
+        run: RunId,
+        claim: &PreLaunchClaim,
+    ) -> Result<ClaimCas, String> {
+        if claim_matches_in(&self.db, run, claim, ClaimStage::PreSend)? {
+            Ok(ClaimCas::Applied)
+        } else {
+            Ok(ClaimCas::Superseded)
+        }
+    }
+
+    /// Durable pre-send fence committed immediately before submitting a prompt
+    /// to the provider. Removes `$.pre_launch_claim` while keeping the
+    /// `agent_dispatches` row so any crash afterward fails closed.
+    pub(in crate::host) fn commit_agent_send(
+        &mut self,
+        run: RunId,
+        claim: &PreLaunchClaim,
+    ) -> Result<ClaimCas, String> {
+        if claim.stage != ClaimStage::PreSend {
+            return Ok(ClaimCas::Superseded);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !claim_matches_in(&tx, run, claim, ClaimStage::PreSend)? {
+            return Ok(ClaimCas::Superseded);
+        }
+        tx.execute(
+            "UPDATE agent_runs
+             SET request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+             WHERE id = ?1",
+            [run.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(ClaimCas::Applied)
+    }
+
+    /// Whether `run`'s stored revision and optional host-private claim ID still
+    /// match a dispatcher's expectation.
+    pub(in crate::host) fn run_matches_expected(
+        &self,
+        run: RunId,
+        expected_revision: u64,
+        expected_claim: Option<Uuid>,
+    ) -> Result<bool, String> {
+        run_matches_expected_in(&self.db, run, expected_revision, expected_claim)
     }
 
     pub(in crate::host) fn execution_origin(
@@ -2288,16 +2844,51 @@ impl Registry {
             .transpose()
     }
 
+    /// What the process that runs or last ran `session` was given to act for
+    /// it, and no other process was.
+    pub(in crate::host) fn authority_given_to(
+        &self,
+        session: &crate::chat::Session,
+    ) -> Result<Option<Authority>, String> {
+        let given: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT token, source FROM agent_authorities WHERE session_id = ?1",
+                [session.id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some((token, source)) = given else {
+            return Ok(None);
+        };
+        let same = HostedSession::Chat(session.clone()).same_process(&decode(&source)?);
+        Ok(same.then(|| Authority::session(token)))
+    }
+
+    /// The provider that an earlier daemon ran `session` in has ended. It is
+    /// kept here because the next start replaces what told, even one that
+    /// fails, and the session then still names that daemon.
+    pub(in crate::host) fn provider_ended(&mut self, session: &crate::chat::Session) {
+        if let Some(proof) = &session.proof {
+            self.ended_providers.insert(session.id, proof.clone());
+        }
+    }
+
+    /// Whether [`Self::provider_ended`] was told of `session`'s provider.
+    pub(in crate::host) fn has_provider_ended(&self, session: &crate::chat::Session) -> bool {
+        session.proof.is_some() && self.ended_providers.get(&session.id) == session.proof.as_ref()
+    }
+
     /// Retirement is exact-source fenced: a late close from the old daemon
     /// incarnation cannot revoke the authority of its authenticated successor.
     pub(crate) fn retire_agent_authority(&mut self, source: &HostedSession) -> Result<(), String> {
-        self.db
-            .execute(
-                "DELETE FROM agent_authorities WHERE session_id = ?1 AND source = ?2",
-                params![source.id().to_string(), encode(source)?],
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        self.remove_of_source(
+            "SELECT source FROM agent_authorities WHERE session_id = ?1",
+            "DELETE FROM agent_authorities WHERE session_id = ?1 AND source = ?2",
+            &source.id().to_string(),
+            source,
+        )
     }
 
     /// [`Self::retire_agent_authority`] after confirmed teardown. `by_process`
@@ -2412,7 +3003,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        super::schema::require_current(&tx)?;
+        super::schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         let mut ids = Vec::with_capacity(TERMINAL_ID_BATCH_SIZE);
         {
             let mut insert = tx
@@ -2577,10 +3168,11 @@ impl Registry {
     pub(crate) fn run_ahead_of(&self, run: RunId) -> Result<Option<RunId>, String> {
         self.db
             .query_row(
-                "SELECT e.id FROM agent_runs r JOIN agent_runs e ON e.agent = r.agent
-                 WHERE r.id = ?1 AND e.rowid < r.rowid
-                   AND e.state IN ('accepted', 'running', 'waiting')
-                 ORDER BY e.rowid LIMIT 1",
+                &format!(
+                    "SELECT e.id FROM agent_runs r JOIN agent_runs e ON e.agent = r.agent
+                     WHERE r.id = ?1 AND e.rowid < r.rowid AND {NOT_FINISHED}
+                     ORDER BY e.rowid LIMIT 1"
+                ),
                 [run.to_string()],
                 |row| row.get::<_, String>(0),
             )
@@ -2592,38 +3184,48 @@ impl Registry {
 
     /// Each open agent's next queued prompt that nothing waits ahead of: an
     /// unsent accepted run, the agent's earliest unfinished one, unless it
-    /// is held at a usage limit or its automation's scheduler starts it. What
-    /// the person started comes first, then the caller with the least
-    /// unfinished work, so that one that starts agents without end can't keep
-    /// a free slot from the others, and then the oldest.
+    /// is held at a usage limit, needs a later version of cagents, or its
+    /// automation's scheduler starts it. What the person started comes first,
+    /// then the caller with the least unfinished work, so that one that starts
+    /// agents without end can't keep a free slot from the others, and then the
+    /// oldest. A run that can't be read, or whose agent can't, stays queued,
+    /// and what the agent has behind it does too.
     pub(crate) fn queued_agent_runs(&self) -> Result<Vec<Accepted>, String> {
         let mut query = self
             .db
             .prepare(&format!(
-                "SELECT r.record, a.record FROM agent_runs r JOIN live_agents a ON a.id = r.agent
-                 WHERE {UNSENT} AND NOT ({SCHEDULED}) AND NOT ({held})
+                "SELECT r.record, a.record, r.id, a.id
+                 FROM agent_runs r JOIN live_agents a ON a.id = r.agent
+                 WHERE {UNSENT} AND NOT ({SCHEDULED}) AND NOT ({held}) AND NOT {newer}
                    AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
-                       AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
+                       AND e.rowid < r.rowid AND {NOT_FINISHED})
                  ORDER BY r.origin <> ?1, (SELECT count(*) FROM agent_runs o WHERE o.origin = r.origin
                        AND o.state IN ('accepted', 'running', 'waiting')), r.rowid",
                 held = limits::HELD,
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|e| e.to_string())?;
         let rows = query
             .query_map([encode(&Origin::User)?], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|e| e.to_string())?;
-        rows.iter()
-            .map(|(run, agent)| {
-                Ok(Accepted {
-                    agent: decode(agent)?,
-                    run: decode(run)?,
+        Ok(rows
+            .iter()
+            .filter_map(|(run, agent, run_id, agent_id)| {
+                Some(Accepted {
+                    agent: readable("agents", agent_id, decode(agent))?,
+                    run: readable("agent_runs", run_id, decode(run))?,
                     created: true,
                 })
             })
-            .collect()
+            .collect())
     }
 
     /// Refuses a new agent whose place was closed while it waited to start.
@@ -2633,15 +3235,83 @@ impl Registry {
 
     /// Returns a claimed run to its agent's queue: its dispatcher found the
     /// provider busy before it sent anything. Only an accepted run qualifies.
+    #[cfg(test)]
     pub(crate) fn release_agent_dispatch(&mut self, run: RunId) -> Result<bool, String> {
-        self.db
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let deleted = tx
             .execute(
                 "DELETE FROM agent_dispatches WHERE run = ?1
                  AND EXISTS(SELECT 1 FROM agent_runs WHERE id = ?1 AND state = 'accepted')",
                 [run.to_string()],
             )
-            .map(|deleted| deleted == 1)
-            .map_err(|e| e.to_string())
+            .map_err(|error| error.to_string())?
+            == 1;
+        if deleted {
+            tx.execute(
+                "UPDATE agent_runs
+                 SET request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+                 WHERE id = ?1",
+                [run.to_string()],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(deleted)
+    }
+
+    /// Claim-fenced variant of [`Self::release_agent_dispatch`]: a superseded
+    /// dispatcher cannot release a newer daemon's claim.
+    pub(in crate::host) fn release_agent_dispatch_for_claim(
+        &mut self,
+        run: RunId,
+        expected_claim: Option<&PreLaunchClaim>,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if let Some(claim) = expected_claim {
+            if !claim_matches_in(&tx, run, claim, claim.stage)? {
+                return Ok(false);
+            }
+        } else {
+            let unstaged_accepted: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE id = ?1 AND state = 'accepted'
+                     AND (NOT json_valid(request)
+                          OR CASE WHEN json_valid(request)
+                                  THEN json_type(request, '$.pre_launch_claim') IS NULL
+                                  ELSE 0 END))",
+                    [run.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if !unstaged_accepted {
+                return Ok(false);
+            }
+        }
+        let deleted = tx
+            .execute(
+                "DELETE FROM agent_dispatches WHERE run = ?1
+                 AND EXISTS(SELECT 1 FROM agent_runs WHERE id = ?1 AND state = 'accepted')",
+                [run.to_string()],
+            )
+            .map_err(|error| error.to_string())?
+            == 1;
+        if deleted {
+            tx.execute(
+                "UPDATE agent_runs
+                 SET request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+                 WHERE id = ?1",
+                [run.to_string()],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(deleted)
     }
 
     /// Whether `run` waits in its agent's queue, proved unsent.
@@ -2827,7 +3497,9 @@ impl Registry {
     }
 
     /// The ID and state of the agent's latest run, without its record, or
-    /// `None` for an agent that has no run.
+    /// `None` for an agent that has no run. One that is over in a state this
+    /// version has no word for is none either, since a listing asks for that of
+    /// each agent.
     pub(crate) fn latest_agent_run_state(
         &self,
         agent: AgentId,
@@ -2848,9 +3520,34 @@ impl Registry {
         else {
             return Ok(None);
         };
-        let run = run.parse().map_err(|_| "Stored agent run ID is invalid")?;
-        let state = State::from_key(&state).ok_or("Stored agent run state is invalid")?;
-        Ok(Some((run, state)))
+        self.known_run_state(&run, &state)
+    }
+
+    /// The run `id` and the state `saved` of it. In one that only a later
+    /// version has a word for it counts as under way until it is over, so that
+    /// nobody ends it without being told of it.
+    fn known_run_state(&self, id: &str, saved: &str) -> Result<Option<(RunId, State)>, String> {
+        let state = State::from_key(saved).ok_or("Stored agent run state is invalid");
+        let state = match readable("agent_runs", id, state) {
+            Some(state) => state,
+            None if self.run_is_over(id)? => return Ok(None),
+            None => State::Running,
+        };
+        let id = id.parse().map_err(|_| "Stored agent run ID is invalid")?;
+        Ok(Some((id, state)))
+    }
+
+    fn run_is_over(&self, id: &str) -> Result<bool, String> {
+        self.db
+            .query_row(
+                "SELECT CASE WHEN json_valid(record)
+                             THEN json_extract(record, '$.finished_ms') IS NOT NULL
+                             ELSE 0 END
+                 FROM agent_runs WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
     }
 
     /// The first failed run can still supply its original prompt when every
@@ -2888,17 +3585,18 @@ impl Registry {
         decode(&record)
     }
 
+    /// The ID and state of [`Self::standing_agent_run`], without its record.
+    /// `None` where it is over in a state this version has no word for, as for
+    /// [`Self::latest_agent_run_state`].
     pub(crate) fn standing_agent_run_state(
         &self,
         agent: AgentId,
-    ) -> Result<(RunId, State), String> {
+    ) -> Result<Option<(RunId, State)>, String> {
         let (run, state): (String, String) =
             self.standing_agent_run_value(agent, "r.id, r.state", |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?;
-        let run = run.parse().map_err(|_| "Stored agent run ID is invalid")?;
-        let state = State::from_key(&state).ok_or("Stored agent run state is invalid")?;
-        Ok((run, state))
+        self.known_run_state(&run, &state)
     }
 
     fn standing_agent_run_value<T>(
@@ -2925,15 +3623,11 @@ impl Registry {
         let mut statement = self
             .db
             .prepare_cached(&format!(
-                "SELECT record FROM {source} WHERE (?1 IS NULL OR origin=?1)
+                "SELECT id, record FROM {source} WHERE (?1 IS NULL OR origin=?1)
                  ORDER BY rowid DESC LIMIT 1024"
             ))
             .map_err(|error| error.to_string())?;
-        let records = statement
-            .query_map([origin], |row| row.get::<_, String>(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?;
-        records.iter().map(|record| decode(record)).collect()
+        read_list("agents", &mut statement, [origin])?.collect()
     }
 
     /// The open agents hosting any of `sessions`, each read by its session.
@@ -2943,16 +3637,12 @@ impl Registry {
     ) -> Result<Vec<Agent>, String> {
         let mut statement = self
             .db
-            .prepare_cached("SELECT record FROM live_agents WHERE session_id = ?1")
+            .prepare_cached("SELECT id, record FROM live_agents WHERE session_id = ?1")
             .map_err(|error| error.to_string())?;
         let mut agents = Vec::new();
         for session in sessions.into_iter().collect::<BTreeSet<_>>() {
-            let record = statement
-                .query_row([session.to_string()], |row| row.get::<_, String>(0))
-                .optional()
-                .map_err(|error| error.to_string())?;
-            if let Some(record) = record {
-                agents.push(decode(&record)?);
+            for agent in read_list("agents", &mut statement, [session.to_string()])? {
+                agents.push(agent?);
             }
         }
         Ok(agents)
@@ -3004,28 +3694,42 @@ impl Registry {
         version: u32,
     ) -> Result<Vec<(AgentId, String)>, String> {
         let source = live_agent_source(version);
-        let mut query = self.db.prepare_cached(&format!(
-            "SELECT a.record, (SELECT r.request FROM agent_runs r WHERE r.agent=a.id ORDER BY r.rowid LIMIT 1)
-             FROM {source} a ORDER BY a.rowid DESC LIMIT 1024",
-        )).map_err(|error| error.to_string())?;
+        let mut query = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT a.id, a.record, r.id, r.request FROM {source} a LEFT JOIN agent_runs r
+                 ON r.rowid=(SELECT min(first.rowid) FROM agent_runs first WHERE first.agent=a.id)
+             ORDER BY a.rowid DESC LIMIT 1024",
+            ))
+            .map_err(|error| error.to_string())?;
         let rows = query
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
             })
             .map_err(|error| error.to_string())?;
-        rows.map(|row| {
-            let (agent, request) = row.map_err(|error| error.to_string())?;
-            let agent: Agent = decode(&agent)?;
-            let request: Option<Submit> = request.as_deref().map(decode).transpose()?;
-            Ok((
+        let mut labels = Vec::new();
+        for row in rows {
+            let (id, agent, run, request) = row.map_err(|error| error.to_string())?;
+            let Some(agent) = readable("agents", &id, decode::<Agent>(&agent)) else {
+                continue;
+            };
+            let request = run.zip(request).and_then(|(run, request)| {
+                readable("agent_runs", &run, decode::<Submit>(&request))
+            });
+            labels.push((
                 agent.id,
                 crate::agent_execution::agent_label(
                     agent.name.as_deref().unwrap_or_default(),
                     request.as_ref().map(Submit::subject),
                 ),
-            ))
-        })
-        .collect()
+            ));
+        }
+        Ok(labels)
     }
 
     /// Bind the daemon-issued descriptor once. Adoption may later replace it
@@ -3092,7 +3796,7 @@ impl Registry {
             "UPDATE agents SET record = ?2, session_id = ?3 WHERE id = ?1",
             params![
                 id.to_string(),
-                encode(&agent)?,
+                agent_over_stored(&tx, &agent)?,
                 agent
                     .session
                     .as_ref()
@@ -3102,6 +3806,94 @@ impl Registry {
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(agent)
+    }
+
+    /// Claim-fenced variant of [`Self::bind_agent`] that atomically binds the
+    /// newly spawned provider and advances `claim.stage` from `Spawning` to
+    /// `PreSend` in a single transaction.
+    pub(in crate::host) fn bind_agent_for_claim(
+        &mut self,
+        id: AgentId,
+        run: RunId,
+        claim: &mut PreLaunchClaim,
+        mut session: HostedSession,
+    ) -> Result<ClaimCas, String> {
+        if claim.stage != ClaimStage::Spawning || claim.session_id != Some(session.id()) {
+            return Ok(ClaimCas::Superseded);
+        }
+        let mut tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !claim_matches_in(&tx, run, claim, ClaimStage::Spawning)?
+            || read_agent_run(&tx, run)?.agent != id
+        {
+            return Ok(ClaimCas::Superseded);
+        }
+        let mut agent = read_agent(&tx, id)?;
+        if !is_live_agent(&tx, id)? || agent.session.is_some() {
+            return Err("The agent session changed before attachment was saved".into());
+        }
+        let pending: Option<String> = tx
+            .query_row(
+                "SELECT source FROM agent_launches WHERE agent = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some(pending) = pending else {
+            return Ok(ClaimCas::Superseded);
+        };
+        let pending = decode::<HostedSession>(&pending)?;
+        if pending.id() != session.id() || !pending.same_process(&session) {
+            return Err("The provider does not match the committed launch intent".into());
+        }
+        if let (HostedSession::Chat(current), HostedSession::Chat(learned)) =
+            (&mut session, &pending)
+            && current.launch.session_id.is_none()
+            && confirmed_identity_update(current, learned)
+        {
+            current.launch.session_id = learned.launch.session_id.clone();
+            current.native_continuity = learned.native_continuity.clone();
+        }
+        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        if let HostedSession::Chat(bound) = &session {
+            save_pane_identity_aside(&mut tx, bound)?;
+        }
+        agent.session = Some(session);
+        tx.execute(
+            "DELETE FROM agent_launches WHERE agent = ?1",
+            [id.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
+        let mut next = claim.clone();
+        next.stage = ClaimStage::PreSend;
+        tx.execute(
+            "UPDATE agent_runs SET request = json_set(request, '$.pre_launch_claim', json(?2)) WHERE id = ?1",
+            params![run.to_string(), encode(&next)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE agents SET record = ?2, session_id = ?3 WHERE id = ?1",
+            params![
+                id.to_string(),
+                agent_over_stored(&tx, &agent)?,
+                agent
+                    .session
+                    .as_ref()
+                    .map(|session| session.id().to_string())
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        *claim = next;
+        Ok(ClaimCas::Applied)
     }
 
     /// Records the console that was made for the agent `id`, whose provider is
@@ -3156,8 +3948,18 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let mut agent = read_agent(&tx, id)?;
-        if !is_live_agent(&tx, id)?
+        Self::unbind_agent_console_in(&tx, id, session, console)?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
+    fn unbind_agent_console_in(
+        tx: &Transaction<'_>,
+        id: AgentId,
+        session: &crate::chat::Session,
+        console: &crate::model::TerminalSession,
+    ) -> Result<(), String> {
+        let mut agent = read_agent(tx, id)?;
+        if !is_live_agent(tx, id)?
             || agent.console.as_ref() != Some(console)
             || crate::agent_execution::console_agent(&console.launch) != Some(id)
             || !matches!(&agent.session, Some(HostedSession::Chat(bound))
@@ -3166,7 +3968,7 @@ impl Registry {
             return Err("The agent changed before its ended console was put away".into());
         }
         super::views::switch_agent_pane(
-            &tx,
+            tx,
             id,
             // A window may have saved how it ended, so not by its proof.
             |shown| {
@@ -3184,8 +3986,7 @@ impl Registry {
         )
         .map_err(|error| error.to_string())?;
         agent.console = None;
-        Self::save_agent_console(&tx, &agent)?;
-        tx.commit().map_err(|error| error.to_string())
+        Self::save_agent_console(tx, &agent)
     }
 
     /// Drops the console an open agent still records although its helper, which
@@ -3193,13 +3994,30 @@ impl Registry {
     /// in `retained`, has none: a daemon ended that console and was gone before
     /// it could save so. Nothing changes unless the helper itself once had this
     /// very console, and none is about to replace it. Returns whether it did.
+    #[cfg(test)]
     pub(in crate::host) fn drop_released_console(
         &mut self,
         retained: &[HostedSession],
         released: &crate::chat::Session,
     ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let released = Self::drop_released_console_in(&tx, retained, released)?;
+        if released {
+            tx.commit().map_err(|error| error.to_string())?;
+        }
+        Ok(released)
+    }
+
+    fn drop_released_console_in(
+        tx: &Transaction<'_>,
+        retained: &[HostedSession],
+        released: &crate::chat::Session,
+    ) -> Result<bool, String> {
         use crate::agent_execution::{same_chat_process, same_terminal_process};
-        let Some(agent) = self.agent_for_session(released.id)? else {
+        let Some(agent) = agent_for_session_in(tx, released.id)? else {
             return Ok(false);
         };
         let (Some(console), Some(HostedSession::Chat(bound))) = (&agent.console, &agent.session)
@@ -3218,7 +4036,7 @@ impl Registry {
             && issued()
                 .filter_map(|source| source.terminal.as_deref())
                 .any(|had| same_terminal_process(had, console));
-        if !gave_up || self.agent_console_relaunch(agent.id)?.is_some() {
+        if !gave_up || super::console_relaunch::agent_console_relaunch_in(tx, agent.id)?.is_some() {
             return Ok(false);
         }
         // An alias the helper issued, so that the pane is adopted with it.
@@ -3226,7 +4044,7 @@ impl Registry {
             .filter(|source| source.terminal.is_none() && same_chat_process(source, bound))
             .max_by_key(|source| source.launch.session_id.is_some())
             .unwrap_or(bound);
-        self.unbind_agent_console(agent.id, alone, console)?;
+        Self::unbind_agent_console_in(tx, agent.id, alone, console)?;
         Ok(true)
     }
 
@@ -3300,7 +4118,7 @@ impl Registry {
                  WHEN json_extract(record, '$.process_end') IS NULL THEN ?2
                  ELSE json_set(?2, '$.process_end', json_extract(record, '$.process_end')) END
              WHERE id = ?1",
-            params![agent.id.to_string(), encode(agent)?],
+            params![agent.id.to_string(), agent_over_stored(tx, agent)?],
         )
         .map_err(|e| e.to_string())?;
         tx.execute(
@@ -3468,7 +4286,92 @@ impl Registry {
         source: &HostedSession,
         now_ms: u64,
     ) -> Result<bool, String> {
+        if !self.needs_stop_process(source.id(), |expected| expected.same_process(source))? {
+            return Ok(false);
+        }
         self.end_agent_process(source, now_ms, ProcessEnd::Stopped, None)
+    }
+
+    /// Read-only fast path for [`Self::stop_agent_process`]: returns `false`
+    /// without opening a `BEGIN IMMEDIATE` write transaction when stopping
+    /// `source` is already a no-op (closed/non-agent chat, superseded process,
+    /// or already-stopped open agent with no unsettled runs or missing pane ID).
+    pub(in crate::host) fn needs_stop_chat_process(
+        &self,
+        source: &crate::chat::Session,
+    ) -> Result<bool, String> {
+        self.needs_stop_process(source.id, |expected| {
+            matches!(
+                expected,
+                HostedSession::Chat(chat)
+                    if crate::agent_execution::same_chat_process(chat, source)
+            )
+        })
+    }
+
+    fn needs_stop_process(
+        &self,
+        id: TerminalId,
+        same_process: impl FnOnce(&HostedSession) -> bool,
+    ) -> Result<bool, String> {
+        let session_id = id.to_string();
+        let has_authority_or_launch: bool = self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM agent_authorities WHERE session_id = ?1)
+                 OR EXISTS(SELECT 1 FROM agent_launches WHERE session_id = ?1)",
+            )
+            .and_then(|mut statement| statement.query_row([&session_id], |row| row.get(0)))
+            .map_err(|error| error.to_string())?;
+        if has_authority_or_launch {
+            return Ok(true);
+        }
+        let live: Option<(String, bool)> = self
+            .db
+            .prepare_cached(
+                "SELECT record, json_extract(record, '$.process_end') IS ?1
+                 FROM live_agents WHERE session_id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row([&session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()
+            })
+            .map_err(|error| error.to_string())?;
+        let Some((record, already_ended)) = live else {
+            return Ok(false);
+        };
+        let agent: Agent = decode(&record)?;
+        if !agent.session.as_ref().is_some_and(same_process) {
+            return Ok(false);
+        }
+        if !already_ended {
+            return Ok(true);
+        }
+        let has_pending_or_active: bool = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM agent_launches WHERE agent = ?1)
+                 OR EXISTS(SELECT 1 FROM agent_runs r
+                     WHERE r.agent = ?1
+                       AND r.state IN ('accepted', 'running', 'waiting')
+                       AND NOT ({UNSENT}))"
+            ))
+            .and_then(|mut statement| statement.query_row([agent.id.to_string()], |row| row.get(0)))
+            .map_err(|error| error.to_string())?;
+        if has_pending_or_active {
+            return Ok(true);
+        }
+        if let Some(HostedSession::Chat(bound)) = &agent.session
+            && bound.launch.session_id.is_some()
+            && !matches!(
+                super::views::store::chat_pane_lacks_identity(&self.db, bound.id),
+                Ok(false)
+            )
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(in crate::host) fn terminal_resumes_chat(
@@ -3536,6 +4439,7 @@ impl Registry {
         {
             return Err("The agent's original process has not settled for the view switch".into());
         }
+        note_interrupted_process_gone_in(&tx, agent.id)?;
         if source.id() != successor.id() && process_agent(&tx, successor)?.is_some() {
             return Err("The replacement already belongs to another agent".into());
         }
@@ -3564,7 +4468,7 @@ impl Registry {
             "UPDATE agents SET record = ?2, session_id = ?3 WHERE id = ?1",
             params![
                 agent.id.to_string(),
-                encode(&agent)?,
+                agent_over_stored(&tx, &agent)?,
                 successor.id().to_string()
             ],
         )
@@ -3652,8 +4556,8 @@ impl Registry {
                 } else {
                     end
                 };
-                let records = tx.prepare(&format!("SELECT r.record, ({UNSENT}) FROM agent_runs r WHERE r.agent = ?1 AND r.state IN ('accepted', 'running', 'waiting')"))
-                    .map_err(|e| e.to_string())?.query_map([agent.id.to_string()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))
+                let records = tx.prepare(&format!("SELECT r.record, ({UNSENT}), r.id FROM agent_runs r WHERE r.agent = ?1 AND r.state IN ('accepted', 'running', 'waiting')"))
+                    .map_err(|e| e.to_string())?.query_map([agent.id.to_string()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, String>(2)?)))
                     .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>).map_err(|e| e.to_string())?;
                 // A stop leaves unsent queued prompts for the resumed
                 // successor, unless it cut short the work they wait on: what
@@ -3661,10 +4565,15 @@ impl Registry {
                 // looked. Closing the agent withdraws them with everything else.
                 // A run a confirmed update stopped ended because of the
                 // update, so the prompts behind it still go after it.
+                // One that can't be read stays as it is, for the release that
+                // reads it, and what waits behind it goes on waiting.
                 let records = records
                     .into_iter()
-                    .map(|(record, unsent)| {
-                        let run: Run = decode(&record)?;
+                    .filter_map(|(record, unsent, id)| {
+                        let run: Run = readable("agent_runs", &id, decode(&record))?;
+                        Some((run, unsent))
+                    })
+                    .map(|(run, unsent)| {
                         let suspended = if unsent {
                             None
                         } else {
@@ -3742,8 +4651,13 @@ impl Registry {
                         .revision
                         .checked_add(1)
                         .ok_or("Agent run revision exhausted")?;
-                    tx.execute("UPDATE agent_runs SET state = 'cancelled', revision = ?2, record = ?3 WHERE id = ?1",
-                        params![run.id.to_string(), run.revision, encode(&run)?]).map_err(|e| e.to_string())?;
+                    tx.execute(
+                        "UPDATE agent_runs SET state = 'cancelled', revision = ?2, record = ?3,
+                             request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+                         WHERE id = ?1",
+                        params![run.id.to_string(), run.revision, run_over_stored(&tx, &run)?],
+                    )
+                    .map_err(|e| e.to_string())?;
                     super::automation_attention::stage(&tx, &run)?;
                 }
                 if end == ProcessEnd::Closed {
@@ -3760,7 +4674,7 @@ impl Registry {
                     agent.closed = true;
                     tx.execute(
                         "UPDATE agents SET closed = 1, record = ?2 WHERE id = ?1",
-                        params![agent.id.to_string(), encode(&agent)?],
+                        params![agent.id.to_string(), agent_over_stored(&tx, &agent)?],
                     )
                     .map_err(|e| e.to_string())?;
                     changed = true;
@@ -3880,6 +4794,7 @@ impl Registry {
         if !earlier_boot && !stopped {
             return Err("The predecessor may still be running; stop it first".into());
         }
+        note_interrupted_process_gone_in(&tx, agent.id)?;
         // Any authority left from an earlier boot is stale. Rewriting the
         // record below also drops the predecessor's stop marker.
         if in_place {
@@ -3924,7 +4839,7 @@ impl Registry {
             "UPDATE agents SET record = ?2, session_id = ?3 WHERE id = ?1",
             params![
                 agent.id.to_string(),
-                encode(&agent)?,
+                agent_over_stored(&tx, &agent)?,
                 successor.id.to_string()
             ],
         )
@@ -3945,7 +4860,9 @@ impl Registry {
     /// Both processes must come from boots before `boot`, so neither can still
     /// act; the agent then follows the pane, which records the later reopen,
     /// and authority left to either is dropped. An agent with unsettled work
-    /// is left for that work's own recovery. Returns how many were rebound.
+    /// is left for that work's own recovery, and so is a finished automation
+    /// run whose pane a window will show as its saved transcript: following
+    /// the pane would forget that the run ended. Returns how many were rebound.
     pub(in crate::host) fn adopt_reopened_panes(
         &mut self,
         boot: &crate::model::BootId,
@@ -3989,6 +4906,9 @@ impl Registry {
                 || shown.launch.provider != bound.launch.provider
                 || shown.launch.recipe.working_directory != bound.launch.recipe.working_directory
                 || unsettled(&tx, agent.id)?
+                || (matches!(agent.origin, Origin::Automation { .. })
+                    && crate::workspace_model::views::reads_finished_run(&agent, &shown)
+                    && process_ended(&tx, agent.id)?)
             {
                 continue;
             }
@@ -4001,7 +4921,7 @@ impl Registry {
             agent.session = Some(next);
             tx.execute(
                 "UPDATE agents SET record = ?2 WHERE id = ?1",
-                params![agent.id.to_string(), encode(&agent)?],
+                params![agent.id.to_string(), agent_over_stored(&tx, &agent)?],
             )
             .map_err(|error| error.to_string())?;
             adopted += 1;
@@ -4043,6 +4963,7 @@ impl Registry {
         {
             return Ok(false);
         }
+        note_interrupted_process_gone_in(&tx, id)?;
         tx.execute(
             "UPDATE agents SET record = json_remove(record, '$.process_end') WHERE id = ?1",
             [id.to_string()],
@@ -4174,7 +5095,7 @@ impl Registry {
         .map_err(|error| error.to_string())?;
         tx.execute(
             "UPDATE agents SET closed = 1, record = ?2 WHERE id = ?1",
-            params![id.to_string(), encode(&agent)?],
+            params![id.to_string(), agent_over_stored(&tx, &agent)?],
         )
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
@@ -4243,19 +5164,72 @@ impl Registry {
         now_ms: u64,
         retained: &Retained,
     ) -> Result<(), String> {
-        let records = self
-            .db
-            .prepare(
-                &format!("SELECT r.record FROM agent_runs r WHERE r.state IN ('accepted', 'running', 'waiting')
-                 AND NOT ({UNSENT})"),
-            )
-            .map_err(|error| error.to_string())?
-            .query_map([], |row| row.get::<_, String>(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?;
-        for record in records {
-            let run: Run = decode(&record)?;
-            let agent = self.agent(run.agent)?;
+        if retained.allow_claim_recovery
+            && let Some(current_proof) = retained
+                .current_proof
+                .as_ref()
+                .filter(|proof| proof.is_complete())
+        {
+            self.recover_staged_claims(None, current_proof, retained)?;
+        }
+        let runs: Vec<Run> = {
+            let mut query = self
+                .db
+                .prepare(
+                    &format!("SELECT r.id, r.record FROM agent_runs r WHERE r.state IN ('accepted', 'running', 'waiting')
+                     AND NOT ({UNSENT})"),
+                )
+                .map_err(|error| error.to_string())?;
+            read_list("agent_runs", &mut query, [])?.collect::<Result<_, _>>()?
+        };
+        self.interrupt_unproven(runs, now_ms, retained)
+    }
+
+    /// The same for what [`Self::sent_agent_runs`] read of a chat before its
+    /// helper answered, which it does only after the start.
+    pub(in crate::host) fn interrupt_unproven_agent_runs_among(
+        &mut self,
+        sent: &[Run],
+        now_ms: u64,
+        retained: &Retained,
+    ) -> Result<(), String> {
+        if retained.allow_claim_recovery
+            && let Some(current_proof) = retained
+                .current_proof
+                .as_ref()
+                .filter(|proof| proof.is_complete())
+        {
+            self.recover_staged_claims(Some(sent), current_proof, retained)?;
+        }
+        let mut runs = Vec::new();
+        for run in sent {
+            let run = self.agent_run(run.id)?;
+            if !run.state.is_terminal() && !self.agent_run_is_queued(run.id)? {
+                runs.push(run);
+            }
+        }
+        self.interrupt_unproven(runs, now_ms, retained)
+    }
+
+    fn interrupt_unproven(
+        &mut self,
+        runs: Vec<Run>,
+        now_ms: u64,
+        retained: &Retained,
+    ) -> Result<(), String> {
+        for run in runs {
+            // Like a run that can't be read, one whose agent, or automation or
+            // its firings, can't be stays for the release that reads it.
+            let Some(agent) = readable("agents", &run.agent.to_string(), self.agent(run.agent))
+            else {
+                continue;
+            };
+            if let Origin::Automation { id } = agent.origin {
+                let firing = super::automations::firing_may_go_on(&self.db, id, agent.id);
+                if readable("automations", &id.to_string(), firing).is_none() {
+                    continue;
+                }
+            }
             let retained_actor = agent.session.as_ref().filter(|source| {
                 matches!(source, HostedSession::Chat(chat) if
                     chat.native_continuity.is_supported_retained_actor()
@@ -4263,10 +5237,11 @@ impl Registry {
             });
             if !agent.closed
                 && retained_actor.is_some_and(|source| {
-                    retained
-                        .runs
-                        .iter()
-                        .any(|(id, held)| *id == run.id && held == source)
+                    retained.returning.contains(&source.id())
+                        || retained
+                            .runs
+                            .iter()
+                            .any(|(id, held)| *id == run.id && held == source)
                 })
             {
                 continue;
@@ -4281,8 +5256,427 @@ impl Registry {
         Ok(())
     }
 
+    /// Evaluates claimed accepted runs carrying a host-private
+    /// [`PreLaunchClaim`] from an earlier daemon incarnation and retracts (or
+    /// binds-and-requeues) only those provably before spawn or before prompt
+    /// send. Any per-run invariant mismatch logs and falls through to normal
+    /// lost-run settlement rather than aborting startup.
+    fn recover_staged_claims(
+        &mut self,
+        only: Option<&[Run]>,
+        current_proof: &HostSessionProof,
+        retained: &Retained,
+    ) -> Result<(), String> {
+        let only_ids: Option<BTreeSet<RunId>> =
+            only.map(|runs| runs.iter().map(|run| run.id).collect());
+        let candidates: Vec<(String, String, String)> = self
+            .db
+            .prepare(
+                "SELECT r.id, r.record,
+                        CASE WHEN json_valid(r.request)
+                             THEN json_extract(r.request, '$.pre_launch_claim') END
+                 FROM agent_runs r
+                 WHERE r.state = 'accepted'
+                   AND EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)
+                   AND CASE WHEN json_valid(r.request)
+                            THEN json_type(r.request, '$.pre_launch_claim') END = 'object'
+                 ORDER BY r.rowid",
+            )
+            .map_err(|error| error.to_string())?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        for (id_raw, run_record, claim_json) in candidates {
+            if let Some(only_ids) = &only_ids {
+                let Ok(id) = id_raw.parse::<RunId>() else {
+                    continue;
+                };
+                if !only_ids.contains(&id) {
+                    continue;
+                }
+            }
+            if let Err(error) = self.recover_staged_claim(
+                &id_raw,
+                &run_record,
+                &claim_json,
+                current_proof,
+                retained,
+            ) {
+                tracing::warn!(
+                    %error,
+                    "pre-launch/pre-send claim recovery fell through to lost-run settlement"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn recover_staged_claim(
+        &mut self,
+        id_raw: &str,
+        run_record: &str,
+        claim_json: &str,
+        current_proof: &HostSessionProof,
+        retained: &Retained,
+    ) -> Result<(), String> {
+        let Some(run) = readable("agent_runs", id_raw, decode::<Run>(run_record)) else {
+            return Ok(());
+        };
+        if run.state != State::Accepted
+            || run.started_ms.is_some()
+            || run.provider_key.is_some()
+            || retained.runs.iter().any(|(id, _)| *id == run.id)
+            || continuation_forgone(&self.db, run.id)?
+            || holds::waits_for_newer(&self.db, run.id)?
+        {
+            return Ok(());
+        }
+        let Some(agent) = readable("agents", &run.agent.to_string(), self.agent(run.agent)) else {
+            return Ok(());
+        };
+        if agent.closed {
+            return Ok(());
+        }
+        if let Origin::Automation { id } = agent.origin {
+            let firing = super::automations::firing_may_go_on(&self.db, id, agent.id);
+            if readable("automations", &id.to_string(), firing).is_none() {
+                return Ok(());
+            }
+        }
+        let claim: PreLaunchClaim = decode(claim_json)?;
+        if !claim.has_valid_proof()
+            || claim.matches_proof(current_proof)
+            || claim.revision != run.revision
+        {
+            return Ok(());
+        }
+        match claim.stage {
+            ClaimStage::PreLaunch => {
+                let tx = self
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|error| error.to_string())?;
+                let current_run = read_agent_run(&tx, run.id)?;
+                let current_agent = read_agent(&tx, run.agent)?;
+                if current_run.state != State::Accepted
+                    || current_run.revision != claim.revision
+                    || current_run.started_ms.is_some()
+                    || current_run.provider_key.is_some()
+                    || current_agent.closed
+                    || !is_live_agent(&tx, current_agent.id)?
+                    || current_agent.session.is_some()
+                    || continuation_forgone(&tx, current_run.id)?
+                    || holds::waits_for_newer(&tx, current_run.id)?
+                    || !claim_matches_in(&tx, current_run.id, &claim, ClaimStage::PreLaunch)?
+                {
+                    return Ok(());
+                }
+                let launch: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT session_id, source FROM agent_launches WHERE agent = ?1",
+                        [current_agent.id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|error| error.to_string())?;
+                match launch {
+                    None => {
+                        if claim.session_id.is_some() {
+                            return Ok(());
+                        }
+                        take_back_in(&tx, current_run, false)?;
+                        tx.commit().map_err(|error| error.to_string())?;
+                    }
+                    Some((launch_sid_raw, launch_source_raw)) => {
+                        let launch_sid: TerminalId = launch_sid_raw
+                            .parse()
+                            .map_err(|_| "Invalid stored launch session ID".to_string())?;
+                        if !retained.holder_scan_ok
+                            || claim.session_id != Some(launch_sid)
+                            || retained.occupied_sessions.contains(&launch_sid)
+                            || retained.returning.contains(&launch_sid)
+                        {
+                            return Ok(());
+                        }
+                        let launch_source: HostedSession = decode(&launch_source_raw)?;
+                        if launch_source.id() != launch_sid
+                            || launch_source.proof().as_ref() != Some(&claim.proof())
+                        {
+                            return Ok(());
+                        }
+                        let has_ownership: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM native_actor_ownerships
+                                 WHERE allocation = ?1 OR allocation IS NULL)",
+                                [launch_sid.to_string()],
+                                |row| row.get(0),
+                            )
+                            .map_err(|error| error.to_string())?;
+                        if has_ownership {
+                            return Ok(());
+                        }
+                        // Check authority BEFORE mutating: retire only an
+                        // authority row carrying the dead daemon's exact prior
+                        // proof (preserving `session_lineages`), and fail
+                        // closed if a foreign authority occupies this ID.
+                        let authority: Option<String> = tx
+                            .query_row(
+                                "SELECT source FROM agent_authorities WHERE session_id = ?1",
+                                [launch_sid.to_string()],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(|error| error.to_string())?;
+                        if let Some(authority_raw) = &authority {
+                            let authority_source: HostedSession = decode(authority_raw)?;
+                            if authority_source.proof().as_ref() != Some(&claim.proof()) {
+                                return Ok(());
+                            }
+                        }
+                        tx.execute(
+                            "DELETE FROM agent_launches WHERE agent = ?1 AND session_id = ?2",
+                            params![current_agent.id.to_string(), launch_sid.to_string()],
+                        )
+                        .map_err(|error| error.to_string())?;
+                        if let Some(authority_raw) = authority {
+                            tx.execute(
+                                "DELETE FROM agent_authorities WHERE session_id = ?1 AND source = ?2",
+                                params![launch_sid.to_string(), authority_raw],
+                            )
+                            .map_err(|error| error.to_string())?;
+                        }
+                        take_back_in(&tx, current_run, false)?;
+                        tx.commit().map_err(|error| error.to_string())?;
+                    }
+                }
+            }
+            ClaimStage::Spawning => {
+                let mut tx = self
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|error| error.to_string())?;
+                let current_run = read_agent_run(&tx, run.id)?;
+                let mut current_agent = read_agent(&tx, run.agent)?;
+                if current_run.state != State::Accepted
+                    || current_run.revision != claim.revision
+                    || current_run.started_ms.is_some()
+                    || current_run.provider_key.is_some()
+                    || current_agent.closed
+                    || !is_live_agent(&tx, current_agent.id)?
+                    || current_agent.session.is_some()
+                    || continuation_forgone(&tx, current_run.id)?
+                    || holds::waits_for_newer(&tx, current_run.id)?
+                    || !claim_matches_in(&tx, current_run.id, &claim, ClaimStage::Spawning)?
+                {
+                    return Ok(());
+                }
+                let Some((launch_sid_raw, launch_source_raw)) = tx
+                    .query_row(
+                        "SELECT session_id, source FROM agent_launches WHERE agent = ?1",
+                        [current_agent.id.to_string()],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()
+                    .map_err(|error| error.to_string())?
+                else {
+                    return Ok(());
+                };
+                let launch_sid: TerminalId = launch_sid_raw
+                    .parse()
+                    .map_err(|_| "Invalid stored launch session ID".to_string())?;
+                if claim.session_id != Some(launch_sid) || retained.returning.contains(&launch_sid)
+                {
+                    return Ok(());
+                }
+                let launch_source: HostedSession = decode(&launch_source_raw)?;
+                if launch_source.id() != launch_sid {
+                    return Ok(());
+                }
+                let Some(adopted) = retained.adopted_chats.iter().find(|adopted| {
+                    adopted.session.id() == launch_sid
+                        && launch_source.same_process(&adopted.session)
+                }) else {
+                    return Ok(());
+                };
+                let mut bound_session = adopted.session.clone();
+                if matches!(
+                    &bound_session,
+                    HostedSession::Chat(chat) if chat.native_continuity.is_retained_actor()
+                ) {
+                    if !matches!(
+                        &bound_session,
+                        HostedSession::Chat(chat)
+                            if chat.native_continuity.is_supported_retained_actor()
+                    ) {
+                        return Ok(());
+                    }
+                    let Some(adopted_actor) = adopted.actor else {
+                        return Ok(());
+                    };
+                    let ownerships: Vec<(String, bool)> = tx
+                        .prepare(
+                            "SELECT o.ownership,
+                                    EXISTS(SELECT 1 FROM native_actor_retirements r WHERE r.actor = o.actor)
+                             FROM native_actor_ownerships o
+                             WHERE o.allocation = ?1 OR o.allocation IS NULL",
+                        )
+                        .map_err(|error| error.to_string())?
+                        .query_map([launch_sid.to_string()], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                        })
+                        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                        .map_err(|error| error.to_string())?;
+                    let mut installed_unretired = false;
+                    for (raw, retired) in ownerships {
+                        let owned: super::NativeActorOwnership = decode(&raw)?;
+                        if owned.source().id != launch_sid {
+                            continue;
+                        }
+                        if retired || owned.is_pending() {
+                            return Ok(());
+                        }
+                        if owned.actor() == adopted_actor
+                            && owned.owner().boot == current_proof.boot_id
+                            && matches!(
+                                &bound_session,
+                                HostedSession::Chat(chat)
+                                    if crate::agent_execution::same_chat_process(
+                                        owned.source(),
+                                        chat,
+                                    )
+                            )
+                        {
+                            installed_unretired = true;
+                        }
+                    }
+                    if !installed_unretired {
+                        return Ok(());
+                    }
+                }
+                if let (HostedSession::Chat(current), HostedSession::Chat(learned)) =
+                    (&mut bound_session, &launch_source)
+                    && current.launch.session_id.is_none()
+                    && confirmed_identity_update(current, learned)
+                {
+                    current.launch.session_id = learned.launch.session_id.clone();
+                    current.native_continuity = learned.native_continuity.clone();
+                }
+                require_placement(
+                    &tx,
+                    &current_agent.placement,
+                    &current_agent.spec.target.repository,
+                )?;
+                if let HostedSession::Chat(bound) = &bound_session {
+                    save_pane_identity_aside(&mut tx, bound)?;
+                }
+                current_agent.session = Some(bound_session);
+                tx.execute(
+                    "DELETE FROM agent_launches WHERE agent = ?1 AND session_id = ?2",
+                    params![current_agent.id.to_string(), launch_sid.to_string()],
+                )
+                .map_err(|error| error.to_string())?;
+                tx.execute(
+                    "UPDATE agents SET record = ?2, session_id = ?3 WHERE id = ?1",
+                    params![
+                        current_agent.id.to_string(),
+                        agent_over_stored(&tx, &current_agent)?,
+                        current_agent
+                            .session
+                            .as_ref()
+                            .map(|session| session.id().to_string())
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+                take_back_in(&tx, current_run, false)?;
+                tx.commit().map_err(|error| error.to_string())?;
+            }
+            ClaimStage::PreSend => {
+                let tx = self
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|error| error.to_string())?;
+                let current_run = read_agent_run(&tx, run.id)?;
+                let current_agent = read_agent(&tx, run.agent)?;
+                if current_run.state != State::Accepted
+                    || current_run.revision != claim.revision
+                    || current_run.started_ms.is_some()
+                    || current_run.provider_key.is_some()
+                    || current_agent.closed
+                    || !is_live_agent(&tx, current_agent.id)?
+                    || continuation_forgone(&tx, current_run.id)?
+                    || holds::waits_for_newer(&tx, current_run.id)?
+                    || !claim_matches_in(&tx, current_run.id, &claim, ClaimStage::PreSend)?
+                {
+                    return Ok(());
+                }
+                let Some(bound) = current_agent.session.as_ref() else {
+                    return Ok(());
+                };
+                if claim.session_id != Some(bound.id()) || retained.returning.contains(&bound.id())
+                {
+                    return Ok(());
+                }
+                let has_launch: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_launches WHERE agent = ?1)",
+                        [current_agent.id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if has_launch {
+                    return Ok(());
+                }
+                let prior_proof = claim.proof();
+                let adopted_matches = retained.adopted_chats.iter().any(|adopted| {
+                    adopted.session.same_process(bound)
+                        || (adopted.session.id() == bound.id()
+                            && matches!(
+                                (&adopted.session, bound),
+                                (HostedSession::Chat(a), HostedSession::Chat(b))
+                                    if a.proof.as_ref() == Some(current_proof)
+                                        && b.proof.as_ref() == Some(&prior_proof)
+                                        && a.launch.provider == b.launch.provider
+                                        && a.launch.recipe.starts_the_same(&b.launch.recipe)
+                            ))
+                });
+                let cross_boot_resumable = claim.boot_id != current_proof.boot_id
+                    && matches!(
+                        bound,
+                        HostedSession::Chat(chat)
+                            if chat.launch.session_id.is_some()
+                                && chat.terminal.is_none()
+                                && chat.proof.as_ref().is_some_and(|proof| {
+                                    proof.is_complete() && proof.boot_id != current_proof.boot_id
+                                })
+                    )
+                    && current_agent.console.is_none()
+                    && !limits::is_held(&tx, current_run.id)?
+                    && limits::goes_on_in(&tx, current_run.id)?.is_none();
+                if !adopted_matches && !cross_boot_resumable {
+                    return Ok(());
+                }
+                take_back_in(&tx, current_run, false)?;
+                tx.commit().map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The unfinished runs of `agent` that its provider may have got.
+    pub(in crate::host) fn sent_agent_runs(&self, agent: AgentId) -> Result<Vec<Run>, String> {
+        let mut query = self
+            .db
+            .prepare(&format!(
+                "SELECT r.id, r.record FROM agent_runs r WHERE r.agent = ?1
+                 AND r.state IN ('accepted', 'running', 'waiting') AND NOT ({UNSENT})"
+            ))
+            .map_err(|error| error.to_string())?;
+        read_list("agent_runs", &mut query, [agent.to_string()])?.collect()
+    }
+
     /// Settles what the agent in `source` had been sent, whose process is gone
-    /// with no word of how any of it ended. Its unsent prompts stay queued.
+    /// with no word of how any of it ended. Its unsent prompts stay queued, and
+    /// a run that can't be read stays as it is.
     pub(in crate::host) fn settle_lost_agent_runs(
         &mut self,
         source: &HostedSession,
@@ -4296,19 +5690,9 @@ impl Registry {
         }) else {
             return Ok(());
         };
-        let records = self
-            .db
-            .prepare(&format!(
-                "SELECT r.record FROM agent_runs r WHERE r.agent = ?1
-                 AND r.state IN ('accepted', 'running', 'waiting') AND NOT ({UNSENT})"
-            ))
-            .map_err(|error| error.to_string())?
-            .query_map([agent.id.to_string()], |row| row.get::<_, String>(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?;
-        for record in records {
+        for run in self.sent_agent_runs(agent.id)? {
             self.settle_lost_run(
-                &decode(&record)?,
+                &run,
                 false,
                 "The agent's process was lost without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.",
                 now_ms,
@@ -4356,13 +5740,18 @@ impl Registry {
             )?;
             return Ok(());
         }
-        if suspension.is_none() && self.cut_off_agent_run(run, now_ms)? {
+        let went_down = limits::went_down(&self.db, run, now_ms)?;
+        if suspension.is_none() && self.cut_off_agent_run(run, went_down, now_ms)? {
             return Ok(());
         }
         let (state, diagnostic) = if let Some(suspension) = suspension {
-            (State::Cancelled, suspension.unconfirmed())
+            (State::Cancelled, suspension.unconfirmed().to_owned())
         } else {
-            (State::Interrupted, unproven)
+            let over = limits::cut_and_over(&self.db, run, went_down, now_ms)?;
+            (
+                State::Interrupted,
+                over.unwrap_or_else(|| unproven.to_owned()),
+            )
         };
         self.update_agent_run(
             run.id,
@@ -4370,7 +5759,7 @@ impl Registry {
             Update::Finished {
                 state,
                 result: ResultSummary {
-                    diagnostic: Some(diagnostic.into()),
+                    diagnostic: Some(diagnostic),
                     ..Default::default()
                 },
             },
@@ -4380,12 +5769,17 @@ impl Registry {
     }
 
     /// Has `run` go on from where it was cut off. False where it can't.
-    fn cut_off_agent_run(&mut self, run: &Run, now_ms: u64) -> Result<bool, String> {
+    fn cut_off_agent_run(
+        &mut self,
+        run: &Run,
+        went_down: bool,
+        now_ms: u64,
+    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let goes_on = limits::cut_off(&tx, run, now_ms)?.is_some();
+        let goes_on = limits::cut_off(&tx, run, went_down, now_ms)?.is_some();
         tx.commit().map_err(|error| error.to_string())?;
         Ok(goes_on)
     }
@@ -4472,6 +5866,34 @@ impl Registry {
         Ok(true)
     }
 
+    /// Notes on the unfinished `run` that `by`, an agent that doesn't own it,
+    /// is stopping it, for the run's owner to read once it ended so. `None`
+    /// takes that back, where it couldn't be stopped. A run that says
+    /// something already, as that it waits for a slot, never started.
+    pub(in crate::host) fn note_run_stopped_by(
+        &mut self,
+        run: RunId,
+        by: Option<Lineage>,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut run = read_agent_run(&tx, run)?;
+        let said = run.result.diagnostic.as_deref();
+        if run.state.is_terminal() || said.is_some_and(|said| !said.starts_with(STOPPED_BY_ANOTHER))
+        {
+            return Ok(());
+        }
+        run.result.diagnostic = by.map(|by| format!("{STOPPED_BY_ANOTHER}{by}"));
+        tx.execute(
+            "UPDATE agent_runs SET record = ?2 WHERE id = ?1",
+            params![run.id.to_string(), run_over_stored(&tx, &run)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     /// Cancels `run` as its agent closes. Unlike its dispatcher, the close
     /// cannot tell whether a claimed prompt reached the provider, so only a
     /// queued one gives its message back.
@@ -4533,21 +5955,124 @@ enum Settler {
     /// its provider never reported starting, so the prompt is not sent
     /// again.
     Lost { requeue: bool },
-    /// The person closed the agent or what it was in while the run waited to
-    /// go on, as its diagnostic says. That ended it, whatever it waited for.
+    /// The person closed the agent or what it was in, paused its automation or
+    /// dropped the run from the agent's queue, while the run waited to go on,
+    /// as its diagnostic says. That ended it, whatever it waited for.
     PutAway,
 }
 
+/// A healthy adopted chat owned by the starting daemon, paired with its
+/// authenticated retained-actor instance UUID when backed by a retained helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::host) struct AdoptedChat {
+    pub(in crate::host) session: HostedSession,
+    pub(in crate::host) actor: Option<Uuid>,
+}
+
 /// What the retained helpers a starting daemon adopted hold, as their
-/// journals and attachments say.
+/// journals and attachments say, along with startup evidence needed to decide
+/// whether a prior daemon's staged pre-launch or pre-send claim may be
+/// retracted. [`Default`] is strictly fail-closed.
 #[derive(Debug, Default)]
 pub(in crate::host) struct Retained {
     /// Each run a helper owns, once for each descriptor its conversation goes
     /// by.
-    pub runs: Vec<(RunId, HostedSession)>,
+    pub(in crate::host) runs: Vec<(RunId, HostedSession)>,
     /// Each descriptor an adopted helper's conversation goes by, whether or
     /// not it owns a run.
-    pub actors: Vec<HostedSession>,
+    pub(in crate::host) actors: Vec<HostedSession>,
+    /// The chats whose helpers haven't said yet what they hold, but live.
+    pub(in crate::host) returning: BTreeSet<TerminalId>,
+    /// The starting daemon's complete host proof; absent fails closed.
+    pub(in crate::host) current_proof: Option<HostSessionProof>,
+    /// Whether startup is clear of pending updates and recovery holds so
+    /// staged pre-launch/pre-send claims may be evaluated.
+    pub(in crate::host) allow_claim_recovery: bool,
+    /// Healthy adopted chats (retained actors and Codex) owned by this daemon.
+    pub(in crate::host) adopted_chats: Vec<AdoptedChat>,
+    /// Session IDs occupied in memory or in the holder directories on disk.
+    pub(in crate::host) occupied_sessions: BTreeSet<TerminalId>,
+    /// Whether the holder directories were scanned without I/O error.
+    pub(in crate::host) holder_scan_ok: bool,
+}
+
+fn claim_matches_in(
+    db: &Connection,
+    run_id: RunId,
+    claim: &PreLaunchClaim,
+    expected_stage: ClaimStage,
+) -> Result<bool, String> {
+    if !claim.has_valid_proof() || claim.stage != expected_stage {
+        return Ok(false);
+    }
+    let row: Option<(String, u64, bool, Option<String>)> = db
+        .query_row(
+            "SELECT r.state, r.revision,
+                    EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id),
+                    CASE WHEN json_valid(r.request)
+                         THEN CASE WHEN json_type(r.request, '$.pre_launch_claim') = 'object'
+                                   THEN json_extract(r.request, '$.pre_launch_claim') END
+                    END
+             FROM agent_runs r WHERE r.id = ?1",
+            [run_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some((state, revision, dispatched, stored_claim)) = row else {
+        return Ok(false);
+    };
+    if state != "accepted" || revision != claim.revision || !dispatched {
+        return Ok(false);
+    }
+    let Some(stored_claim) = stored_claim else {
+        return Ok(false);
+    };
+    let Ok(stored) = decode::<PreLaunchClaim>(&stored_claim) else {
+        return Ok(false);
+    };
+    Ok(stored.claim_id == claim.claim_id
+        && stored.matches_proof(&claim.proof())
+        && stored.revision == claim.revision
+        && stored.stage == expected_stage
+        && stored.session_id == claim.session_id)
+}
+
+pub(super) fn run_matches_expected_in(
+    db: &Connection,
+    run: RunId,
+    expected_revision: u64,
+    expected_claim: Option<Uuid>,
+) -> Result<bool, String> {
+    let row: Option<(u64, Option<String>)> = db
+        .query_row(
+            "SELECT revision,
+                    CASE WHEN json_valid(request)
+                         THEN CASE WHEN json_type(request, '$.pre_launch_claim') = 'object'
+                                   THEN json_extract(request, '$.pre_launch_claim') END
+                    END
+             FROM agent_runs WHERE id = ?1",
+            [run.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some((revision, raw_claim)) = row else {
+        return Ok(false);
+    };
+    if revision != expected_revision {
+        return Ok(false);
+    }
+    match expected_claim {
+        Some(expected_claim_id) => Ok(raw_claim.is_some_and(|raw| {
+            decode::<PreLaunchClaim>(&raw).is_ok_and(|claim| claim.claim_id == expected_claim_id)
+        })),
+        None => Ok(raw_claim.is_none()),
+    }
+}
+
+pub(super) fn read_agent_run_in(db: &Connection, id: RunId) -> Result<Run, String> {
+    Ok(read_agent_run(db, id)?)
 }
 
 /// A retained actor's semantic cursor and run transition share this
@@ -4656,19 +6181,31 @@ fn apply_run_update(
             run.provider_key = Some(provider_key);
             // A run carrying on the turn an update stopped began then.
             run.started_ms.get_or_insert(now_ms);
+            limits::went_on(tx, id, now_ms)?;
             run.state = State::Running;
         }
         Update::Waiting => run.state = State::Waiting,
         Update::Resumed => run.state = State::Running,
         Update::Finished { state, mut result } => {
+            let stopped_by = run
+                .result
+                .diagnostic
+                .clone()
+                .filter(|said| said.starts_with(STOPPED_BY_ANOTHER));
             // One that waited for an agent slot starts no more.
             result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
             // The turn a usage limit stopped may go on under another account.
+            if matches!(settler, Settler::Provider { .. }) && state == State::Failed {
+                if let Some(held) = limits::hold(tx, &run, &result, now_ms)? {
+                    return Ok(held);
+                }
+                limits::say_why_over(tx, &run, &mut result)?;
+            }
             if matches!(settler, Settler::Provider { .. })
-                && state == State::Failed
-                && let Some(held) = limits::hold(tx, &run, &result, now_ms)?
+                && state != State::Succeeded
+                && let Some(cut) = limits::ended_with_computer(tx, &run, now_ms)?
             {
-                return Ok(held);
+                return Ok(cut);
             }
             let suspension = update_suspension(tx, id)?;
             // A run that was to go on past a usage limit ends as that stopped
@@ -4724,7 +6261,10 @@ fn apply_run_update(
                 && matches!(state, State::Failed | State::Cancelled)
                 && (settler != Settler::Close || run_is_unsent(tx, id)?)
             {
-                super::mailbox::return_run_message_in(tx, id)?;
+                let returned = super::mailbox::return_run_message_in(tx, id)?;
+                if returned && result.diagnostic.as_deref() == Some(UNVERIFIED_BEHIND) {
+                    result.diagnostic = Some(UNVERIFIED_BEHIND_MESSAGE.into());
+                }
             }
             // What follows an update's stop is not for it to promise once
             // the agent closes, or its owner interrupted it and withdrew
@@ -4739,7 +6279,9 @@ fn apply_run_update(
                     Some(left) if settler == Settler::PutAway => {
                         let reason = result.diagnostic.take();
                         let (state, mut ended) = left.end(state, result);
-                        ended.diagnostic = reason.or(ended.diagnostic);
+                        if let Some(reason) = reason {
+                            limits::give_reason(&mut ended, reason);
+                        }
                         (state, ended)
                     }
                     Some(left) => left.end(state, result),
@@ -4799,7 +6341,18 @@ fn apply_run_update(
             };
             if let Some(left) = left {
                 let provider = read_agent(tx, run.agent)?.spec.provider;
+                let went_on = left.went_on_by_itself();
                 result = left.followed_by(provider, result);
+                // Nothing else in the result says that nobody asked for this.
+                if result.diagnostic.is_none() {
+                    result.diagnostic = went_on;
+                }
+            }
+            if let Some(by) = stopped_by.filter(|_| state != State::Succeeded) {
+                result.diagnostic = Some(match result.diagnostic.take() {
+                    Some(ended) if !ended.starts_with(&by) => format!("{by}\n{ended}"),
+                    _ => by,
+                });
             }
             result.bound();
             run.result = result;
@@ -4812,12 +6365,14 @@ fn apply_run_update(
         .checked_add(1)
         .ok_or("Agent run revision exhausted")?;
     tx.execute(
-        "UPDATE agent_runs SET state = ?2, revision = ?3, record = ?4 WHERE id = ?1",
+        "UPDATE agent_runs SET state = ?2, revision = ?3, record = ?4,
+             request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+         WHERE id = ?1",
         params![
             id.to_string(),
             state_key(run.state),
             run.revision,
-            encode(&run)?
+            run_over_stored(tx, &run)?
         ],
     )?;
     super::automation_attention::stage(tx, &run)?;
@@ -4992,6 +6547,10 @@ pub(super) fn process_ended(tx: &Connection, agent: AgentId) -> Result<bool, Str
 const UNSENT: &str = "r.state = 'accepted'
     AND NOT EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)";
 
+/// A run that what its agent has behind it waits for. In a state only a later
+/// release knows it may be under way too. Expects the run's table alias `e`.
+const NOT_FINISHED: &str = "e.state NOT IN ('succeeded', 'failed', 'cancelled', 'interrupted')";
+
 /// A run its automation's scheduler dispatches, rather than the courier: any
 /// of an automation's, until what stopped one leaves it to go on. From then on
 /// it waits in its agent's queue like any other. Expects the run's table alias
@@ -5114,8 +6673,65 @@ pub(super) fn agent_is_interactive_in(db: &Connection, id: AgentId) -> Result<bo
     .map_err(|error| error.to_string())
 }
 
-/// The same interruption blocks acceptance, determines standing and holds a
-/// slot. Its terminal result remains available even after acknowledgment.
+/// Whether nothing is left of the process that `run` of `agent` was sent to
+/// before it was interrupted, so what it did is over, however it ended. True
+/// where the agent has neither a process nor a launch, where a stop recorded
+/// that its process ended, where all it has comes from before the computer
+/// last started, and where another process has taken over since. A process
+/// this can't tell about may still run. A stop is also recorded of a provider
+/// that outlived its daemon with nobody left to reach it: it may finish the
+/// step it was in, but gets no new work.
+fn interrupted_process_gone(db: &Connection, agent: AgentId, run: RunId) -> Result<bool, String> {
+    let (record, launch, succeeded): (String, Option<String>, bool) = db
+        .query_row(
+            "SELECT a.record, p.source, json_extract(r.request, '$.process_gone') IS NOT NULL
+             FROM agents a JOIN agent_runs r ON r.agent = a.id
+             LEFT JOIN agent_launches p ON p.agent = a.id
+             WHERE a.id = ?1 AND r.id = ?2",
+            [agent.to_string(), run.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| error.to_string())?;
+    let launch = launch
+        .map(|source| decode::<HostedSession>(&source))
+        .transpose()?;
+    let bound = decode::<Agent>(&record)?
+        .session
+        .filter(|_| !succeeded)
+        .map(|session| process_ended(db, agent).map(|ended| (!ended).then_some(session)))
+        .transpose()?
+        .flatten();
+    let mut left = bound.iter().chain(&launch).peekable();
+    if left.peek().is_none() {
+        return Ok(true);
+    }
+    let Ok(boot) = crate::model::current_boot_id() else {
+        return Ok(false);
+    };
+    Ok(left.all(|session| {
+        session.has_complete_proof() && session.proof().is_some_and(|proof| proof.boot_id != boot)
+    }))
+}
+
+/// Remembers, for an interruption of `agent` that nobody has acknowledged,
+/// that the process it was in is proved gone, before another takes its place
+/// in the agent's record. It is kept beside the request, where older
+/// builds ignore it.
+fn note_interrupted_process_gone_in(tx: &Transaction<'_>, agent: AgentId) -> Result<(), String> {
+    tx.execute(
+        &format!(
+            "UPDATE agent_runs AS r SET request = json_set(request, '$.process_gone', json('true'))
+             WHERE r.agent = ?1 AND {UNACKNOWLEDGED_INTERRUPTION}"
+        ),
+        [agent.to_string()],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// The same interruption blocks acceptance and determines standing. It holds
+/// a slot too, unless its process is gone: see [`interrupted_process_gone`].
+/// Its terminal result remains available even after acknowledgment.
 const UNACKNOWLEDGED_INTERRUPTION: &str = "r.state = 'interrupted'
     AND NOT EXISTS(SELECT 1 FROM agent_run_continuations c WHERE c.interrupted = r.id)";
 
@@ -5128,6 +6744,9 @@ const STOPPED_BEHIND_MESSAGE: &str = "Not run: the agent's process stopped durin
 /// Why a prompt waiting behind a run interrupted without proof of its outcome
 /// was not sent.
 pub(crate) const UNVERIFIED_BEHIND: &str = "Not sent: the run ahead of it was interrupted without proof of its outcome. Inspect the conversation before continuing the agent";
+/// [`UNVERIFIED_BEHIND`] of a run made of a message, which went back to wait
+/// for the conversation: sent again, it would arrive twice.
+const UNVERIFIED_BEHIND_MESSAGE: &str = "Not run: the run ahead of it was interrupted without proof of its outcome. The message waits for the conversation and arrives there once it runs again; do not send it again";
 
 /// The earliest of `agent`'s runs that has not finished, if any.
 fn active_run(db: &Connection, agent: AgentId) -> Result<Option<RunId>, String> {

@@ -24,7 +24,11 @@ use cagents_conversation_history::usage::{
 use crate::{
     account::{Account, cache::Cache, home::Homes, registry::Store},
     agent::Provider,
-    host::{model::usage::Ran, service, state::SharedHost},
+    host::{
+        model::{ReadonlyRegistry, usage::Ran},
+        service,
+        state::SharedHost,
+    },
     model::TerminalId,
     usage::{Query, Report},
 };
@@ -69,10 +73,35 @@ struct Chat {
 /// How a chat's process was first seen running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seen {
+    /// From when it is known to run.
     at_ms: i64,
     /// Whether it was no further than its first turn, so that its totals
     /// began at nothing.
     fresh: bool,
+}
+
+impl Seen {
+    /// A process this daemon took over from one that crashed can have used a
+    /// good deal in its first turn before it is seen, all of it in the totals
+    /// it goes on to report. So it counts as seen when it `began`, where that
+    /// is longer ago than [`SETTLING_MS`], which is allowed for anyway.
+    fn first(now_ms: i64, fresh: bool, began_ms: Option<i64>) -> Self {
+        Self {
+            at_ms: began_ms
+                .filter(|began_ms| fresh && *began_ms < now_ms - SETTLING_MS)
+                .unwrap_or(now_ms),
+            fresh,
+        }
+    }
+}
+
+/// When the process a chat's provider runs as began, in Unix milliseconds.
+fn began_ms(handle: &crate::chat::runtime::Handle) -> Option<i64> {
+    let process = handle.provider_process()?;
+    let pid = u32::try_from(process.pid).ok()?;
+    let began = crate::process::clock::started_at(pid, process.start)?;
+    let began = began.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(began.as_millis()).ok()
 }
 
 /// Starts counting.
@@ -103,6 +132,7 @@ fn watch(
     let homes = Homes::installation();
     let mut accounts: HashMap<TerminalId, String> = HashMap::new();
     let mut seen: HashMap<(TerminalId, String), Seen> = HashMap::new();
+    let started = Instant::now();
     let mut ran_at: Option<Instant> = None;
     service::periodic("cagents-usage-watch", TICK, move || {
         let host = host
@@ -116,18 +146,21 @@ fn watch(
             return service::Next::Continue;
         };
         let running = host.chat_presentation().running_sessions();
-        let ran = ran_at
-            .is_none_or(|at| at.elapsed() >= SWEEP)
-            .then(|| host.services().workspace_registry())
-            .flatten()
-            .map(|registry| {
-                let connection = registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .execution_connection();
-                connection.and_then(|connection| connection.conversations_ran())
-            });
+        let model_path = (started.elapsed() >= START
+            && ran_at.is_none_or(|at| at.elapsed() >= SWEEP))
+        .then(|| host.services().workspace_registry())
+        .flatten()
+        .map(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .path()
+                .to_owned()
+        });
         drop(host);
+        let ran = model_path.map(|path| {
+            ReadonlyRegistry::read_snapshot(&path, |snapshot| snapshot.conversations_ran())
+        });
         let ran = match ran {
             Some(Ok(ran)) => {
                 ran_at = Some(Instant::now());
@@ -169,9 +202,9 @@ fn watch(
             let finished_ms = handle
                 .finished_at()
                 .and_then(|finished| i64::try_from(finished).ok());
-            let seen = *seen.entry((id, session.clone())).or_insert(Seen {
-                at_ms: now_ms,
-                fresh: finished_ms.is_none() && handle.turn_generation() <= 1,
+            let seen = *seen.entry((id, session.clone())).or_insert_with(|| {
+                let fresh = finished_ms.is_none() && handle.turn_generation() <= 1;
+                Seen::first(now_ms, fresh, began_ms(&handle))
             });
             let usage = handle.usage();
             chats.push(Chat {
@@ -373,29 +406,31 @@ pub(in crate::host) fn report(host: &SharedHost, query: &Query) -> Result<Report
     if let Some(problem) = query.problem() {
         return Err(problem.into());
     }
-    let registry = host
+    let path = host
         .services()
         .workspace_registry()
-        .ok_or("The chats are not available")?;
-    let connection = registry
+        .ok_or("The chats are not available")?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .execution_connection()?;
+        .path()
+        .to_owned();
+    let (projects, ran) = ReadonlyRegistry::read_snapshot(&path, |snapshot| {
+        Ok((snapshot.projects()?, snapshot.conversations_ran()?))
+    })?;
     let mut known = Known {
         accounts: known_accounts(Homes::installation().as_ref())
             .unwrap_or_default()
             .into_iter()
             .filter_map(|account| Some((account.cache_key()?, account.id())))
             .collect(),
-        projects: connection
-            .projects()?
+        projects: projects
             .into_iter()
             .map(|project| project.repository)
             .collect(),
         ..Known::default()
     };
     let period = query.from_ms()..query.until_ms();
-    for ran in connection.conversations_ran()? {
+    for ran in ran {
         let key = (ran.provider, ran.session);
         if let Some(created) = ran.created_ms.filter(|created| period.contains(created)) {
             known.began.insert(key.clone(), created);
@@ -420,4 +455,87 @@ pub(in crate::host) fn report(host: &SharedHost, query: &Query) -> Result<Report
     Ok(counts::report::report(
         query, &recorded, &known, &history, &watched,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// 2026-12-01T10:00:00Z.
+    const BEGAN: i64 = 1_796_119_200_000;
+
+    #[test]
+    fn a_process_taken_over_in_its_first_turn_counts_as_seen_when_it_began() {
+        let now = BEGAN + 20 * 60_000;
+        let seen = |fresh, began_ms| Seen::first(now, fresh, began_ms).at_ms;
+        assert_eq!(seen(true, Some(BEGAN)), BEGAN);
+        assert_eq!(seen(true, Some(now - 5_000)), now, "one just started");
+        assert_eq!(seen(true, None), now);
+        assert_eq!(seen(false, Some(BEGAN)), now, "one past its first turn");
+    }
+
+    /// The daemon crashed during a chat's first turn, and another took it over.
+    #[test]
+    fn a_first_turn_a_crash_cuts_through_is_not_estimated_as_well() {
+        const CHAT: &str = "11111111-1111-4111-8111-111111111111";
+        let folder = tempfile::tempdir().unwrap();
+        let root = Root {
+            provider: Provider::Claude,
+            account: "claude:a".into(),
+            path: folder.path().join("claude"),
+        };
+        let path = root.path.join(format!("projects/-shop/{CHAT}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let response = serde_json::json!({
+            "type": "assistant", "timestamp": "2026-12-01T10:00:10.000Z",
+            "sessionId": CHAT, "cwd": "/shop",
+            "message": {
+                "id": "one", "model": "claude-opus-5-6",
+                "usage": {"input_tokens": 1, "output_tokens": 10},
+            },
+        });
+        std::fs::write(&path, format!("{response}\n")).unwrap();
+
+        let now_ms = BEGAN + 20 * 60_000;
+        let seen = Seen::first(now_ms, true, Some(BEGAN));
+        let cancel = AtomicBool::new(false);
+        let mut counter = Counter::open(&folder.path().join("usage.sqlite3")).unwrap();
+        let roots = [root];
+        let sweep = Sweep {
+            roots: &roots,
+            running: HashMap::from([(CHAT.to_owned(), seen.at_ms)]),
+            now_ms,
+        };
+        counter.sweep(sweep, &cancel).unwrap();
+        while counter.step(now_ms, &cancel).unwrap().is_some() {}
+        let turn = Turn {
+            provider: Provider::Claude,
+            session: CHAT,
+            account: "claude:a",
+            directory: Path::new("/shop"),
+            model: "",
+            counted: true,
+            since: Some(Live {
+                at_ms: seen.at_ms - SETTLING_MS,
+                ..Live::default()
+            }),
+            now: Live {
+                cost: Some(1_000),
+                at_ms: now_ms + 60_000,
+                ..Live::default()
+            },
+        };
+        counter
+            .settle(&turn, Some((&roots[0], &path)), &cancel)
+            .unwrap();
+        while counter.step(now_ms, &cancel).unwrap().is_some() {}
+        let recorded = counter
+            .store()
+            .read(BEGAN - 60 * 60_000, now_ms + 60 * 60_000)
+            .unwrap();
+        assert_eq!(recorded.rows.len(), 1);
+        assert!(recorded.rows[0].reported);
+        assert_eq!(recorded.reported[0].microusd, 1_000);
+    }
 }

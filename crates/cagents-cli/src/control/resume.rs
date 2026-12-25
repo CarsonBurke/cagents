@@ -3,7 +3,7 @@
 //! window, such as a headless machine's after a reboot.
 use super::*;
 use cagents::agent_execution::{
-    Authority, Operation, Reply,
+    Operation, Reply,
     directory::Scope as Sessions,
     resume::{Resumed, Scope, Stopped, StoppedSessions},
 };
@@ -17,7 +17,8 @@ enum Outcome {
 
 pub(super) fn resume(arguments: ResumeArgs) -> Result<CommandOutput, AppError> {
     let mut client = control_daemon_client()?;
-    let mut request = |operation| client.agent(Authority::from_environment(), operation);
+    let authority = effective_authority();
+    let mut request = |operation| client.agent(authority.clone(), operation);
     let program = format::program();
     let named: Vec<String> = match scope(&arguments)? {
         None if !arguments.list && !arguments.sessions.is_empty() => arguments.sessions,
@@ -147,7 +148,7 @@ fn listed(
     CommandOutput {
         command: "resume",
         human: if super::human_output() {
-            listed_human(found, flag, program, limit)
+            listed_human(found, flag, program, limit, super::budget::line_width())
         } else {
             String::new()
         },
@@ -173,8 +174,8 @@ fn listed_human(
     flag: &str,
     program: &str,
     limit: Option<usize>,
+    width: usize,
 ) -> String {
-    let width = super::budget::line_width();
     let mut lines = Vec::new();
     match found.sessions.len() {
         0 => lines.push("No stopped chats to resume.".to_owned()),
@@ -234,15 +235,7 @@ fn listed_human(
 /// The scope a flag names, or `None` when sessions are named one by one.
 fn scope(arguments: &ResumeArgs) -> Result<Option<Scope>, AppError> {
     if let Some(channel) = &arguments.channel {
-        let channel =
-            if channel.is_empty() {
-                None
-            } else {
-                Some(channel.parse().map_err(|_| {
-                    AppError::new("target", format!("{channel} is not a channel UUID"))
-                })?)
-            };
-        return Ok(Some(Scope::Channel(channel)));
+        return Ok(Some(Scope::Channel(super::channels::named_scope(channel)?)));
     }
     if arguments.all {
         return Ok(Some(Scope::Sessions(Sessions::All)));
@@ -412,7 +405,13 @@ mod tests {
             output.data["stopped"][0]["failure"],
             "Antigravity sign-in needs attention"
         );
-        let text = listed_human(&found, "--all", "cagents --device desktop", None);
+        let text = listed_human(
+            &found,
+            "--all",
+            "cagents --device desktop",
+            None,
+            crate::control::budget::LINE_WIDTH,
+        );
         assert!(text.starts_with("1 stopped chat can be resumed:"), "{text}");
         assert!(
             text.contains(&format!("{id}  Antigravity, Fix the build")),
@@ -439,7 +438,13 @@ mod tests {
             sessions: (0..50).map(|_| found.sessions[0].clone()).collect(),
             in_app_only: 0,
         };
-        let text = listed_human(&many, "--all", "cagents", None);
+        let text = listed_human(
+            &many,
+            "--all",
+            "cagents",
+            None,
+            crate::control::budget::LINE_WIDTH,
+        );
         assert_eq!(text.lines().count(), 1 + 2 * 20 + 2, "{text}");
         assert!(text.contains("\n+30 more stopped chats\n"), "{text}");
         assert!(
@@ -457,7 +462,13 @@ mod tests {
         let limited = listed(&many, "--all", "cagents", Some(5)).data;
         assert_eq!(limited["stopped"].as_array().unwrap().len(), 5);
         assert_eq!(limited["omitted"], 45);
-        let empty = listed_human(&StoppedSessions::default(), "--all", "cagents", None);
+        let empty = listed_human(
+            &StoppedSessions::default(),
+            "--all",
+            "cagents",
+            None,
+            crate::control::budget::LINE_WIDTH,
+        );
         assert_eq!(empty, "No stopped chats to resume.");
     }
 

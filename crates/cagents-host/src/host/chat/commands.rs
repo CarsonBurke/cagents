@@ -1,7 +1,10 @@
 //! Host chat command execution, resume preparation, queue pagination, and actor update processing.
 
 use super::*;
-use crate::host::unfinished;
+use crate::host::{
+    automations::prompts::{Sending, TakingBack},
+    torture_fault, unfinished,
+};
 
 mod attachment;
 mod starting;
@@ -22,17 +25,23 @@ pub(super) fn reads_chat_cache(command: &chat::Command) -> bool {
     command.queries_file_changes() || matches!(command, chat::Command::ReadTextCopy { .. })
 }
 
-/// Closes the process of `chat_id`, which `client` is attached to.
+/// Closes the process of `chat_id`, which `client` is attached to, `for_good`
+/// or for it to be resumed.
 pub(super) fn close_attached(
     host: &SharedHost,
     client: ClientId,
     chat_id: crate::model::TerminalId,
+    for_good: bool,
 ) -> Result<ServerResponse, ProtocolError> {
     let target = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         attached(&state, client, chat_id).and_then(|record| CloseTarget::capture(&state, record))
     }?;
-    close_captured(host, target)
+    if for_good {
+        close_for_good(host, target)
+    } else {
+        close_captured(host, target)
+    }
 }
 
 /// Finds text in the conversation of a chat `client` has attached and shown.
@@ -60,17 +69,39 @@ pub(in crate::host) fn find(
 
 /// A message its provider was given and has yet to answer. Nothing is held
 /// for it: other requests, such as Stop, run meanwhile.
-pub(in crate::host) struct Unanswered(chat::runtime::Unanswered);
+pub(in crate::host) struct Unanswered {
+    answer: chat::runtime::Unanswered,
+    sending: Option<Sending>,
+    tried: bool,
+    /// Where the message lifted a Stop, which is on disk before it is answered.
+    lifted: Option<unfinished::Handle>,
+}
 
 impl Unanswered {
     /// Waits for the provider's answer, and gives the reply it makes.
     pub(in crate::host) fn settle(self) -> Result<ServerResponse, ProtocolError> {
         // It was given only once every earlier sending under its key was
         // refused, or is that sending, so its refusal is of them all.
-        self.0
-            .settle()
-            .map(|()| ServerResponse::Accepted)
-            .map_err(|rejection| command_failure(rejection, true, true))
+        let settled = self.answer.settle();
+        if let Some(record) = &self.lifted {
+            record.keep();
+        }
+        settled
+            .map(|()| {
+                torture_fault::hit_if(
+                    self.tried,
+                    torture_fault::CHAT_DELIVER_AFTER_SETTLE_BEFORE_REPLY,
+                );
+                ServerResponse::Accepted
+            })
+            .map_err(|rejection| {
+                if let (chat::runtime::Rejection::Refused(_), Some(sending)) =
+                    (&rejection, self.sending)
+                {
+                    sending.withdraw();
+                }
+                command_failure(rejection, true, true)
+            })
     }
 
     /// The reply where nothing can wait for the provider's answer.
@@ -135,7 +166,9 @@ pub(super) fn begin_chat_command(
         host.chat_presentation()
             .command_target(client, chat_id, reads_cache)?;
     if matches!(command, chat::Command::Interrupt) {
-        super::super::agent_execution::continuation::interrupted(host, chat_id);
+        // This runs on its connection's thread, so it waits for the disk once:
+        // `stopping` follows whatever happens in between.
+        super::super::agent_execution::continuation::interrupting(host, chat_id);
     }
     if matches!(
         command,
@@ -251,6 +284,8 @@ pub(super) fn begin_chat_command(
         .transpose()
         .map_err(unavailable)?;
     let interrupts = matches!(command, chat::Command::Interrupt);
+    let mut sending = None;
+    let taking_back = TakingBack::note(host, chat_id, &handle, &command);
     let outcome = if interrupts {
         super::super::unfinished::stopping(host, Some(chat_id), &handle, || {
             handle.try_command(command)
@@ -286,16 +321,30 @@ pub(super) fn begin_chat_command(
         })?
         .map_or(chat_id, |lineage| lineage.0);
         let aside = awaits_prompt_receipt;
+        sending = Sending::note(host, client, chat_id, &command);
         match handle.deliver(&deliveries, lineage, command, key, aside, || {
-            begin().map(|work| move |accepted| work.finish(accepted))
+            begin().map(|work| {
+                torture_fault::hit(torture_fault::CHAT_DELIVER_AFTER_RESERVE_BEFORE_ENQUEUE);
+                move |accepted| work.finish(accepted)
+            })
         }) {
             chat::runtime::Delivery::Unanswered(unanswered) if aside => {
-                unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
-                return Ok(Begun::Unanswered(Unanswered(unanswered)));
+                let lifted = unfinished::lift_stop(host, chat_id, unfinished::Who::Person, stops);
+                // One already sent under its key was noted then.
+                if let Some(again) = sending.take_if(|_| !tried.get()) {
+                    again.withdraw();
+                }
+                return Ok(Begun::Unanswered(Unanswered {
+                    answer: unanswered,
+                    sending,
+                    tried: tried.get(),
+                    lifted,
+                }));
             }
             delivery => delivery.settle(),
         }
     } else if gives_work {
+        sending = Sending::note(host, client, chat_id, &command);
         begin().and_then(|work| {
             let result = handle.try_command(command);
             work.finish(!matches!(
@@ -307,8 +356,18 @@ pub(super) fn begin_chat_command(
     } else {
         handle.try_command(command)
     };
-    if let (Err(chat::runtime::Rejection::Refused(_)), Some(choosing)) = (&outcome, choosing) {
+    let refused = matches!(&outcome, Err(chat::runtime::Rejection::Refused(_)));
+    if refused && let Some(choosing) = choosing {
         choosing.refused(host);
+    }
+    // One already sent under its key was noted then.
+    if (refused || (delivery.is_some() && !tried.get()))
+        && let Some(sending) = sending
+    {
+        sending.withdraw();
+    }
+    if !refused && let Some(taking_back) = taking_back {
+        taking_back.taken();
     }
     outcome.map_err(|error| {
         // A key is tried again only once every earlier sending under it was
@@ -331,6 +390,10 @@ pub(super) fn begin_chat_command(
             host, chat_id, model, reasoning,
         );
     }
+    torture_fault::hit_if(
+        delivery.is_some() && tried.get(),
+        torture_fault::CHAT_DELIVER_AFTER_SETTLE_BEFORE_REPLY,
+    );
     Ok(Begun::Done(ServerResponse::Accepted))
 }
 
@@ -584,11 +647,15 @@ pub(super) fn prepare_resume(
         return Ok(session);
     }
     retained_actor::release_ended_startups(host, &source, false).map_err(retryable_unavailable)?;
+    retained_actor::forget_lost_startups(host, &source);
     if hosted_retry {
         // The alias authorizes attachment or exact failed-start cleanup.
         // It never creates a successor from an unacknowledged launch.
         return Ok(source);
     }
+    // Startup may have given up on an exited helper that retired since. Its
+    // receipt is committed first, or the checks below find none.
+    retained_actor::finish_retired_cleanup(host, source.id).map_err(retryable_unavailable)?;
     // A card still attached to an actor whose provider exited under
     // this daemon resumes the same way as one a daemon stop ended:
     // the exited actor is retired as a stop first, so the checks
@@ -607,7 +674,7 @@ pub(super) fn prepare_resume(
             None => unconfirmed = true,
         }
     }
-    // Classify retained Claude execution before generic discovery:
+    // Classify execution in a helper before generic discovery:
     // an exited helper may still await its original parent's wait.
     // Errors/unproved exit never fall back to treating it as live.
     let retirement = if unconfirmed {
@@ -635,7 +702,7 @@ pub(super) fn prepare_resume(
                 .is_some_and(|saved| saved.boot_id == proof.boot_id)
         {
             // Failure to read optional input must not block the independently
-            // proved start of a conversation that Claude never confirmed.
+            // proved start of a conversation that was never confirmed.
             retained_actor::unconfirmed_exited_queue(host, &ended, &proof)
                 .unwrap_or_else(|error| {
                     tracing::debug!(session = %ended.id, %error, "could not replay the final queued messages");
@@ -725,6 +792,11 @@ pub(super) fn prepare_resume(
                                 )
                             },
                         )?;
+                        // A card can miss that its conversation had a helper.
+                        if chat::runtime::supports_retained_json_lines(source.launch.provider) {
+                            retained_resume::require_owners_ended(host, &source)
+                                .map_err(setup_error)?;
+                        }
                         true
                     }
                     Err(()) => false,
@@ -1275,7 +1347,13 @@ pub(super) fn process_inner(
                 .chat_presentation()
                 .handle(chat_id)
                 .is_none_or(|handle| handle.is_completed() || handle.is_read_only_history());
-            let closed = match (close_attached(host, client, chat_id), elsewhere) {
+            // What the reader closes for good takes its schedule with it. An
+            // update closes chats for the reader to resume later, and says so,
+            // so those keep theirs. One from before it said so can't be told
+            // apart from a reader, so what a chat was asked and said stays
+            // either way.
+            let for_good = !host.client_standing().is_reopening(client, chat_id);
+            let closed = match (close_attached(host, client, chat_id, for_good), elsewhere) {
                 // It still runs, until the move ends.
                 (closed, Elsewhere::ClosesThere) if left || closed.is_err() => {
                     Err(ProtocolError::new(
@@ -1291,10 +1369,9 @@ pub(super) fn process_inner(
                 }),
                 (closed, _) => closed,
             }?;
-            // What the reader closes for good takes its schedule with it. An
-            // update closes chats this way too and opens them again, so what
-            // they were asked and said stays.
-            super::super::schedules::closed(host, chat_id);
+            if for_good {
+                super::super::schedules::closed(host, chat_id);
+            }
             Ok(closed)
         }
         _ => Err(error("Not a native chat request")),

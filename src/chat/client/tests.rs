@@ -407,6 +407,27 @@ fn only_the_daemons_busy_refusal_is_typed_busy() {
     );
 }
 
+/// A window asks again by itself only for the refusals that say the daemon is
+/// still bringing the chat up or taking it over.
+#[test]
+fn only_a_chat_coming_up_is_worth_asking_for_again_unasked() {
+    use super::super::OWNERSHIP_CHANGING;
+    use ipc::ProtocolErrorCode;
+
+    let refused = |message: &str, retryable| {
+        start_failure(ipc::ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            message,
+            retryable,
+        ))
+        .is_ownership_changing()
+    };
+    assert!(refused(OWNERSHIP_CHANGING, true));
+    assert!(refused(ipc::DAEMON_TAKING_OVER, true));
+    assert!(!refused(OWNERSHIP_CHANGING, false));
+    assert!(!refused("Exact native chat not found", true));
+}
+
 /// A request the daemon's startup recovery does not admit is refused with
 /// the daemon's own sentence, as `host::client` words it, and only that
 /// unavailable, non-retryable refusal reads as waiting on update recovery.
@@ -534,7 +555,6 @@ fn recovery_restore_reports_a_conversation_the_update_stopped() {
         Intent::RestoreExisting,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -787,7 +807,6 @@ fn attach_to_a_daemon_that(intent: Intent, refusal: Option<ipc::ProtocolError>) 
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .err()
@@ -903,7 +922,6 @@ fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found(
                 intent,
                 None,
                 false,
-                None,
                 |_| {},
             )
             .err()
@@ -1105,7 +1123,6 @@ fn switch_on(
             Intent::Start,
             None,
             false,
-            None,
             Some((source, Some((7, cancel)))),
             None,
             |_| {},
@@ -2037,7 +2054,6 @@ fn pane_first_send_keeps_its_basis_and_candidate_while_publication_is_pending() 
         false,
         None,
         None,
-        None,
         Some(PaneConnection::FirstSend(pane)),
         |_| {},
     )
@@ -2312,7 +2328,6 @@ fn failed_saved_claude_restore_sends_no_start_request() {
         false,
         None,
         None,
-        None,
         |_| {},
     );
     assert!(result.is_err());
@@ -2423,13 +2438,30 @@ fn resume_stranded_exchange(
 }
 
 fn stranded_claude(session_id: Option<&str>) -> Session {
+    stranded(crate::agent::Provider::Claude, session_id)
+}
+
+/// A card whose conversation ran in a helper under an earlier daemon.
+fn stranded(provider: crate::agent::Provider, session_id: Option<&str>) -> Session {
     let mut source = omp_card(session_id, Some(host_proof("previous")));
-    source.launch.provider = crate::agent::Provider::Claude;
-    source.launch.recipe.program = "claude".into();
+    source.launch.provider = provider;
+    source.launch.recipe.program = provider.executable().into();
     source.launch.recipe.arguments = vec!["--model".into(), "haiku".into()];
     source.native_continuity = super::super::NativeContinuity::RetainedClaudeActor { protocol: 2 };
     assert!(source.has_valid_native_continuity());
     source
+}
+
+/// Each provider whose conversations run in helpers, and one it can name.
+fn retained_conversations() -> [(crate::agent::Provider, &'static str); 4] {
+    use crate::agent::Provider::{Antigravity, Claude, Muse, Omp};
+    const NAMED: &str = "6f1f6f1e-4a4b-4c4d-8e8f-909192939495";
+    [
+        (Claude, NAMED),
+        (Omp, NAMED),
+        (Antigravity, NAMED),
+        (Muse, "a-name-of-muse"),
+    ]
 }
 
 #[test]
@@ -2499,7 +2531,6 @@ fn an_explicit_shared_pane_resume_does_not_fall_back_to_history() {
         Intent::Resume,
         None,
         false,
-        None,
         None,
         None,
         Some(PaneConnection::Resume(origin)),
@@ -2613,7 +2644,6 @@ fn direct_same_id_start_waits_for_the_exact_queue_and_keeps_it_on_start_refusal(
             false,
             None,
             None,
-            None,
             move |wake| {
                 if let Wake::ExitedQueue(source, messages) = wake {
                     let _ = send.send((source, messages));
@@ -2700,7 +2730,6 @@ fn acp_sign_in_resume_keeps_its_pane_and_learns_an_unnamed_conversation() {
             Intent::Resume,
             None,
             false,
-            None,
             None,
             None,
             |_| {},
@@ -2869,7 +2898,6 @@ fn a_hidden_native_reader_finishes_the_prior_queue_before_reading_a_new_exit() {
         false,
         None,
         None,
-        None,
         move |wake| {
             if let Wake::CompletedQueue {
                 source,
@@ -3016,7 +3044,6 @@ fn a_refused_completed_queue_page_allows_exact_recovery_after_reattach() {
             Intent::Restore,
             None,
             false,
-            None,
             None,
             None,
             move |wake| {
@@ -3293,11 +3320,37 @@ fn stranded_retained_claude_card_never_replaces_a_live_or_unproved_owner() {
 }
 
 #[test]
-fn stranded_retained_claude_card_without_a_conversation_id_asks_the_daemon() {
+fn a_stranded_card_of_any_helper_resumes_its_exact_conversation() {
+    for (provider, named) in retained_conversations() {
+        let source = stranded(provider, Some(named));
+        let (result, resumed, asked) = resume_stranded(source.clone(), |source| {
+            let mut successor = source.clone();
+            successor.id = TerminalId::new();
+            successor.proof = None;
+            successor.native_continuity = Default::default();
+            ServerMessage::Response {
+                response: ServerResponse::ChatResumePrepared { session: successor },
+            }
+        });
+        let Ok(ClientRequest::ChatStart { session, .. }) = result else {
+            panic!("the prepared {provider:?} successor must be started: {result:?}");
+        };
+        assert_eq!(asked, 2, "upgrade lineage, then resume preparation");
+        assert_ne!(session.id, source.id);
+        assert_eq!(session.launch, source.launch);
+        assert_eq!(resumed, Some(source));
+    }
+}
+
+#[test]
+fn stranded_retained_card_without_a_conversation_id_asks_the_daemon() {
     // The daemon names what the ended actor confirmed, or proves it
     // confirmed nothing; the card starts that successor either way.
-    for learned in [Some("6f1f6f1e-4a4b-4c4d-8e8f-909192939495"), None] {
-        let source = stranded_claude(None);
+    for (provider, learned) in retained_conversations()
+        .into_iter()
+        .flat_map(|(provider, named)| [(provider, Some(named)), (provider, None)])
+    {
+        let source = stranded(provider, None);
         let (result, resumed, asked) = resume_stranded(source.clone(), move |source| {
             let mut successor = source.clone();
             successor.id = TerminalId::new();
@@ -3665,7 +3718,6 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             |_| {},
         );
         let failure = result.err().expect("missing daemon must refuse attachment");
@@ -3699,7 +3751,6 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             |_| {},
         )
         .err()
@@ -3715,7 +3766,6 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
             Intent::Restore,
             None,
             false,
-            None,
             |_| {},
         )
         .err()
@@ -3827,7 +3877,6 @@ fn recovery_restore_missing_claude_and_codex_never_prepare_or_start_a_provider()
                     false,
                     None,
                     None,
-                    None,
                     |_| {},
                 );
                 let failure = result.err().expect("missing exact lineage must refuse");
@@ -3919,7 +3968,6 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
             false,
             None,
             None,
-            None,
             |_| {},
         )
         .err()
@@ -3999,7 +4047,6 @@ fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             None,
             None,
             |_| {},
@@ -4109,7 +4156,6 @@ fn existing_only_restore_does_not_use_restart_capable_lookup_on_an_older_daemon(
         Intent::RestoreExisting,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -4365,14 +4411,14 @@ fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
             crate::device::registry().primary(),
             ChatStream::Proven {
                 stream,
-                proof: live,
+                run: live.into(),
+                protocol: PROTOCOL_VERSION,
                 capabilities: Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
             },
             source.clone(),
             Intent::RetryStart,
             None,
             false,
-            None,
             None,
             None,
             origin.map(PaneConnection::Resume),
@@ -4433,14 +4479,14 @@ fn parked_codex_restore_existing_and_older_retry_never_prepare() {
             crate::device::registry().primary(),
             ChatStream::Proven {
                 stream,
-                proof: live,
+                run: live.into(),
+                protocol: PROTOCOL_VERSION,
                 capabilities: Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
             },
             source,
             intent,
             None,
             false,
-            None,
             None,
             None,
             |_| {},
@@ -4864,7 +4910,6 @@ fn exact_existing_attachment_sends_nothing_past_a_mismatched_daemon_handshake() 
         None,
         false,
         None,
-        None,
         Some(AttachmentTarget::Exact),
         |_| {},
     );
@@ -4990,7 +5035,6 @@ fn canonical_upgrade_requires_exact_lineage_before_attach_and_never_starts() {
             Intent::Restore,
             None,
             false,
-            None,
             None,
             Some(AttachmentTarget::Upgrade(Box::new(expected.clone()))),
             |_| {},
@@ -5383,7 +5427,6 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -5605,7 +5648,6 @@ fn hidden_wire_client_releases_history_and_reveals_at_the_same_generation() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -5841,7 +5883,6 @@ fn a_read_refused_because_the_chat_just_hid_leaves_its_kept_body_unmarked() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -6047,7 +6088,6 @@ fn a_read_refused_after_a_hide_the_chat_has_undone_is_made_again() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -6275,7 +6315,6 @@ fn read_fails_once(retryable: bool) {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -6602,7 +6641,6 @@ fn hidden_control_subscribers_advance_metadata_without_rehydration_loops() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -6792,7 +6830,6 @@ fn final_wire_body_respects_frozen_handoff_and_keeps_ordinary_cold_fallback() {
             Intent::Start,
             None,
             false,
-            None,
             None,
             None,
             move |wake| {
@@ -7039,7 +7076,6 @@ fn paused_wire_publication(visibility: Option<bool>) {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -7329,7 +7365,6 @@ fn second_hide_reveal_fences_full_hydration_derived_from_metadata() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -7595,7 +7630,6 @@ fn wire_updates_share_retained_items_and_request_full_resync_on_invalid_patch() 
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -7801,7 +7835,6 @@ fn a_conversation_prefix_can_visit_pages_over_the_clipboard_limit_and_cancel() {
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .unwrap();
@@ -7883,7 +7916,6 @@ fn requests_parked_before_reply_admission_fail_after_the_reader_drains() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -8054,7 +8086,6 @@ fn attached_for_find(
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -8451,7 +8482,6 @@ fn text_copy_pending_requests_fail_on_disconnect_and_explicit_close() {
             false,
             None,
             None,
-            None,
             |_| {},
         )
         .unwrap();
@@ -8554,7 +8584,6 @@ fn manually_retrying_text_copy_after_an_interrupted_page_starts_at_offset_zero()
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .unwrap();
@@ -8597,6 +8626,45 @@ fn text_copy_expired_deadline_does_not_wait_for_writer_or_send_a_frame() {
     )
     .unwrap_err();
     assert!(error.contains("timed out"));
+}
+
+/// The daemon would read the next frame as the rest of one cut short.
+#[test]
+fn a_request_cut_short_by_a_full_socket_ends_the_connection() {
+    let (stream, mut server) = UnixStream::pair().unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let wire = Mutex::new(Wire {
+        stream,
+        codec: FrameCodec::new(ipc::MAX_CLIENT_FRAME_BYTES),
+        body_requested: Arc::new(AtomicBool::new(true)),
+        announced: false,
+        hidings: 0,
+        waiting_finds: Vec::new(),
+    });
+    let text = "x".repeat(ipc::MAX_CLIENT_FRAME_BYTES / 2);
+    let length = text.len();
+    transmit(
+        &wire,
+        &host_proof("cut-short"),
+        1,
+        ClientRequest::ChatCommand {
+            chat_id: TerminalId::new(),
+            command: Command::Prompt {
+                text,
+                attachments: vec![],
+                mode: super::super::PromptMode::Send,
+            },
+        },
+    )
+    .unwrap_err();
+    let mut sent = Vec::new();
+    io::Read::read_to_end(&mut server, &mut sent).expect("the connection ends");
+    assert!(!sent.is_empty() && sent.len() < length);
 }
 
 #[test]
@@ -8728,7 +8796,6 @@ fn text_copy_wire_is_request_specific_bounded_and_pages_exact_raw_utf8() {
                 Intent::Start,
                 None,
                 false,
-                None,
                 None,
                 None,
                 |_| {},
@@ -8917,7 +8984,6 @@ fn file_changes_replies_are_request_specific_across_clients_and_coalesced_update
                 Intent::Start,
                 None,
                 false,
-                None,
                 None,
                 None,
                 |_| {},
@@ -9182,7 +9248,6 @@ fn unavailable_presentation_disables_readiness_but_preserves_body_and_copy_autho
         false,
         None,
         None,
-        None,
         move |wake| {
             if matches!(wake, Wake::Changed) {
                 let _ = changed.send(());
@@ -9316,7 +9381,6 @@ fn retirement_wire(
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         wake,
@@ -9554,16 +9618,14 @@ fn retirement_worker_start_failure_refuses_before_handshake_or_payload_admission
         false,
         None,
         None,
-        None,
         |_| {},
     );
     let Err(error) = result else {
         panic!("thread factory failure must refuse the client");
     };
     assert!(error.message.contains("retirement worker startup failed"));
-    let mut byte = [0];
     assert_eq!(
-        server.read(&mut byte).unwrap(),
+        server.read_to_end(&mut Vec::new()).unwrap(),
         0,
         "no Connect/ChatStart or body ownership may precede retirement admission"
     );
@@ -9671,7 +9733,6 @@ fn an_idle_hide_reports_the_installed_policy_without_another_source_frame() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -9952,7 +10013,6 @@ fn a_chat_on_its_readiness_connection_handshakes_once() {
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .err()
@@ -9999,7 +10059,6 @@ fn a_proven_connection_to_another_daemon_fails_as_its_refusal_would() {
             Intent::Start,
             Some(expected.clone()),
             false,
-            None,
             None,
             None,
             |_| {},
@@ -10075,7 +10134,6 @@ fn starting_a_chat_connects_to_the_daemon_once() {
             Intent::Start,
             None,
             false,
-            None,
             |_| {},
         )
         .err()
@@ -10210,4 +10268,50 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
         (today.with(Capability::DeviceIdentity), None)
     );
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), Some(id));
+}
+
+/// A window newer than the daemon greets it once more on the same connection,
+/// in the daemon's protocol, and its codec keeps to that.
+#[test]
+fn a_chat_greets_an_older_daemon_again_in_its_own_protocol() {
+    let next = PROTOCOL_VERSION + 1;
+    let (mut stream, mut server) = UnixStream::pair().unwrap();
+    let daemon = thread::spawn(move || {
+        for version in [next, PROTOCOL_VERSION] {
+            let greeting: ClientEnvelope = ipc::read_frame(&mut server).unwrap().unwrap();
+            assert_eq!(greeting.version, version);
+            let proof = host_proof("older");
+            let message = if version == next {
+                ServerMessage::Error(ipc::ProtocolError::new(
+                    ipc::ProtocolErrorCode::UnsupportedVersion,
+                    "refused",
+                    false,
+                ))
+            } else {
+                ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                }
+            };
+            ipc::write_frame(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(greeting.request_id),
+                    proof,
+                    message,
+                },
+            )
+            .unwrap();
+        }
+    });
+    let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+    codec.speak(next);
+    let (run, _) = connect_handshake(&mut stream, &mut codec, None, CHAT_ATTACH_TIMEOUT)
+        .unwrap_or_else(|_| panic!("the older daemon takes the second greeting"));
+    assert_eq!(run.proof, host_proof("older"));
+    assert_eq!(codec.protocol(), PROTOCOL_VERSION);
+    daemon.join().unwrap();
 }

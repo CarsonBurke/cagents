@@ -55,6 +55,8 @@ fn an_open_antigravity_chat_restarts_to_and_from_always_proceed() {
     let state = root.join("state");
     fs::create_dir(&state).unwrap();
     fs::write(state.join("permission-follows-switch"), b"").unwrap();
+    // The switch alone doesn't cover edits on an organisation's account.
+    fs::write(state.join("organisation-account"), b"").unwrap();
     fs::write(state.join("launches"), b"").unwrap();
     fs::create_dir_all(root.join(".gemini/antigravity-cli")).unwrap();
 

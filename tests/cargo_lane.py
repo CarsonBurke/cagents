@@ -77,6 +77,21 @@ class Classification(unittest.TestCase):
         self.assertEqual(self.warnings.rendered(),
                          "warning: unused import: `Lane`\nwarning: function `probe` is never used\n")
 
+    def test_a_warning_inside_a_library_macro_is_placed_at_its_call(self):
+        def span(file_name, line, expansion=None):
+            return {"file_name": file_name, "line_start": line, "is_primary": True,
+                    "expansion": expansion and {"span": expansion, "macro_decl_name": "assert_eq!"}}
+        library = "/rustc/254b/library/core/src/macros/mod.rs"
+        call = span("src/lib.rs", 12)
+        for spans, place in (
+                ([span(library, 44, call)], "src/lib.rs:12"),
+                ([span(library, 44, span(library, 90, call))], "src/lib.rs:12"),
+                # The workspace's own macro is where the warning can be repaired.
+                ([span("src/macros.rs", 7, call)], "src/macros.rs:7"),
+                ([span(library, 44)], f"{library}:44")):
+            with self.subTest(place=place):
+                self.assertEqual(cargo_warnings.location({"spans": spans}), place)
+
     def test_errors_and_notes_from_every_crate_are_diagnostics(self):
         for package_id in (OWN_LIB, VENDORED):
             for level in ("error", "error: internal compiler error", "note", "failure-note"):
@@ -132,6 +147,14 @@ class Classification(unittest.TestCase):
             (root / "crates/ui/Cargo.toml").write_text('[package]\nname = "cagents-ui"\n')
             (root / "crates/empty").mkdir()
             self.assertEqual(cargo_warnings.workspace_packages(root), {"cagents", "cagents-ui"})
+            # A vendored member is there for its tests; its warnings stay upstream's.
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = [".", "crates/*", "vendor/renderer"]\n'
+                                             '[package]\nname = "cagents"\n')
+            (root / "vendor/renderer").mkdir(parents=True)
+            (root / "vendor/renderer/Cargo.toml").write_text('[package]\nname = "renderer"\n')
+            self.assertEqual(cargo_warnings.workspace_packages(root), {"cagents", "cagents-ui"})
+            self.assertEqual(cargo_warnings.workspace_packages(root, vendored=True),
+                             {"cagents", "cagents-ui", "renderer"})
             self.assertEqual(cargo_warnings.workspace_root(root / "crates/ui"), root.resolve())
             self.assertEqual(cargo_warnings.workspace_root(root / "crates/empty"), root.resolve())
             (root / "Cargo.toml").write_text("[workspace\n")

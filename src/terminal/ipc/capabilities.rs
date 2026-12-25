@@ -4,11 +4,27 @@ use std::io::Read;
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{FrameError, read_frame_decoding};
-use crate::device::DeviceId;
+use super::{FrameError, ServerEnvelope, decoding_from, read_frame_decoding};
+use crate::{device::DeviceId, model::DaemonTurn};
 
 const MAGIC: [u8; 4] = *b"CAC1";
-const MAX_NAMES_BYTES: usize = 2048;
+/// Carries a value and names no operation, so it is no [`Capability`]: a
+/// daemon's reply says which turn it is on, and a client's offer which one its
+/// saved positions are from. Either side ignores it if it doesn't know it.
+const TURN: &str = "daemon.turn.v1";
+/// How much of a list of names is read. Names past it are ignored, as unknown
+/// ones are.
+const MAX_READ_NAMES_BYTES: usize = 16 * 1024;
+/// The longest list a hello may carry. Every daemon from `OLDEST_PROTOCOL` on
+/// reads [`MAX_READ_NAMES_BYTES`]; one of protocol 330 built before it refuses
+/// a client that sends more than 2048 bytes. An answer names only what was
+/// offered, so an older client reads it whatever this daemon knows.
+#[cfg(test)]
+const MAX_SENT_NAMES_BYTES: usize = if crate::terminal_ipc::PROTOCOL_VERSION > 330 {
+    MAX_READ_NAMES_BYTES
+} else {
+    2048
+};
 
 /// A capability name identifies an immutable revision of an optional operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +70,11 @@ pub enum Capability {
     AgentSettings,
     Arrange,
     WorktreeDeletion,
+    /// Reads `worktree_deletion::Content::Disconnected`, which a review holds
+    /// for no other client. It is no operation of its own.
+    WorktreeDisconnected,
+    /// The same for `worktree_deletion::Content::WithDiscards`.
+    WorktreeDiscards,
     CandidateItems,
     StewardQueue,
     WorktreeClearing,
@@ -93,10 +114,24 @@ pub enum Capability {
     AgentStandings,
     WatchFiles,
     SearchFiles,
+    ChatWaitingWork,
+    SendOnce,
+    ProjectTrust,
+    ChatReopens,
+    LinkedPrompts,
+    DeviceSessions,
+    StartUpdate,
+    UpdateStatus,
+    TerminalTyping,
+    /// Reads [`super::named::Leaving`], which the daemon says to no other client.
+    /// It is no operation of its own.
+    DaemonLeaving,
+    ChatOwnWindow,
+    WorkFetch,
 }
 
 impl Capability {
-    const ALL: &[Self] = &[
+    pub(super) const ALL: &[Self] = &[
         Self::WorkspaceSequence,
         Self::WorkspaceSequenceNamed,
         Self::ChatOpenHistory,
@@ -138,6 +173,8 @@ impl Capability {
         Self::AgentSettings,
         Self::Arrange,
         Self::WorktreeDeletion,
+        Self::WorktreeDisconnected,
+        Self::WorktreeDiscards,
         Self::CandidateItems,
         Self::StewardQueue,
         Self::WorktreeClearing,
@@ -177,6 +214,18 @@ impl Capability {
         Self::AgentStandings,
         Self::WatchFiles,
         Self::SearchFiles,
+        Self::ChatWaitingWork,
+        Self::SendOnce,
+        Self::ProjectTrust,
+        Self::ChatReopens,
+        Self::LinkedPrompts,
+        Self::DeviceSessions,
+        Self::StartUpdate,
+        Self::UpdateStatus,
+        Self::TerminalTyping,
+        Self::DaemonLeaving,
+        Self::ChatOwnWindow,
+        Self::WorkFetch,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -222,6 +271,8 @@ impl Capability {
             Self::AgentSettings => "agent.settings.v1",
             Self::Arrange => "workspace.arrange.v1",
             Self::WorktreeDeletion => "worktree.deletion.v1",
+            Self::WorktreeDisconnected => "worktree.away.v1",
+            Self::WorktreeDiscards => "worktree.discards.v1",
             Self::CandidateItems => "candidate.items.v1",
             Self::StewardQueue => "steward.queue.v1",
             Self::WorktreeClearing => "worktree.clearing.v1",
@@ -263,6 +314,20 @@ impl Capability {
             Self::AgentStandings => "agent.standing.v1",
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
+            Self::ChatWaitingWork => "chat.waiting_work.v1",
+            Self::SendOnce => "agent.send_once.v1",
+            Self::ProjectTrust => "project.trust.v1",
+            Self::ChatReopens => "chat.reopens.v1",
+            // No request: the daemon shows a prompt a linked computer's
+            // session gives an agent as that session's, or refuses it.
+            Self::LinkedPrompts => "agent.linked_prompts.v1",
+            Self::DeviceSessions => "device.sessions.v1",
+            Self::StartUpdate => "update.start.v1",
+            Self::UpdateStatus => "update.status.v1",
+            Self::TerminalTyping => "terminal.typing.v1",
+            Self::DaemonLeaving => "daemon.leaving.v1",
+            Self::ChatOwnWindow => "chat.own_window.v1",
+            Self::WorkFetch => "work.fetch.v1",
         }
     }
 
@@ -284,9 +349,12 @@ pub struct Capabilities(u128);
 const _: () = assert!(Capability::ALL.len() <= u128::BITS as usize);
 
 impl Capabilities {
-    /// The control connection does not handle streaming terminal replay.
+    /// The control connection does not handle streaming terminal replay, and
+    /// reads no word that answers no request of its own.
     pub fn for_control_client() -> Self {
-        Self(Self::supported().0 & !Capability::AttachCheckedTerminal.bit())
+        Self::supported()
+            .without(Capability::AttachCheckedTerminal)
+            .without(Capability::DaemonLeaving)
     }
 
     pub fn supported() -> Self {
@@ -321,29 +389,56 @@ impl Capabilities {
         self.with_device_id(envelope, None)
     }
 
-    /// The identity offer can name the expected device. An accepted reply
-    /// carries the actual device. Legacy readers ignore the parameterized name.
     pub fn with_device_id(
         self,
         envelope: impl Serialize,
         device_id: Option<DeviceId>,
     ) -> impl Serialize {
+        Trailer {
+            capabilities: self,
+            device_id,
+            turn: None,
+        }
+        .with_frame(envelope)
+    }
+}
+
+/// Everything a hello can say after its envelope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Trailer {
+    pub capabilities: Capabilities,
+    /// The identity offer can name the expected device. An accepted reply
+    /// carries the actual device. Legacy readers ignore the parameterized name.
+    pub device_id: Option<DeviceId>,
+    pub turn: Option<DaemonTurn>,
+}
+
+impl Trailer {
+    pub fn with_frame(self, envelope: impl Serialize) -> impl Serialize {
+        use std::fmt::Write as _;
+        const WRITES: &str = "writing to a String cannot fail";
+
         let mut names = String::new();
         for capability in Capability::ALL
             .iter()
             .copied()
-            .filter(|cap| self.contains(*cap))
+            .filter(|cap| self.capabilities.contains(*cap))
         {
             if !names.is_empty() {
                 names.push('\n');
             }
             names.push_str(capability.name());
             if capability == Capability::DeviceIdentity
-                && let Some(id) = device_id
+                && let Some(id) = self.device_id
             {
-                use std::fmt::Write as _;
-                write!(names, "={id}").expect("writing to a String cannot fail");
+                write!(names, "={id}").expect(WRITES);
             }
+        }
+        if let Some(turn) = self.turn {
+            if !names.is_empty() {
+                names.push('\n');
+            }
+            write!(names, "{TURN}={turn}").expect(WRITES);
         }
         (envelope, MAGIC, names)
     }
@@ -354,24 +449,44 @@ pub struct Hello<T> {
     pub envelope: T,
     pub capabilities: Result<Option<Capabilities>, postcard::Error>,
     pub device_id: Option<DeviceId>,
+    pub turn: Option<DaemonTurn>,
 }
 
 impl<T: DeserializeOwned> Hello<T> {
     pub fn decode(payload: &[u8]) -> Result<Self, FrameError> {
         let (envelope, trailing) = postcard::take_from_bytes(payload)?;
-        let mut device_id = None;
-        let capabilities = read_capabilities(trailing).map(|trailer| {
-            trailer.map(|(capabilities, id)| {
-                device_id = id;
-                capabilities
+        let (mut device_id, mut turn) = (None, None);
+        let capabilities = read_trailer(trailing).map(|trailer| {
+            trailer.map(|trailer| {
+                device_id = trailer.device_id;
+                turn = trailer.turn;
+                trailer.capabilities
             })
         });
         Ok(Self {
             envelope,
             capabilities,
             device_id,
+            turn,
         })
     }
+}
+
+impl Hello<ServerEnvelope> {
+    /// A daemon's answer to a greeting, in the protocol it names: a refusal
+    /// comes in the daemon's own, whatever the greeting's was.
+    pub fn decode_answer(payload: &[u8]) -> Result<Self, FrameError> {
+        let (protocol, _) = postcard::take_from_bytes::<u16>(payload)?;
+        decoding_from(protocol, || Self::decode(payload))
+    }
+}
+
+/// Reads one [`Hello::decode_answer`].
+pub fn read_answer(
+    reader: &mut impl Read,
+    maximum: usize,
+) -> Result<Option<Hello<ServerEnvelope>>, FrameError> {
+    read_frame_decoding(reader, maximum, Hello::decode_answer)
 }
 
 /// Read one handshake frame. Callers decide whether the envelope admits
@@ -383,39 +498,54 @@ pub fn read_hello<T: DeserializeOwned>(
     read_frame_decoding(reader, maximum, Hello::decode)
 }
 
-fn read_capabilities(
-    trailing: &[u8],
-) -> Result<Option<(Capabilities, Option<DeviceId>)>, postcard::Error> {
+fn read_trailer(trailing: &[u8]) -> Result<Option<Trailer>, postcard::Error> {
     let Some(trailing) = trailing.strip_prefix(&MAGIC) else {
         return Ok(None);
     };
-    if trailing.len() > MAX_NAMES_BYTES {
-        return Err(postcard::Error::DeserializeBadEncoding);
-    }
     let (names, remaining): (&str, _) = postcard::take_from_bytes(trailing)?;
     if !remaining.is_empty() {
         return Err(postcard::Error::DeserializeBadEncoding);
     }
-    let mut known = Capabilities::default();
-    let mut device_id = None;
+    let names = whole_names(names);
+    let mut read = Trailer::default();
     for name in names.split('\n') {
         if let Some(capability) = Capability::from_name(name) {
-            known = known.with(capability);
-        } else if let Some((name, value)) = name.split_once('=')
-            && name == Capability::DeviceIdentity.name()
-        {
-            if device_id.is_some() {
-                return Err(postcard::Error::DeserializeBadEncoding);
+            read.capabilities = read.capabilities.with(capability);
+        } else if let Some((name, value)) = name.split_once('=') {
+            if name == Capability::DeviceIdentity.name() {
+                read_once(&mut read.device_id, value)?;
+                read.capabilities = read.capabilities.with(Capability::DeviceIdentity);
+            } else if name == TURN {
+                read_once(&mut read.turn, value)?;
             }
-            device_id = Some(
-                value
-                    .parse()
-                    .map_err(|_| postcard::Error::DeserializeBadEncoding)?,
-            );
-            known = known.with(Capability::DeviceIdentity);
         }
     }
-    Ok(Some((known, device_id)))
+    Ok(Some(read))
+}
+
+fn read_once<T: std::str::FromStr>(
+    read: &mut Option<T>,
+    value: &str,
+) -> Result<(), postcard::Error> {
+    let value = value
+        .parse()
+        .map_err(|_| postcard::Error::DeserializeBadEncoding)?;
+    match read.replace(value) {
+        None => Ok(()),
+        Some(_) => Err(postcard::Error::DeserializeBadEncoding),
+    }
+}
+
+/// The names that end within the first [`MAX_READ_NAMES_BYTES`].
+fn whole_names(names: &str) -> &str {
+    if names.len() <= MAX_READ_NAMES_BYTES {
+        return names;
+    }
+    let end = names.as_bytes()[..=MAX_READ_NAMES_BYTES]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .unwrap_or(0);
+    &names[..end]
 }
 
 #[cfg(test)]
@@ -514,7 +644,7 @@ mod tests {
         assert_eq!(hello.capabilities.unwrap(), None);
     }
 
-    /// Every released reader refuses a longer list, and with it every name.
+    /// Adding a name past the limit needs a new protocol version.
     #[test]
     fn every_capability_has_its_own_bit_and_all_fit_in_one_hello() {
         let mut bits = 0;
@@ -527,10 +657,47 @@ mod tests {
         let mut frame = Vec::new();
         write_frame(
             &mut frame,
-            &Capabilities::supported().with_device_id((), Some(device)),
+            &Trailer {
+                capabilities: Capabilities::supported(),
+                device_id: Some(device),
+                turn: Some(u64::MAX.to_string().parse().unwrap()),
+            }
+            .with_frame(()),
         )
         .unwrap();
-        assert!(frame.len() <= MAX_NAMES_BYTES, "{} bytes", frame.len());
+        assert!(frame.len() <= MAX_SENT_NAMES_BYTES, "{} bytes", frame.len());
+    }
+
+    #[test]
+    fn a_hello_names_the_turn_beside_any_capabilities_and_no_unusable_one() {
+        for capabilities in [Capabilities::default(), Capabilities::supported()] {
+            let trailer = Trailer {
+                capabilities,
+                device_id: None,
+                turn: Some(DaemonTurn::FIRST.next()),
+            };
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &trailer.with_frame(283_u16)).unwrap();
+            let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
+            assert_eq!(hello.envelope, 283);
+            assert_eq!(hello.capabilities.unwrap(), Some(capabilities));
+            assert_eq!(hello.turn, trailer.turn);
+        }
+        for names in [
+            "daemon.turn.v1=0",
+            "daemon.turn.v1=second",
+            "daemon.turn.v1=1\ndaemon.turn.v1=2",
+        ] {
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &(283_u16, MAGIC, names)).unwrap();
+            let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
+            assert!(hello.capabilities.is_err(), "{names}");
+            assert_eq!(hello.turn, None);
+        }
     }
 
     #[test]
@@ -558,7 +725,25 @@ mod tests {
     }
 
     #[test]
-    fn capability_hello_refuses_a_truncated_or_oversized_recognized_trailer() {
+    fn a_hello_of_more_than_2048_bytes_is_read() {
+        let mut names = "future.v1\n".repeat(256);
+        names.push_str("workspace.sequence.v1");
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &(283_u16, MAGIC, names)).unwrap();
+        let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(
+            hello
+                .capabilities
+                .unwrap()
+                .unwrap()
+                .contains(Capability::WorkspaceSequence)
+        );
+    }
+
+    #[test]
+    fn capability_hello_refuses_a_truncated_trailer() {
         let mut frame = Vec::new();
         write_frame(&mut frame, &(283_u16, MAGIC)).unwrap();
         assert!(
@@ -568,16 +753,35 @@ mod tests {
                 .capabilities
                 .is_err()
         );
+    }
 
-        frame.clear();
-        let oversized = "x".repeat(MAX_NAMES_BYTES);
-        write_frame(&mut frame, &(283_u16, MAGIC, oversized)).unwrap();
-        assert!(
-            read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+    #[test]
+    fn a_hello_past_what_is_read_keeps_the_whole_names_before_it() {
+        let known = "workspace.sequence.v1\n";
+        // The second name starts before the limit and ends after it.
+        let filler = "x".repeat(MAX_READ_NAMES_BYTES - known.len() - 5);
+        for names in [
+            format!("{known}{filler}\nworkspace.sequence.named.v1"),
+            format!("{known}{}", "x".repeat(MAX_READ_NAMES_BYTES)),
+        ] {
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &(283_u16, MAGIC, names)).unwrap();
+            let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
                 .unwrap()
-                .unwrap()
-                .capabilities
-                .is_err()
-        );
+                .unwrap();
+            assert_eq!(hello.envelope, 283);
+            assert_eq!(
+                hello.capabilities.unwrap(),
+                Some(Capabilities::default().with(Capability::WorkspaceSequence))
+            );
+        }
+
+        let mut frame = Vec::new();
+        let one = "x".repeat(MAX_READ_NAMES_BYTES + 1);
+        write_frame(&mut frame, &(283_u16, MAGIC, one)).unwrap();
+        let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities::default()));
     }
 }

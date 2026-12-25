@@ -613,7 +613,8 @@ fn a_shell_location_title_gives_way_to_the_foreground_command() {
     // and its builtin read keeps it there until the worker drops.
     let (mut worker, events) = capture_worker_for(LaunchRecipe {
         unset_environment: Default::default(),
-        program: "/bin/sh".into(),
+        // A Mac's /bin/sh becomes bash, and is named so.
+        program: "/bin/bash".into(),
         arguments: vec!["-c".into(), "printf ready; IFS= read -r release".into()],
         working_directory: working.clone(),
         environment: BTreeMap::new(),
@@ -666,7 +667,7 @@ fn a_shell_location_title_gives_way_to_the_foreground_command() {
         "{shown:?}"
     );
     let fallback = worker.display_title.clone();
-    assert_eq!(fallback, "sh · billing-service");
+    assert_eq!(fallback, "bash · billing-service");
     worker.process_output(b"\x1b]2;main.rs - VIM\x07".to_vec());
     assert_eq!(titles(&events), vec!["main.rs - VIM".to_owned()]);
     worker.process_output(format!("\x1b]2;cargo build {}\x07", canonical.display()).into_bytes());
@@ -691,7 +692,7 @@ fn a_recognized_agent_replaces_the_shells_title() {
     agent_sleep_fixture(&executable);
     let (mut worker, events) = capture_worker_for(LaunchRecipe {
         unset_environment: Default::default(),
-        program: "/bin/sh".into(),
+        program: "/bin/bash".into(),
         arguments: vec![
             "-c".into(),
             "printf ready; read line; exec \"$AGENT\" 10".into(),
@@ -722,15 +723,19 @@ fn a_recognized_agent_replaces_the_shells_title() {
     };
     // The shell's location title, which the agent never replaces.
     worker.process_output(format!("\x1b]2;{}\x07", working.display()).into_bytes());
-    assert_eq!(worker.display_title, "sh · casmi");
-    // As bash and zsh write it; `sh · casmi` still names the shell.
+    assert_eq!(worker.display_title, "bash · casmi");
+    // As bash and zsh write it; `bash · casmi` still names the shell.
     let located = format!("\x1b]2;marvin@fw16: {}\x07", working.display());
     worker.process_output(located.clone().into_bytes());
     worker.write_pty(b"start\n", "fixture input");
     let deadline = Instant::now() + Duration::from_secs(3);
     while worker.agent_process.is_none() {
         worker.observe_foreground();
-        assert!(Instant::now() < deadline, "the agent was never recognized");
+        assert!(
+            Instant::now() < deadline,
+            "the agent was never recognized; {}",
+            foreground_evidence(&worker)
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(worker.display_title, "claude · casmi");
@@ -1043,8 +1048,14 @@ fn late_stop_after_actual_join_does_not_wait_for_cached_archive_metadata() {
 }
 
 #[test]
-fn live_copy_failure_names_its_request() {
+fn live_copy_failure_names_its_request_and_leaves_the_agent_working() {
     let (mut worker, events) = capture_worker();
+    let working = Some(crate::agent::Activity::new(
+        crate::agent::Provider::Claude,
+        crate::agent::ActivityState::Working,
+    ));
+    worker.set_agent_activity(working);
+    events.try_iter().for_each(drop);
     let request = uuid::Uuid::new_v4();
     worker.handle_command(Command::CopySelection {
         request,
@@ -1058,6 +1069,7 @@ fn live_copy_failure_names_its_request() {
         }
     );
     assert!(events.is_empty());
+    assert_eq!(*worker.published.agent_activity.lock().unwrap(), working);
     worker.run();
 }
 
@@ -1429,7 +1441,7 @@ fn completed_hidden_no_output_pty_uses_fresh_grid_metadata() {
     handle.shutdown().unwrap();
 }
 
-fn shell_session(script: &str) -> TerminalSession {
+pub(super) fn shell_session(script: &str) -> TerminalSession {
     let recipe = LaunchRecipe {
         unset_environment: Default::default(),
         program: "/bin/sh".into(),
@@ -1829,7 +1841,7 @@ fn fail_transcript_after_root_reap(detached_job: bool) {
 }
 
 /// The handle's screen as text, once it shows `needle`.
-fn wait_for_text(handle: &TerminalHandle, needle: &str) -> String {
+pub(super) fn wait_for_text(handle: &TerminalHandle, needle: &str) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let snapshot = handle.snapshot();
@@ -2091,6 +2103,32 @@ fn a_carried_terminal_keeps_its_process_and_screen_for_a_successor() {
         "{events:?}"
     );
     assert!(!socket.exists());
+    second.shutdown().unwrap();
+}
+
+#[test]
+fn a_terminal_carried_partway_through_a_sequence_finishes_it() {
+    let directory = tempdir().unwrap();
+    let socket = directory.path().join("holder.sock");
+    let session = shell_session(
+        "stty -echo; printf 'before\\033]2;carried ti'; \
+             read line; printf 'tle\\007after'; read line",
+    );
+    let first = TerminalHandle::spawn(session.clone(), TerminalConfig::default(), |_| {}).unwrap();
+    wait_for_text(&first, "before");
+    first.carry(socket.clone()).unwrap();
+    let config = TerminalConfig {
+        adoption: Some(socket),
+        ..TerminalConfig::default()
+    };
+    let second = TerminalHandle::spawn(session, config, |_| {}).unwrap();
+    second.input(b"\n".to_vec()).unwrap();
+    wait_for_text(&second, "beforeafter");
+    let events: Vec<_> = second.events().try_iter().collect();
+    assert!(
+        events.contains(&TerminalEvent::TitleChanged("carried title".into())),
+        "{events:?}"
+    );
     second.shutdown().unwrap();
 }
 
@@ -2741,6 +2779,93 @@ fn natural_close_cannot_replace_a_sealed_destructive_close_obligation() {
     );
 }
 
+/// `sudo` runs its command as root, which refuses this user's signals. It
+/// ignores the hangup here, and so outlives the shell.
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_a_terminal_running_something_as_another_user_asks_then_names_what_is_left() {
+    use super::super::ipc::TerminalCloseResult;
+
+    let (mut worker, _events) = capture_worker_for(LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "(trap '' HUP; exec sleep 60) & wait".into()],
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    });
+    let close = |worker: &mut Worker, allow_active| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        match worker.begin_checked_close(allow_active, deadline, true) {
+            CheckedClose::Finished(result) => result,
+            CheckedClose::AwaitNaturalExit => panic!("the job still runs"),
+        }
+    };
+    let started = Instant::now() + Duration::from_secs(10);
+    let job = loop {
+        assert!(Instant::now() < started, "the job never started");
+        let found = close_processes::inspect_session_processes(
+            worker.child.pid(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        if let Some(job) = found.into_iter().find(|process| process.name == "sleep") {
+            break job.process;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    close_processes::refuse_signals_for_test(Some(job.pid as u32));
+
+    assert_eq!(close(&mut worker, false), TerminalCloseResult::Active);
+    assert!(!worker.child.exited_within(Duration::ZERO).unwrap());
+    let TerminalCloseResult::Unconfirmed { processes, .. } = close(&mut worker, true) else {
+        panic!("a close cannot be confirmed while the job runs");
+    };
+    assert_eq!(
+        processes
+            .iter()
+            .map(|process| (process.process, process.proved))
+            .collect::<Vec<_>>(),
+        [(job, true)]
+    );
+    assert!(worker.child.exited_within(Duration::ZERO).unwrap());
+    assert!(
+        worker.published.root_exited.load(Ordering::Acquire),
+        "Unconfirmed close must publish root_exited once the root has exited"
+    );
+    assert!(!worker.checked_shutdown && !worker.checked_close_started);
+    assert!(!worker.published.input_order.lock().unwrap().cleanup_sealed);
+
+    // Once nothing refuses, closing again ends what is left.
+    close_processes::refuse_signals_for_test(None);
+    assert_eq!(close(&mut worker, true), TerminalCloseResult::Closed);
+    assert!(worker.checked_shutdown);
+}
+
+#[test]
+fn begin_checked_close_publishes_root_exited_when_already_exited() {
+    let (mut worker, _events) = capture_worker_for(LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "exit 0".into()],
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !worker.child.exited_within(Duration::ZERO).unwrap() {
+        assert!(Instant::now() < deadline, "root did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !worker.published.root_exited.load(Ordering::Acquire),
+        "handle_child_exit has not run yet"
+    );
+    let result = worker.begin_checked_close(true, Instant::now() + Duration::from_secs(5), true);
+    assert!(matches!(result, CheckedClose::AwaitNaturalExit));
+    assert!(
+        worker.published.root_exited.load(Ordering::Acquire),
+        "begin_checked_close must publish root_exited immediately when already exited"
+    );
+}
+
 #[test]
 fn proven_checked_shutdown_does_not_require_natural_pty_eof() {
     let (mut worker, events) = capture_worker_for(LaunchRecipe {
@@ -3186,7 +3311,11 @@ fn fresh_omp_activity_does_not_require_a_resumable_session() {
     });
     let deadline = Instant::now() + Duration::from_secs(3);
     while worker.observe_agent_process().is_none() {
-        assert!(Instant::now() < deadline, "PTY foreground never became OMP");
+        assert!(
+            Instant::now() < deadline,
+            "PTY foreground never became OMP; {}",
+            foreground_evidence(&worker)
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     // Only Linux verifies OMP's synthetic /dev/pts marker. Darwin should
@@ -3377,7 +3506,8 @@ fn activity_application_rejects_replaced_processes_and_expired_results() {
         }
         assert!(
             Instant::now() < startup_deadline,
-            "PTY foreground never became Claude"
+            "PTY foreground never became Claude; {}",
+            foreground_evidence(&worker)
         );
         std::thread::sleep(Duration::from_millis(1));
     };
@@ -4129,7 +4259,7 @@ fn scrolled_history_reuses_rows_across_output_and_refreshes_after_color_change_a
 }
 
 #[test]
-fn refused_carry_invalidates_an_independent_alternate_screen_viewport() {
+fn refused_carry_keeps_an_independent_alternate_screen_viewport() {
     let (mut worker, _) = capture_worker();
     worker.process_output(b"primary\x1b[?1049halternate".to_vec());
     present(&worker);
@@ -4137,10 +4267,12 @@ fn refused_carry_invalidates_an_independent_alternate_screen_viewport() {
     assert!(alternate.scroll.alternate_screen);
 
     carry_refusal(&mut worker).expect("there is no holder to detach into");
-    let primary = read_worker_viewport(&mut worker, Some(0), 5, true);
+    // The covered screen is read from a copy, so this one was never left.
+    let kept = read_worker_viewport(&mut worker, Some(0), 5, true);
     let uncached = read_worker_viewport(&mut worker, Some(0), 5, false);
-    assert!(!primary.scroll.alternate_screen);
-    assert_eq!(primary, uncached);
+    assert!(kept.scroll.alternate_screen);
+    assert_eq!(kept.lines, alternate.lines);
+    assert_eq!(kept, uncached);
     worker.run();
 }
 
@@ -4834,7 +4966,8 @@ fn foreground_sampling_discovers_shell_exec_without_a_process_group_change() {
         worker.observe_foreground();
         assert!(
             std::time::Instant::now() < deadline,
-            "unchanged foreground group hid shell exec"
+            "unchanged foreground group hid shell exec; {}",
+            foreground_evidence(&worker)
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -4847,6 +4980,46 @@ fn foreground_sampling_discovers_shell_exec_without_a_process_group_change() {
     worker.run();
 }
 
+/// A program that writes its title over its arguments, where Darwin reads them
+/// from, no longer shows which conversation or options it was started with. It
+/// is neither an agent nor some other program, but unknown.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_agent_that_renames_its_process_is_unknown() {
+    use crate::model::agent_recovery::observed_program;
+
+    let directory = tempdir().unwrap();
+    let executable = directory.path().join("claude");
+    agent_sleep_fixture(&executable);
+    let (mut worker, _) = capture_worker_for(LaunchRecipe {
+        unset_environment: Default::default(),
+        program: executable.to_str().unwrap().into(),
+        arguments: vec!["10".into(), "rename".into()],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let group = loop {
+        let renamed = worker.foreground_group().filter(|group| {
+            crate::process::inspect::arguments(group.unsigned_abs())
+                .is_ok_and(|read| read.arguments.first().is_some_and(|name| name == b"claude"))
+        });
+        if let Some(group) = renamed {
+            break group;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent never renamed itself; {}",
+            foreground_evidence(&worker)
+        );
+        thread::sleep(Duration::from_millis(1));
+    };
+    let start = crate::process::table::record(group).unwrap().start.unwrap();
+    assert_eq!(observed_program(group, start), None);
+    assert!(worker.observe_agent_process().is_none());
+    worker.run();
+}
+
 #[cfg(target_os = "linux")]
 fn agent_sleep_fixture(path: &std::path::Path) {
     symlink("/bin/sleep", path).unwrap();
@@ -4854,12 +5027,32 @@ fn agent_sleep_fixture(path: &std::path::Path) {
 
 #[cfg(target_os = "macos")]
 fn agent_sleep_fixture(path: &std::path::Path) {
-    // Give the stand-in an inspectable provider environment. The protected
-    // system sleep binary does not expose the environment on Darwin.
-    fs::copy("/bin/sleep", path).unwrap();
-    let result = std::process::Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(path)
+    // Darwin hides the environment of its own sleep, and kills a copy signed
+    // here: system programs are arm64e, which only Apple may sign. Rust links
+    // with the system compiler, so one is present to build a stand-in. Given
+    // a second argument it renames itself `claude`, as Node does for
+    // `process.title`: over its arguments, with NULs for the rest.
+    const SOURCE: &str = r#"
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+int main(int argc, char **argv) {
+    double seconds = argc > 1 ? atof(argv[1]) : 0;
+    struct timespec left = {(time_t)seconds, (long)((seconds - (time_t)seconds) * 1e9)};
+    if (argc > 2) {
+        char title[] = "claude";
+        char *end = argv[argc - 1] + strlen(argv[argc - 1]);
+        memset(argv[0], 0, end - argv[0]);
+        memcpy(argv[0], title, sizeof title);
+    }
+    return nanosleep(&left, NULL);
+}
+"#;
+    let source = tempfile::Builder::new().suffix(".c").tempfile().unwrap();
+    fs::write(source.path(), SOURCE).unwrap();
+    let result = std::process::Command::new("/usr/bin/cc")
+        .arg("-o")
+        .args([path, source.path()])
         .output()
         .unwrap();
     assert!(
@@ -4867,6 +5060,27 @@ fn agent_sleep_fixture(path: &std::path::Path) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+/// What the kernel says holds the terminal's foreground, for a test whose
+/// agent was not recognized. It counts the environment rather than showing it.
+fn foreground_evidence(worker: &Worker) -> String {
+    let Some(group) = worker.foreground_group() else {
+        return "no foreground group".into();
+    };
+    let program = crate::process::program_of(group.unsigned_abs())
+        .map(|(path, arguments)| (path, String::from_utf8_lossy(&arguments).into_owned()));
+    #[cfg(target_os = "linux")]
+    let kernel = fs::read_to_string(format!("/proc/{group}/stat"));
+    #[cfg(target_os = "macos")]
+    let kernel = (
+        crate::process::table::record(group)
+            .map(|record| (record.name(), record.bsd.pbsi_status, record.session)),
+        crate::process::inspect::arguments(group.unsigned_abs())
+            .map(|read| (read.arguments.len(), read.environment.len())),
+        crate::process::inspect::working_directory(group.unsigned_abs()),
+    );
+    format!("group {group}: program {program:?}, kernel {kernel:?}")
 }
 
 #[test]
@@ -5002,7 +5216,13 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
             }
         }
         assert_eq!(&ready, b"ready");
-        let root = RootIdentity::capture(held.child.pid(), None, held.child.reaper()).unwrap();
+        let root = RootIdentity::capture(
+            held.child.pid(),
+            None,
+            held.child.reaper(),
+            held.child.freeze_scope().cloned(),
+        )
+        .unwrap();
         let started = std::time::Instant::now();
         let shutdown = || shutdown_child_exit(&held.child, Some(&root), &exits, false, budget);
         #[cfg(target_os = "macos")]
@@ -5550,6 +5770,112 @@ fn control_c_interrupts_whatever_keyboard_protocol_the_shell_left_behind() {
     }
 }
 
+/// A program that asks the kitty protocol only to tell chords apart reads what
+/// a key types as text, shifted or not. A German keyboard's AltGr, like an
+/// Option that types, reaches the terminal as no modifier.
+#[test]
+fn a_shifted_character_is_text_until_the_program_asks_for_every_key() {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 100,
+    })
+    .unwrap();
+    let mut encoder = KeyEncoder::new().unwrap();
+    let mut encode = |terminal: &Terminal<'_>, key, text, unshifted, modifiers| {
+        let mut input = key_input(KeyAction::Press, key, text, unshifted);
+        input.modifiers = modifiers;
+        String::from_utf8(encode_key_input(terminal, &mut encoder, input).unwrap()).unwrap()
+    };
+    let character = TerminalKey::Character;
+    let plain = KeyModifiers::default();
+    let shift = KeyModifiers {
+        shift: true,
+        ..plain
+    };
+    for protocol in [&b""[..], b"\x1b[=1u", b"\x1b[=3u", b"\x1b[=5u"] {
+        terminal.vt_write(protocol);
+        for (key, typed, modifiers) in [
+            ('a', "a", plain),
+            ('a', "A", shift),
+            ('1', "!", shift),
+            (' ', " ", shift),
+            ('8', "{", plain),
+            ('ß', "ẞ", shift),
+        ] {
+            assert_eq!(
+                encode(&terminal, character(key), Some(typed), Some(key), modifiers),
+                typed,
+                "{protocol:?}"
+            );
+        }
+    }
+
+    // A chord is still told apart, with Shift in it, and so is a key that
+    // types nothing.
+    terminal.vt_write(b"\x1b[=1u");
+    let control = KeyModifiers {
+        control: true,
+        ..shift
+    };
+    assert_eq!(
+        encode(&terminal, character('a'), Some("A"), Some('a'), control),
+        "\x1b[97;6u"
+    );
+    assert_eq!(
+        encode(&terminal, TerminalKey::Enter, None, None, shift),
+        "\x1b[13;2u"
+    );
+    // Every key, text or not.
+    terminal.vt_write(b"\x1b[=9u");
+    assert_eq!(
+        encode(&terminal, character('1'), Some("!"), Some('1'), shift),
+        "\x1b[49;2u"
+    );
+}
+
+/// Alt is a chord on every device. The window has already taken it off a
+/// character that a Mac's Option typed, which is then text whichever keyboard
+/// protocol the program asked for.
+#[test]
+fn alt_is_a_chord_on_every_device() {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 100,
+    })
+    .unwrap();
+    let mut encoder = KeyEncoder::new().unwrap();
+    let mut encode = |terminal: &Terminal<'_>, key, text, unshifted, alt| {
+        let mut input = key_input(KeyAction::Press, key, text, unshifted);
+        input.modifiers.alt = alt;
+        String::from_utf8(encode_key_input(terminal, &mut encoder, input).unwrap()).unwrap()
+    };
+    let character = TerminalKey::Character;
+    for (protocol, chord) in [
+        (&b""[..], "\x1bp"),
+        (b"\x1b[=1u", "\x1b[112;3u"),
+        (b"\x1b[=5u", "\x1b[112;3u"),
+    ] {
+        terminal.vt_write(protocol);
+        assert_eq!(
+            encode(&terminal, character('p'), Some("p"), Some('p'), true),
+            chord,
+            "{protocol:?}"
+        );
+        assert_eq!(
+            encode(&terminal, character('8'), Some("{"), Some('8'), false),
+            "{",
+            "{protocol:?}"
+        );
+        assert_eq!(
+            encode(&terminal, TerminalKey::ArrowLeft, None, None, true),
+            "\x1b[1;3D",
+            "{protocol:?}"
+        );
+    }
+}
+
 #[test]
 fn control_c_interrupts_on_a_non_latin_layout() {
     let mut terminal = Terminal::new(TerminalOptions {
@@ -5614,6 +5940,47 @@ fn control_backspace_kills_words_only_in_legacy_encoding() {
         encode_key_input(&terminal, &mut encoder, input).unwrap(),
         b"\x1b[127;5u"
     );
+}
+
+/// Shells and agents delete a word on Alt+Backspace, a Mac's Option too. The
+/// widget hands Backspace over without the U+007F macOS types for it.
+#[test]
+fn backspace_keeps_its_modifiers_in_every_protocol() {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 100,
+    })
+    .unwrap();
+    let mut encoder = KeyEncoder::new().unwrap();
+    let alt = KeyModifiers {
+        alt: true,
+        ..KeyModifiers::default()
+    };
+    let shift = KeyModifiers {
+        shift: true,
+        ..KeyModifiers::default()
+    };
+    for (protocol, with_alt, with_shift) in [
+        (&b""[..], &b"\x1b\x7f"[..], &b"\x7f"[..]),
+        (b"\x1b[=1u", b"\x1b[127;3u", b"\x1b[127;2u"),
+        (b"\x1b[=5u", b"\x1b[127;3u", b"\x1b[127;2u"),
+    ] {
+        terminal.vt_write(protocol);
+        for (modifiers, expected) in [
+            (KeyModifiers::default(), &b"\x7f"[..]),
+            (alt, with_alt),
+            (shift, with_shift),
+        ] {
+            let mut input = key_input(KeyAction::Press, TerminalKey::Backspace, None, None);
+            input.modifiers = modifiers;
+            assert_eq!(
+                encode_key_input(&terminal, &mut encoder, input).unwrap(),
+                expected,
+                "{protocol:?} {modifiers:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -6525,6 +6892,44 @@ fn a_terminal_started_in_place_of_another_shows_what_that_printed() {
     let (_, screen) = run("echo third; exec sleep 60", Some(&second), "third");
     assert!(screen.contains("first"), "{screen}");
     assert_eq!(screen.matches("started again").count(), 2, "{screen}");
+}
+
+#[test]
+fn a_shell_starts_again_in_the_folder_it_was_in_last() {
+    let root = tempdir().unwrap();
+    let (first, last) = (root.path().join("first"), root.path().join("my last"));
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&last).unwrap();
+    let other = recorded_session("exit", root.path(), None);
+    let url = |directory| url::Url::from_directory_path(directory).unwrap();
+    let printed = format!(
+        "\x1b]7;{}\x07$ cd\r\n\x1b]7;{}\x1b\\$ ssh elsewhere\r\n\x1b]7;file://elsewhere.invalid/tmp\x07$ ",
+        url(&first),
+        url(&last),
+    );
+    crate::secure_file::open_private_append_file(other.transcript_path.as_ref().unwrap())
+        .unwrap()
+        .write_all(printed.as_bytes())
+        .unwrap();
+    let mut again = recorded_session("exit", root.path(), Some(&other));
+    // A command runs again where it ran.
+    assert_eq!(prior_output::last_directory(&again), None);
+    again.launch.arguments.clear();
+    assert_eq!(prior_output::last_directory(&again), Some(last.join("")));
+    // One another user owns, as after `sudo -s`, would not start at all.
+    if unsafe { libc::geteuid() } != 0 {
+        fs::set_permissions(&last, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(prior_output::last_directory(&again), None);
+    }
+    fs::remove_dir(&last).unwrap();
+    // What it printed itself since is newer.
+    crate::secure_file::open_private_append_file(again.transcript_path.as_ref().unwrap())
+        .unwrap()
+        .write_all(format!("\x1b]7;{}\x07$ ", url(&first)).as_bytes())
+        .unwrap();
+    assert_eq!(prior_output::last_directory(&again), Some(first.join("")));
+    fs::remove_dir(&first).unwrap();
+    assert_eq!(prior_output::last_directory(&again), None);
 }
 
 #[test]
@@ -8093,4 +8498,327 @@ fn idle_handle() -> (TerminalHandle, Receiver<Command>) {
         }),
     };
     (handle, inbox)
+}
+
+#[test]
+fn completed_exit_is_populated_immediately_without_setting_completed_without_status() {
+    let session = shell_session("exit 7");
+    let handle = TerminalHandle::spawn(session, TerminalConfig::default(), |_| {}).unwrap();
+    let (done, completed) = crossbeam_channel::bounded(1);
+    handle.observe_completion(move || {
+        let _ = done.send(());
+    });
+    completed
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .expect("terminal should complete");
+    assert!(handle.is_completed());
+    let exit = handle
+        .completed_exit()
+        .expect("completed_exit must be set before completed flag");
+    assert_eq!(exit.code, Some(7));
+    assert_eq!(exit.signal, None);
+    assert!(
+        handle.completed_without_status().is_none(),
+        "status-bearing exit must not populate completed_without_status"
+    );
+}
+
+#[test]
+fn carry_and_crash_replay_preserve_working_directory_and_detached_osc7_supersedes() {
+    // 1. Effects::retain_replay_metadata keeps coalesced Title and
+    // WorkingDirectoryChanged while dropping Bell, ClipboardWrite, and PtyWrite.
+    let mut effects = Effects::default();
+    effects.push(Effect::PtyWrite(b"\x1b[1;1R".to_vec()));
+    effects.push(Effect::Bell);
+    effects.push(Effect::ClipboardWrite(
+        ProgramClipboard::Standard,
+        "secret".into(),
+    ));
+    effects.push(Effect::Title("first".into()));
+    effects.push(Effect::WorkingDirectoryChanged);
+    effects.push(Effect::Title("final".into()));
+    effects.push(Effect::WorkingDirectoryChanged);
+    effects.retain_replay_metadata();
+    assert_eq!(effects.ordered.len(), 2);
+    assert!(matches!(effects.ordered[0], Effect::Title(ref title) if title == "final"));
+    assert!(matches!(
+        effects.ordered[1],
+        Effect::WorkingDirectoryChanged
+    ));
+
+    // 2. Planned carry emits WorkingDirectoryChanged (no Bell), and detached
+    // OSC 7 emitted while carried supersedes the pre-carry working directory.
+    let directory = tempdir().unwrap();
+    let socket = directory.path().join("holder.sock");
+    let first_dir = directory.path().join("first-dir");
+    let second_dir = directory.path().join("second-dir");
+    fs::create_dir(&first_dir).unwrap();
+    fs::create_dir(&second_dir).unwrap();
+    let gate = directory.path().join("gate");
+    let host = crate::file_url::host_name().unwrap_or_default();
+    let session = shell_session(&format!(
+        "printf '\\033]7;file://{host}{}\\007\\007before\\n'; \
+         while [ ! -f '{}' ]; do sleep 0.02; done; \
+         printf '\\033]7;file://{host}{}\\007after\\n'; \
+         read line",
+        first_dir.display(),
+        gate.display(),
+        second_dir.display(),
+    ));
+    let first = TerminalHandle::spawn(session.clone(), TerminalConfig::default(), |_| {}).unwrap();
+    wait_for_text(&first, "before");
+    first.carry(socket.clone()).unwrap();
+    // Emit the second OSC 7 while detached on the holder.
+    fs::write(&gate, b"go").unwrap();
+    thread::sleep(Duration::from_millis(120));
+
+    let config = TerminalConfig {
+        adoption: Some(socket),
+        ..TerminalConfig::default()
+    };
+    let second = TerminalHandle::spawn(session, config, |_| {}).unwrap();
+    wait_for_text(&second, "after");
+    let mut cwds = Vec::new();
+    let mut bells = 0;
+    for event in second.events().try_iter() {
+        match event {
+            TerminalEvent::WorkingDirectoryChanged(path) => cwds.push(path),
+            TerminalEvent::Bell => bells += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(bells, 0, "replayed bell must not fire again");
+    assert!(
+        cwds.contains(&first_dir),
+        "carry replay must emit pre-carry working directory: {cwds:?}"
+    );
+    assert_eq!(
+        cwds.last(),
+        Some(&second_dir),
+        "detached OSC 7 must supersede pre-carry directory: {cwds:?}"
+    );
+    second.shutdown().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn parked_adoption_abort_leaves_shared_crash_history_untouched() {
+    if isolated_retirement_worker_case() {
+        return;
+    }
+    let proof = retirement_test_proof();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut source = shell_session("printf 'PARKED_BEFORE\\n'; read line");
+    source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    let recovery = crate::terminal::holder::Recovery {
+        source: source.clone(),
+        previous_sources: Vec::new(),
+        relaunches: Vec::new(),
+        options: crate::terminal::TerminalSpawnOptions::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+    };
+    let first = TerminalHandle::spawn(
+        source.clone(),
+        TerminalConfig {
+            holder_recovery: Some(recovery.clone()),
+            ..TerminalConfig::default()
+        },
+        |_| {},
+    )
+    .unwrap();
+    wait_for_text(&first, "PARKED_BEFORE");
+    first.preserve_for_restart().unwrap();
+
+    let socket = crate::terminal::holder::socket(&paths.directory.join("holders"), source.id);
+    // Prepare a parked worker, verify History was not mutated, then drop it
+    // without commit_start (aborted parked update).
+    let (_commands_tx, commands_rx) = command_channel(4);
+    let (events_tx, _) = crossbeam_channel::unbounded();
+    let published = Arc::new(PublishedState::new(false, Arc::new(|_| {})));
+    let prepared = Worker::prepare(
+        source.clone(),
+        TerminalConfig {
+            adoption: Some(socket.clone()),
+            holder_recovery: Some(recovery.clone()),
+            ..TerminalConfig::default()
+        },
+        None,
+        commands_rx,
+        events_tx,
+        published,
+        true,
+    )
+    .unwrap();
+    let history = match (&prepared.crash_history, &prepared.pending_crash_history) {
+        (Some(recorder), _) => Arc::clone(recorder.history()),
+        (
+            None,
+            Some(DeferredCrashHistory::Adopt(history) | DeferredCrashHistory::Rebase(history)),
+        ) => Arc::clone(history),
+        (None, None) => panic!("Linux registered holder must provide crash history"),
+    };
+    let written_before = history.written();
+    let available_before = history.available();
+    drop(prepared);
+    assert_eq!(history.written(), written_before);
+    assert_eq!(history.available(), available_before);
+
+    // A subsequent real adoption still succeeds and shows the original screen.
+    let second = TerminalHandle::spawn(
+        source,
+        TerminalConfig {
+            adoption: Some(socket),
+            holder_recovery: Some(recovery),
+            ..TerminalConfig::default()
+        },
+        |_| {},
+    )
+    .unwrap();
+    wait_for_text(&second, "PARKED_BEFORE");
+    second.shutdown().unwrap();
+}
+
+#[test]
+fn natural_exit_racing_shutdown_publishes_receipt_while_live_shutdown_does_not() {
+    if isolated_retirement_worker_case() {
+        return;
+    }
+    let proof = retirement_test_proof();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+
+    // Case 1: natural exit racing shutdown publishes `.closed` receipt.
+    // The brief background sleep holds the PTY open past root exit so
+    // `shutdown()` reliably races before natural completion finishes.
+    let mut natural_source = shell_session("(sleep 0.15) & printf 'DONE'; exit 0");
+    natural_source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    let natural_recovery = crate::terminal::holder::Recovery {
+        source: natural_source.clone(),
+        previous_sources: Vec::new(),
+        relaunches: Vec::new(),
+        options: crate::terminal::TerminalSpawnOptions::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+    };
+    let natural = TerminalHandle::spawn(
+        natural_source.clone(),
+        TerminalConfig {
+            holder_recovery: Some(natural_recovery),
+            ..TerminalConfig::default()
+        },
+        |_| {},
+    )
+    .unwrap();
+    let natural_record = natural.holder_identity().unwrap().clone();
+    let natural_holder = Arc::clone(
+        natural
+            .inner
+            .published
+            .original_holder_process
+            .get()
+            .unwrap(),
+    );
+    wait_for_retirement_fact(|| natural.root_exited());
+    natural.shutdown().unwrap();
+    assert!(
+        natural_holder
+            .wait_for_exit(Duration::from_secs(5))
+            .unwrap()
+    );
+    assert!(
+        crate::terminal::holder::cleanup::confirmed(&natural_source, &natural_record, &proof)
+            .unwrap(),
+        "natural exit racing shutdown must publish .closed receipt"
+    );
+
+    // Case 2: live daemon shutdown stays Request::Release and does NOT publish `.closed`.
+    let mut live_source = shell_session("printf 'ALIVE'; sleep 30");
+    live_source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    let live_recovery = crate::terminal::holder::Recovery {
+        source: live_source.clone(),
+        previous_sources: Vec::new(),
+        relaunches: Vec::new(),
+        options: crate::terminal::TerminalSpawnOptions::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+    };
+    let live = TerminalHandle::spawn(
+        live_source.clone(),
+        TerminalConfig {
+            holder_recovery: Some(live_recovery),
+            ..TerminalConfig::default()
+        },
+        |_| {},
+    )
+    .unwrap();
+    wait_for_text(&live, "ALIVE");
+    let live_record = live.holder_identity().unwrap().clone();
+    let live_holder = Arc::clone(live.inner.published.original_holder_process.get().unwrap());
+    live.shutdown().unwrap();
+    assert!(live_holder.wait_for_exit(Duration::from_secs(5)).unwrap());
+    assert!(
+        !crate::terminal::holder::cleanup::confirmed(&live_source, &live_record, &proof).unwrap(),
+        "live daemon shutdown must not publish .closed receipt"
+    );
+}
+
+#[test]
+fn try_command_rejects_input_after_pty_writer_failure() {
+    let (handle, inbox) = idle_handle();
+    handle
+        .inner
+        .published
+        .writer_failed
+        .store(true, Ordering::Release);
+    assert_eq!(handle.input(b"a".to_vec()), Err(TerminalSendError::Closed));
+    assert_eq!(
+        handle.paste("hello", PasteOrigin::Clipboard),
+        Err(TerminalSendError::Closed)
+    );
+    assert_eq!(
+        handle.key(KeyInput {
+            action: KeyAction::Press,
+            key: TerminalKey::Character('a'),
+            modifiers: KeyModifiers::default(),
+            text: Some("a".into()),
+            unshifted_codepoint: Some('a'),
+        }),
+        Err(TerminalSendError::Closed)
+    );
+    assert_eq!(
+        handle.mouse(MouseInput {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            modifiers: KeyModifiers::default(),
+            x: 0.0,
+            y: 0.0,
+            screen_width: 80,
+            screen_height: 24,
+            cell_width: 1,
+            cell_height: 1,
+            any_button_pressed: false,
+        }),
+        Err(TerminalSendError::Closed)
+    );
+    assert_eq!(handle.focus(true), Err(TerminalSendError::Closed));
+    assert!(inbox.is_empty());
+    // Non-input controls still pass.
+    assert!(handle.scroll_lines(-1).is_ok());
 }

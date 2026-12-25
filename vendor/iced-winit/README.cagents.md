@@ -45,6 +45,27 @@ otherwise retain its last frame. Missing representations remain empty results.
 A failed transfer also emits a clipboard failure event for the application's
 notice surface.
 
+The shell also discarded whether a write succeeded. `write_if_result` and
+`write_data_if_result` in iced_runtime report it to the task that wrote: a
+Wayland client without keyboard focus may not set the clipboard, and
+window_clipboard takes only text on X11 and macOS.
+
+Where the system lets a window choose its place, one that would open partly
+beyond the monitors opens wholly on one of them, and none opens larger than its
+monitor, whatever its smallest size is otherwise. The application remembers its window's size and place, and that monitor
+may be gone or have fewer pixels by then. X11 monitors that scale differently
+share no logical coordinates, so the window manager places the window there. A
+rotated X11 monitor counts with the size it has unrotated, which is all winit
+tells.
+
+The shell shows a window only once it is created, and X11 window managers
+disregard a request to maximize one that isn't shown yet, so the shell repeats
+it then.
+
+On X11 `GetMode` answers with the full screen state the window manager has given
+the window. Upstream answers with what the application asked for last, whatever
+the window manager has done since.
+
 The pinned shell kept an already-elapsed `WaitUntil` deadline whenever a later
 one was requested, because it always preferred the earlier deadline. A redraw
 scheduled with `RedrawRequest::At` while an older deadline was still the event
@@ -103,7 +124,8 @@ observer can read how long presenting the frame took and which part of it
 waited. The shell timestamps non-synthetic, non-repeating key presses when
 winit delivers them. The frame observer receives those timestamps only after
 the corresponding input batch is dispatched, so a redraw before dispatch
-cannot complete the measurement. Cagents logs arrival-to-presentation as
+cannot complete the measurement; that frame reports how many keys it missed
+instead. Cagents logs arrival-to-presentation as
 `ui-trace latency key press queued MS` and retains `ui-trace latency key press MS`
 for widget-handling start to presentation. Keys delivered directly to Wayland
 popups through SCTK can still have the widget timing. The key arrival hook skips
@@ -218,9 +240,14 @@ A screen reader hears focus only from the surface that says it is focused, so
 a popup the toplevel's keys are routed to says so in the toplevel's stead for
 as long as either has the platform's keyboard (`a11y::HostFocus`,
 `Control::RoutesKeyboard`), and the last of several does. Without that a
-reader stayed on the control behind a dialog or the command palette. In a
-tree, an open list inside a modal dialog holds the reader's focus rather than
-the dialog (`modal_focus`).
+reader stayed on the control behind a dialog or the command palette. On
+Wayland, SCTK `KeyboardEventVariant::Enter` and `Leave` report non-subsurface
+surface keyboard focus straight to `a11y::HostFocus` through
+`Control::KeyboardFocus`, without emitting a general `WindowEvent::Focused(false)`
+to the application, so a grabbing popup and its window's stand-in lose reader
+focus as soon as the keyboard leaves the popup or the popup closes. In a tree,
+an open list inside a modal dialog holds the reader's focus rather than the
+dialog (`modal_focus`).
 
 The runner drops the application's `run_instance` future when it completes and
 then ignores further events, including those `process_event` delivers to
@@ -368,6 +395,20 @@ letter into a focused `TextEditor`. `conversion::types_text` drops the text of
 a key pressed with Command there. Text composed with Option is kept. Remove
 this when the pinned dependency does the same.
 
+## Option in a terminal on macOS
+
+`option_key` decides whether Option is Alt in a terminal, by Ghostty's default
+and one more layout: on U.S., U.S. International and ABC, which Ghostty leaves
+out and other projects' key maps treat as U.S., it is; on every other layout it
+types the layout's further characters, such as `{` on a German one. The shell
+reads the layout as Option goes down and as a window gains the keyboard. While a
+widget with the `Terminal` input purpose has the keyboard and Option is Alt, the
+window's winit `OptionAsAlt` is `Both`, so that a key reports the text it types
+without Option and Option+E or Option+N starts no accent. Other text fields keep
+macOS's own behavior. The `option_key` contract in `cagents-iced-contracts`
+covers the layouts. Remove this when the pinned dependency offers the same
+choice per widget.
+
 ## A lost graphics device closes no window
 
 The pinned shell panicked when a surface ran out of memory, and wgpu ended the
@@ -383,3 +424,27 @@ and keep handling input. The lost compositor stays until then, so that a window
 or popup opened in between has something to be created with; it is repaired
 with the rest. `graphics_recovery` in `crates/iced-contracts` covers the timing.
 Remove this when the pinned dependency replaces a lost device.
+## A window opened hidden stays off the screen on Wayland
+
+`window::Settings::visible` had no effect on Wayland, which has no hidden
+windows: a toplevel is on the screen from its first frame on. A window opened
+with it off now has its surface and renderer made and draws nothing until
+`window::set_mode` shows it, and it then appears with its first frame, on every
+platform. The window that takes over from another version's opens this way, so
+that making the graphics device is over before it is asked to appear. On X11 it
+asks to be maximized then, as window managers disregard that before. The
+`window_visibility` contract covers the rule. Remove this when the pinned
+dependency can hold back a window's first frame.
+
+## Sanitized AccessKit snapshots
+
+`a11y::tree_update` validates emitted node graphs on a single-`FxHashSet`
+fast path and, when an anomaly is present, sanitizes the graph from the window
+root before handing a `TreeUpdate` to AccessKit—keeping the first node for each
+`NodeId` and pruning duplicate children, cycles, dangling child IDs, and
+unreachable orphans (falling focus back to the window root if needed). Ordinary
+valid snapshots take the fast path with one pre-sized `FxHashSet` and no node
+copies or map rebuilds. This guards against
+`accesskit_consumer::tree::State::update` panicking on duplicate child IDs.
+Covered by `a11y::tests` in `vendor/iced-winit/src/a11y.rs`. Remove this
+backport when the pinned dependency guarantees valid AccessKit snapshots.

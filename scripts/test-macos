@@ -6,6 +6,7 @@
 #
 #   system  files, folders, volumes, ports, watching and finding tools
 #   daemon  starting, stopping and losing processes
+#   service a daemon that comes back by itself and lets another version take over
 #   ui      the interface's libraries and the Trash
 #   app     build the app and open its window, with pictures in OUTPUT
 #
@@ -22,13 +23,15 @@ mkdir -p "$OUTPUT" || exit
 OUTPUT=$(cd "$OUTPUT" && pwd)
 FAILED=
 
-# suite NAME PACKAGE FEATURES [LIBTEST ARGS...]: one library's tests.
+# suite NAME PACKAGE FEATURES [LIBTEST ARGS...]: one library's tests, or those of
+# the test target that TARGET names.
+TARGET=
 suite() {
     local name=$1 package=$2 features=$3
     shift 3
     printf '::group::%s\n' "$name"
-    if cargo test --locked --no-default-features --package "$package" --features "$features" --lib \
-        --no-fail-fast -- ${1+"$@"} 2>&1 | tee "$OUTPUT/$name.log" &&
+    if cargo test --locked --no-default-features --package "$package" --features "$features" \
+        ${TARGET:+--test} "${TARGET:---lib}" --no-fail-fast -- ${1+"$@"} 2>&1 | tee "$OUTPUT/$name.log" &&
         ! grep -q '^test result: ok. 0 passed' "$OUTPUT/$name.log"; then
         printf '::endgroup::\n%s passed\n' "$name"
     else
@@ -77,15 +80,19 @@ for window in list where window[kCGWindowOwnerPID as String] as? Int == owner {
 SWIFT
 }
 
-# Opens the window as the Dock would: few variables, launchd's PATH and its limit
-# on open files.
+# Becomes a program for the home $1 as the Dock would start it: few variables,
+# launchd's PATH and its limit on open files. For a subshell.
+from_dock() {
+    local home=$1
+    shift
+    ulimit -Sn 256
+    exec env -i CAGENTS_DEVELOPMENT_INSTANCE=test-macos HOME="$home" USER="$(id -un)" LOGNAME="$(id -un)" SHELL=/bin/zsh TMPDIR="$TMPDIR" \
+        PATH=/usr/bin:/bin:/usr/sbin:/sbin RUST_BACKTRACE=1 RUST_LOG=cagents=debug,warn "$@"
+}
+
 open_app() {
     local home=$1 name=$2 pid shown=
-    (
-        ulimit -Sn 256
-        exec env -i CAGENTS_DEVELOPMENT_INSTANCE=test-macos HOME="$home" USER="$(id -un)" LOGNAME="$(id -un)" SHELL=/bin/zsh TMPDIR="$TMPDIR" \
-            PATH=/usr/bin:/bin:/usr/sbin:/sbin RUST_BACKTRACE=1 "$PWD/target/debug/cagents-ui"
-    ) >"$OUTPUT/$name.log" 2>&1 &
+    from_dock "$home" "$PWD/target/debug/cagents-ui" >"$OUTPUT/$name.log" 2>&1 &
     pid=$!
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
         sleep 5
@@ -114,9 +121,62 @@ open_app() {
     kill -KILL "$pid" 2>/dev/null
 }
 
+# The processes of the program $1.
+running() {
+    ps -axo pid=,command= | while read -r pid command _; do
+        [ "$command" != "$1" ] || printf '%s\n' "$pid"
+    done
+}
+
+# Waits up to $2 seconds until a process of the program $1 shows a window, and
+# prints its number, place and size.
+window_of() {
+    local until=$((SECONDS + $2)) pid shown
+    while [ "$SECONDS" -lt "$until" ]; do
+        for pid in $(running "$1"); do
+            shown=$(windows "$pid")
+            [ -z "$shown" ] || { printf '%s\n' "$shown"; return; }
+        done
+        sleep 1
+    done
+    return 1
+}
+
+# Two versions side by side, as an update leaves them: once the service is the
+# second one's, so is the window, in the same place and as large.
+follow_service() {
+    local home=$1 versions version before after name=follows-service
+    versions=$(cd "$(mktemp -d "$TMPDIR/versions.XXXXXX")" && pwd -P)
+    for version in 1 2; do
+        mkdir -p "$versions/$version/bin"
+        cp -c target/debug/cagents target/debug/cagentsd target/debug/cagents-ui "$versions/$version/bin/"
+    done
+    from_dock "$home" "$versions/1/bin/cagents-ui" --window primary >"$OUTPUT/$name.log" 2>&1 &
+    before=$(window_of "$versions/1/bin/cagents-ui" 60)
+    # So that the window can't bring its own service back.
+    mv "$versions/1/bin/cagentsd" "$versions/1/bin/cagentsd-gone"
+    (from_dock "$home" "$versions/1/bin/cagents" daemon stop-for-rebuild --including-subagents)
+    (from_dock "$home" "$versions/2/bin/cagents" daemon start)
+    after=$(window_of "$versions/2/bin/cagents-ui" 60)
+    sleep 5
+    [ -z "$after" ] || screencapture -x -l "${after%% *}" "$OUTPUT/$name.png" || echo 'No picture could be taken.'
+    printf 'before: %s\nafter: %s\nleft of the first: %s\n' "$before" "${after:-none}" "$(running "$versions/1/bin/cagents-ui")"
+    if [ -z "$before" ] || [ -z "$after" ] || [ "${before#* }" != "${after#* }" ] ||
+        [ -z "$(running "$versions/2/bin/cagents-ui")" ] || [ -n "$(running "$versions/1/bin/cagents-ui")" ]; then
+        tail -50 "$OUTPUT/$name.log"
+        FAILED="$FAILED $name"
+    fi
+    for version in $(running "$versions/1/bin/cagents-ui") $(running "$versions/2/bin/cagents-ui") \
+        $(running "$versions/2/bin/cagentsd"); do
+        kill "$version"
+    done
+}
+
 case $STEP in
     system)
         suite os cagents-os host
+        suite install cagents-install host
+        suite stage cagents-stage ''
         suite git-watch cagents-git-watch cagents/host
         suite tools cagents host account::probe::
         suite loopback cagents ui device::loopback::
@@ -132,6 +192,13 @@ case $STEP in
         suite terminal-host cagents-terminal-host ''
         suite host cagents-host ''
         ;;
+    service)
+        # The tests drive both programs, side by side.
+        cargo build --locked --no-default-features --package cagents-cli --bin cagents ||
+            FAILED="$FAILED cagents"
+        TARGET=host_contracts
+        suite service cagents-host '' --nocapture comes_back_contract:: switch_contract::
+        ;;
     ui)
         share_folder
         suite trash cagents-ui-kit '' --include-ignored --nocapture trash
@@ -145,12 +212,11 @@ case $STEP in
         home=$(mktemp -d "$TMPDIR/cagents-home.XXXXXX")
         open_app "$home" first-open
         open_app "$home" second-open
-        find "$home" -name '*.log' -exec cp {} "$OUTPUT/" \;
         # The daemon outlives its window; stop the one this checkout started.
-        ps -axo pid=,command= | while read -r pid command _; do
-            [ "$command" != "$PWD/target/debug/cagentsd" ] || kill "$pid"
-        done
+        (from_dock "$home" "$PWD/target/debug/cagents" daemon stop-for-rebuild --including-subagents)
+        follow_service "$home"
+        find "$home" -name '*.log' -exec cp {} "$OUTPUT/" \;
         ;;
-    *) fail 'usage: scripts/test-macos system|daemon|ui|app [OUTPUT]' ;;
+    *) fail 'usage: scripts/test-macos system|daemon|service|ui|app [OUTPUT]' ;;
 esac
 [ -z "$FAILED" ] || { echo "test-macos: failed:$FAILED" >&2; exit 1; }
