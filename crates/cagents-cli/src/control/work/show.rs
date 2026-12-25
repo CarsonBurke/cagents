@@ -4,7 +4,7 @@ use super::super::{
     AppError, CommandOutput, ServiceRequestContext,
     budget::{self, Fit},
     fields::{Detail, Row},
-    format, human_output, protocol_error, sessions,
+    format, human_output, older_service, protocol_error, sessions,
 };
 use super::{
     Daemon,
@@ -53,7 +53,9 @@ pub(super) fn show(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running cagents background service predates `cagents work show`. Restart cagents to update it.",
+                older_service(
+                    "The running cagents background service predates `cagents work show`.",
+                ),
             )
         })?;
     let now_ms = cagents::chat::now_ms().unwrap_or_default();

@@ -107,7 +107,10 @@ impl Listening {
                     "{only} Update cagents on {} to search every message.",
                     device.name
                 ),
-                None => format!("{only} Restart cagents to search every message."),
+                None => crate::device_service::selected_older_service(
+                    "Only titles and excerpts were searched, because this computer's cagents \
+                     service is older than this window.",
+                ),
             },
         })
     }

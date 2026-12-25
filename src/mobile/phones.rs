@@ -72,13 +72,12 @@ pub struct Paired {
     pub allowed: Option<Allowed>,
 }
 
-const OLDER_DAEMON: &str = "The cagents service on this computer is older than this version. \
-     Restart cagents, then try again.";
-
 fn ask(daemon: &mut impl AccessRecord, request: Request) -> Result<Reply, String> {
-    daemon
-        .phone_access(request)?
-        .ok_or_else(|| OLDER_DAEMON.into())
+    daemon.phone_access(request)?.ok_or_else(|| {
+        crate::device_service::selected_older_service(
+            "The cagents service on this computer is older than this version.",
+        )
+    })
 }
 
 /// The phones the person allowed.

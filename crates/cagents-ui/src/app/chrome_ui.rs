@@ -2748,10 +2748,10 @@ impl Cagents {
                     context.connect_for(false, transport::Purpose::Mutation, activity)?;
                 match client.remove_agent_name(target) {
                     Ok(Some(_)) => Ok(()),
-                    Ok(None) => Err(
-                        "This computer's cagents service is older than this window. Restart cagents, then try again."
-                            .into(),
-                    ),
+                    Ok(None) => Err(crate::device_service::selected_outdated(
+                        "can't remove a name an agent gave",
+                    )
+                    .into()),
                     Err(error) => Err(super::request_failure::Failure::control(
                         error, activity, scoped,
                     )),

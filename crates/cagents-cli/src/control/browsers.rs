@@ -384,7 +384,7 @@ mod tests {
         assert!(
             error.message.starts_with(
                 "The running cagents background service is older than this cagents command"
-            ) && error.message.contains("Restart cagents"),
+            ),
             "{}",
             error.message
         );

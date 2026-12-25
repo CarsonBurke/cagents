@@ -1132,7 +1132,7 @@ impl Session {
             .ok_or_else(|| {
                 AppError::new(
                     "daemon_incompatible",
-                    "The running cagents background service is older than this command and can't change an agent's model, effort or fast mode. Restart cagents so the background service updates, then run the command again",
+                    older_service("The running cagents background service is older than this command and can't change an agent's model, effort or fast mode."),
                 )
             })
     }

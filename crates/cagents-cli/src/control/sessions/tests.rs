@@ -1336,7 +1336,9 @@ fn an_older_daemon_is_read_without_the_count() {
     };
     assert_eq!(refusal.kind, "unsupported");
     assert!(
-        refusal.message.ends_with("Restart cagents to update it."),
+        refusal
+            .message
+            .contains("service predates listing a channel's permission-answering agents."),
         "{}",
         refusal.message
     );

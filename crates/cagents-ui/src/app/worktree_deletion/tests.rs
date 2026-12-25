@@ -418,12 +418,12 @@ fn a_lost_answer_is_settled_by_what_git_lists() {
 }
 
 /// A device from before reviews is asked the older question; this
-/// computer's own service has to be restarted instead.
+/// computer's own service has to be updated instead.
 #[test]
 fn a_service_from_before_reviews_is_asked_what_it_understands() {
     use crate::device_service::worktree_removal::CheckResult;
     let outdated = review_with(&subject(), |_| Ok(None), |_, _| panic!("not a device"));
-    assert_eq!(outdated, Answer::Refused(OUTDATED_SERVICE.into()));
+    assert_eq!(outdated, Answer::Refused(outdated_service()));
 
     let device = Subject {
         device_main: Some("/repo".into()),

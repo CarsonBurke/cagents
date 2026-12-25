@@ -253,10 +253,9 @@ fn confirmed(
 }
 
 fn too_old() -> api::Error {
-    unavailable(
-        "The cagents running in the background on the computer is too old to merge pull \
-         requests. Restart it, then try again.",
-    )
+    unavailable(&cagents::device_service::older_service_on_phone(
+        "The cagents running in the background on the computer is too old to merge pull requests.",
+    ))
 }
 
 /// It may or may not have been merged.

@@ -334,7 +334,7 @@ fn review_with(
         Ok(Some(_)) => Answer::unknown("cagents gave an unexpected answer"),
         Ok(None) => {
             let Some(main) = &subject.device_main else {
-                return Answer::Refused(OUTDATED_SERVICE.into());
+                return Answer::Refused(outdated_service());
             };
             let Some(name) = project_ui::device_worktree_name(main, &subject.path) else {
                 return Answer::Refused(project_ui::DEVICE_WORKTREE_OUTSIDE.into());
@@ -358,8 +358,9 @@ fn review_with(
     }
 }
 
-const OUTDATED_SERVICE: &str = "cagents' background service is older than this window and can't \
-     check what would be lost. Restart it, then try again.";
+fn outdated_service() -> String {
+    crate::device_service::selected_outdated("can't check what would be lost")
+}
 
 /// Deletes the worktree on the person's `consent`. Blocks.
 pub(super) fn delete(subject: &Subject, consent: &Consent) -> Result<Done, Failure> {
@@ -439,7 +440,7 @@ fn delete_reviewed(
         }),
         Ok(Some(Reply::Changed { reason })) => Err(Failure::reconfirm(reason)),
         Ok(Some(Reply::Reviewed(_))) => Err(Failure::retry("cagents gave an unexpected answer.")),
-        Ok(None) => Err(Failure::reconfirm(OUTDATED_SERVICE)),
+        Ok(None) => Err(Failure::reconfirm(outdated_service())),
         // A lost answer may follow a finished deletion.
         Err(WorktreeDeletionError::Unanswered(_)) if is_listed() == Ok(false) => Ok(Done {
             saved: Saved::from_review(review, None),

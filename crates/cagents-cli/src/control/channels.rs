@@ -165,7 +165,7 @@ pub(super) fn move_pane(
     let moved = client.move_pane(pane, to).map_err(|error| match error {
         ControlError::UnsupportedVersion { .. } => AppError::new(
             "unsupported",
-            "The running background service is older than this command and can't make a channel in another project. Restart cagents to update it, or move the pane with `--to CHANNEL`",
+            older_service("The running background service is older than this command and can't make a channel in another project. You can move the pane with `--to CHANNEL`."),
         ),
         error => refusal(error),
     })?;
@@ -307,7 +307,7 @@ pub(super) fn arrange(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
+                older_service("The running background service is older than this command."),
             )
         })?;
     let human = arranged_line(&arranged, kind, own, width);
@@ -384,7 +384,7 @@ pub(super) fn remove_agent_name(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
+                older_service("The running background service is older than this command."),
             )
         })?;
     let (command, which) = match target {
@@ -600,7 +600,7 @@ fn versioned_refusal(error: ControlError) -> AppError {
     match error {
         ControlError::UnsupportedVersion { .. } => AppError::new(
             "unsupported",
-            "The running background service is older than this command. Restart cagents to update it",
+            older_service("The running background service is older than this command."),
         ),
         error => refusal(error),
     }
@@ -2009,7 +2009,9 @@ mod tests {
         };
         assert_eq!(error.kind, "unsupported");
         assert!(
-            error.message.contains("Restart cagents"),
+            error
+                .message
+                .starts_with("The running background service is older than this command."),
             "{}",
             error.message
         );

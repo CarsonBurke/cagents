@@ -326,9 +326,10 @@ pub fn recreate_outdated(device: Option<&str>) -> String {
              `cagents device update {device}` and recreate it again, or make it on a new branch \
              below."
         ),
-        None => "This computer's cagents service is older than this window. Restart cagents \
-                 and recreate the worktree again, or make it on a new branch below."
-            .to_owned(),
+        None => format!(
+            "{} You can also make it on a new branch below.",
+            device_outdated(None, "can't recreate a worktree where it was")
+        ),
     }
 }
 
@@ -340,10 +341,65 @@ pub fn device_outdated(device: Option<&str>, cannot: &str) -> String {
         Some(device) => format!(
             "{device} runs an older cagents that {cannot}. Run `cagents device update {device}`."
         ),
-        None => format!(
-            "This computer's cagents service is older than this window and {cannot}. Restart \
-             cagents."
+        None => older_service(
+            None,
+            &format!("This computer's cagents service is older than this window and {cannot}."),
         ),
+    }
+}
+
+/// [`device_outdated`] of the service this process works with.
+pub fn selected_outdated(cannot: &str) -> String {
+    device_outdated(selected_name(), cannot)
+}
+
+fn selected_name() -> Option<&'static str> {
+    crate::device::selected().map(|device| device.name.as_str())
+}
+
+/// `state`, which says that the background service this process works with is
+/// older, and then what updates it.
+pub fn selected_older_service(state: &str) -> String {
+    older_service(selected_name(), state)
+}
+
+fn older_service(device: Option<&str>, state: &str) -> String {
+    match device {
+        Some(device) => format!("{state} Run `cagents device update {device}`."),
+        None => with_update(state, "in a terminal outside cagents"),
+    }
+}
+
+/// `state`, which says that this computer's background service is older, and
+/// then what updates it, for somebody who reads it on their phone.
+pub fn older_service_on_phone(state: &str) -> String {
+    with_update(state, "in a terminal on the computer, outside cagents")
+}
+
+/// Opening the windows again changes nothing: a service that answers is kept.
+fn with_update(state: &str, terminal: &str) -> String {
+    // The `cagents` a terminal finds isn't a development build, and has a
+    // service of its own.
+    if crate::instance::IS_DEVELOPMENT {
+        return state.to_owned();
+    }
+    // Views ask too, and this process stays where it was started from.
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let installed = *INSTALLED.get_or_init(crate::update::runs_from_installation);
+    // Only an installation on Linux can go on to one already installed.
+    let update = update_command(cfg!(target_os = "linux") && installed, terminal);
+    format!("{state} {update}")
+}
+
+fn update_command(upgrades: bool, terminal: &str) -> String {
+    if upgrades {
+        format!("Run `cagents daemon upgrade` {terminal} to update it.")
+    } else {
+        // It starts the service that belongs to the command.
+        format!(
+            "Run `cagents daemon restart` {terminal} to update it. It asks before it ends open \
+             chats and terminals."
+        )
     }
 }
 
@@ -2906,10 +2962,7 @@ pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
     .map_err(|error| Unanswered::Unreached(error.to_string()))?;
     match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
         Ok(Some(reply)) => Ok(reply),
-        Ok(None) => Err(Unanswered::Outdated(device_outdated(
-            crate::device::selected().map(|device| device.name.as_str()),
-            cannot,
-        ))),
+        Ok(None) => Err(Unanswered::Outdated(selected_outdated(cannot))),
         Err(crate::control::ControlError::Remote {
             code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
             message,

@@ -2482,3 +2482,30 @@ fn repository_reads_carry_the_shared_settings() {
     assert_eq!(settings(&bare), git_read::bare_repositories(&bare));
     assert_ne!(settings(&bare), git_read::NO_FOUND_BARE_REPOSITORY);
 }
+
+/// `daemon upgrade` works only in an installation on Linux; elsewhere the
+/// command's own service has to be started in place of the older one.
+#[test]
+fn an_older_service_is_updated_by_the_command_that_can() {
+    let terminal = "in a terminal outside cagents";
+    assert_eq!(
+        update_command(true, terminal),
+        "Run `cagents daemon upgrade` in a terminal outside cagents to update it."
+    );
+    assert_eq!(
+        update_command(false, terminal),
+        "Run `cagents daemon restart` in a terminal outside cagents to update it. It asks \
+         before it ends open chats and terminals."
+    );
+    assert_eq!(
+        older_service(Some("studio"), "It is older."),
+        "It is older. Run `cagents device update studio`."
+    );
+    // A test is a development build, for which no command is known.
+    assert_eq!(older_service(None, "It is older."), "It is older.");
+    assert_eq!(older_service_on_phone("It is older."), "It is older.");
+    assert_eq!(
+        device_outdated(None, "can't list branches"),
+        "This computer's cagents service is older than this window and can't list branches."
+    );
+}

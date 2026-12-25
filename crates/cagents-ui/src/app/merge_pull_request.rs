@@ -351,7 +351,6 @@ fn request(
 ) -> Task<Message> {
     const ACTIVITY: Activity = Activity::MergePullRequest;
     let context = work_ui::transport::Context::capture();
-    let device = crate::device::selected().map(|device| device.name.clone());
     let merges = matches!(request, Request::Merge(_));
     cosmic::task::future(async move {
         let reply = tokio::task::spawn_blocking(move || {
@@ -365,11 +364,8 @@ fn request(
             };
             reply
                 .map_err(|error| request_failure::message(error, ACTIVITY, context.is_scoped()))?
-                .ok_or_else(|| match device {
-                    Some(device) => format!(
-                        "The cagents on {device} is too old to merge pull requests. Update it, then try again."
-                    ),
-                    None => "The cagents running in the background is too old to merge pull requests. Restart it, then try again.".to_owned(),
+                .ok_or_else(|| {
+                    crate::device_service::selected_outdated("can't merge pull requests")
                 })
         })
         .await

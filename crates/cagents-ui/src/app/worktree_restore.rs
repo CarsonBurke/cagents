@@ -49,7 +49,7 @@ fn restore_each(
                     project: deleted.repository.clone(),
                     snapshot: snapshot.clone(),
                 })
-                .and_then(|restored| restored.ok_or_else(|| Unrestored::Refused(OUTDATED.into()))),
+                .and_then(|restored| restored.ok_or_else(|| Unrestored::Refused(outdated()))),
                 None => Err(Unrestored::Refused(
                     "The name of its snapshot was lost with the connection".into(),
                 )),
@@ -59,8 +59,9 @@ fn restore_each(
         .collect()
 }
 
-const OUTDATED: &str = "cagents' background service is older than this window. Restart it, then \
-     try again";
+fn outdated() -> String {
+    crate::device_service::selected_outdated("can't restore worktrees")
+}
 
 fn named(deleted: &[Deleted]) -> String {
     match deleted {

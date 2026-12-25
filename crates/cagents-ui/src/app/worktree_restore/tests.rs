@@ -85,7 +85,7 @@ fn each_snapshot_is_asked_for_by_name_and_one_refusal_stops_no_other() {
     assert_eq!(results[0], Err(refused()));
     assert_eq!(results[1], Ok(restored(None)));
     assert!(results[2].is_err());
-    assert_eq!(results[3], Err(Unrestored::Refused(OUTDATED.into())));
+    assert_eq!(results[3], Err(Unrestored::Refused(outdated())));
 }
 
 /// Pressed once it runs once; a refusal leaves the way to try again.
