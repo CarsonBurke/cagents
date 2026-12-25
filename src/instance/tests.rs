@@ -2802,6 +2802,46 @@ fn activation_socket_focuses_a_running_listener() {
 
 #[cfg(feature = "ui")]
 #[test]
+fn a_launch_raises_the_reconnect_screen_until_it_has_closed() {
+    let runtime = tempdir().unwrap();
+    let runtime = runtime.path();
+    let slot = "device-build-host-primary";
+    let raise = |patience| raise_device_reconnect_in(runtime, slot, patience);
+    assert!(!raise(Duration::ZERO), "no screen shows");
+
+    let hold = || {
+        owned_lock(
+            &runtime.join(device_reconnect_lock_name(slot)),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap()
+    };
+    let screen = hold();
+    // An older version's screen takes no activation, but still shows.
+    assert!(raise(Duration::ZERO));
+
+    let (sender, receiver) = async_channel::unbounded();
+    let socket = device_reconnect_socket_name(slot);
+    let listener = UiActivationListener::bind_named(runtime, socket, sender).unwrap();
+    assert!(raise(Duration::ZERO));
+    assert!(receiver.try_recv().is_ok(), "the screen heard it");
+    // It is no window: nothing that looks for one finds it.
+    assert!(running_window_slots(runtime).unwrap().is_empty());
+    assert!(!activate_window_in(runtime, slot).unwrap());
+
+    // One that is closing refuses, and the launch then opens the window.
+    receiver.close();
+    let closing = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(listener);
+        drop(screen);
+    });
+    assert!(!raise(Duration::from_secs(30)));
+    closing.join().unwrap();
+}
+
+#[cfg(feature = "ui")]
+#[test]
 fn activation_is_not_acknowledged_once_the_window_stops_listening() {
     let runtime = tempdir().unwrap();
     let (sender, receiver) = async_channel::unbounded::<UiActivation>();

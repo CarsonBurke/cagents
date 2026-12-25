@@ -119,6 +119,18 @@ pub struct Startup {
     pub(super) pull_request_memory: pull_request_ui::PullRequestMemory,
 }
 
+impl Startup {
+    /// Says that this window may belong on a device, which couldn't be told
+    /// or used for `cause`. Choosing the device also repairs the record.
+    pub fn report_unread_placement(&mut self, cause: &str) {
+        self.bootstrap.status.push(StartupFailure {
+            headline: "Couldn't reopen this window on its device, so it opened on this computer. Your work on the device isn't affected. To go back to it, choose the device in the device menu at the bottom right.",
+            cause: cause.to_owned(),
+            key: None,
+        });
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct PullRequestDescription(pub(super) iced::widget::text_editor::Content);
 

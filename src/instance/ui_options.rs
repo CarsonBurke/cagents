@@ -33,6 +33,8 @@ pub struct Options<'a> {
     pub restore_policy: WindowRestorePolicy,
     /// See [`super::CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT`].
     pub caller_reports_startup_failure: bool,
+    /// See [`super::UNREAD_PLACEMENT_ARGUMENT`].
+    pub unread_placement: Option<&'a str>,
 }
 
 /// `Ok(None)` means the request was answered without opening a window, which
@@ -50,6 +52,7 @@ pub fn parse<'a>(
         device_window_scoped: false,
         restore_policy: WindowRestorePolicy::Ordinary,
         caller_reports_startup_failure: false,
+        unread_placement: None,
     };
     while let Some(argument) = arguments.next() {
         match argument {
@@ -65,6 +68,9 @@ pub fn parse<'a>(
             "--device-window-scoped" => options.device_window_scoped = true,
             super::CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT => {
                 options.caller_reports_startup_failure = true;
+            }
+            super::UNREAD_PLACEMENT_ARGUMENT => {
+                options.unread_placement = Some(arguments.next().ok_or("missing placement error")?);
             }
             "--window" => options.slot = Some(arguments.next().ok_or("missing window name")?),
             "--from-window" => {
@@ -130,6 +136,7 @@ mod restore_policy_tests {
         assert!(options.caller_reports_startup_failure);
         assert_eq!(options.device, Some("rr"));
         assert_eq!(options.expected_device, None);
+        assert_eq!(options.unread_placement, None);
     }
 
     #[test]
@@ -143,5 +150,19 @@ mod restore_policy_tests {
             let arguments: Vec<_> = wrong.iter().map(|&word| word.to_owned()).collect();
             assert!(super::parse(&arguments).is_err());
         }
+    }
+
+    #[test]
+    fn a_window_hears_why_it_did_not_open_on_its_device() {
+        let arguments = [
+            super::super::UNREAD_PLACEMENT_ARGUMENT,
+            "window-devices.json: not JSON",
+        ]
+        .map(str::to_owned);
+        let options = super::parse(&arguments).unwrap().unwrap();
+        assert_eq!(
+            options.unread_placement,
+            Some("window-devices.json: not JSON")
+        );
     }
 }
