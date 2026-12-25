@@ -7,9 +7,7 @@ pub(super) fn drive_terminal_review(
     yes: bool,
     policy: impact::Policy,
 ) -> Result<UpdateJob, UpdateError> {
-    let mut terminal = NativeTerminalReview {
-        progress: progress::TerminalChanges::watch().ok(),
-    };
+    let mut terminal = NativeTerminalReview::new(false);
     drive_terminal_review_with(initial, yes, policy, &mut terminal)
 }
 
@@ -42,6 +40,17 @@ pub(super) trait TerminalReview: Write {
 
 pub(super) struct NativeTerminalReview {
     progress: Option<progress::TerminalChanges>,
+    silent: bool,
+}
+
+impl NativeTerminalReview {
+    /// `silent` writes nothing, for a command whose output a program reads.
+    pub(super) fn new(silent: bool) -> Self {
+        Self {
+            progress: progress::TerminalChanges::watch().ok(),
+            silent,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -65,6 +74,9 @@ pub(super) fn same_terminal_prompt(shown: &UpdateJob, current: &UpdateJob) -> bo
 }
 impl Write for NativeTerminalReview {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.silent {
+            return Ok(bytes.len());
+        }
         io::stderr().lock().write(bytes)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -165,8 +177,11 @@ impl TerminalReview for NativeTerminalReview {
             return Ok(());
         }
         let state = running_installation()?.state_dir()?;
+        let silent = self.silent;
         let mut report = |message: &str| {
-            let _ = writeln!(io::stderr().lock(), "{message}");
+            if !silent {
+                let _ = writeln!(io::stderr().lock(), "{message}");
+            }
         };
         let launch = crate::install_guard::ReadyLaunch::Terminal(&mut report);
         let result = ready_plan::resume_verified_preselection(&state, job, launch);

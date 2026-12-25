@@ -75,15 +75,21 @@ pub fn start(version: Option<&str>) -> Result<Option<UpdateJob>, UpdateError> {
 }
 
 /// Runs the job that `start` starts, here or in the background service, to its
-/// end. Any other answer is the caller's.
-pub fn run<E: From<UpdateError>>(start: impl FnOnce() -> Result<Answer, E>) -> Result<Answer, E> {
+/// end. Any other answer is the caller's. `silent` keeps standard error empty.
+pub fn run<E: From<UpdateError>>(
+    silent: bool,
+    start: impl FnOnce() -> Result<Answer, E>,
+) -> Result<Answer, E> {
     let _interrupt = cancellation::Interrupt::install().map_err(UpdateError::from)?;
     let job = match start()? {
         Answer::Started(job) => *job,
         answer => return Ok(answer),
     };
-    eprintln!("Updating to cagents {}", job.version);
-    let ended = drive_terminal_review(job, true, impact::Policy::Interrupt)?;
+    if !silent {
+        eprintln!("Updating to cagents {}", job.version);
+    }
+    let mut terminal = NativeTerminalReview::new(silent);
+    let ended = drive_terminal_review_with(job, true, impact::Policy::Interrupt, &mut terminal)?;
     Ok(Answer::Started(Box::new(ended)))
 }
 
@@ -104,14 +110,26 @@ fn joins(job: &UpdateJob, version: Option<&str>) -> bool {
     !job.phase.is_terminal() && version.is_none_or(|version| version == job.version)
 }
 
+/// Whether this command comes from a version that was installed beside the
+/// served one, to be switched to by this command. No service knows of it.
+pub fn brings_its_version() -> Result<bool, UpdateError> {
+    match own_installation()? {
+        Some(layout) => installed_beside(&layout, &served_version_root(&layout)?),
+        None => Ok(false),
+    }
+}
+
+/// Only an installation on Linux goes on to a version that is already
+/// installed.
+fn own_installation() -> Result<Option<InstallLayout>, UpdateError> {
+    let layout = locate(&crate::process::current_executable()?).ok();
+    Ok(layout.filter(|_| cfg!(target_os = "linux")))
+}
+
 /// Whether the installation serves a version that its background service
 /// doesn't run yet, and `version` doesn't ask for another one.
 fn installed_waits(version: Option<&str>) -> Result<bool, UpdateError> {
-    // Only an installation on Linux goes on to one that is already installed.
-    let Some(layout) = locate(&crate::process::current_executable()?)
-        .ok()
-        .filter(|_| cfg!(target_os = "linux"))
-    else {
+    let Some(layout) = own_installation()? else {
         return Ok(false);
     };
     let served = served_version_root(&layout)?;
@@ -123,7 +141,22 @@ fn installed_waits(version: Option<&str>) -> Result<bool, UpdateError> {
     }
     // A build installed for its own command to switch to isn't served yet.
     Ok(candidate != served
-        || installed_daemon_owner(&layout)?.is_some_and(|owner| owner.version_root != served))
+        || installed_daemon_owner(&layout)?.is_some_and(|owner| {
+            owner.version_root != served && !is_newer(&owner.version_root, &served)
+        }))
+}
+
+/// Whether the service of the version in `running` went ahead of `served`: a
+/// new version is served only once it has proven itself. One that can't be
+/// compared didn't.
+fn is_newer(running: &Path, served: &Path) -> bool {
+    let version = |root: &Path| {
+        let (_, tree) = crate::install::Install::of(&root.join("bin/cagentsd")).ok()?;
+        installed_version(tree.version()).ok()
+    };
+    version(running)
+        .zip(version(served))
+        .is_some_and(|(running, served)| running > served)
 }
 
 fn unmanaged(error: UpdateError) -> UpdateError {
@@ -133,6 +166,7 @@ fn unmanaged(error: UpdateError) -> UpdateError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn job(phase: UpdatePhase) -> UpdateJob {
         UpdateJob {
@@ -160,6 +194,33 @@ mod tests {
             Answer::of(Err(invalid("the disk is full"))),
             Answer::Failed("the disk is full".into())
         );
+    }
+
+    #[test]
+    fn a_service_that_is_ahead_of_the_served_version_does_not_wait_for_it() {
+        let root = tempfile::tempdir().unwrap();
+        let private = fs::Permissions::from_mode(0o755);
+        fs::write(
+            root.path().join(".cagents-install-root"),
+            "cagents install root",
+        )
+        .unwrap();
+        let versions = root.path().join("versions");
+        let trees = ["0.2.9", "0.2.10", "0.2.10+local.abc", "elsewhere"].map(|version| {
+            let tree = versions.join(version);
+            fs::create_dir_all(tree.join("bin")).unwrap();
+            fs::write(tree.join("bin/cagentsd"), "").unwrap();
+            tree
+        });
+        fs::set_permissions(root.path(), private.clone()).unwrap();
+        fs::set_permissions(&versions, private).unwrap();
+        let [old, new, rebuilt, unknown] = &trees;
+        assert!(is_newer(new, old));
+        assert!(!is_newer(old, new));
+        // Which of two builds of a version came later doesn't show.
+        assert!(!is_newer(rebuilt, new));
+        assert!(!is_newer(unknown, old));
+        assert!(!is_newer(new, unknown));
     }
 
     #[test]

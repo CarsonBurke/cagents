@@ -1107,17 +1107,24 @@ fn installed_terminal_candidate(
     caller: &InstallLayout,
     served: &Path,
 ) -> Result<PathBuf, UpdateError> {
-    if caller.version_root != served {
-        match fs::symlink_metadata(caller.version_root.join(installed::LOCAL_STAGE_MARKER)) {
-            Ok(_) => {
-                installed::Selection::capture(caller)?;
-                return Ok(caller.version_root.clone());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error.into()),
-        }
+    if installed_beside(caller, served)? {
+        installed::Selection::capture(caller)?;
+        return Ok(caller.version_root.clone());
     }
     Ok(served.to_owned())
+}
+
+/// Whether `caller` was installed beside the `served` version for its own
+/// command to switch to.
+fn installed_beside(caller: &InstallLayout, served: &Path) -> Result<bool, UpdateError> {
+    if caller.version_root == served {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(caller.version_root.join(installed::LOCAL_STAGE_MARKER)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) fn macos_device_release(version: &str) -> Result<(String, String), UpdateError> {
