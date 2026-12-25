@@ -56,7 +56,10 @@ leaves it unanswered, as Codex does while it reads a long conversation.
 With CODEX_HOME/fixture-adopted-idle present, the first attachment sees an
 active turn in history. The server then reports idle without a turn receipt.
 With CODEX_HOME/fixture-user-items present, each prompt and steer is reported
-as a userMessage item of its turn, as Codex reports them.
+as a userMessage item of its turn, as Codex reports them. With
+CODEX_HOME/fixture-unread-steers also present, a steer is accepted but not
+reported, as Codex takes one in only after the step under way; a turn stopped
+meanwhile never has it.
 With CODEX_HOME/fixture-rate-limits-update.json present, a normal turn also
 reports its contents as the params of an account/rateLimits/updated event.
 With CODEX_HOME/fixture-signed-out present, the home's login is revoked: its
@@ -79,6 +82,7 @@ agent mid-task, such as a test run still going.
 CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
 "sandbox" a started or resumed thread reports, such as on-request with
 {"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
+A choice made since with thread/settings/update is reported instead of either.
 Optional "tokenUsage" publishes the turn's prompt and context counts in the
 app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
@@ -307,6 +311,15 @@ def echoes(codex_home):
     return (Path(codex_home) / "fixture-user-items").is_file()
 
 
+def user_message(params):
+    """What a prompt or steer carries as Codex records it: under the ID its
+    sender gave it, if any."""
+    message = {"type": "userMessage", "content": params.get("input", [])}
+    if "clientUserMessageId" in params:
+        message["clientId"] = params["clientUserMessageId"]
+    return message
+
+
 def rollout(codex_home, thread):
     """The rollout Codex keeps for `thread` under this home, if any."""
     sessions = Path(codex_home) / "sessions"
@@ -480,6 +493,8 @@ class Scenario:
         self.prompts = {}
         self.model = "fixture-mini"
         self.reasoning = None
+        # The approval policy and sandbox chosen for the thread, once any is.
+        self.permissions = {}
         self.name = "Offline tool rows"
         self.never_confirm_interrupt = os.environ.get("CAGENTS_TOOL_ROWS_NEVER_CONFIRM_INTERRUPT") == "1"
         self.never_confirm_close = os.environ.get("CAGENTS_TOOL_ROWS_NEVER_CONFIRM_CLOSE") == "1"
@@ -513,6 +528,7 @@ class Scenario:
                                   "latest": self.latest, "child_latest": self.child_latest,
                                   "child_turns": self.child_turns, "earlier": self.earlier,
                                   "model": self.model, "reasoning": self.reasoning,
+                                  "permissions": self.permissions,
                                   "goal": self.goal, "goal_turns": self.goal_turns,
                                   "interrupting": sorted(self.interrupting)})
 
@@ -532,6 +548,7 @@ class Scenario:
         self.earlier = copy.deepcopy(state.get("earlier", []))
         self.model = state.get("model", "fixture-mini")
         self.reasoning = state.get("reasoning")
+        self.permissions = copy.deepcopy(state.get("permissions", {}))
         self.goal = copy.deepcopy(state.get("goal"))
         self.goal_turns, self.goal_turn = state.get("goal_turns", 0), None
         self.interrupting = set(map(tuple, state.get("interrupting", ())))
@@ -781,7 +798,7 @@ class Scenario:
         history, self.history = self.history, []
         replayed = [notify("item/completed", turnId=turn, item=item) for item in history]
         # The prompt itself, as Codex reports it at the start of its turn.
-        echoed = [] if user is None else [{"id": f"{turn}-user", "type": "userMessage", "content": user}]
+        echoed = [] if user is None else [{"id": f"{turn}-user", **user}]
         settled = [*history, *echoed, *(end for _, end in pairs)]
         finished = {"id": turn, "status": "completed", "items": settled}
         answer = {"id": "answer", "type": "agentMessage",
@@ -818,7 +835,7 @@ class Scenario:
         and the items still running, held for the script's seconds."""
         running = script["running"]
         history, self.history = self.history, []
-        echoed = [] if user is None else [{"id": f"{turn}-user", "type": "userMessage", "content": user}]
+        echoed = [] if user is None else [{"id": f"{turn}-user", **user}]
         done = [*history, *echoed, *script["items"]]
         live = [{**item, "status": "inProgress"} for item in running["items"]]
         settled = [{**item, "status": "completed"} for item in running["items"]]
@@ -856,7 +873,7 @@ class Scenario:
         def completed(id, items):
             return {**started(id), "items": items, "itemsView": "full", "status": "completed",
                     "completedAt": now // 1000, "durationMs": 0}
-        echoed = [] if user is None else [{"id": f"{turn}-user", "type": "userMessage", "content": user}]
+        echoed = [] if user is None else [{"id": f"{turn}-user", **user}]
         frames = [notify("turn/started", turn=started(turn)),
                   *(notify("item/completed", turnId=turn, item=item) for item in echoed)]
         spawns, reports, completions = [], [], []
@@ -1057,6 +1074,7 @@ class Scenario:
                 self.model = params.get("model") or self.config(codex_home).get("model") \
                     or default["model"]
                 self.reasoning = params.get("config", {}).get("model_reasoning_effort")
+                self.permissions = {}
             result = {"thread": self.metadata(thread), "model": self.model,
                       "reasoningEffort": self.reasoning,
                       "approvalPolicy": "on-request", "sandbox": {"type": "readOnly"},
@@ -1073,6 +1091,7 @@ class Scenario:
                 chosen = json.loads(permissions.read_text())
                 result["approvalPolicy"] = chosen["approvalPolicy"]
                 result["sandbox"] = chosen["sandbox"]
+            result.update(copy.deepcopy(self.permissions))
             resume_audit = Path(codex_home) / "fixture-resume-audit"
             if method == "thread/resume" and resume_audit.is_file():
                 with open_fixture_write("CODEX_HOME", resume_audit, "a") as audit:
@@ -1088,6 +1107,15 @@ class Scenario:
         elif method == "thread/settings/update" and params.keys() == {"threadId", "model", "effort"}:
             self.model, self.reasoning = params["model"], params["effort"]
             result = {}
+        elif method == "thread/settings/update" \
+                and params.keys() == {"threadId", "approvalPolicy", "sandboxPolicy"}:
+            self.permissions = {"approvalPolicy": params["approvalPolicy"],
+                                "sandbox": params["sandboxPolicy"]}
+            result = {}
+            after = [{"method": "thread/settings/updated", "params": {
+                "threadId": params["threadId"], "threadSettings": {
+                    "approvalPolicy": params["approvalPolicy"], "sandboxPolicy": params["sandboxPolicy"],
+                    "model": self.model, "effort": self.reasoning}}}]
         elif method == "thread/goal/get" and idle_goal.is_file():
             if params.get("threadId") != self.thread:
                 return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]
@@ -1225,7 +1253,7 @@ class Scenario:
                     self._advance(child)
                 return [{"id": identifier, "result": result},
                         *self.v2_notifications(turn, pause=pause,
-                                               user=params.get("input") if echoes(codex_home) else None)]
+                                               user=user_message(params) if echoes(codex_home) else None)]
             form = elicitation(codex_home)
             if form is not None:
                 self.asking = (f"{turn}-elicitation", turn)
@@ -1248,7 +1276,7 @@ class Scenario:
             after = self.notifications(turn, starts_child, pause=pause, web_rows=web_rows,
                                        diagnostics=diagnostics, plan=plan,
                                        unnamed_child=(Path(codex_home) / "fixture-unnamed-child").is_file(),
-                                       user=params.get("input") if echoes(codex_home) else None,
+                                       user=user_message(params) if echoes(codex_home) else None,
                                        script=script)
             if script and "tokenUsage" in script:
                 after.insert(1, {"method": "thread/tokenUsage/updated", "params": {
@@ -1279,11 +1307,10 @@ class Scenario:
                     or params.get("expectedTurnId") != latest["id"]):
                 return [{"id": identifier, "error": {"code": -32602, "message": "No matching active fixture turn"}}]
             result = {"turnId": latest["id"]}
-            if echoes(codex_home):
+            if echoes(codex_home) and not (Path(codex_home) / "fixture-unread-steers").is_file():
                 after = [{"method": "item/completed", "params": {
                     "threadId": self.thread, "turnId": latest["id"],
-                    "item": {"id": f"{latest['id']}-steer-{uuid.uuid4()}", "type": "userMessage",
-                             "content": params.get("input", [])}}}]
+                    "item": {"id": f"{latest['id']}-steer-{uuid.uuid4()}", **user_message(params)}}}]
         elif method == "turn/interrupt":
             thread = params.get("threadId")
             if thread not in self._threads():

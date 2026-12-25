@@ -264,6 +264,8 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
         Format::Codex if value["type"] == "event_msg" => {
             let kind = match value["payload"]["type"].as_str()? {
                 "task_started" => return Some(Boundary::Started),
+                // Codex ends a turn that failed the same way, with what failed it.
+                "task_complete" if value["payload"]["error"].is_object() => Kind::Failed,
                 "task_complete" => Kind::Succeeded,
                 "turn_aborted" => Kind::Cancelled,
                 _ => return None,
@@ -442,6 +444,13 @@ mod tests {
         let cancelled = tails.read(&file, Format::Codex).unwrap().unwrap();
         assert_eq!(cancelled.kind, Kind::Cancelled);
         assert_ne!(first.key, cancelled.key);
+        writeln!(
+            file,
+            r#"{{"type":"event_msg","payload":{{"type":"task_complete","error":{{"message":"stream disconnected"}}}}}}"#
+        )
+        .unwrap();
+        let failed = tails.read(&file, Format::Codex).unwrap().unwrap();
+        assert_eq!(failed.kind, Kind::Failed);
         // Restart is another census baseline, never replay of old backlog.
         assert!(
             Tails::default()
