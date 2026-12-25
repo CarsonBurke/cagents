@@ -4,7 +4,7 @@
 //! beside files it tracks nor a submodule: they go with all that is in them,
 //! and Git reports success.
 
-use crate::stash::repository_in_the_way;
+use crate::stash::{listed_submodules, repository_in_the_way};
 use cagents::repository::{
     CancellationToken, MutationFailure, MutationOutcome, Oid, OperationKind, ProcessExecutor,
     RepoPath, RepositoryError, RepositoryService, ValidationError, git_read::NO_SIGNATURES,
@@ -56,7 +56,8 @@ pub(crate) fn written(listed: &[u8]) -> impl Iterator<Item = Written> {
 }
 
 /// A refusal of `doing` where one of `files` would take the place of a folder
-/// that has a repository in it. Only such a folder is looked through.
+/// with a repository in it, or with files in a submodule that isn't checked
+/// out. Only such a folder is looked through.
 pub(crate) fn refusal<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
@@ -64,6 +65,7 @@ pub(crate) fn refusal<E: ProcessExecutor>(
     files: &[Written],
     cancellation: &CancellationToken,
 ) -> Result<Option<MutationOutcome>, RepositoryError> {
+    let mut folders = Vec::new();
     // Git leaves a folder as it is when a submodule takes its place.
     for file in files.iter().filter(|file| !file.submodule) {
         let folder = worktree.join(file.path.as_path());
@@ -73,6 +75,7 @@ pub(crate) fn refusal<E: ProcessExecutor>(
         {
             continue;
         }
+        folders.push(file.path.as_path());
         let Some(nested) =
             repository_within(&folder).map_err(|error| ValidationError::Io(error.to_string()))?
         else {
@@ -103,6 +106,29 @@ pub(crate) fn refusal<E: ProcessExecutor>(
         return Ok(Some(MutationOutcome::NotApplied {
             failure: MutationFailure::Rejected { reason },
         }));
+    }
+    for some in folders.chunks(64) {
+        let tracked = repository.run_checked(
+            &repository
+                .git_literal_read(worktree, ["ls-files", "--stage", "-z", "--"])
+                .args(some.iter().map(|folder| folder.as_os_str())),
+            cancellation,
+        )?;
+        let filled = listed_submodules(&tracked.stdout).find(|submodule| {
+            worktree
+                .join(submodule.as_path())
+                .read_dir()
+                .is_ok_and(|mut inside| inside.next().is_some())
+        });
+        if let Some(submodule) = filled {
+            return Ok(Some(MutationOutcome::NotApplied {
+                failure: MutationFailure::Rejected {
+                    reason: format!(
+                        "{doing} could delete the files in {submodule}, which Git doesn't track. Move them away first."
+                    ),
+                },
+            }));
+        }
     }
     Ok(None)
 }

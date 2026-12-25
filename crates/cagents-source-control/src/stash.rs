@@ -126,7 +126,7 @@ fn submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
 }
 
 /// The submodules in what `ls-files --stage -z` or `ls-tree -z` lists.
-fn listed_submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
+pub(crate) fn listed_submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
     listed
         .split(|byte| *byte == 0)
         .filter_map(|entry| entry.strip_prefix(b"160000 "))

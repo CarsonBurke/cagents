@@ -766,3 +766,53 @@ fn a_pull_that_keeps_the_folder_of_a_repository_goes_through() {
         assert!(fixture.work.join("lib/.git").exists());
     }
 }
+
+/// Git shows nothing of what is in the folder of a submodule that isn't
+/// checked out.
+#[test]
+fn a_pull_does_not_delete_files_in_a_submodule_that_is_not_checked_out() {
+    for how in [PullHow::FastForward, PullHow::Merge, PullHow::Rebase] {
+        for submodule in ["lib", "lib/inner"] {
+            let fixture = Fixture::new();
+            nest(&fixture.source.join(submodule));
+            git(&fixture.source, &["add", submodule]);
+            git(&fixture.source, &["commit", "--quiet", "-m", "submodule"]);
+            git(&fixture.source, &["push"]);
+            assert!(matches!(
+                fixture.pull(PullHow::FastForward),
+                MutationOutcome::Applied { .. }
+            ));
+            if how != PullHow::FastForward {
+                commit(&fixture.work, "ours", "ours\n");
+            }
+            let mine = fixture.work.join(submodule).join("mine");
+            std::fs::write(&mine, "mine\n").unwrap();
+            git(&fixture.source, &["rm", "--quiet", "-r", "--cached", "lib"]);
+            std::fs::remove_dir_all(fixture.source.join("lib")).unwrap();
+            fixture.advance("lib", "a file\n");
+
+            let before = fixture.subjects();
+            let outcome = fixture.pull(how);
+            let MutationOutcome::NotApplied {
+                failure: MutationFailure::Rejected { reason },
+            } = outcome
+            else {
+                panic!("{how:?} {submodule}: {outcome:?}");
+            };
+            assert!(
+                reason.contains(&format!("could delete the files in {submodule}, ")),
+                "{reason}"
+            );
+            assert_eq!(fixture.subjects(), before);
+            assert_eq!(fixture.operation(), None);
+
+            std::fs::rename(&mine, fixture.work.with_file_name("moved")).unwrap();
+            let outcome = fixture.pull(how);
+            assert!(
+                matches!(outcome, MutationOutcome::Applied { .. }),
+                "{how:?} {submodule}: {outcome:?}"
+            );
+            assert!(fixture.work.join("lib").is_file());
+        }
+    }
+}
