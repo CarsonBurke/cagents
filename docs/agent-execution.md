@@ -275,8 +275,9 @@ These runs don't go on by themselves:
 - one whose prompt may never have reached the provider
 - one you had asked to stop
 - one of an agent you took over by writing to it
-- one of an automation that was removed or changed since, or paused if its
-  schedule or an event started the run
+- one of an automation that was paused, changed or removed since. It ends at once
+  and says which. One you started while the automation was paused goes on, also
+  when you resume it
 
 After a restart they go on one after another, a few seconds apart, so that a
 computer that has just started doesn't open every conversation at once.
@@ -328,7 +329,7 @@ With `--json`, `error.details` has `running`, `limit`, `retryable: true`, `yours
 
 `cagents agent close --interrupted` closes every open agent of yours whose interruption still needs acknowledgment, freeing its slot.
 
-An automation's run waits in its own way. Its firing stays queued without a run and gives the counts in its details. It remains the automation's active firing, so later occurrences are skipped as overlapping and only the automation's name can be edited while it waits. The scheduler starts the run when another run's end frees a slot. It also asks after 2 seconds, doubling the delay up to a minute, which covers a slot freed another way, such as a raised limit. `cagents automation cancel` ends the wait. Pausing or resuming the automation, or closing its project, skips the firing.
+An automation's run waits in its own way. Its firing stays queued without a run and gives the counts in its details. It remains the automation's active firing, so later occurrences are skipped as overlapping and only the automation's name can be edited while it waits. The scheduler starts the run when another run's end frees a slot. It also asks after 2 seconds, doubling the delay up to a minute, which covers a slot freed another way, such as a raised limit. `cagents automation cancel` ends the wait. Pausing the automation, or closing its project, skips the firing, and resuming the automation doesn't bring it back. A firing you requested while the automation was paused keeps waiting, also when you resume it.
 
 Nobody needs to set the limit. To have another, write `total = 64`, from 1 to 256, in `agent-concurrency.toml` in the configuration directory. The daemon reads the file again at its next submission after it changes. Deleting the file returns to the limit chosen for the computer. The daemon applies that at a submission at least 2 seconds after the first one that found the file gone, since an editor that replaces the file leaves it missing for a moment. If the file is invalid, unreadable or empty, as while an editor rewrites it, the last valid limit stays in effect, or 32 if the daemon started with the file like that, and it logs a warning. As with the other configuration files, the daemon does not follow a symbolic link in its path. Earlier versions also limited each caller; a `per_caller` left in the file is ignored.
 

@@ -111,14 +111,12 @@ impl State {
         {
             reasons.push(crate::design::body(skip.why()).into());
         }
-        let diagnostic = firing.note();
-        reasons.extend(diagnostic.map(&reason));
+        reasons.extend(firing.note().map(&reason));
         // What else its agent's process reported.
         reasons.extend(
             run.run
                 .as_ref()
-                .and_then(|run| run.result.diagnostic.as_deref())
-                .filter(|other| diagnostic != Some(*other))
+                .and_then(|run| firing.also_reported(&run.result))
                 .map(&reason),
         );
         if firing.release_pending {

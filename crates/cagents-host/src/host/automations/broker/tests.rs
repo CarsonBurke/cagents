@@ -1806,6 +1806,49 @@ fn an_automation_starts_a_new_chat_when_its_last_one_cannot_be_opened_again() {
     agent_execution::reconcile_agent_run(&fixture.host, &third, true).unwrap();
 }
 
+/// Why a chat can't be let go of is for the log: the person is told what to do.
+#[test]
+fn an_automation_whose_chat_cannot_be_closed_says_what_to_do() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_whose_chat_cannot_be_closed_says_what_to_do",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let mut run = fixture.succeed(200);
+    fixture.end_provider(run.agent);
+    // As if its provider had ended in the middle of the run.
+    run.state = crate::agent_execution::State::Failed;
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "UPDATE agent_runs SET state='failed',record=?2 WHERE id=?1",
+            [run.id.to_string(), serde_json::to_string(&run).unwrap()],
+        )
+        .unwrap();
+    let firing = fixture.firing(run.id);
+    assert!(firing.release_pending, "{firing:?}");
+    let now = service::now().unwrap() + 10_000;
+    soon("the automation being paused", || {
+        fixture
+            .handle
+            .release_run(&fixture.host, &firing, now)
+            .unwrap();
+        !fixture.saved().enabled
+    });
+    assert_eq!(
+        fixture.saved().blocked.as_deref(),
+        Some(
+            "The run ended, but its chat can't be used again as it is. End the chat, then enable the automation again."
+        )
+    );
+}
+
 /// A provider stopped only for now, to be started again in the same chat, has
 /// not ended: the automation goes on in that chat.
 #[test]
