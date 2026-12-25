@@ -646,6 +646,32 @@ fn managed(provider: Provider, email: &str) -> Registered {
 }
 
 #[test]
+fn what_a_later_version_adds_survives_a_change_by_this_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::at(directory.path().join("config"));
+    let registered = |email| {
+        let account = managed(Provider::Claude, email);
+        store
+            .update(|registry| registry.register(account, &[]).unwrap())
+            .unwrap();
+    };
+    registered("one@example.com");
+    let saved = fs::read_to_string(store.path()).unwrap();
+    fs::write(
+        store.path(),
+        format!("paused = [\"claude\"]\n{saved}\n[turns]\nclaude = 3\n"),
+    )
+    .unwrap();
+
+    registered("two@example.com");
+
+    let saved: toml::Table = fs::read_to_string(store.path()).unwrap().parse().unwrap();
+    assert_eq!(saved["account"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["paused"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["turns"]["claude"].as_integer(), Some(3));
+}
+
+#[test]
 fn a_registry_round_trips_through_a_private_file() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::at(directory.path().join("config"));

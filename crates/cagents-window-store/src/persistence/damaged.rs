@@ -10,16 +10,6 @@ use rusqlite::types::{Value, ValueRef};
 use super::*;
 use crate::damaged_database;
 
-/// Whether SQLite found the file itself damaged, rather than something wrong
-/// with what is stored in it.
-pub(crate) fn is_damaged(error: &StoreError) -> bool {
-    match error {
-        StoreError::Card { error, .. } => is_damaged(error),
-        StoreError::Sqlite(error) => damaged_database::is_damage(error),
-        _ => false,
-    }
-}
-
 impl StateStore {
     /// Has the next start of this window [look for damage](damaged_database::noted). One
     /// that reads only sound pages would find none itself, and a save would

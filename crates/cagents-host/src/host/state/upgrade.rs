@@ -2569,6 +2569,20 @@ pub(super) fn restore_upgrade_checkpoint(
                     true
                 })
             };
+            // One agent that may not start is its own trouble. Asked here, as
+            // the start below would fail everybody's return.
+            if !paired
+                && let Err(error) = super::super::agent_execution::holds::admit_terminal(
+                    host,
+                    &session,
+                    execution.as_ref().unwrap_or(&session.launch),
+                )
+            {
+                tracing::warn!(terminal = %session.id, error = %error.message,
+                    "not restarting an agent's terminal after the upgrade; its pane reopens from its saved record");
+                lost_terminals = true;
+                continue;
+            }
             let previous = checkpoint_relaunch_history(
                 host,
                 &terminal.source,

@@ -728,6 +728,61 @@ fn booted_at() -> Option<u64> {
 
 pub(super) const FILE_NAME: &str = "chats.sqlite3";
 
+/// Opens the copy at `path` and reads what a start does.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    store.load(now())?;
+    store.load_halted()?;
+    store.load_latest(now())?;
+    Ok(())
+}
+
+/// Writes to the copy at `path` as the record's writer does.
+pub(super) fn try_writing(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    let sessions = [TerminalId::new(), TerminalId::new()];
+    let now = now();
+    for (working, who) in [(true, Who::Person), (false, Who::Owner)] {
+        let entry = Entry {
+            provider: Provider::Claude,
+            conversation: None,
+            state: State::Underway {
+                working,
+                stopping: false,
+            },
+            failed: false,
+            settled: !working,
+            commands: Vec::new(),
+            changed_at: now,
+        };
+        let latest = crate::chat::latest::Latest {
+            finished_at: (!working).then_some(now),
+            ..Default::default()
+        };
+        store.write(
+            &sessions.map(|session| (session, Some(entry.clone()))),
+            &sessions.map(|session| (session, Some(who))),
+            &sessions.map(|session| (session, Some(latest.clone()))),
+            now,
+        )?;
+        let (entries, halted) = (store.load(now)?, store.load_halted()?);
+        let latests: BTreeMap<_, _> = store.load_latest(now)?.into_iter().collect();
+        if sessions.iter().any(|session| {
+            entries.get(session) != Some(&entry)
+                || halted.get(session) != Some(&who)
+                || latests.get(session) != Some(&latest)
+        }) {
+            return Err("a chat isn't kept as it was saved".into());
+        }
+    }
+    store.write(
+        &sessions.map(|session| (session, None)),
+        &sessions.map(|session| (session, None)),
+        &sessions.map(|session| (session, None)),
+        now,
+    )
+}
+
 impl Handle {
     pub(super) fn open() -> Result<(Self, Writer), String> {
         let dirs = crate::instance::project_dirs().ok_or("The data directory is unavailable")?;
@@ -1245,6 +1300,11 @@ impl Handle {
         Reply {
             chats: self.chats_beside(host, &sessions(&going_on)),
             waiting: self.waiting(&going_on),
+            waiting_for_newer: going_on
+                .iter()
+                .filter(|cut| cut.waits && cut.waits_for_newer)
+                .filter_map(|cut| Some(cut.chat()?.id))
+                .collect(),
             unchecked: Vec::new(),
             settled: self
                 .lock()
