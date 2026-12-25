@@ -1,8 +1,7 @@
 use super::super::super::reattach::tests::{attempt, end_the_wait, make_attempt, test_app};
 use super::super::super::tests::{
-    KNOWN_THREAD, answer_start, attach_start, chat_runtime, chat_runtime_mut,
-    fixture_handle_continuing, provider_message, republish, settle, starting_chat_in, submit,
-    visible_text, write,
+    KNOWN_THREAD, answer_start, chat_runtime, chat_runtime_mut, fixture_handle_continuing,
+    provider_message, republish, settle, starting_chat_in, submit, visible_text, write,
 };
 use super::super::super::unsent_answers::tests::submit_answer;
 use super::*;
