@@ -1018,7 +1018,9 @@ fn verify_editor_text(
 
 #[cfg(feature = "host")]
 fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
-    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    use crate::process::{
+        CancellationToken, ProcessExecutor, ProcessFailureKind, SystemProcessExecutor,
+    };
     // Waiting for another change to the repository counts too.
     let deadline = std::time::Instant::now() + CHECKOUT_BUDGET;
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
@@ -1027,10 +1029,16 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     let mut command = git_command(&root);
     let staging = matches!(&operation, GitOperation::Stage { .. });
     let mut created = None;
+    // The folder of a worktree this makes, whose answer is only text.
+    let mut made = None;
     command = match operation {
         GitOperation::Status => git_read_command(&root).args(["status", "--short", "--branch"]),
         GitOperation::Worktrees => git_read_command(&root).args(["worktree", "list"]),
         GitOperation::CreateWorktree { name, branch } => {
+            made = Some(
+                root.join(crate::settings::DEFAULT_MANAGED_WORKTREE_DIRECTORY)
+                    .join(&name),
+            );
             create_worktree_command(command, &name, &branch, None, deadline)?
         }
         GitOperation::CreateWorktreeFromBranch {
@@ -1128,7 +1136,10 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     command.stdout_limit = MAX_TEXT_BYTES as usize;
     let output = SystemProcessExecutor
         .execute(&command, &CancellationToken::new())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| match created.as_deref().or(made.as_deref()) {
+            Some(path) if error.kind == ProcessFailureKind::TimedOut => stopped_checkout(path),
+            _ => error.to_string(),
+        })?;
     if !output.success {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
     }
@@ -1331,6 +1342,22 @@ fn checking_out(
         .timeout(time_left)
         .termination_grace(CHECKOUT_CLEANUP)
         .keep_output_ends())
+}
+
+/// What became of the worktree at `path`, whose checkout ran out of time. Git
+/// takes back a folder it was still filling, but not one a hook was setting
+/// up.
+#[cfg(feature = "host")]
+fn stopped_checkout(path: &std::path::Path) -> String {
+    if crate::project_location::files_written(path) {
+        "The worktree was made with all its files, but a hook that sets it up took too long and \
+         was stopped, so what it sets up may be missing."
+            .into()
+    } else {
+        "Writing the worktree's files took too long, so Git was stopped before the worktree was \
+         made."
+            .into()
+    }
 }
 
 /// Whether `branch` is a branch name Git accepts and no checkout shorthand

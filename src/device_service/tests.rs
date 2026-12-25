@@ -1010,6 +1010,36 @@ fn a_worktree_is_made_when_git_is_done_not_what_its_hook_left_running() {
     assert!(root.join(".worktrees/topic/.git").is_file());
 }
 
+/// Git keeps a worktree whose files are written when it is stopped in a hook.
+#[cfg(feature = "host")]
+#[test]
+fn a_stopped_checkout_says_whether_the_worktree_is_there() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_stopped_checkout_says_whether_the_worktree_is_there"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    git_output(
+        &root,
+        &["worktree", "add", "-b", "topic", ".worktrees/topic"],
+    );
+    let there = stopped_checkout(&root.join(".worktrees/topic"));
+    assert!(there.contains("made with all its files"), "{there}");
+
+    std::fs::remove_file(root.join(".git/worktrees/topic/index")).unwrap();
+    for folder in ["topic", "gone"] {
+        let gone = stopped_checkout(&root.join(".worktrees").join(folder));
+        assert!(gone.contains("before the worktree was made"), "{gone}");
+    }
+}
+
 /// A checkout writes the repository's files, which can take longer than any
 /// other Git command here, but not longer than whoever asked waits.
 #[cfg(feature = "host")]
