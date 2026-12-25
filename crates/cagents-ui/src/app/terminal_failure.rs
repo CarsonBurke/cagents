@@ -581,6 +581,9 @@ struct Probe {
     available: bool,
     /// Whether the last probe couldn't reach the device the transcript is on.
     unreachable: bool,
+    /// Whether the last probe reached the device, which didn't answer in time.
+    /// The transcript may well be there, so the person may try to open it.
+    unanswered: bool,
     pending: bool,
     retry_at: Instant,
     /// Consecutive probes that found the transcript unavailable.
@@ -598,6 +601,19 @@ const PROBE_RETRY_TIMERS: u32 = 5;
 /// that hangs would keep it there for as long as any other request may take.
 const DEVICE_CHECK_LIMIT: Duration = Duration::from_secs(10);
 impl Probe {
+    /// Records what `result` says about the device the transcript is on.
+    fn note_device(&mut self, result: &Result<(), transcript_location::Unavailable>) {
+        use transcript_location::Unavailable;
+        self.unreachable = *result == Err(Unavailable::DeviceUnreachable);
+        self.unanswered = *result == Err(Unavailable::DeviceSilent);
+    }
+
+    /// Whether the person waits for this probe. One that asks again on its own
+    /// after a device was too slow leaves the folder theirs to try meanwhile.
+    fn checking(&self) -> bool {
+        self.pending && (self.activation.is_some() || !self.unanswered)
+    }
+
     /// Records that the transcript is unavailable and schedules the next
     /// probe. Answers when to wake for it, if it warrants its own timer.
     fn unavailable(&mut self, now: Instant) -> Option<Instant> {
@@ -809,7 +825,7 @@ fn fresh_location(
 /// what Device files shows, and the transcript must be a plain file there.
 /// This computer can't check the device's file modes as it checks its own,
 /// and needn't: Device files shows the device user only what they can read.
-/// A device that hasn't answered by `deadline` can't be reached.
+/// A device that hasn't answered by `deadline` is given up on.
 fn device_transcript_folder(
     endpoint: crate::device::DeviceEndpoint,
     session: &TerminalSession,
@@ -844,6 +860,9 @@ fn device_transcript_folder(
             | ControlError::UnsupportedVersion { .. },
         ) => {}
         Err(_) if endpoint.existing_daemon_missing() => {}
+        Err(error) if crate::control::is_timeout_error(error) => {
+            return Err(Unavailable::DeviceSilent);
+        }
         Err(_) => return Err(Unavailable::DeviceUnreachable),
     }
     if lists_transcript(listed, &name) {
@@ -933,8 +952,13 @@ pub(super) struct TerminalDiagnosticsProps {
     pub(super) no_transcript: bool,
     pub(super) probe_pending: bool,
     pub(super) unreachable: bool,
+    pub(super) unanswered: bool,
     pub(super) transcript: Option<TranscriptIntent>,
 }
+
+/// What opens the transcript folder once its device was too slow to say
+/// whether it has the transcript.
+const TRY_UNANSWERED: &str = "No answer in time. Try again";
 
 /// What stands in the transcript folder's place while its device is away.
 fn unreachable_device() -> String {
@@ -960,6 +984,7 @@ pub(super) fn terminal_diagnostic_controls_view(
         .instead("No transcript created", props.no_transcript)
         .instead("Checking transcript…", props.probe_pending)
         .instead(unreachable_device(), props.unreachable && !available)
+        .instead(TRY_UNANSWERED, props.unanswered)
         .instead("Transcript unavailable", !available)
         .id(card_control_id(card, "failure.folder"));
     let transcript_control = crate::ui_controls::owned(
@@ -1097,7 +1122,10 @@ impl Cagents {
 
     fn transcript_intent(&self, card: CardId) -> Option<TranscriptIntent> {
         let probe = self.terminal_failure.probes.get(&card)?;
-        if probe.pending || !probe.available || !self.probe_current(card, probe.operation) {
+        if probe.checking()
+            || !(probe.available || probe.unanswered)
+            || !self.probe_current(card, probe.operation)
+        {
             return None;
         }
         Some(TranscriptIntent {
@@ -1141,7 +1169,7 @@ impl Cagents {
     pub(super) fn device_transcripts_returned(&mut self) {
         self.terminal_failure
             .probes
-            .retain(|_, probe| !probe.unreachable);
+            .retain(|_, probe| probe.checking() || !(probe.unreachable || probe.unanswered));
     }
 
     pub(super) fn terminal_transcript_probes(&mut self) -> Task<Message> {
@@ -1205,12 +1233,13 @@ impl Cagents {
             }
             let session = session.clone();
             let operation = uuid::Uuid::new_v4();
-            // A retry keeps counting the failures before it.
-            let failures = self
+            // A retry keeps counting the failures before it, and the folder of
+            // a device that was too slow stays open to try.
+            let (failures, unanswered) = self
                 .terminal_failure
                 .probes
                 .get(&card)
-                .map_or(0, |probe| probe.failures);
+                .map_or((0, false), |probe| (probe.failures, probe.unanswered));
             let probe = Probe {
                 activation: None,
                 operation,
@@ -1218,6 +1247,7 @@ impl Cagents {
                 saved_context: saved_context.clone(),
                 available: false,
                 unreachable: false,
+                unanswered,
                 pending: true,
                 retry_at: Instant::now(),
                 failures,
@@ -1267,7 +1297,7 @@ impl Cagents {
             .terminal_failure
             .probes
             .get(&card)
-            .is_some_and(|probe| probe.pending);
+            .is_some_and(Probe::checking);
         let transcript = (!no_transcript)
             .then(|| self.transcript_intent(card))
             .flatten();
@@ -1280,6 +1310,11 @@ impl Cagents {
                 .probes
                 .get(&card)
                 .is_some_and(|probe| probe.unreachable),
+            unanswered: self
+                .terminal_failure
+                .probes
+                .get(&card)
+                .is_some_and(|probe| probe.unanswered),
             transcript,
         }
     }
@@ -1305,6 +1340,7 @@ impl Cagents {
                 saved_context: None,
                 available: false,
                 unreachable: false,
+                unanswered: false,
                 pending: true,
                 retry_at: Instant::now(),
                 failures,
@@ -1331,14 +1367,12 @@ impl Cagents {
         let available = intent.is_some();
         let folder = crate::ui_controls::button::secondary("Open transcript folder")
             .instead("No transcript created", no_transcript)
-            .instead(
-                "Checking transcript…",
-                probe.is_some_and(|probe| probe.pending),
-            )
+            .instead("Checking transcript…", probe.is_some_and(Probe::checking))
             .instead(
                 unreachable_device(),
                 !available && probe.is_some_and(|probe| probe.unreachable),
             )
+            .instead(TRY_UNANSWERED, probe.is_some_and(|probe| probe.unanswered))
             .instead("Transcript unavailable", !available)
             .id(card_control_id(card, "failure.folder"));
         crate::ui_controls::owned(intent.clone(), folder.on_press_maybe(intent.map(message)))
@@ -1561,8 +1595,7 @@ impl Cagents {
                 if self.probe_current(card, operation)
                     && let Some(probe) = self.terminal_failure.probes.get_mut(&card)
                 {
-                    probe.unreachable =
-                        result == Err(transcript_location::Unavailable::DeviceUnreachable);
+                    probe.note_device(&result);
                     if result.is_ok() {
                         probe.available = true;
                         probe.pending = false;
@@ -1663,21 +1696,25 @@ impl Cagents {
                 if self.probe_current(card, operation) {
                     if let Some(probe) = self.terminal_failure.probes.get_mut(&card) {
                         probe.activation = None;
-                        probe.unreachable =
-                            result == Err(transcript_location::Unavailable::DeviceUnreachable);
+                        probe.note_device(&result);
                         if result.is_err() {
                             if let Some(at) = probe.unavailable(Instant::now()) {
                                 retry = probe_retry_timer(at);
                             }
                         } else {
+                            // One tried without knowing that it was there is
+                            // there after all.
+                            probe.available = true;
                             probe.pending = false;
+                            probe.failures = 0;
                         }
                     }
                     if let Err(error) = result {
                         self.status = Some(TransientNotice::warning(
                             Raised::Asked,
                             match error {
-                                transcript_location::Unavailable::DeviceUnreachable => {
+                                transcript_location::Unavailable::DeviceUnreachable
+                                | transcript_location::Unavailable::DeviceSilent => {
                                     error.to_string()
                                 }
                                 _ => "The transcript folder is unavailable".to_owned(),
