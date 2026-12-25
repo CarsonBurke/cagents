@@ -2251,7 +2251,12 @@ impl Cagents {
                         self.chat_fork_target(target.card)
                     };
                     if ready != Some(target) {
-                        return Task::none();
+                        // A chat woken for it may have started work at once.
+                        return if edits {
+                            self.refuse_edit(target)
+                        } else {
+                            Task::none()
+                        };
                     }
                 }
                 if (forks || command == Command::Compact)

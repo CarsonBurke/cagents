@@ -36,6 +36,26 @@ impl Runtime {
         self.note_while(composer_note::Cause::StartingEdited, COPYING);
     }
 
+    /// Whether the conversation is waking to be asked for that chat.
+    fn wakes_to_edit(&self) -> bool {
+        matches!(
+            &self.idle_resume,
+            Some((_, IdleResumeAction::Command(Command::BranchBefore { .. })))
+        )
+    }
+
+    /// What to wait for before a message can be edited in a new chat.
+    fn edit_waits_for(&self) -> &'static str {
+        if self.turn_under_way()
+            || !self.commands.is_idle()
+            || !self.snapshot.queued_messages.is_empty()
+        {
+            UNSETTLED
+        } else {
+            UNREADY
+        }
+    }
+
     /// Whether the chat for an edited message is still being started.
     pub(super) fn starting_edited(&self) -> bool {
         self.fork_requested
@@ -76,9 +96,14 @@ impl Runtime {
         self.keep_permissions(copy);
     }
 
+    /// The mode chosen last counts, also while it is still on its way.
     fn keep_permissions(&self, copy: &mut chat::Session) {
+        let waking = match &self.idle_resume {
+            Some((_, IdleResumeAction::PermissionMode { mode, .. })) => Some(mode.as_str()),
+            _ => None,
+        };
         if copy.launch.provider == Provider::Claude
-            && let Some(mode) = &self.snapshot.permission_mode
+            && let Some(mode) = waking.or_else(|| self.chosen_permission_mode())
         {
             chat::apply_claude_permission_mode(&mut copy.launch.recipe, mode);
         }
@@ -165,16 +190,12 @@ impl Cagents {
             return Task::none();
         }
         // It is asked for once the chat has woken.
-        if self.chat_start_pending(card) && self.chat_ui.editing.contains_key(&card) {
+        if self.chat_start_pending(card) && runtime.wakes_to_edit() {
             self.say_in_chat(card, STARTING);
             return Task::none();
         }
-        let at_work = runtime.turn_under_way()
-            || !runtime.commands.is_idle()
-            || !runtime.snapshot.queued_messages.is_empty();
         if self.chat_edit_target(card) != Some(target) {
-            self.say_in_chat(card, if at_work { UNSETTLED } else { UNREADY });
-            return Task::none();
+            return self.refuse_edit(target);
         }
         let command = Command::BranchBefore {
             item,
@@ -182,6 +203,16 @@ impl Cagents {
         };
         self.chat_ui.editing.insert(card, prompt);
         self.handle_chat_ui(Action::Command(target, command))
+    }
+
+    /// Says what to wait for before a message can be edited in a new chat.
+    pub(super) fn refuse_edit(&mut self, target: Target) -> Task<Message> {
+        self.chat_ui.editing.remove(&target.card);
+        if let Some(runtime) = self.chat_runtime(target) {
+            let waits = runtime.edit_waits_for();
+            self.say_in_chat(target.card, waits);
+        }
+        Task::none()
     }
 
     /// What the new chat is called: after the one it comes from, or where

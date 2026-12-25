@@ -22359,6 +22359,54 @@ fn the_first_message_is_edited_in_a_chat_not_yet_started() {
     assert!(app.chat_ui.attempt(card).is_none(), "the chat stays parked");
 }
 
+/// The chat wakes to take a stricter mode, which its first message, edited
+/// before then, goes by already.
+#[test]
+fn the_first_message_is_edited_with_a_mode_the_chat_still_wakes_to_take() {
+    let (mut app, card, target) = editable_claude_chat();
+    let before: HashSet<_> = app.durable.cards.iter().map(|state| state.id).collect();
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "plan".into())));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.idle_resume.is_some());
+    assert_ne!(runtime.snapshot.permission_mode.as_deref(), Some("plan"));
+    drop(app.handle_chat_ui(Action::EditInNewChat(
+        target,
+        "aaaaaaaa-0000-4000-8000-000000000001:0".into(),
+    )));
+    let draft = app
+        .durable
+        .cards
+        .iter()
+        .map(|state| state.id)
+        .find(|id| !before.contains(id))
+        .expect("a new chat opens");
+    let arguments = &chat_runtime(&app, draft).session.launch.recipe.arguments;
+    assert!(arguments.ends_with(&["--permission-mode".into(), "plan".into()]));
+}
+
+/// The chat woken for the copy has work of its own first, and says so.
+#[test]
+fn a_chat_that_wakes_to_work_says_what_the_edit_waits_for() {
+    let (mut app, card, target) = editable_claude_chat();
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let live = finish_parked_resume(&mut app, card, false);
+    let mut snapshot = (*live.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.ready = true;
+    snapshot.busy = true;
+    live.publish_snapshot_for_test(snapshot);
+    let target = chat_runtime(&app, card).target;
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.fork_requested);
+    assert!(
+        runtime
+            .composer_note()
+            .is_some_and(|note| note.contains("Wait for Claude to finish"))
+    );
+    assert!(!app.chat_ui.editing.contains_key(&card));
+}
+
 #[test]
 fn a_message_is_not_edited_while_the_chat_works_or_without_all_of_it() {
     let (mut app, card, target) = editable_claude_chat();
