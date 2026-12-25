@@ -1935,6 +1935,10 @@ fn follow_ups_and_controls_take_handles_positionally() {
         matches!(parse(&["close", "1a2b", "9f8e"]), AgentCommand::Close { agents, interrupted: false } if agents == ["1a2b", "9f8e"])
     );
     assert!(Cli::try_parse_from(["cagents", "agent", "close"]).is_err());
+    assert!(
+        matches!(parse(&["status", "1a2b", "9f8e"]), AgentCommand::Status { agents, .. } if agents == ["1a2b", "9f8e"])
+    );
+    assert!(Cli::try_parse_from(["cagents", "agent", "status"]).is_err());
     assert!(matches!(
         parse(&["requests"]),
         AgentCommand::Requests {
