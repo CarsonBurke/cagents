@@ -56,6 +56,22 @@ fn type_text(app: &mut Cagents, card: CardId, text: &str) {
     );
 }
 
+/// Puts a second pane beside the first, without the focus.
+fn add_pane(app: &mut Cagents) -> CardId {
+    let state = terminal_card_state();
+    let card = state.id;
+    Arc::make_mut(&mut app.durable).cards.push(state.clone());
+    app.workspace
+        .add_card(
+            WorkspaceCard::new(card, state.title, CardWidth::Fraction(state.width_fraction))
+                .unwrap(),
+            1,
+            false,
+        )
+        .unwrap();
+    card
+}
+
 fn asks(app: &Cagents) -> bool {
     app.top_modal() == Some(ModalLayer::DirtyRepositoryClose)
 }
@@ -109,9 +125,13 @@ fn closing_just_after_typing_saves_the_text_and_closes_without_a_question() {
     assert!(!says(&app, "has been saved"));
 }
 
+/// The person may be typing in any pane by the time the save has failed, so
+/// they are told rather than asked. Closing it again asks at once.
 #[test]
-fn a_close_asks_when_the_save_it_waits_for_fails() {
-    if isolated_test("app::tests::close_saves::a_close_asks_when_the_save_it_waits_for_fails") {
+fn a_pane_stays_open_when_the_save_its_close_waits_for_fails() {
+    if isolated_test(
+        "app::tests::close_saves::a_pane_stays_open_when_the_save_its_close_waits_for_fails",
+    ) {
         return;
     }
     let executor = current_thread_runtime();
@@ -124,18 +144,25 @@ fn a_close_asks_when_the_save_it_waits_for_fails() {
     let finished = message_of(&executor, save, is_finished);
     drop(app.update(finished));
 
-    assert!(asks(&app));
+    assert!(!app.modal_is_open());
+    assert!(app.dialogs.dirty_repository_close.is_none());
+    assert!(says(&app, "stays open because it couldn't be saved."));
     let runtime = repository_runtime(&app, card);
     assert!(runtime.is_dirty() && runtime.save_error().is_some());
     assert_eq!(runtime.editor_text().as_deref(), Some("typed\n"));
     assert!(app.card_state(card).unwrap().existence.is_open());
+
+    drop(app.update(Message::CloseCard(card)));
+    assert!(asks(&app));
 }
 
 /// The file changed since it was read, so the save is refused rather than
 /// written over it.
 #[test]
-fn a_close_asks_when_the_file_changed_under_it() {
-    if isolated_test("app::tests::close_saves::a_close_asks_when_the_file_changed_under_it") {
+fn a_pane_stays_open_when_its_file_changed_under_the_close() {
+    if isolated_test(
+        "app::tests::close_saves::a_pane_stays_open_when_its_file_changed_under_the_close",
+    ) {
         return;
     }
     let executor = current_thread_runtime();
@@ -148,7 +175,9 @@ fn a_close_asks_when_the_file_changed_under_it() {
     let finished = message_of(&executor, save, is_finished);
     drop(app.update(finished));
 
-    assert!(asks(&app));
+    assert!(!app.modal_is_open());
+    assert!(says(&app, "stays open because it couldn't be saved."));
+    assert!(app.card_state(card).unwrap().existence.is_open());
     assert_eq!(
         std::fs::read_to_string(&fixture.path).unwrap(),
         "someone else\n"
@@ -382,23 +411,7 @@ fn a_group_stays_for_text_typed_while_another_of_its_panes_was_saved() {
     let executor = current_thread_runtime();
     let _entered = executor.enter();
     let (mut app, first, _fixture) = just_typed();
-    let second_state = terminal_card_state();
-    let second = second_state.id;
-    Arc::make_mut(&mut app.durable)
-        .cards
-        .push(second_state.clone());
-    app.workspace
-        .add_card(
-            WorkspaceCard::new(
-                second,
-                second_state.title,
-                CardWidth::Fraction(second_state.width_fraction),
-            )
-            .unwrap(),
-            1,
-            false,
-        )
-        .unwrap();
+    let second = add_pane(&mut app);
     app.chrome_ui.closing_group = vec![first, second];
     let close = app.begin_dirty_close(DirtyCloseIntent::PaneGroup, VecDeque::from([first]));
     let due = message_of(&executor, close, is_due);
@@ -412,4 +425,45 @@ fn a_group_stays_for_text_typed_while_another_of_its_panes_was_saved() {
     assert!(app.chrome_ui.closing_group.is_empty());
     assert!(says(&app, "stays open because you went on typing."));
     assert!(!is_closing(&app, first) && !is_closing(&app, second));
+}
+
+/// Autosave can't write the second editor, which only shows once the first is
+/// saved. The window went on meanwhile, so no question opens then either; the
+/// next close asks about it at once.
+#[test]
+fn a_second_unsaved_editor_keeps_the_window_open_without_a_question() {
+    if isolated_test(
+        "app::tests::close_saves::a_second_unsaved_editor_keeps_the_window_open_without_a_question",
+    ) {
+        return;
+    }
+    let executor = current_thread_runtime();
+    let _entered = executor.enter();
+    let (mut app, first, fixture) = just_typed();
+    let second = add_pane(&mut app);
+    insert_dirty_repository(&mut app, second);
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    let close = app.begin_dirty_close(
+        DirtyCloseIntent::Application(window),
+        VecDeque::from([first, second]),
+    );
+    let due = message_of(&executor, close, is_due);
+    let save = app.update(due);
+    let finished = message_of(&executor, save, is_finished);
+    drop(app.update(finished));
+
+    assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), "typed\n");
+    assert!(!app.modal_is_open());
+    assert!(app.dialogs.dirty_repository_close.is_none());
+    assert!(app.window_exit.window_close_save.is_none());
+    assert!(says(&app, "The window stays open because"));
+    assert!(says(&app, "has unsaved edits."));
+    assert!(repository_runtime(&app, second).is_dirty());
+
+    drop(app.begin_dirty_close(
+        DirtyCloseIntent::Application(window),
+        VecDeque::from([second]),
+    ));
+    assert!(asks(&app));
 }

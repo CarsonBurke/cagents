@@ -1430,7 +1430,15 @@ impl Cagents {
     }
 
     /// Opens the question about the editor `close` has come to, on Cancel.
+    ///
+    /// Only right after the person asked for the close or answered another
+    /// question of it. Once the window went on while a save ran, they may be
+    /// typing anywhere in it, so the close is given up and they are told.
     fn ask_dirty_close(&mut self, mut close: DirtyRepositoryClose) -> Task<Message> {
+        if close.is_saving_first() {
+            self.give_up_dirty_close(close.intent, close.card, CloseGivenUp::Unsaved);
+            return Task::none();
+        }
         close.stage = DirtyCloseStage::Asking;
         close.focused = DirtyCloseControl::Cancel;
         let focus = dirty_close_control_id(close.card, close.focused);
@@ -1467,7 +1475,7 @@ impl Cagents {
                 }
                 if typed_on {
                     if let Some(close) = self.dialogs.dirty_repository_close.take() {
-                        self.keep_for_typing(close.intent, card);
+                        self.give_up_dirty_close(close.intent, card, CloseGivenUp::TypedOn);
                     }
                     return Task::none();
                 }
@@ -1478,34 +1486,42 @@ impl Cagents {
         }
     }
 
-    /// Gives up what `intent` had still to do because the person went on
-    /// typing in `card`, and says so. The keyboard stays where they type, and
-    /// a save that failed is told in the pane.
-    fn keep_for_typing(&mut self, intent: DirtyCloseIntent, card: CardId) {
+    /// Gives up what `intent` had still to do because of the editor in `card`,
+    /// and says so. The keyboard stays where the person types, and the pane
+    /// tells why a save failed.
+    fn give_up_dirty_close(&mut self, intent: DirtyCloseIntent, card: CardId, why: CloseGivenUp) {
         self.forget_dirty_close(intent);
+        let failed = matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+            if runtime.save_error().is_some() || runtime.has_save_conflict());
+        let name = self.pane_name(card);
+        let (it, named) = match why {
+            CloseGivenUp::TypedOn => (
+                "you went on typing",
+                format!("you went on typing in {name}"),
+            ),
+            CloseGivenUp::Unsaved if failed => {
+                ("it couldn't be saved", format!("{name} couldn't be saved"))
+            }
+            CloseGivenUp::Unsaved => ("it has unsaved edits", format!("{name} has unsaved edits")),
+        };
         let message = match intent {
             DirtyCloseIntent::Card(_) | DirtyCloseIntent::PaneGroup => {
                 let subject = self.notice_pane_subject(card);
-                format!("{subject} stays open because you went on typing.")
+                format!("{subject} stays open because {it}.")
             }
             DirtyCloseIntent::Application(_) => {
-                let name = self.pane_name(card);
-                format!("The window stays open because you went on typing in {name}.")
+                format!("The window stays open because {named}.")
             }
-            DirtyCloseIntent::Channel(_) => {
-                let name = self.pane_name(card);
-                format!("The channel was kept because you went on typing in {name}.")
-            }
+            DirtyCloseIntent::Channel(_) => format!("The channel was kept because {named}."),
             DirtyCloseIntent::SelectedChannels => {
-                let name = self.pane_name(card);
-                format!("The channels were kept because you went on typing in {name}.")
+                format!("The channels were kept because {named}.")
             }
         };
         self.report_notice(TransientNotice::warning(Raised::Asked, message));
     }
 
     /// Says what is held up once a save takes long enough to wonder about, or
-    /// asks if the save never began.
+    /// gives the close up if the save never began.
     pub(super) fn close_save_slow(&mut self, attempt: u64) -> Task<Message> {
         let Some((card, intent)) = self
             .dialogs
@@ -1699,7 +1715,6 @@ impl Cagents {
         let Some(mut close) = self.dialogs.dirty_repository_close.take() else {
             return Task::none();
         };
-        let window_went_on = close.is_saving_first();
         // Every close resolution is revalidated at this boundary. In
         // particular, discarding an editor buffer cannot clear an unresolved
         // post-persist durability warning, and no stale control message may
@@ -1730,8 +1745,8 @@ impl Cagents {
                 .copied()
                 .find(|card| unresolved(*card))
         {
-            if window_went_on {
-                self.keep_for_typing(close.intent, card);
+            if close.is_saving_first() {
+                self.give_up_dirty_close(close.intent, card, CloseGivenUp::TypedOn);
                 return Task::none();
             }
             close.card = card;

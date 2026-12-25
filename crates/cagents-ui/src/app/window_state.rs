@@ -511,6 +511,15 @@ pub(super) enum DirtyCloseStage {
     Asking,
 }
 
+/// Why a close that waited for a save isn't carried out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloseGivenUp {
+    /// The person went on typing in the editor.
+    TypedOn,
+    /// The editor holds text that wasn't saved.
+    Unsaved,
+}
+
 pub(super) struct DirtyRepositoryClose {
     pub(super) card: CardId,
     pub(super) remaining: VecDeque<CardId>,
