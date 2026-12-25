@@ -133,7 +133,7 @@ function accountChip(key, { interactive }) {
   const inner = `${i(account.provider)}${gauge(account)}<span>${escapeHtml(text)}</span>`;
   if (!interactive) return `<span class="a-stat">${inner}</span>`;
   return `<span class="a-pick a-up"><button type="button" class="a-stat" aria-haspopup="dialog" aria-expanded="false" aria-label="${escapeHtml(label)}" data-menu="account">${inner}</button>
-        <div class="a-menu a-account" role="dialog" aria-label="${escapeHtml(`${owner} allowance`)}" tabindex="-1" hidden>
+        <div class="a-menu a-account" role="dialog" aria-label="${escapeHtml(`${owner} usage limits`)}" tabindex="-1" hidden>
           <p class="a-account-head">${i(account.provider)}<span><b>${escapeHtml(provider)}</b>${account.name === provider ? "" : `<small>${escapeHtml(account.name)}</small>`}</span>${account.plan ? `<span class="a-tier">${escapeHtml(account.plan)}</span>` : ""}</p>${account.windows.length ? account.windows.map(allowance).join("") : `<p class="a-dim">${escapeHtml(PROVIDERS[account.provider].name)} does not report its usage limits.</p>`}
         </div></span>`;
 }
@@ -149,7 +149,7 @@ function composer(pane, { interactive }) {
   const model = Math.max(0, provider.models.findIndex(([name]) => name === pane.model));
   const mode = Math.max(0, provider.modes.findIndex(([name]) => name === pane.mode));
   const stop = pane.working ? `<span class="a-stop">${i("stop")}</span>` : "";
-  const box = `<div class="a-input">${i("plus", "a-dim")}<span>${pane.working ? "Steer this turn" : "Message"}</span>${stop}${i("microphone", "a-dim")}</div>`;
+  const box = `<div class="a-input">${i("plus", "a-dim")}<span>${pane.working ? "Send while it works" : "Message"}</span>${stop}${i("microphone", "a-dim")}</div>`;
   // The account's tightest allowance stands where its avatar would; one
   // that reports none keeps the avatar. A split pane cuts the name short
   // before the model or permission mode gives up any room.
@@ -251,7 +251,7 @@ export function windowHtml(scene, { interactive = false } = {}) {
     <div class="a-body">${sidebar}<div class="a-strip">${strip}</div></div>
     <footer class="a-status">
       ${scene.status.map((key) => accountChip(key, options)).join("")}
-      <span class="a-stat a-right">${ring(0.18)}CPU 18%</span><span class="a-stat">${ring(0.42)}RAM 42%</span><span class="a-stat">${ring(0.57)}Disk 57%</span><span class="a-rule"></span>${i("phone", "a-dim")}<span class="a-stat">This device ${i("chevron-up", "a-dim")}</span>
+      <span class="a-stat a-right">${ring(0.18)}CPU 18%</span><span class="a-stat">${ring(0.42)}RAM 42%</span><span class="a-stat">${ring(0.57)}Disk 57%</span><span class="a-rule"></span>${i("phone", "a-dim")}<span class="a-stat">This computer ${i("chevron-up", "a-dim")}</span>
     </footer>
   </div>`;
 }

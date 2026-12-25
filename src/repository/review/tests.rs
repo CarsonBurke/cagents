@@ -696,6 +696,7 @@ fn a_review_reads_back_as_it_was_sent() {
             comments: vec![comment],
             reviews: Vec::new(),
             truncated: false,
+            viewer: Some("octocat".into()),
         }))),
         RepositoryReply::Review(Ok(ReviewAnswer::Viewed(vec![
             ("a.rs".into(), Ok(ReviewMutationOutcome::Applied(()))),
@@ -710,6 +711,21 @@ fn a_review_reads_back_as_it_was_sent() {
             serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();
         assert_eq!(wire, reply);
     }
+}
+
+/// A device with an older version doesn't say as whom it read a discussion.
+#[test]
+fn a_discussion_of_an_older_device_is_read() {
+    let mut answer = serde_json::to_value(ReviewAnswer::Conversation(
+        PullRequestConversation::default(),
+    ))
+    .unwrap();
+    let conversation = answer["Conversation"].as_object_mut().unwrap();
+    assert!(conversation.remove("viewer").is_some());
+    assert_eq!(
+        serde_json::from_value::<ReviewAnswer>(answer).unwrap(),
+        ReviewAnswer::Conversation(PullRequestConversation::default())
+    );
 }
 
 /// A failure reaches the review as the local service's would: a refusal as

@@ -383,6 +383,9 @@ fn reconcile_on(
     let mut client = connect()?;
     let client = client.client_mut();
     let plan = recovery::inspect(&session, explicit_retry, socket, client, proc_root, holder)?;
+    if matches!(plan, RecoveryPlan::AlreadyClosed { .. }) {
+        return Err(recovery::TERMINAL_ALREADY_CLOSED.into());
+    }
     Ok(resolve_plan(&session, plan, recovery_lease, socket))
 }
 
@@ -401,6 +404,14 @@ fn resolve_plan(
         RecoveryPlan::Relaunch { id, recipe, host } => {
             let transcript = super::transcript_path_for(&recipe, id);
             let session = recovery::replacement_session(source, id, recipe, transcript);
+            (session, host, false)
+        }
+        RecoveryPlan::AlreadyClosed { host } => {
+            let mut session = source.clone();
+            session.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
+                recipe: source.launch.clone(),
+                last_exit: None,
+            };
             (session, host, false)
         }
     };

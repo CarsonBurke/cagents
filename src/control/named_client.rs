@@ -13,7 +13,9 @@ use crate::terminal_ipc::{
     write_frame,
 };
 
-use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign_here};
+use super::{
+    ControlClient, ControlError, IO_TIMEOUT, Signer, message_name, reply_error, sign_here,
+};
 
 /// Longer than the daemon spends asking the accounts' CLIs, so its answer
 /// about the ones that did list their models arrives.
@@ -28,9 +30,11 @@ const RESUME_CHAT_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a conversation may take to go on under another account.
 const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
+#[derive(Clone, Copy)]
 struct RequestBudget {
     max_write_time: Option<Duration>,
-    reply: Instant,
+    /// None is for as long as a person takes to approve it.
+    reply: Option<Instant>,
 }
 
 impl ControlClient {
@@ -67,9 +71,8 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
     }
 
-    /// One step of [`crate::worktree_creation`], as a window's own requests
+    /// One step of `crate::worktree_creation`, as a window's own requests
     /// carry it. `Ok(None)` from a daemon that predates it.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn worktree_creation(
         &mut self,
         request: String,
@@ -109,6 +112,19 @@ impl ControlClient {
         )
     }
 
+    /// Reads or changes which projects chats on the daemon's computer trust,
+    /// as a window on another computer does; see
+    /// [`crate::device_service::project_trust`]. `Ok(None)` from a daemon that
+    /// predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn project_trust(
+        &mut self,
+        request: crate::device_service::project_trust::Request,
+        timeout: Duration,
+    ) -> Result<Option<crate::device_service::project_trust::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
     /// a daemon that predates it.
     pub fn plan_worktree_clearing(
@@ -117,6 +133,19 @@ impl ControlClient {
         timeout: Duration,
     ) -> Result<Option<crate::work::ClearingPlan>, ControlError> {
         self.request_named_until(request, Instant::now() + timeout)
+    }
+
+    /// Fetches the remotes of the project `scope` names so work that landed
+    /// upstream counts as landed. `Ok(None)` from a daemon that predates it.
+    pub fn work_fetch(
+        &mut self,
+        scope: crate::work::Scope,
+        timeout: Duration,
+    ) -> Result<Option<()>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::WorkFetch { scope },
+            Instant::now() + timeout,
+        )
     }
 
     /// Makes a removed worktree again. `Ok(None)` from a daemon that predates
@@ -292,6 +321,18 @@ impl ControlClient {
         self.request_named(request)
     }
 
+    /// Asks what others gave the agent of a chat that still waits, and may
+    /// drop one of it; see [`crate::chat::waiting_work`]. `Ok(None)` from a
+    /// daemon that predates the question.
+    pub fn chat_waiting_work(
+        &mut self,
+        request: crate::chat::waiting_work::Request,
+    ) -> Result<Option<Vec<crate::chat::waiting_work::Entry>>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatWaitingWork(request))?
+            .map(|reply| reply.0))
+    }
+
     /// Asks the daemon to choose and reserve the account a native chat about
     /// to start runs on; see [`crate::terminal_ipc::named::ChatAccountRoute`].
     /// `Ok(None)` from a daemon that predates the route, whose caller starts
@@ -367,6 +408,32 @@ impl ControlClient {
         )
     }
 
+    /// Leaves a message once however often it is asked; see
+    /// [`crate::terminal_ipc::named::SendOnce`]. `Ok(None)` from a daemon
+    /// that predates it, which has left nothing.
+    pub fn send_once(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        id: crate::model::MessageId,
+        outgoing: crate::agent_execution::mailbox::Outgoing,
+    ) -> Result<Option<crate::agent_execution::mailbox::Handed>, ControlError> {
+        use crate::terminal_ipc::named::SendOnce;
+        if !self.supports(SendOnce::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        // It may reopen a stopped conversation first, as a prompt does.
+        let handed = self.request_named_until(
+            SendOnce {
+                authority,
+                id,
+                outgoing,
+            },
+            Instant::now() + super::AGENT_RESUME_TIMEOUT,
+        )?;
+        Ok(handed.map(|handed| handed.0))
+    }
+
     /// Interrupts an agent the caller owns; see
     /// [`crate::terminal_ipc::named::InterruptAgent`]. `Ok(None)` from a
     /// daemon that predates it, which a caller asks through `Control` instead.
@@ -381,11 +448,15 @@ impl ControlClient {
             return Ok(None);
         }
         let authority = self.device_authority(authority)?;
-        self.request_named(InterruptAgent {
-            authority,
-            agent,
-            including_subagents,
-        })
+        // It withdraws what is queued, then waits for the provider to confirm.
+        self.request_named_until(
+            InterruptAgent {
+                authority,
+                agent,
+                including_subagents,
+            },
+            Instant::now() + super::AGENT_SUBMIT_TIMEOUT,
+        )
     }
 
     /// What each open agent the caller may read lost when it stopped, answered by
@@ -559,6 +630,28 @@ impl ControlClient {
         })
     }
 
+    /// The sessions on the devices agents on the daemon's computer may use;
+    /// see [`crate::device_trust::Sessions::Elsewhere`]. `Ok(None)` from a
+    /// daemon that predates this read, which is sent nothing.
+    pub fn elsewhere(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<Option<Vec<crate::device_trust::DeviceSessions>>, ControlError> {
+        use crate::device_trust::{Sessions, SessionsReply};
+        if !self.supports(Sessions::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        match self.request_named(Sessions::Elsewhere { authority })? {
+            Some(SessionsReply::Elsewhere(sessions)) => Ok(Some(sessions)),
+            Some(SessionsReply::News(_)) => Err(ControlError::UnexpectedMessage {
+                expected: "the sessions on linked devices",
+                actual: "a relay's news",
+            }),
+            None => Ok(None),
+        }
+    }
+
     /// Which session holds each card on the Work board of `scope`; see
     /// [`crate::work::holders`]. `Ok(None)` from a daemon that predates this
     /// read, which a caller tells from nobody holding any.
@@ -585,8 +678,8 @@ impl ControlClient {
     }
 
     /// What merging a pull request would do, or the merge itself, for the
-    /// person; see [`crate::github::merging`]. `Ok(None)` from a daemon that
-    /// can't merge, which is sent nothing.
+    /// person or an agent with Full approvals; see [`crate::github::merging`].
+    /// `Ok(None)` from a daemon that can't merge, which is sent nothing.
     pub fn merge_pull_request(
         &mut self,
         request: cagents_repository::github::merging::Request,
@@ -595,6 +688,32 @@ impl ControlClient {
             crate::terminal_ipc::named::MergePullRequest(request),
             Instant::now() + cagents_repository::github::merging::DEADLINE,
         )?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
+    /// Has the daemon start an update, for the session this connection
+    /// authenticated as; see [`crate::update::direct`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn start_update(
+        &mut self,
+        request: crate::terminal_ipc::named::StartUpdateRequest,
+    ) -> Result<Option<crate::update::direct::Answer>, ControlError> {
+        let reply = self.request_named_until(
+            crate::terminal_ipc::named::StartUpdate(request),
+            Instant::now() + crate::update::direct::START_DEADLINE,
+        )?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
+    /// Where updates stand, once that isn't what `question` already knows; see
+    /// [`crate::update::face`]. `Ok(None)` from a daemon that predates it.
+    pub fn update_status(
+        &mut self,
+        question: crate::update::face::Question,
+    ) -> Result<Option<crate::update::face::Status>, ControlError> {
+        let deadline = Instant::now() + question.hold() + IO_TIMEOUT;
+        let reply =
+            self.request_named_until(crate::terminal_ipc::named::UpdateStatus(question), deadline)?;
         Ok(reply.map(|reply| reply.0))
     }
 
@@ -696,7 +815,7 @@ impl ControlClient {
 
     /// `authority` as the selected device knows it: a hosted session's
     /// capability there, proved as an agent request's is.
-    fn device_authority(
+    pub(super) fn device_authority(
         &mut self,
         authority: crate::agent_execution::Authority,
     ) -> Result<crate::agent_execution::Authority, ControlError> {
@@ -724,7 +843,7 @@ impl ControlClient {
             sign_here,
             Some(RequestBudget {
                 max_write_time: Some(super::io_timeout()),
-                reply: now + super::TERMINAL_SPAWN_REPLY_TIMEOUT,
+                reply: Some(now + super::TERMINAL_SPAWN_REPLY_TIMEOUT),
             }),
         );
         self.restore_request_timeouts(reply)?
@@ -761,7 +880,24 @@ impl ControlClient {
             sign_here,
             Some(RequestBudget {
                 max_write_time: None,
-                reply: deadline,
+                reply: Some(deadline),
+            }),
+        );
+        self.restore_request_timeouts(result)
+    }
+
+    /// [`Self::request_named`], waiting without the short read timeout while a
+    /// sandboxed session asks the person to approve it.
+    pub(super) fn request_named_awaiting_approval<R: Operation>(
+        &mut self,
+        request: R,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        let result = self.request_named_at(
+            request,
+            sign_here,
+            Some(RequestBudget {
+                max_write_time: Some(super::io_timeout()),
+                reply: None,
             }),
         );
         self.restore_request_timeouts(result)
@@ -777,8 +913,7 @@ impl ControlClient {
         deadline: Instant,
         cancel: &crate::process::CancellationToken,
     ) -> Result<Option<R::Reply>, ControlError> {
-        let connection = self.stream.try_clone().map_err(ControlError::Configure)?;
-        let _hang_up = cancel.hang_up(connection);
+        let _hang_up = self.hang_up_on(cancel)?;
         self.request_named_until(request, deadline)
     }
 
@@ -788,27 +923,50 @@ impl ControlClient {
         sign: Signer,
         budget: Option<RequestBudget>,
     ) -> Result<Option<R::Reply>, ControlError> {
+        // The request carries what the device gave this connection for the
+        // calling session, which another connection has to prove again.
+        if self.device_peer.is_some() {
+            return self.request_named_on_connection(&request, sign, budget);
+        }
+        let end = budget.and_then(|budget| budget.reply);
+        self.ask_as(request.asked(), end, |client| {
+            client.request_named_on_connection(&request, sign, budget)
+        })
+    }
+
+    fn request_named_on_connection<R: Operation>(
+        &mut self,
+        request: &R,
+        sign: Signer,
+        budget: Option<RequestBudget>,
+    ) -> Result<Option<R::Reply>, ControlError> {
         let capability = R::CAPABILITY;
         if !self.supports(capability) {
             return Ok(None);
         }
-        let deadline = budget.as_ref().map(|budget| budget.reply);
+        let deadline = budget.and_then(|budget| budget.reply);
         self.renew_device_peer(sign, deadline)?;
         let request_id = self.take_request_id();
         let request = NamedEnvelope::new(
             self.protocol,
             request_id,
-            self.proof.clone(),
+            self.run.proof.clone(),
             capability,
             request,
         )?;
+        if budget.is_some_and(|budget| budget.reply.is_none()) {
+            self.stream
+                .set_read_timeout(None)
+                .map_err(ControlError::Configure)?;
+        }
         let timeout = deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .or_else(|| self.stream.read_timeout().ok().flatten());
-        if let Some(budget) = budget {
-            let write_deadline = budget.max_write_time.map_or(budget.reply, |timeout| {
-                budget.reply.min(Instant::now() + timeout)
-            });
+        let write_deadline = budget.and_then(|budget| {
+            let written = budget.max_write_time.map(|time| Instant::now() + time);
+            written.into_iter().chain(budget.reply).min()
+        });
+        if let Some(write_deadline) = write_deadline {
             write_frame(
                 &mut DeadlineWriter::new(&mut self.stream, write_deadline),
                 &request.wire(),
@@ -1000,8 +1158,156 @@ mod tests {
         peer.join().unwrap();
     }
 
+    /// The interrupt says which prompts it withdrew, which a caller that gave
+    /// up on it would never learn.
     #[test]
-    fn a_legacy_hello_never_receives_an_editor_write_or_accounts_history() {
+    fn an_interrupt_waits_for_a_provider_slow_to_confirm_it() {
+        use crate::{
+            agent_execution::{Authority, Interrupted},
+            control::ordinary_budget,
+            model::{AgentId, RunId},
+            terminal_ipc::named::InterruptAgent,
+        };
+
+        let _budget = ordinary_budget::quick();
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        let interrupted = Interrupted {
+            withdrawn: vec![RunId::new()],
+            next: None,
+        };
+        let answer = interrupted.clone();
+        let peer = thread::spawn(move || {
+            let proof = HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            };
+            let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+            let welcome = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(connect.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                },
+            };
+            write_frame(&mut daemon, &Capabilities::supported().with_frame(welcome)).unwrap();
+            let Frame::Named(request) = FrameCodec::new(MAX_FRAME_BYTES)
+                .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("the peer negotiated the named request");
+            };
+            assert_eq!(request.capability(), Some(InterruptAgent::CAPABILITY));
+            thread::sleep(ordinary_budget::QUICK + Duration::from_millis(100));
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                request.request_id,
+                proof,
+                InterruptAgent::CAPABILITY,
+                answer,
+            )
+            .unwrap();
+            // A client that gave up reads nothing more.
+            let _ = write_frame(&mut daemon, &reply.wire());
+        });
+        let mut client = ControlClient::from_stream(stream).unwrap();
+        let reply = client.interrupt_agent(Authority::default(), AgentId::new(), false);
+        drop(client);
+        peer.join().unwrap();
+        assert_eq!(reply.unwrap(), Some(interrupted));
+    }
+
+    /// A daemon from before it answers what it always did.
+    #[test]
+    fn a_worktree_that_may_be_on_a_disconnected_disk_is_offered_to_be_read() {
+        use crate::{
+            terminal_ipc::capabilities::{Capability, Hello, read_hello},
+            worktree_deletion::{Content, Reply, Request, Review},
+        };
+
+        let all = Capabilities::supported();
+        let (branch, token) = (Some("feature".to_owned()), "token".to_owned());
+        for (daemon_has, content) in [
+            (
+                all,
+                Content::Disconnected {
+                    branch: branch.clone(),
+                    token: token.clone(),
+                },
+            ),
+            (
+                all.without(Capability::WorktreeDisconnected),
+                Content::Missing { branch, token },
+            ),
+        ] {
+            let review = Review {
+                content,
+                merged_pull_request: None,
+                unpushed: None,
+                sessions: Vec::new(),
+            };
+            let answer = Reply::Reviewed(Box::new(review));
+            let expected = answer.clone();
+            let (stream, mut daemon) = UnixStream::pair().unwrap();
+            daemon
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let peer = thread::spawn(move || {
+                let proof = HostSessionProof {
+                    host_session_id: "session".into(),
+                    boot_id: "boot".into(),
+                    host_incarnation: "incarnation".into(),
+                };
+                let hello: Hello<ClientEnvelope> =
+                    read_hello(&mut daemon, MAX_FRAME_BYTES).unwrap().unwrap();
+                let offered = hello.capabilities.unwrap().unwrap();
+                assert!(offered.contains(Capability::WorktreeDisconnected));
+                let welcome = ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.envelope.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: proof.clone(),
+                            resumed: Vec::new(),
+                        },
+                    },
+                };
+                let agreed = daemon_has.intersect(offered);
+                write_frame(&mut daemon, &agreed.with_frame(welcome)).unwrap();
+                let Some(Frame::Named(request)) = FrameCodec::new(MAX_FRAME_BYTES)
+                    .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
+                    .unwrap()
+                else {
+                    panic!("the peer negotiated the named request");
+                };
+                let reply = NamedEnvelope::new(
+                    PROTOCOL_VERSION,
+                    request.request_id,
+                    proof,
+                    Request::CAPABILITY,
+                    answer,
+                )
+                .unwrap();
+                write_frame(&mut daemon, &reply.wire()).unwrap();
+            });
+            let mut client = ControlClient::from_stream(stream).unwrap();
+            let request = Request::Review {
+                repository: "/project".into(),
+                path: "/project/.worktrees/feature".into(),
+            };
+            assert_eq!(client.worktree_deletion(request).unwrap(), Some(expected));
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_legacy_hello_never_receives_a_request_it_does_not_know() {
         use crate::device_service::editor::Request;
 
         let (stream, mut daemon) = UnixStream::pair().unwrap();
@@ -1031,8 +1337,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let mut byte = [0];
-            assert_eq!(daemon.read(&mut byte).unwrap(), 0);
+            assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
         });
         let mut client = ControlClient::from_stream(stream).unwrap();
         let revision = serde_json::from_value(serde_json::json!({
@@ -1094,6 +1399,18 @@ mod tests {
                 .unwrap(),
             None
         );
+        // Nor can it say or change which projects its chats trust.
+        for request in [
+            crate::device_service::project_trust::Request::Read,
+            crate::device_service::project_trust::Request::SetAutomatic(false),
+        ] {
+            assert_eq!(
+                client
+                    .project_trust(request, Duration::from_secs(5))
+                    .unwrap(),
+                None
+            );
+        }
         drop(client);
         peer.join().unwrap();
     }

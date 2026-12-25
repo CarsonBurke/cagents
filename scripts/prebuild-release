@@ -669,9 +669,8 @@ def prepare_checkout(repository, sha):
     if checkout.exists():
         git(checkout, "checkout", "--quiet", "--force", "--detach", sha)
     else:
-        # A registration left by a checkout removed by hand would refuse it.
-        git(repository, "worktree", "prune")
-        git(repository, "worktree", "add", "--quiet", "--detach", str(checkout), sha)
+        # Forced, since a registration left by a checkout removed by hand would refuse it.
+        git(repository, "worktree", "add", "--quiet", "--force", "--detach", str(checkout), sha)
     return checkout
 
 
@@ -1267,8 +1266,8 @@ def newest_runner(repository):
             if git_marker.is_symlink():
                 raise OSError(f"refusing symlinked runner git marker: {git_marker}")
             if not git_marker.exists():
-                git(repository, "worktree", "prune")
-                git(repository, "worktree", "add", "--quiet", "--detach", str(runner), tip)
+                # Forced, in case it was deleted without telling Git.
+                git(repository, "worktree", "add", "--quiet", "--force", "--detach", str(runner), tip)
             elif not git_marker.is_file():
                 raise OSError(f"expected linked worktree marker file: {git_marker}")
             elif git(runner, "rev-parse", "HEAD") != tip:

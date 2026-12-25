@@ -67,10 +67,10 @@ fi
 # these packages and the direct include inputs below.
 cargo_status=0
 cargo fmt ${check:+"$check"} \
-    -p cagents -p cagents-os -p cagents-ids -p cagents-repository -p cagents-cli -p cagents-chat-host -p cagents-host \
+    -p cagents -p cagents-os -p cagents-ids -p cagents-install -p cagents-repository -p cagents-cli -p cagents-chat-host -p cagents-host \
     -p cagents-terminal-host -p cagents-terminal-client -p cagents-work-client \
-    -p cagents-fixture-workspace -p cagents-git-watch -p cagents-source-control \
-    -p cagents-conversation-history -p cagents-window-store \
+    -p cagents-fixture-workspace -p cagents-git-watch -p cagents-source-control -p cagents-stage \
+    -p cagents-conversation-history -p cagents-window-store -p cagents-window-keeper \
     -p cagents-ui -p cagents-ui-accounts -p cagents-ui-composer -p cagents-ui-kit \
     -p cagents-ui-settings -p cagents-ui-transcript -p cagents-ui-terminal \
     -p cagents-dictate -p cagents-browser -p ceditor -p cagents-browser-import \
@@ -86,6 +86,7 @@ set -- --edition 2024 ${check:+"$check"} \
     crates/cagents-host/src/host/model/automations/placement_tests.rs \
     crates/cagents-host/src/host/model/automations/slot_wait_tests.rs \
     crates/cagents-host/src/host/model/automations/steward_tests.rs \
+    crates/cagents-host/src/host/model/automations/stopped_tests.rs \
     crates/cagents-terminal-host/src/terminal/worker/bounded_input_tests.rs \
     crates/cagents-ui/src/app/home_admission_tests.rs \
     crates/cagents-ui/src/app/navigation_save_tests.rs \

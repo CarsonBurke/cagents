@@ -137,6 +137,8 @@ pub enum FeedbackDelivery {
     Sent {
         message: MessageId,
     },
+    /// Accepted for a new agent, which has no session until it starts. Read
+    /// replies say what has become of it since.
     Started {
         agent: AgentId,
         session: Option<TerminalId>,
@@ -358,6 +360,16 @@ pub enum Request {
     EnsureChannel {
         id: CandidateId,
     },
+}
+
+impl Request {
+    /// Whether asking twice does no more than asking once.
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::List { .. } | Self::Show { .. } | Self::Timeline { .. } | Self::ByChannel { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

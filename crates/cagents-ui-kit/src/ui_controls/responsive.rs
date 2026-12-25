@@ -10,12 +10,17 @@ use cosmic::iced::advanced as core;
 use cosmic::iced::widget::space;
 use cosmic::iced::{Element, Event, Length, Rectangle, Size, Vector};
 
+/// Builds the content for a size, or answers `None` to keep what it built last.
+/// It must build when told that nothing is mounted.
+type Build<'a, Message, Theme, Renderer> =
+    Box<dyn FnMut(Size, bool) -> Option<Element<'a, Message, Theme, Renderer>> + 'a>;
+
 /// A widget that is aware of its dimensions.
 ///
 /// A [`Responsive`] widget will always try to fill all the available space of
 /// its parent.
 pub struct Responsive<'a, Message, Theme = cosmic::Theme, Renderer = cosmic::Renderer> {
-    view: Box<dyn Fn(Size) -> Element<'a, Message, Theme, Renderer> + 'a>,
+    build: Build<'a, Message, Theme, Renderer>,
     width: Length,
     height: Length,
     content: Element<'a, Message, Theme, Renderer>,
@@ -35,8 +40,34 @@ where
     /// the [`Responsive`] during layout. You can use this [`Size`] to
     /// conditionally build the contents.
     pub fn new(view: impl Fn(Size) -> Element<'a, Message, Theme, Renderer> + 'a) -> Self {
+        Self::building(Box::new(move |size, _| Some(view(size))))
+    }
+
+    /// Creates a [`Responsive`] that keeps its contents from one layout to the
+    /// next while the size and what `read` answers stay the same, so that a
+    /// scroll or an animation elsewhere in the window doesn't build them again.
+    ///
+    /// `read` runs at every layout, and must answer everything `view` depends
+    /// on that can change before the application makes its next view.
+    pub fn reading<Reading: PartialEq + 'a>(
+        read: impl Fn(Size) -> Reading + 'a,
+        view: impl Fn(Size, &Reading) -> Element<'a, Message, Theme, Renderer> + 'a,
+    ) -> Self {
+        let mut built: Option<(Size, Reading)> = None;
+        Self::building(Box::new(move |size, unmounted| {
+            let now = (size, read(size));
+            if !unmounted && built.as_ref() == Some(&now) {
+                return None;
+            }
+            let content = view(size, &now.1);
+            built = Some(now);
+            Some(content)
+        }))
+    }
+
+    fn building(build: Build<'a, Message, Theme, Renderer>) -> Self {
         Self {
-            view: Box::new(view),
+            build,
             width: Length::Fill,
             height: Length::Fill,
             content: Element::new(space()),
@@ -111,8 +142,11 @@ where
         let limits = limits.width(self.width).height(self.height);
         let size = limits.max();
 
-        if !self.only_by_size || self.built != Some(size) || tree.children.is_empty() {
-            self.content = (self.view)(size);
+        let unmounted = tree.children.is_empty();
+        if (!self.only_by_size || self.built != Some(size) || unmounted)
+            && let Some(content) = (self.build)(size, unmounted)
+        {
+            self.content = content;
             tree.diff_children(std::slice::from_mut(&mut self.content));
             self.built = Some(size);
         }
@@ -276,6 +310,15 @@ pub fn responsive<'a, Message: 'a>(
     Responsive::new(view)
 }
 
+/// [`responsive`] contents that are built again only when their size or what
+/// `read` answers changes: see [`Responsive::reading`].
+pub fn responsive_reading<'a, Reading: PartialEq + 'a, Message: 'a>(
+    read: impl Fn(Size) -> Reading + 'a,
+    view: impl Fn(Size, &Reading) -> cosmic::Element<'a, Message> + 'a,
+) -> Responsive<'a, Message> {
+    Responsive::reading(read, view)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +344,34 @@ mod tests {
     }
 
     #[test]
+    fn a_view_that_says_what_it_reads_is_built_when_that_or_its_size_changes() {
+        let (reading, count) = (std::cell::Cell::new(1.0), std::cell::Cell::new(0));
+        let mut responsive = Responsive::<(), cosmic::Theme, ()>::reading(
+            |_| reading.get(),
+            |_, _: &f32| {
+                count.set(count.get() + 1);
+                Element::new(space())
+            },
+        );
+        let mut tree = Tree::empty();
+        let mut builds = |tree: &mut Tree, width| {
+            let limits = layout::Limits::new(Size::ZERO, Size::new(width, 40.0));
+            responsive.layout(tree, &(), &limits);
+            count.replace(0)
+        };
+        assert_eq!(builds(&mut tree, 80.0), 1);
+        assert_eq!(builds(&mut tree, 80.0), 0, "nothing changed");
+        assert_eq!(builds(&mut tree, 100.0), 1, "the size did");
+        reading.set(2.0);
+        assert_eq!(builds(&mut tree, 100.0), 1, "what it reads did");
+        assert_eq!(builds(&mut tree, 100.0), 0);
+        assert_eq!(builds(&mut Tree::empty(), 100.0), 1, "it was unmounted");
+        reading.set(f32::NAN);
+        assert_eq!(builds(&mut tree, 100.0), 1);
+        assert_eq!(builds(&mut tree, 100.0), 1, "equal to nothing");
+    }
+
+    #[test]
     fn responsive_preserves_accessibility_after_layout_and_retained_diffs() {
         let mut responsive =
             Responsive::<()>::new(|_| Element::new(super::super::accessibility_probe::Probe));
@@ -316,10 +387,10 @@ mod tests {
                 .root()
                 .is_empty()
         );
-        responsive.content = (responsive.view)(Size::new(80.0, 40.0));
+        responsive.content = (responsive.build)(Size::new(80.0, 40.0), true).unwrap();
         tree.diff_children(std::slice::from_mut(&mut responsive.content));
         let first = responsive.a11y_nodes(bounds, &tree, mouse::Cursor::Unavailable);
-        responsive.content = (responsive.view)(Size::new(100.0, 60.0));
+        responsive.content = (responsive.build)(Size::new(100.0, 60.0), true).unwrap();
         tree.diff_children(std::slice::from_mut(&mut responsive.content));
         let second = responsive.a11y_nodes(bounds, &tree, mouse::Cursor::Unavailable);
         assert_eq!(first.root()[0].id(), second.root()[0].id());

@@ -14,10 +14,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 /**
- * What a screen of [session] has in its message box: the words, and the
- * photos and files going with them. It is kept on the phone, after the
- * message on its way until the computer has that. [scope] lasts as long as
- * the screen.
+ * What the message box of [session] has, in every screen that shows it: the
+ * words, and the photos and files going with them. It is kept on the phone,
+ * after the message on its way until the computer has that. [scope] lasts as
+ * long as any of those screens; see [OpenChatDrafts].
  */
 internal class ChatDraft(
     private val outgoing: OutgoingMessages,
@@ -36,8 +36,8 @@ internal class ChatDraft(
     /** The photos and files going with the next message. */
     val attached = Attachments(drafts, scope, restored = { restored })
 
-    /** Runs before the words change other than by the person's hand, as to stop dictating into them. */
-    var onReplace: () -> Unit = {}
+    /** Each screen's, run before the words change other than by the person's hand, as to stop dictating into them. */
+    val onReplace = mutableListOf<() -> Unit>()
 
     val draft: Draft get() = Draft(text, attached.images, files = attached.files)
 
@@ -76,6 +76,14 @@ internal class ChatDraft(
         outgoing.ended(session, delivered)
     }
 
+    /** Adds [words] after what is in the box, a blank line between them, and has the caret behind them. */
+    fun add(words: String) {
+        onReplace.forEach { it() }
+        val all = draft.followedBy(Draft(words)).text
+        input = TextFieldValue(all, TextRange(all.length))
+        keep()
+    }
+
     override fun takeOff(sent: Draft) {
         replace(draft.after(sent) ?: return)
         keep()
@@ -91,7 +99,7 @@ internal class ChatDraft(
 
     /** Has [draft] in the box, which gained or lost what comes first: the caret stays by the words it was at. */
     private fun replace(draft: Draft) {
-        onReplace()
+        onReplace.forEach { it() }
         val by = draft.text.length - text.length
         fun moved(at: Int) = (at + by).coerceIn(0, draft.text.length)
         input = TextFieldValue(draft.text, TextRange(moved(input.selection.start), moved(input.selection.end)))
@@ -101,7 +109,7 @@ internal class ChatDraft(
     /** Writes the draft now rather than once typing pauses. */
     fun keep() = keeper.keep(kept)
 
-    /** The screen goes. */
+    /** The last screen goes. */
     fun close() {
         keep()
         outgoing.closed(session, this)

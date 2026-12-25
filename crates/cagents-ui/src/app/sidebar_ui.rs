@@ -1,7 +1,10 @@
 //! Dispatch for the sidebar's actions: navigation, project, channel and
 //! worktree rows, and the confirmations they open.
 use super::*;
-use crate::model::ChannelId;
+use crate::{
+    interaction::{Ends, ListStep},
+    model::ChannelId,
+};
 use cagents_source_control::{CommitAll, commit_all};
 use sidebar::{
     SelectionIntent, SelectionRow,
@@ -577,6 +580,21 @@ impl Cagents {
                     }
                     return ControlFlow::Break(Task::none());
                 }
+                // Its rows differ in height, so a page is measured as drawn.
+                if let Some(step @ (ListStep::PageUp | ListStep::PageDown)) = ListStep::named(key) {
+                    return ControlFlow::Break(
+                        step.among_drawn(
+                            self.visible_sidebar_rows()
+                                .into_iter()
+                                .map(sidebar::selection_row_focus_id)
+                                .collect(),
+                            sidebar::selection_row_focus_id(row),
+                            Ends::Stop,
+                            sidebar::focus_and_reveal,
+                        )
+                        .map(cosmic::Action::App),
+                    );
+                }
                 self.sidebar_keyboard_neighbor(row, key).map_or_else(Task::none, |row| sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row)).map(cosmic::Action::App))
             }
             SidebarAction::SelectRows { row, intent } => {
@@ -592,7 +610,7 @@ impl Cagents {
                 Task::none()
             }
             SidebarAction::DragWindow => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Drag)),
-            SidebarAction::MaximizeWindow => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Maximize)),
+            SidebarAction::MaximizeWindow => self.native_window_action(cosmic::app::Action::Maximize),
             SidebarAction::WindowMenu => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::ShowWindowMenu)),
             SidebarAction::ReorderMember { project, source, before } => self.reorder_sidebar_member(project, source, before),
             SidebarAction::ReorderProject { project, before } => self.reorder_sidebar_project(project, before),
@@ -603,8 +621,9 @@ impl Cagents {
             SidebarAction::DismissWorktreeOperation(id) => self.dismiss_worktree_operation(id),
             SidebarAction::EditWorktreeOperation(id) => self.reopen_worktree_operation(id, false),
             SidebarAction::RetryWorktreeOperation(id) => self.reopen_worktree_operation(id, true),
-            SidebarAction::RetryWorktreeDeletion { worktree_id, .. } => {
-                self.handle_project_action(project_ui::Action::RetryDelete(worktree_id))
+            SidebarAction::RetryWorktreeDeletion { project_id, worktree_id } => {
+                let (deletion, next) = self.retry_deletion_from_its_row(project_id, worktree_id);
+                Task::batch([deletion, next])
             }
             SidebarAction::RetryChannelDeletion { channel_id } => {
                 self.handle_channel_ui(channel_ui::Action::RetryFailed(channel_id))
@@ -720,16 +739,17 @@ impl Cagents {
                     project_id,
                     worktree.as_deref(),
                 );
-                let base = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
-                    .filter(|source| {
-                        source.key.project_id == project_id
-                            && worktree.as_ref().is_none_or(|path| {
-                                source.key.canonical_path == *path
-                            })
-                    })
+                let source = match worktree.as_deref() {
+                    Some(path) => self
+                        .source_control_for_worktree(path)
+                        .filter(|source| source.key.project_id == project_id),
+                    None => self
+                        .sidebar_model
+                        .source_control
+                        .as_ref()
+                        .filter(|source| source.key.project_id == project_id),
+                };
+                let base = source
                     .map(|source| {
                         proven_pull_request_base(
                             &source.branch_changes,
@@ -809,14 +829,22 @@ impl Cagents {
                 open
             }
             // Disclosing `Untracked` is what decides whether the
-            // snapshot walks for untracked paths at all, so the read
-            // is reissued with the group's new state.
-            SidebarAction::ToggleSection { key, section: PanelSection::Untracked } => self.reload_source_control(&key),
-            SidebarAction::ToggleSection { key, section: PanelSection::Stashes } => self.load_stashes(&key),
+            // snapshot walks for untracked paths at all, and the
+            // disclosure state is shared across every open inspector,
+            // so every active Git worktree whose loaded state no longer
+            // matches is reissued.
+            SidebarAction::ToggleSection { section: PanelSection::Untracked, .. } => {
+                self.reload_for_untracked_toggle()
+            }
+            // `Stashes` disclosure is likewise shared across open
+            // inspectors.
+            SidebarAction::ToggleSection { section: PanelSection::Stashes, .. } => {
+                self.load_stashes_for_section_toggle()
+            }
             SidebarAction::OpenCommit { key, oid } => self.open_history_commit(key, oid),
             SidebarAction::CloseCommit { key } => {
                 if self.source_control_is_active(&key) {
-                    self.history_ui.cancel();
+                    self.history_ui.cancel_commit(&key);
                     let reading = self.reads_open_commit(&key);
                     if let Some(source) = self.source_control_model_mut(&key) {
                         source.close_commit(reading);
@@ -869,7 +897,6 @@ impl Cagents {
             | SidebarAction::StashesRead { .. }
             | SidebarAction::PublishRemoteChanged { .. }
             | SidebarAction::PublishBranchChanged { .. }
-            | SidebarAction::CancelPublish
             // `apply` already cleared the pending discard, and the
             // dialog it was driving is gone with it.
             | SidebarAction::CancelDiscard
@@ -878,11 +905,19 @@ impl Cagents {
             SidebarAction::RequestStageConflictMarkers { .. }
             | SidebarAction::RequestAbortOperation { .. }
             | SidebarAction::RequestDropStash { .. } => {
+                let handed_on = crate::interaction::keyboard_handed_on();
                 self.sidebar_state
                     .pending_git_confirmation()
                     .map_or_else(Task::none, |pending| {
-                        iced::widget::operation::focus(pending.initial_focus())
-                            .map(cosmic::Action::App)
+                        // From the Delete of a stash that went, the keyboard
+                        // goes on to the next one's.
+                        let focus = match pending {
+                            sidebar::GitConfirmation::DropStash { .. } if handed_on => {
+                                sidebar::git_confirmation_cancel_id()
+                            }
+                            _ => pending.initial_focus(),
+                        };
+                        iced::widget::operation::focus(focus).map(cosmic::Action::App)
                     })
             }
             SidebarAction::RequestDiscard { .. } => {
@@ -1175,9 +1210,18 @@ impl Cagents {
             SidebarAction::CommitMessageChanged { .. }
             | SidebarAction::CommitSubjectEditorAction { .. }
             | SidebarAction::CommitEditorAction { .. } => self.save_unsent_text_soon(),
-            SidebarAction::AmendChanged { key, .. } => {
+            SidebarAction::AmendChanged { key, amend } => {
                 let read = self.load_amended_message(&key);
-                Task::batch([read, self.save_unsent_text_soon()])
+                // "Amend last commit" goes as the commit box comes. The box's
+                // own checkbox stays, and keeps the keyboard.
+                let focus = if amend && !crate::interaction::pointer_pressed_last() {
+                    let scope = self.inspector_panel_scope();
+                    let message = sidebar::commit_message_focus_id_for(scope, &key);
+                    workspace_widget::focus_if_unheld(message).map(cosmic::Action::App)
+                } else {
+                    Task::none()
+                };
+                Task::batch([read, self.save_unsent_text_soon(), focus])
             }
             SidebarAction::CancelMutation { key } => {
                 self.cancel_mutation(&key);
@@ -1190,9 +1234,16 @@ impl Cagents {
                     .and_then(|source| source.error.as_ref())
                     .and_then(|problem| problem.output.clone());
                 match output {
-                    Some(output) => iced::clipboard::write(output).map(cosmic::Action::App),
+                    Some(output) => {
+                        chat_ui::invalidate_copy_intent();
+                        iced::clipboard::write(output).map(cosmic::Action::App)
+                    }
                     None => Task::none(),
                 }
+            }
+            SidebarAction::CopyCommand { command, .. } => {
+                chat_ui::invalidate_copy_intent();
+                iced::clipboard::write(command).map(cosmic::Action::App)
             }
             // The publish form opens in the changes list; a chat's summary
             // shows the list, and the form takes focus, so it is in view.
@@ -1203,6 +1254,9 @@ impl Cagents {
                     &key,
                 ))
             }
+            SidebarAction::CancelPublish { key } => crate::ui_controls::return_focus(
+                sidebar::push_focus_id(self.inspector_panel_scope(), &key),
+            ),
             SidebarAction::LoadMoreHistory { key, page } => {
                 if !self.source_control_is_active(&key) {
                     return ControlFlow::Break(Task::none());
@@ -1220,11 +1274,7 @@ impl Cagents {
                         .as_deref()
                         .and_then(|oid| crate::repository::Oid::parse_object(oid).ok())
                 };
-                let generation = if self.source_control_is_bound(&key) {
-                    self.history_ui.next_page_request()
-                } else {
-                    self.history_ui.next_page_request_for(&key)
-                };
+                let generation = self.history_ui.next_page_request_for(&key);
                 Self::source_control_history_task(generation, key, head, page)
             }
             SidebarAction::CloseControls => self.save_window_view_soon(),
@@ -1319,5 +1369,353 @@ impl Cagents {
             },
         };
         ControlFlow::Continue(task)
+    }
+
+    /// Every worktree key currently backing either the primary source-control
+    /// panel or an open secondary inspector, deduplicated with the primary
+    /// first.
+    fn active_source_control_keys(&self) -> Vec<ActiveWorktreeKey> {
+        let mut keys = Vec::new();
+        let mut push_unique = |candidate: ActiveWorktreeKey| {
+            if !keys.contains(&candidate) {
+                keys.push(candidate);
+            }
+        };
+        if let Some(primary) = self.sidebar_state.active_worktree() {
+            push_unique(primary.clone());
+        }
+        if let Some(bound) = self.sidebar_model.source_control.as_ref() {
+            push_unique(bound.key.clone());
+        }
+        for secondary in self.inspector_sources.entries.keys() {
+            push_unique(secondary.clone());
+        }
+        keys
+    }
+
+    /// Whether `key`'s active source-control model needs a fresh snapshot
+    /// after `PanelSection::Untracked` toggled to `expanded`.
+    fn active_source_needs_untracked_reload(
+        &self,
+        key: &ActiveWorktreeKey,
+        expanded: bool,
+    ) -> bool {
+        if self.folder_scope(key) {
+            return false;
+        }
+        let (model, in_flight) = if let Some(primary) = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| &source.key == key)
+        {
+            (
+                primary,
+                self.refresh_ui.source_cancel.is_some() || primary.is_reloading(),
+            )
+        } else if let Some(entry) = self.inspector_sources.entries.get(key) {
+            (
+                &entry.model,
+                entry.cancel.is_some() || entry.dirty || entry.model.is_reloading(),
+            )
+        } else {
+            return false;
+        };
+        if model.is_folder() {
+            return false;
+        }
+        if in_flight || matches!(model.data_state, SidebarDataState::Loading) {
+            return true;
+        }
+        matches!(model.data_state, SidebarDataState::Ready) && model.untracked_omitted() == expanded
+    }
+
+    /// Reissues snapshots for every open Git inspector whose loaded untracked
+    /// state no longer matches the shared `Untracked` disclosure state.
+    fn reload_for_untracked_toggle(&mut self) -> Task<Message> {
+        let expanded = self.sidebar_state.section_expanded(PanelSection::Untracked);
+        let keys: Vec<ActiveWorktreeKey> = self
+            .active_source_control_keys()
+            .into_iter()
+            .filter(|key| self.active_source_needs_untracked_reload(key, expanded))
+            .collect();
+        Task::batch(keys.into_iter().map(|key| self.reload_source_control(&key)))
+    }
+
+    /// Refreshes stashes for every open Git inspector when the shared
+    /// `Stashes` section is disclosed.
+    fn load_stashes_for_section_toggle(&self) -> Task<Message> {
+        if !self.sidebar_state.section_expanded(PanelSection::Stashes) {
+            return Task::none();
+        }
+        Task::batch(
+            self.active_source_control_keys()
+                .into_iter()
+                .filter(|key| {
+                    self.source_control_model(key)
+                        .is_some_and(|source| !source.is_folder())
+                })
+                .map(|key| self.load_stashes(&key)),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::WorktreeId;
+
+    fn omitted_untracked_snapshot() -> RepositorySnapshot {
+        let mut snapshot = sidebar::test_support::snapshot();
+        snapshot.status.untracked_omitted = true;
+        snapshot.status.dirty.untracked = 0;
+        snapshot
+            .status
+            .entries
+            .retain(|entry| entry.area != ChangeArea::Untracked);
+        snapshot
+    }
+
+    fn install_ready_secondary(
+        app: &mut Cagents,
+        key: ActiveWorktreeKey,
+        model: SourceControlModel,
+    ) -> u64 {
+        let generation = app.inspector_sources.next_generation();
+        app.inspector_sources.entries.insert(
+            key,
+            source_control_ui::SecondarySource {
+                model,
+                generation,
+                cancel: None,
+                dirty: false,
+            },
+        );
+        generation
+    }
+
+    /// Expanding `Untracked` in either a secondary inspector or the primary
+    /// inspector reloads both open Git worktrees whose snapshots omitted
+    /// untracked files.
+    #[test]
+    fn expanding_untracked_reloads_both_primary_and_secondary_inspectors() {
+        let key_a = sidebar::test_support::main_key();
+        let key_b = sidebar::test_support::fix_key();
+        let omitted = omitted_untracked_snapshot();
+
+        for toggled_key in [&key_b, &key_a] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            app.sidebar_model = sidebar::test_support::panel_model();
+            app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+            app.sidebar_state.apply(&SidebarAction::ToggleSection {
+                key: key_a.clone(),
+                section: PanelSection::Untracked,
+            });
+            assert!(!app.sidebar_state.section_expanded(PanelSection::Untracked));
+
+            let primary_model = SourceControlModel::ready(key_a.clone(), &omitted);
+            let secondary_model = SourceControlModel::ready(key_b.clone(), &omitted);
+            assert!(primary_model.untracked_omitted());
+            assert!(secondary_model.untracked_omitted());
+
+            app.sidebar_model.source_control = Some(primary_model);
+            app.refresh_ui.source_cancel = None;
+            let gen_a = app.refresh_ui.source_generation;
+            let gen_b = install_ready_secondary(&mut app, key_b.clone(), secondary_model);
+
+            let handled = app.update_sidebar(SidebarAction::ToggleSection {
+                key: toggled_key.clone(),
+                section: PanelSection::Untracked,
+            });
+            assert!(matches!(handled, ControlFlow::Continue(_)));
+            assert!(app.sidebar_state.section_expanded(PanelSection::Untracked));
+
+            assert!(
+                app.refresh_ui.source_generation > gen_a
+                    && app.refresh_ui.source_cancel.is_some()
+                    && app
+                        .sidebar_model
+                        .source_control
+                        .as_ref()
+                        .is_some_and(SourceControlModel::is_reloading),
+                "toggling Untracked from {toggled_key:?} must reload primary worktree A"
+            );
+            let entry_b = &app.inspector_sources.entries[&key_b];
+            assert!(
+                entry_b.generation > gen_b
+                    && entry_b.cancel.is_some()
+                    && entry_b.model.is_reloading(),
+                "toggling Untracked from {toggled_key:?} must reload secondary worktree B"
+            );
+        }
+    }
+
+    /// Expanding `Untracked` skips folder scopes and Git worktrees whose
+    /// current ready snapshot already includes untracked files.
+    #[test]
+    fn expanding_untracked_skips_folders_and_models_with_untracked_already_loaded() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.sidebar_model = sidebar::test_support::panel_model();
+        let folder_project = SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "Notes".into(),
+            PathBuf::from("/notes"),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder);
+        let folder_key = folder_project.folder_key().expect("folder project key");
+        app.sidebar_model.projects.push(folder_project);
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        let key_a = sidebar::test_support::main_key();
+        let key_b = sidebar::test_support::fix_key();
+        let key_c = ActiveWorktreeKey {
+            project_id: key_a.project_id,
+            worktree_id: WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/already-loaded"),
+        };
+
+        app.sidebar_state.apply(&SidebarAction::ToggleSection {
+            key: key_a.clone(),
+            section: PanelSection::Untracked,
+        });
+        assert!(!app.sidebar_state.section_expanded(PanelSection::Untracked));
+
+        let complete = sidebar::test_support::snapshot();
+        let omitted = omitted_untracked_snapshot();
+        app.sidebar_model.source_control =
+            Some(SourceControlModel::ready(key_a.clone(), &complete));
+        app.refresh_ui.source_cancel = None;
+        let gen_a = app.refresh_ui.source_generation;
+        let gen_b = install_ready_secondary(
+            &mut app,
+            key_b.clone(),
+            SourceControlModel::ready(key_b.clone(), &omitted),
+        );
+        let gen_c = install_ready_secondary(
+            &mut app,
+            key_c.clone(),
+            SourceControlModel::ready(key_c.clone(), &complete),
+        );
+        let gen_folder = install_ready_secondary(
+            &mut app,
+            folder_key.clone(),
+            SourceControlModel::directory(folder_key.clone(), &[]),
+        );
+
+        let handled = app.update_sidebar(SidebarAction::ToggleSection {
+            key: key_b.clone(),
+            section: PanelSection::Untracked,
+        });
+        assert!(matches!(handled, ControlFlow::Continue(_)));
+
+        assert_eq!(app.refresh_ui.source_generation, gen_a);
+        assert!(app.refresh_ui.source_cancel.is_none());
+        assert!(
+            !app.sidebar_model
+                .source_control
+                .as_ref()
+                .unwrap()
+                .is_reloading()
+        );
+
+        let entry_b = &app.inspector_sources.entries[&key_b];
+        assert!(
+            entry_b.generation > gen_b && entry_b.cancel.is_some() && entry_b.model.is_reloading()
+        );
+
+        let entry_c = &app.inspector_sources.entries[&key_c];
+        assert_eq!(entry_c.generation, gen_c);
+        assert!(entry_c.cancel.is_none());
+        assert!(!entry_c.model.is_reloading());
+
+        let entry_folder = &app.inspector_sources.entries[&folder_key];
+        assert_eq!(entry_folder.generation, gen_folder);
+        assert!(entry_folder.cancel.is_none());
+        assert!(!entry_folder.model.is_reloading());
+    }
+
+    /// Collapsing `Untracked` reloads every open Git inspector that previously
+    /// loaded untracked files, and disclosing `Stashes` refreshes every open
+    /// Git inspector while skipping folders.
+    #[test]
+    fn collapsing_untracked_and_expanding_stashes_cover_primary_and_secondary_inspectors() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.sidebar_model = sidebar::test_support::panel_model();
+        let folder_project = SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "Notes".into(),
+            PathBuf::from("/notes"),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder);
+        let folder_key = folder_project.folder_key().expect("folder project key");
+        app.sidebar_model.projects.push(folder_project);
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        let key_a = sidebar::test_support::main_key();
+        let key_b = sidebar::test_support::fix_key();
+
+        let complete = sidebar::test_support::snapshot();
+        app.sidebar_model.source_control =
+            Some(SourceControlModel::ready(key_a.clone(), &complete));
+        app.refresh_ui.source_cancel = None;
+        let gen_a = app.refresh_ui.source_generation;
+        let gen_b = install_ready_secondary(
+            &mut app,
+            key_b.clone(),
+            SourceControlModel::ready(key_b.clone(), &complete),
+        );
+        let gen_folder = install_ready_secondary(
+            &mut app,
+            folder_key.clone(),
+            SourceControlModel::directory(folder_key.clone(), &[]),
+        );
+
+        assert!(app.sidebar_state.section_expanded(PanelSection::Untracked));
+        let handled = app.update_sidebar(SidebarAction::ToggleSection {
+            key: key_b.clone(),
+            section: PanelSection::Untracked,
+        });
+        assert!(matches!(handled, ControlFlow::Continue(_)));
+        assert!(!app.sidebar_state.section_expanded(PanelSection::Untracked));
+        assert!(app.refresh_ui.source_generation > gen_a && app.refresh_ui.source_cancel.is_some());
+        let entry_b = &app.inspector_sources.entries[&key_b];
+        assert!(entry_b.generation > gen_b && entry_b.cancel.is_some());
+        let entry_folder = &app.inspector_sources.entries[&folder_key];
+        assert_eq!(entry_folder.generation, gen_folder);
+        assert!(entry_folder.cancel.is_none());
+
+        // `panel_state` starts with `Stashes` open; collapse it first, then
+        // expand from the secondary inspector and confirm both Git worktrees
+        // (and not the folder) schedule stash reads.
+        app.sidebar_state.apply(&SidebarAction::ToggleSection {
+            key: key_a.clone(),
+            section: PanelSection::Stashes,
+        });
+        assert!(!app.sidebar_state.section_expanded(PanelSection::Stashes));
+        let ControlFlow::Continue(expand_stashes) =
+            app.update_sidebar(SidebarAction::ToggleSection {
+                key: key_b.clone(),
+                section: PanelSection::Stashes,
+            })
+        else {
+            panic!("expanding stashes should continue");
+        };
+        assert!(app.sidebar_state.section_expanded(PanelSection::Stashes));
+        assert_eq!(expand_stashes.units(), 2);
+
+        let ControlFlow::Continue(collapse_stashes) =
+            app.update_sidebar(SidebarAction::ToggleSection {
+                key: key_b,
+                section: PanelSection::Stashes,
+            })
+        else {
+            panic!("collapsing stashes should continue");
+        };
+        assert!(!app.sidebar_state.section_expanded(PanelSection::Stashes));
+        assert_eq!(collapse_stashes.units(), 0);
     }
 }

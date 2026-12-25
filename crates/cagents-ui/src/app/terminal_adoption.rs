@@ -1330,6 +1330,13 @@ mod tests {
             !matches!(app.cards.get(&new_card), Some(CardRuntime::Failed(_))),
             "the new terminal did not fail"
         );
+        // It opens beside the adopted one, which stays on screen as it was.
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            [adopted_card, new_card]
+        );
+        assert_eq!(card_terminal(&app, adopted_card), session.id);
+        assert!(app.durable.local_only_cards.contains(&adopted_card));
 
         app.publish_view_changes();
         let edits: Vec<_> = std::iter::from_fn(|| published.try_recv_request().ok())

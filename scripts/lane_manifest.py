@@ -24,6 +24,9 @@ PRODUCTS: dict[str, tuple[str, str]] = {
     "ui": ("cagents-ui", "cagents-ui"),
     "host": ("cagents-host", "cagentsd"),
 }
+# The stack of the application's main thread on Linux and macOS, in bytes.
+# `test:ui` in `mise.toml` has the same number.
+WINDOW_STACK = 8 * 1024 * 1024
 
 
 @dataclass(frozen=True)
