@@ -12,7 +12,7 @@ pub(super) use admission::{limit_reached, rehome_automation_agent};
 pub(in crate::host) use limits::{Cause, CutRun, HeldRun};
 
 use super::super::chat::{CodexListenerRoots, replays};
-use super::{Registry, repository_key};
+use super::{Registry, native_actor_retirement::names_unknown_provider, repository_key};
 use crate::{
     account::{AccountId, routing::Hold},
     agent::Provider,
@@ -1029,6 +1029,7 @@ impl Registry {
     }
     /// Target directories of durable agent work that is running, or accepted
     /// and yet to launch. Removing one would pull it out from under that work.
+    #[cfg(test)]
     pub(crate) fn active_agent_directories(&self) -> Result<Vec<std::path::PathBuf>, String> {
         Ok(self
             .active_agents()?
@@ -1036,8 +1037,9 @@ impl Registry {
             .map(|agent| agent.spec.target.directory)
             .collect())
     }
-    /// The agents [`Self::active_agent_directories`] is about, among them the
-    /// ones a daemon stop ended, whose conversations can still resume.
+    /// Durable agent work that is running, or accepted and yet to launch,
+    /// among them the ones a daemon stop ended, whose conversations can still
+    /// resume.
     pub(crate) fn active_agents(&self) -> Result<Vec<Agent>, String> {
         let mut query = self
             .db
@@ -1943,7 +1945,11 @@ impl Registry {
                         "Historical cleanup ownership census exceeds its metadata bound".into(),
                     );
                 }
-                let entry: super::NativeActorOwnership = decode(&encoded)?;
+                let entry: super::NativeActorOwnership = match decode(&encoded) {
+                    Ok(entry) => entry,
+                    Err(_) if names_unknown_provider(&encoded) => continue,
+                    Err(error) => return Err(error),
+                };
                 if entry.actor().is_nil() || entry.actor().to_string() != actor {
                     return Err("Historical cleanup census key changed its actor identity".into());
                 }
@@ -2470,6 +2476,42 @@ impl Registry {
                 decode(&source).map_err(AuthorityError::Failed)
             })
             .transpose()
+    }
+
+    /// What the process that runs or last ran `session` was given to act for
+    /// it, and no other process was.
+    pub(in crate::host) fn authority_given_to(
+        &self,
+        session: &crate::chat::Session,
+    ) -> Result<Option<Authority>, String> {
+        let given: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT token, source FROM agent_authorities WHERE session_id = ?1",
+                [session.id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some((token, source)) = given else {
+            return Ok(None);
+        };
+        let same = HostedSession::Chat(session.clone()).same_process(&decode(&source)?);
+        Ok(same.then(|| Authority::session(token)))
+    }
+
+    /// The provider that an earlier daemon ran `session` in has ended. It is
+    /// kept here because the next start replaces what told, even one that
+    /// fails, and the session then still names that daemon.
+    pub(in crate::host) fn provider_ended(&mut self, session: &crate::chat::Session) {
+        if let Some(proof) = &session.proof {
+            self.ended_providers.insert(session.id, proof.clone());
+        }
+    }
+
+    /// Whether [`Self::provider_ended`] was told of `session`'s provider.
+    pub(in crate::host) fn has_provider_ended(&self, session: &crate::chat::Session) -> bool {
+        session.proof.is_some() && self.ended_providers.get(&session.id) == session.proof.as_ref()
     }
 
     /// Retirement is exact-source fenced: a late close from the old daemon
