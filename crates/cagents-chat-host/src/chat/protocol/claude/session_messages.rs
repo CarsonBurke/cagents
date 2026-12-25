@@ -1180,6 +1180,19 @@ impl Claude {
                             } else {
                                 item.content.status().unwrap_or(ToolStatus::Running)
                             };
+                            // Claude Code refused the call, as it does one
+                            // past its limit of agents at once: a launch that
+                            // failed with nothing from its agent started none.
+                            // A transcript says so by other means; see
+                            // [`History::refused_launches`].
+                            let refused = !history
+                                && child.is_none()
+                                && !launched
+                                && ended.is_none()
+                                && matches!(status, ToolStatus::Failed | ToolStatus::Denied)
+                                && matches!(&item.content, ItemContent::Tool { output, .. }
+                                    if agent_address(structured, output).is_none())
+                                && !self.agent_started(&tool_id);
                             if child.is_none() && status != ToolStatus::Running {
                                 self.background_agents.remove(&tool_id);
                                 if was_background
@@ -1200,7 +1213,13 @@ impl Claude {
                                 || (!superseded
                                     && (self.represented_agent(&tool_id)
                                         || (ended.is_none() && (!pre_clear_agent || launched))));
-                            if show_subagent {
+                            if refused {
+                                self.refused_agents.insert(tool_id.clone());
+                                self.set_represented_status(&tool_id, status);
+                                step.events.push(Event::SubagentRetired {
+                                    id: tool_id.clone(),
+                                });
+                            } else if show_subagent {
                                 let (sub_kind, sub_description, sub_model) = if child.is_none()
                                     && !self.represented_agent(&tool_id)
                                 {

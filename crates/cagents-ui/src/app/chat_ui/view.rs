@@ -4285,23 +4285,28 @@ pub(super) const ANTIGRAVITY_CHILD_STEPS: &str =
 
 /// What a subagent's transcript says in place of rows it has none of yet.
 /// Thoughts with nothing to read draw no row, so a subagent with only those
-/// has shown nothing yet and says so as one with no items does. A failure
-/// with its own detail says it instead, and so does the line closing the
-/// transcript, `closing`, which already says a running child is at work:
-/// one fact, said once, rather than a wait above a spinning "Working".
+/// has shown nothing yet and says so as one with no items does. The line
+/// closing the transcript, `closing`, already says a running child is at
+/// work: one fact, said once, rather than a wait above a spinning "Working".
+/// One that ended without its record, such as an older agent of a large
+/// team or one whose file is gone, says so, however it ended: that it failed
+/// tells nothing of what it did.
 fn child_placeholder(agent: &chat::Subagent, closing: bool) -> Option<&'static str> {
     let shown = agent
         .items
         .iter()
         .any(|item| !reasoning::contentless(&item.content));
-    let failure = agent.status == chat::ToolStatus::Failed && !agent.detail.trim().is_empty();
-    if shown || failure {
+    if shown {
         return None;
     }
     match (agent.is_running(), closing) {
         (true, true) => None,
         (true, false) => Some("Nothing from this subagent yet."),
-        (false, _) => Some("No recent subagent activity is available here."),
+        // Its provider has more of it than was read.
+        (false, _) if agent.unloaded().is_some() => {
+            Some("No recent subagent activity is available here.")
+        }
+        (false, _) => Some("No record of this subagent's work can be read here."),
     }
 }
 

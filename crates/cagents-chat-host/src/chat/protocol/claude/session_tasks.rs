@@ -1018,6 +1018,14 @@ impl Claude {
             .find(|(known, _)| known == tool)
             .map(|(_, status)| *status)
     }
+    /// Whether the agent the call `tool` makes is known to have started:
+    /// Claude Code reported its task, gave its ID, or forwarded something it
+    /// said or did.
+    pub(super) fn agent_started(&self, tool: &str) -> bool {
+        self.agent_task(tool).is_some()
+            || self.addressed_agents.contains(tool)
+            || self.carrier_parent.values().any(|parent| parent == tool)
+    }
     pub(super) fn track_carrier(&mut self, carrier: &str, ids: Vec<String>, parent: Option<&str>) {
         if !self.carrier_items.contains_key(carrier) {
             self.carrier_order.push_back(carrier.into());

@@ -3123,21 +3123,19 @@ impl Runtime {
             full.insert(0, destination.clone());
         }
         let run = reading.outcome.run.as_ref();
-        // A launch refused before its agent did anything, such as one past
-        // the provider's limit of agents at once: there is no agent to open,
-        // and the row's detail shows why in its tool call. The CLI names the
-        // agent it started; a native agent that started has a transcript.
-        // One the person denied never ran, whether or not it is listed.
+        // A launch refused before its agent ran, such as one past the
+        // provider's limit of agents at once: there is no agent to open, and
+        // the row's detail shows why in its tool call. The CLI names the
+        // agent it started; a native agent that started is listed. A listed
+        // one without its steps ran all the same: only the newest agents
+        // keep theirs. One the person denied never ran.
         let unstarted = match status {
             _ if reading.cli => {
                 matches!(status, ToolStatus::Failed | ToolStatus::Denied) && run.is_none()
             }
-            // Codex records the agents a launch reached, so one whose record
-            // names none reached none.
-            ToolStatus::Failed => match listed {
-                Some(agent) => agent.items.is_empty(),
-                None => reading.output_is_agent_states() && reading.subagents.is_empty(),
-            },
+            ToolStatus::Failed | ToolStatus::Stopped => {
+                listed.is_none() && self.reached_no_agent(reading)
+            }
             ToolStatus::Denied => listed.is_none_or(|agent| agent.items.is_empty()),
             _ => false,
         };
@@ -3251,7 +3249,7 @@ impl Runtime {
             verb: match status {
                 _ if at_work => "Running",
                 _ if !unstarted => "Started",
-                ToolStatus::Denied => "Didn't start",
+                ToolStatus::Denied | ToolStatus::Stopped => "Didn't start",
                 _ => "Couldn't start",
             }
             .into(),
@@ -3280,6 +3278,25 @@ impl Runtime {
             } else {
                 "Copy tool call"
             },
+        }
+    }
+
+    /// Whether a native launch that did not go through, and whose agent is
+    /// not listed, is known to have started none.
+    fn reached_no_agent(&self, reading: &Coordination) -> bool {
+        match (self.session.launch.provider, reading.subagents.as_slice()) {
+            // These list every agent of the conversation that starts, by the
+            // call that made it. One made inside another agent is in no list.
+            (Provider::Claude | Provider::Antigravity, [call]) => {
+                !self.agent_addresses.values().any(|known| known == call)
+                    && !self
+                        .snapshot
+                        .subagents
+                        .iter()
+                        .any(|agent| agent.items.iter().any(|item| item.id == *call))
+            }
+            // Codex records the agents a launch reached.
+            _ => reading.output_is_agent_states() && reading.subagents.is_empty(),
         }
     }
 

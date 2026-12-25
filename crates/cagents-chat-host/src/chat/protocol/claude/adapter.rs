@@ -284,6 +284,7 @@ impl Adapter for Claude {
         }
         if let Some(mut history) = self.history.take() {
             history.settle_stopped();
+            self.refused_agents = history.refused_launches();
             if let Some(body) = skipped_records(
                 history.damaged,
                 history.oversized,
@@ -418,6 +419,9 @@ impl Adapter for Claude {
             let mut statuses = history.agent_status.iter().collect::<Vec<_>>();
             statuses.sort_by_key(|(id, _)| history.agent_tools.get(*id));
             for (id, status) in statuses {
+                if self.refused_agents.contains(id) {
+                    continue;
+                }
                 // Its name and task as the call gave them, for an agent the
                 // page shown does not reach back to: the sidecars read may
                 // not reach to it either.
@@ -474,19 +478,16 @@ impl Adapter for Claude {
                         Event::Item(_) | Event::ToolSettlement { parent: None, .. }
                     )
                 });
-            children.retain(|event| {
-                matches!(
-                    event,
-                    Event::Subagent { .. }
-                        | Event::AgentAddress(_)
-                        | Event::SubagentItem { .. }
-                        | Event::SubagentTextDelta { .. }
-                        | Event::SubagentItemsRemoved { .. }
-                        | Event::ToolSettlement {
-                            parent: Some(_),
-                            ..
-                        }
-                )
+            children.retain(|event| match event {
+                Event::Subagent { id, .. } => !self.refused_agents.contains(id),
+                Event::AgentAddress(_)
+                | Event::SubagentItem { .. }
+                | Event::SubagentTextDelta { .. }
+                | Event::SubagentItemsRemoved { .. }
+                | Event::ToolSettlement {
+                    parent: Some(_), ..
+                } => true,
+                _ => false,
             });
             let mut items = settled(rows);
             self.stop_earlier_steps(&mut items);
@@ -931,6 +932,14 @@ impl Adapter for Claude {
         let mut step = self.receive_frame(frame)?;
         self.publish_hold_change(held, &mut step);
         step.events.retain_mut(|event| {
+            // Settling a refused launch again, as a stop does, lists no
+            // agent for it.
+            if let Event::Subagent { id, .. } = &*event
+                && self.refused_agents.contains(id)
+                && !self.agent_started(id)
+            {
+                return false;
+            }
             if let Event::Subagent {
                 id,
                 status,

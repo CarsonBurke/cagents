@@ -147,17 +147,23 @@ fn an_agent_row_sets_a_chosen_type_apart_from_its_name() {
         let Kind::Spawn(spawn) = step.step().reading.kind.clone() else {
             panic!("an Agent call starts an agent");
         };
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![chat::Subagent {
-            id: "toolu_step".into(),
-            kind: String::new(),
-            description: "Review the change".into(),
-            status,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            background: true,
-            items: Vec::new(),
-        }];
+        // A launch Claude Code refused leaves no agent listed.
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = if status == ToolStatus::Failed
+        {
+            Vec::new()
+        } else {
+            vec![chat::Subagent {
+                id: "toolu_step".into(),
+                kind: String::new(),
+                description: "Review the change".into(),
+                status,
+                model: None,
+                waiting: false,
+                detail: String::new(),
+                background: true,
+                items: Vec::new(),
+            }]
+        };
         let default = runtime.spawn_row(step.step(), &spawn, status, "");
         assert_eq!(
             (default.verb.as_ref(), default.shown.as_str()),
@@ -632,8 +638,9 @@ fn an_answered_plan_reads_as_its_title_and_answer() {
 }
 
 /// An agent Claude refused to start, past its limit of agents at once,
-/// says so where it was asked for, and pressing it shows why; one that
-/// worked before it failed is still an agent to open.
+/// says so where it was asked for, and pressing it shows why. One that is
+/// listed ran and is still an agent to open, though a chat with many agents
+/// keeps the steps of only the newest.
 #[test]
 fn a_refused_launch_reads_as_one_that_never_started() {
     let refusal =
@@ -647,8 +654,8 @@ fn a_refused_launch_reads_as_one_that_never_started() {
     let Kind::Spawn(spawn) = &step.step().reading.kind else {
         panic!("an Agent call starts an agent");
     };
-    for worked in [false, true] {
-        let items = if worked {
+    for (started, kept) in [(false, false), (true, false), (true, true)] {
+        let items = if kept {
             vec![std::sync::Arc::new(chat::Item {
                 id: "child".into(),
                 role: chat::Role::Assistant,
@@ -663,7 +670,7 @@ fn a_refused_launch_reads_as_one_that_never_started() {
         } else {
             Vec::new()
         };
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![chat::Subagent {
+        let agent = chat::Subagent {
             id: "toolu_step".into(),
             kind: "general-purpose".into(),
             description: "Review the change".into(),
@@ -673,13 +680,15 @@ fn a_refused_launch_reads_as_one_that_never_started() {
             detail: refusal.into(),
             background: false,
             items,
-        }];
+        };
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents =
+            started.then_some(agent).into_iter().collect();
         let row = runtime.spawn_row(step.step(), spawn, ToolStatus::Failed, refusal);
         let (tip, accessible) = row.described();
         let tip = tip.plain();
-        assert!(tip.contains(refusal), "{worked}: {tip}");
-        assert!(accessible.contains(refusal), "{worked}: {accessible}");
-        if worked {
+        assert!(tip.contains(refusal), "{started}: {tip}");
+        assert!(accessible.contains(refusal), "{started}: {accessible}");
+        if started {
             assert_eq!(row.verb, "Started");
             assert_eq!(row.state.text, "Failed");
             // Its failure is marked once, by the row's leading glyph.
@@ -703,6 +712,77 @@ fn a_refused_launch_reads_as_one_that_never_started() {
                 "{tip}"
             );
         }
+    }
+}
+
+/// An agent started inside another is in no list, so its launch failing
+/// there doesn't say that it never ran.
+#[test]
+fn a_failed_launch_inside_an_agent_is_not_said_to_have_started_none() {
+    let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let input = r#"{"description":"Audit","prompt":"Audit it."}"#;
+    let item = tool("Agent", input, "The audit failed.", ToolStatus::Failed);
+    let row = |runtime: &Runtime| {
+        only_row(
+            runtime,
+            &item,
+            chat::coordination::recognize(&item, Provider::Claude),
+        )
+    };
+    assert_eq!(row(&runtime).verb, "Couldn't start");
+    Arc::make_mut(&mut runtime.snapshot).subagents = vec![super::super::tests::subagent(
+        "outer",
+        ToolStatus::Running,
+        vec![Arc::new(item.clone())],
+    )];
+    let nested = row(&runtime);
+    assert_eq!(nested.verb, "Started");
+    assert_eq!(nested.state.text, "Failed");
+}
+
+/// The CLI names the agent a launch started, so a launch that failed and
+/// names none started none.
+#[test]
+fn a_failed_cli_launch_started_an_agent_only_if_it_names_one() {
+    let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let spawn = Spawn {
+        agents: vec![crate::chat::coordination::Delegate {
+            name: "Reviewer".into(),
+            kind: String::new(),
+            description: String::new(),
+            prompt: Text::Inline("Review the change".into()),
+        }],
+        ..Default::default()
+    };
+    for (run, verb) in [
+        (None, "Couldn't start"),
+        (
+            Some(Run {
+                agent: "1a2b3c4d".into(),
+                ..Default::default()
+            }),
+            "Started",
+        ),
+    ] {
+        let named = run.is_some();
+        let reading = Coordinated::new(Coordination {
+            kind: Kind::Spawn(spawn.clone()),
+            outcome: crate::chat::coordination::Outcome {
+                run,
+                ..Default::default()
+            },
+            subagents: Vec::new(),
+            cli: true,
+            sequence: None,
+        });
+        let row = runtime.spawn_row(
+            reading.step(),
+            &spawn,
+            ToolStatus::Failed,
+            "cagents: no such account",
+        );
+        assert_eq!(row.verb, verb);
+        assert_eq!(row.open.is_some(), named, "{verb}");
     }
 }
 
@@ -1843,20 +1923,24 @@ fn an_answered_messages_row_shows_the_start_of_its_answer() {
 }
 
 /// An agent Codex couldn't start, and gave no reason for, says so where its
-/// row opens, rather than opening on nothing, whether Codex's record names a
-/// thread or none was made; what it would have run on is not said of an agent
-/// that never ran.
+/// row opens, rather than opening on nothing; what it would have run on is
+/// not said of an agent that never ran. One whose thread Codex's record names
+/// was made, so it failed, and opens.
 #[test]
 fn a_launch_that_failed_without_a_reason_says_so() {
     let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    runtime.session.launch.provider = Provider::Codex;
     Arc::make_mut(&mut runtime.snapshot).subagents = vec![super::super::tests::subagent(
         "thread-a",
         ToolStatus::Failed,
         Vec::new(),
     )];
-    for output in [
-        r#"{"thread-a":{"status":"errored","model":"gpt-5.5"}}"#,
-        "{}",
+    for (output, started) in [
+        (
+            r#"{"thread-a":{"status":"errored","model":"gpt-5.5"}}"#,
+            true,
+        ),
+        ("{}", false),
     ] {
         let item = tool("spawnAgent", "", output, ToolStatus::Failed);
         let mut reading = chat::coordination::recognize(&item, Provider::Codex);
@@ -1866,6 +1950,12 @@ fn a_launch_that_failed_without_a_reason_says_so() {
             }
         }
         let row = only_row(&runtime, &item, reading);
+        assert_eq!(row.open.is_some(), started, "{output}");
+        if started {
+            assert_eq!(row.verb, "Started");
+            assert_eq!(row.state.text, "Failed");
+            continue;
+        }
         assert_eq!(row.verb, "Couldn't start", "{output}");
         assert_eq!(row.state.told(), NO_REASON, "{output}");
         assert_eq!(row.runs_on, "", "{output}");

@@ -189,8 +189,9 @@ impl Subagents {
     }
 
     /// Lists the subagent an `invoke_subagent` call starts, once the call is
-    /// under way, and ends it if the call fails. A call still pending, as
-    /// while it awaits approval, lists none yet. Replayed, it has ended.
+    /// under way, and takes it off if the call fails, which started none. A
+    /// call still pending, as while it awaits approval, lists none yet.
+    /// Replayed, it has ended.
     pub fn invoked(&mut self, update: &Value, live: bool) -> Vec<Event> {
         let mut events = Vec::new();
         let Some(id) = update["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
@@ -240,9 +241,11 @@ impl Subagents {
         };
         self.roles
             .insert(listing.subagent.clone(), listing.role.clone());
+        // A call that failed started no subagent to list.
         if failed {
-            events.push(listing.event(ToolStatus::Failed));
-        } else if !live {
+            return events;
+        }
+        if !live {
             events.push(listing.event(ToolStatus::Ended));
         } else if begun {
             self.begin(listing, &mut events);
@@ -879,18 +882,36 @@ impl Subagents {
         events
     }
 
-    /// Ends, as `status`, the subagent the `invoke_subagent` call `id` was
-    /// to start, when the call failed or will not run: no child can be its.
+    /// Takes the subagent the `invoke_subagent` call `id` was to start off
+    /// the list, when the call failed or will not run: it never ran, and no
+    /// child can be its. One a child is already known to be did run, and
+    /// ends as `status`.
     pub fn unstarted(&mut self, id: &str, status: ToolStatus) -> Option<Event> {
         let subagent = listed(id);
-        if let Some(index) = self.held.iter().position(|held| held.subagent == subagent) {
-            return Some(self.held.remove(index).event(status));
-        }
+        // One still held was never listed.
+        self.held.retain(|held| held.subagent != subagent);
         let index = self.live.iter().position(|live| *live == subagent)?;
+        let ran = self.has_child(&subagent);
         self.live.remove(index);
         self.watch.remove(&subagent);
         self.unmatched.retain(|call| call.id != subagent);
-        Some(ended(subagent, status))
+        Some(if ran {
+            ended(subagent, status)
+        } else {
+            Event::SubagentRetired { id: subagent }
+        })
+    }
+
+    /// Whether a child's conversation is known to be `subagent`'s.
+    fn has_child(&self, subagent: &str) -> bool {
+        self.children
+            .values()
+            .any(|child| child.subagent == subagent)
+            || self
+                .watch
+                .get(subagent)
+                .is_some_and(|watch| watch.child.is_some())
+            || self.evicted.iter().any(|(_, listed)| listed == subagent)
     }
 
     /// Whether `subagent` is one of this turn's.

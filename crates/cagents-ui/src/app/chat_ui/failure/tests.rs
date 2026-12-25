@@ -1416,8 +1416,8 @@ fn a_failed_agent_call_the_turn_carried_on_from_is_not_a_failed_turn() {
                 ),
             ],
         );
-        // The refused call also names an agent that never ran, failed
-        // with the refusal, as the session records it.
+        // The call can also have an agent listed as failed with the same
+        // words, as a session kept from an older version does.
         let ItemContent::Tool { output, .. } = &call.content else {
             unreachable!()
         };

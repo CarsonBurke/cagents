@@ -9498,6 +9498,195 @@ fn restored_failures_are_scoped_to_the_latest_actual_user_prompt() {
     assert!(activity.failed[0].detail.contains("could not validate"));
 }
 
+/// Claude Code answers a launch past its limit of agents with a failed
+/// result and nothing else, so no agent is listed for it. One whose task it
+/// reported ran, whatever its result says, and stays to be opened.
+#[test]
+fn only_a_launch_that_started_its_agent_leaves_one_listed_when_it_fails() {
+    let refusal =
+        "Concurrent subagent limit reached. You can run 20 subagents at once. Do not retry.";
+    for (background, started) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut lead = Lead::default();
+        lead.receive(scoped_call(
+            None,
+            "call",
+            "worker",
+            "Agent",
+            json!({"description":"Review the change","run_in_background":background}),
+        ));
+        assert_eq!(subagent_ids(&lead.snapshot), ["worker"]);
+        if started {
+            lead.receive(json!({"type":"system","subtype":"task_started","uuid":"start","task_id":"a1","tool_use_id":"worker","task_type":"local_agent","description":"Review the change"}));
+        }
+        lead.receive(json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"worker","is_error":true,"content":refusal}]}}));
+        // The call's own row says why either way.
+        let call = lead
+            .snapshot
+            .items
+            .iter()
+            .find(|item| item.id == "worker")
+            .unwrap();
+        assert!(
+            matches!(&call.content, ItemContent::Tool { output, status: ToolStatus::Failed, .. } if output == refusal)
+        );
+        let failed = lead.snapshot.subagent_activity().failed.len();
+        if started {
+            assert_eq!(subagent_ids(&lead.snapshot), ["worker"], "{background}");
+            assert_eq!(failed, 1);
+        } else {
+            assert!(lead.snapshot.subagents.is_empty(), "{background}");
+            assert_eq!(failed, 0);
+        }
+    }
+}
+
+/// A launch the person refused by stopping is settled again by the stop's
+/// record, which lists no agent for it.
+#[test]
+fn a_stop_does_not_list_a_refused_launch_again() {
+    let mut lead = Lead::default();
+    lead.receive(scoped_call(
+        None,
+        "call",
+        "worker",
+        "Agent",
+        json!({"description":"Review the change"}),
+    ));
+    lead.receive(json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"worker","is_error":true,"content":REFUSED_FOR_STOP}]}}));
+    assert!(lead.snapshot.subagents.is_empty());
+    lead.receive(stop_record_frame(
+        "stop-record",
+        "[Request interrupted by user for tool use]",
+    ));
+    assert!(lead.snapshot.subagents.is_empty());
+    assert_eq!(
+        lead.snapshot
+            .items
+            .iter()
+            .find(|item| item.id == "worker")
+            .and_then(|item| item.content.status()),
+        Some(ToolStatus::Stopped)
+    );
+}
+
+/// Reopened, a conversation's agent files say which failed launches ran,
+/// though only the newest of them are read whole, and whatever words Claude
+/// Code refused the others in.
+#[test]
+fn a_reopened_conversation_lists_the_agents_its_files_name() {
+    const AGENTS: usize = 40;
+    let call = |tool: &str| {
+        scoped_call(
+            None,
+            &format!("{tool}-call"),
+            tool,
+            "Agent",
+            json!({"description":tool}),
+        )
+    };
+    let failure = |tool: &str, said: &str| json!({"type":"user","uuid":format!("{tool}-result"),"message":{"content":[{"type":"tool_result","tool_use_id":tool,"is_error":true,"content":said}]}});
+    let mut frames = vec![
+        json!({"type":"user","uuid":"prompt","message":{"content":"Review every module"}}),
+        call("worker-0"),
+        failure("worker-0", "The agent gave up."),
+    ];
+    for index in 1..AGENTS {
+        let tool = format!("worker-{index}");
+        frames.push(call(&tool));
+        frames.push(json!({"type":"user","uuid":format!("{tool}-result"),"toolUseResult":{"agentId":format!("a{index}")},"message":{"content":[{"type":"tool_result","tool_use_id":tool,"content":"Reviewed"}]}}));
+    }
+    frames.push(call("refused"));
+    frames.push(failure("refused", "There is no room for another agent."));
+    let mut history = correlation_history(frames);
+    let directory = tempfile::tempdir().unwrap();
+    for index in 0..AGENTS {
+        std::fs::write(
+            directory.path().join(format!("agent-a{index}.meta.json")),
+            json!({"toolUseId":format!("worker-{index}"),"agentType":"Explore"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join(format!("agent-a{index}.jsonl")),
+            format!("{}\n", json!({"type":"assistant","uuid":format!("a{index}-said"),"sessionId":history.session_id,"agentId":format!("a{index}"),"isSidechain":true,"message":{"content":"Reading"}})),
+        )
+        .unwrap();
+    }
+    history.subagent_dir = Some(directory.path().into());
+    let mut lead = Lead {
+        adapter: Claude {
+            history: Some(history),
+            ..Claude::default()
+        },
+        ..Lead::default()
+    };
+    let replayed = lead.adapter.initialize().unwrap().events;
+    lead.snapshot.apply(replayed);
+    let listed = subagent_ids(&lead.snapshot);
+    assert_eq!(listed.len(), AGENTS);
+    assert!(!listed.contains(&"refused"));
+    let failed = lead.snapshot.subagent_activity().failed;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].id, "worker-0");
+    assert!(
+        lead.snapshot
+            .items
+            .iter()
+            .any(|item| item.id == "refused" && item.content.status() == Some(ToolStatus::Failed))
+    );
+}
+
+/// Without the agents' files only a refusal's own words tell it from an
+/// agent that ran and failed, and any other words leave the agent listed.
+#[test]
+fn a_reopened_conversation_without_agent_files_reads_a_refusal_by_its_words() {
+    for (said, ran) in [
+        (
+            "Concurrent subagent limit reached. You can run 20 subagents at once. Do not retry.",
+            false,
+        ),
+        (
+            "<tool_use_error>Agent type 'reviewer' not found. Available agents: Explore</tool_use_error>",
+            false,
+        ),
+        (
+            "Agent type 'reviewer' has been denied by permission rule 'Agent(reviewer)'",
+            false,
+        ),
+        ("Permission to use Agent has been denied.", false),
+        (REFUSED_FOR_STOP, false),
+        (
+            "Agent terminated early due to an API error: Overloaded",
+            true,
+        ),
+        (
+            "<tool_use_error>Error calling tool (Agent)</tool_use_error>",
+            true,
+        ),
+    ] {
+        let history = correlation_history(vec![
+            json!({"type":"user","message":{"content":"Review it"}}),
+            scoped_call(
+                None,
+                "call",
+                "worker",
+                "Agent",
+                json!({"description":"Review the change"}),
+            ),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"worker","is_error":true,"content":said}]}}),
+        ]);
+        let mut lead = Lead {
+            adapter: Claude {
+                history: Some(history),
+                ..Claude::default()
+            },
+            ..Lead::default()
+        };
+        let replayed = lead.adapter.initialize().unwrap().events;
+        lead.snapshot.apply(replayed);
+        assert_eq!(!lead.snapshot.subagents.is_empty(), ran, "{said}");
+    }
+}
+
 #[test]
 fn recent_failure_retires_only_when_human_input_is_consumed() {
     for queued in [false, true] {
@@ -9515,6 +9704,7 @@ fn recent_failure_retires_only_when_human_input_is_consumed() {
                 "Agent",
                 json!({"description":"Validate release"}),
             ),
+            json!({"type":"assistant","uuid":"worker-said","parent_tool_use_id":"failed-worker","message":{"id":"worker-said","content":[{"type":"text","text":"Checking the release."}]}}),
             json!({"type":"user","uuid":"failed-result","message":{"content":[{"type":"tool_result","tool_use_id":"failed-worker","is_error":true,"content":"Validation failed"}]}}),
         ] {
             state.apply(adapter.receive(frame).unwrap().events);
@@ -9728,6 +9918,7 @@ fn fixture_subagent_scene_publishes_each_named_state() {
             "builder",
             json!({"name":"Builder","subagent_type":"general-purpose","description":"Rebuild"}),
         ),
+        json!({"type":"assistant","uuid":"fixture-builder-answer","parent_tool_use_id":"builder","message":{"id":"fixture-builder-answer","role":"assistant","content":[{"type":"text","text":"Packing the submission archive."}]}}),
         settle("builder", true),
     ] {
         events.extend(adapter.receive(frame).unwrap().events);
@@ -22632,7 +22823,8 @@ fn synchronously_failed_background_agent_does_not_survive_clear() {
             {"type":"tool_result","tool_use_id":"bg-sync-fail","is_error":true,"content":"Unknown subagent type"}
         ]}
     }));
-    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Failed);
+    // Refused outright, it never was an agent to list.
+    assert!(lead.snapshot.subagents.is_empty());
 
     lead.receive(json!({"type":"conversation_reset"}));
     assert!(lead.snapshot.subagents.is_empty());

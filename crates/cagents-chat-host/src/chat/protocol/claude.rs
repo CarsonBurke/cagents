@@ -1574,6 +1574,9 @@ struct Claude {
     /// The Agent tool calls whose agent ID this conversation has reported,
     /// so a replayed page does not report again what its history did.
     addressed_agents: HashSet<String>,
+    /// Agent tool calls Claude Code refused, so that no agent of theirs ever
+    /// ran and none is listed. Those the transcript records are kept whole.
+    refused_agents: HashSet<String>,
     /// The Agent tool call each agent task Claude reported was started by,
     /// with the task, oldest first: what stopping one subagent addresses,
     /// whether it runs in the foreground or the background.

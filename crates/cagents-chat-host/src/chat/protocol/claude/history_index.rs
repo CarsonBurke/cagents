@@ -61,6 +61,9 @@ pub(super) struct History {
     /// that records only the agent's type, must not leave it nameless.
     pub(super) agent_labels: HashMap<String, AgentLabel>,
     pub(super) agent_status: HashMap<String, ToolStatus>,
+    /// The Agent calls that failed with nothing in the transcript from their
+    /// agent, each with whether its words are a refusal to start one.
+    pub(super) failed_launches: HashMap<String, bool>,
     /// Latest actual user prompt on the displayed chain; provider notices and
     /// tool-result carriers never advance the current failure scope.
     pub(super) latest_prompt: Option<u64>,

@@ -349,6 +349,7 @@ subagents_turn() {
     started planner 'Plan a retry that fits the time limit'
     jq -cn --arg turn "$turn" '{type:"stream_event",parent_tool_use_id:("planner-"+$turn),event:{type:"error",error:{type:"rate_limit_error",message:"Waiting for the rate limit to reset"}}}'
     agent builder '{"name":"Builder","subagent_type":"general-purpose","description":"Rebuild the submission archive"}'
+    emit_record "$(jq -cn --arg turn "$turn" '{type:"assistant",uuid:("fixture-builder-answer-"+$turn),parent_tool_use_id:("builder-"+$turn),message:{id:("fixture-builder-answer-"+$turn),role:"assistant",content:[{type:"text",text:"Packing the submission archive."}]}}')"
     settle builder 'The archive step failed: disk quota exceeded.' true
     agent explore-history '{"subagent_type":"Explore","description":"Compare with the last successful version"}'
     settle explore-history 'The last good run used a smaller model.' false

@@ -1116,6 +1116,7 @@ impl History {
             agent_addresses: HashMap::new(),
             agent_labels: HashMap::new(),
             agent_status: HashMap::new(),
+            failed_launches: HashMap::new(),
             latest_prompt,
             latest_turn,
             opening_title: None,
@@ -1387,6 +1388,72 @@ impl History {
                 ToolStatus::Ended
             };
         }
+    }
+    /// The Agent calls Claude Code refused, whose agents never ran.
+    ///
+    /// Claude Code writes a file for each agent it starts, naming the call,
+    /// so where those files are whole a failed call none of them names
+    /// started nothing. Where they are gone, only the refusal's own words
+    /// tell it from an agent that ran and failed.
+    pub(super) fn refused_launches(&self) -> HashSet<String> {
+        if self.failed_launches.is_empty() {
+            return HashSet::new();
+        }
+        let (named, whole) = self.sidecar_calls();
+        self.failed_launches
+            .iter()
+            .filter(|(tool, worded)| {
+                let raw = self.agent_raw_tools.get(*tool).unwrap_or(tool);
+                !named.contains(raw) && (whole || **worded)
+            })
+            .map(|(tool, _)| tool.clone())
+            .collect()
+    }
+    /// The Agent calls this conversation's sidecar files name, and whether
+    /// those files look whole: each can be read, and every agent whose ID
+    /// the transcript gave has one.
+    fn sidecar_calls(&self) -> (HashSet<String>, bool) {
+        let mut calls = HashSet::new();
+        // As [`Self::subagent_frames`], never through a link.
+        let entries = self
+            .subagent_dir
+            .as_ref()
+            .filter(|dir| {
+                std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir())
+            })
+            .and_then(|dir| std::fs::read_dir(dir).ok());
+        let Some(entries) = entries else {
+            return (calls, false);
+        };
+        let mut agents = HashSet::new();
+        let mut whole = true;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                whole = false;
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(agent) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("agent-")?.strip_suffix(".meta.json"))
+            else {
+                continue;
+            };
+            let meta = sidecar_meta(&entry.path());
+            match meta.as_ref().and_then(|meta| meta["toolUseId"].as_str()) {
+                Some(call) => {
+                    calls.insert(call.to_owned());
+                    agents.insert(agent.to_owned());
+                }
+                None => whole = false,
+            }
+        }
+        whole &= !agents.is_empty()
+            && self
+                .agent_addresses
+                .values()
+                .all(|agent| agents.contains(agent));
+        (calls, whole)
     }
     /// Load only children linked by a tool-use ID in this exact parent session.
     /// A bounded tail keeps reopening a long-running session cheap.

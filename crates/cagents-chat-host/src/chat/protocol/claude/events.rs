@@ -405,6 +405,7 @@ impl Claude {
                 delivered_task_endings,
                 handed_back,
                 addressed_agents,
+                refused_agents,
                 restarted_agents,
                 unreported_agents,
                 unconfirmed_agents,
