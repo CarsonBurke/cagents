@@ -952,7 +952,7 @@ fn a_command_on_several_files_reaches_git() {
         &mut app,
         group(ChangeArea::Unstaged, ChangeGroupCommand::Stage),
     );
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(staged(), "tracked.txt");
     sidebar_action(
         &mut app,
@@ -982,7 +982,7 @@ fn a_command_on_several_files_reaches_git() {
             command: ChangeGroupCommand::Stage,
         },
     );
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(staged(), "new.txt\ntracked.txt");
 }
 
@@ -1020,7 +1020,7 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
             amend: false,
         },
     );
-    assert!(app.notice.as_deref().unwrap().contains("Couldn't commit."));
+    assert!(app.notices_text().unwrap().contains("Couldn't commit."));
     assert_eq!(
         app.tab(id).unwrap().navigation.commit_message(),
         "Keep my message"
@@ -1050,7 +1050,7 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
             .busy()
     );
     run_tasks(&mut app, task);
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(git(root, &["log", "-1", "--format=%s"]), "Keep my message");
     assert!(app.tab(id).unwrap().navigation.commit_message().is_empty());
     assert!(app.tab(id).unwrap().mutation.is_none());
@@ -1083,7 +1083,7 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
             amend: true,
         },
     );
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(
         git(root, &["log", "--format=%s"]),
         "Reworded\nInitial",
@@ -1110,7 +1110,7 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
         .push_action()
         .unwrap();
     sidebar_action(&mut app, publish);
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(
         git(remote.path(), &["rev-parse", "refs/heads/main"]),
         git(root, &["rev-parse", "HEAD"])
@@ -1154,7 +1154,7 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
             target,
         },
     );
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(
         git(remote.path(), &["rev-parse", "refs/heads/main"]),
         git(root, &["rev-parse", "HEAD"])
@@ -1222,7 +1222,7 @@ fn git_actions_discard_requires_the_mounted_confirmation_and_escape_cancels() {
     let confirm = app.pending_discard().unwrap().confirm_action();
     sidebar_action(&mut app, confirm);
     assert!(!app.modal_open());
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(
         std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
         "original\n"
@@ -1293,7 +1293,7 @@ fn git_actions_reject_stale_keys_and_dirty_buffers_in_other_tabs() {
             amend: false,
         },
     );
-    assert!(app.notice.as_deref().unwrap().contains("Save open files"));
+    assert!(app.notices_text().unwrap().contains("Save open files"));
     assert!(app.tabs.iter().all(|tab| tab.mutation.is_none()));
     assert_eq!(git(root, &["log", "-1", "--format=%s"]), "Initial");
     assert!(app.tab(dirty).unwrap().runtime.is_dirty());
@@ -1318,7 +1318,7 @@ fn git_actions_reject_stale_keys_and_dirty_buffers_in_other_tabs() {
     );
     let confirm = app.pending_discard().unwrap().confirm_action();
     sidebar_action(&mut app, confirm);
-    assert!(app.notice.as_deref().unwrap().contains("Save open files"));
+    assert!(app.notices_text().unwrap().contains("Save open files"));
     assert!(app.tab(dirty).unwrap().runtime.is_dirty());
     assert_eq!(
         std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
@@ -1381,7 +1381,7 @@ fn git_actions_discard_serializes_sibling_tabs_and_refreshes_their_buffers() {
         },
     );
     assert!(
-        app.notice
+        app.notices_text()
             .as_deref()
             .unwrap()
             .contains("pending Git operations")
@@ -1392,7 +1392,7 @@ fn git_actions_discard_serializes_sibling_tabs_and_refreshes_their_buffers() {
         Some(MutationKind::Discard)
     );
     run_tasks(&mut app, task);
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert!(app.tabs.iter().all(|tab| tab.mutation.is_none()));
     assert_eq!(
         app.tab(file).unwrap().runtime.editor_text().as_deref(),
@@ -1415,7 +1415,7 @@ fn git_actions_discard_serializes_sibling_tabs_and_refreshes_their_buffers() {
     );
     racing_edit(&mut app);
     run_tasks(&mut app, task);
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(
         app.tab(file).unwrap().runtime.editor_text().as_deref(),
         Some("changed\n")
@@ -1452,6 +1452,7 @@ fn editor() -> Editor {
         settings_writable: false,
         quick_open_generation: 0,
         notice: None,
+        sourced_notices: BTreeMap::new(),
         clipboard_read_failed: false,
         clipboard_copy: 0,
         notices_open: false,
@@ -4170,7 +4171,7 @@ fn the_keyboard_moves_to_close_when_dismiss_notices_goes() {
     let open = |notice: &str| {
         let mut app = editor();
         let id = add(&mut app, "/workspace", None);
-        app.notice = Some(notice.into());
+        app.set_notice(NoticeSource::Git("/workspace".into()), Some(notice.into()));
         drop(app.update(Message::Notices));
         assert!(app.notices_open);
         (app, id)
@@ -5452,14 +5453,14 @@ fn mutation_refresh_discards_superseded_snapshot_results() {
     // The old read must not publish even an error after a mutation has
     // requested a replacement.
     drop(app.update(Message::Snapshot(id, Box::new(Err("superseded".into())))));
-    assert!(app.notice.is_none());
+    assert!(app.notices_text().is_none());
     drop(app.update(Message::Snapshot(id, Box::new(Err("current".into())))));
-    assert_eq!(app.notice.as_deref(), Some("current"));
+    assert_eq!(app.notices_text().as_deref(), Some("current"));
 
     // Several forced requests coalesce to one replacement, not a queue
     // that can keep publishing results after that replacement completes.
     drop(app.update(Message::Snapshot(id, Box::new(Err("unexpected".into())))));
-    assert_eq!(app.notice.as_deref(), Some("current"));
+    assert_eq!(app.notices_text().as_deref(), Some("current"));
 }
 
 #[test]
@@ -5875,7 +5876,7 @@ fn launches_wait_for_the_saved_tabs_and_for_a_cancelled_close() {
         )],
     )));
     assert_eq!(app.tabs.len(), 2);
-    assert!(app.notice.is_none());
+    assert!(app.notices_text().is_none());
 
     // A launch arriving while exiting is declined immediately.
     let while_exiting = hand_over(&mut app, vec![target("/workspace/b.rs")]);
@@ -6354,7 +6355,7 @@ fn a_saved_tab_reopens_when_git_cannot_read_its_repository() {
     app.restoring_session = true;
     let opened = Editor::resolve_startup(saved.startup_paths(true));
     drop(app.update(Message::SessionOpened(0, opened, Vec::new())));
-    assert_eq!(app.notice, None);
+    assert_eq!(app.notices_text(), None);
     assert_eq!(app.session().paths, saved.paths);
 }
 
@@ -6504,7 +6505,7 @@ fn review_alert_waits_for_its_repository_and_ignores_superseded_verification() {
         )))),
     );
     assert!(
-        app.notice
+        app.notices_text()
             .as_deref()
             .unwrap()
             .contains("Open this review's repository")
@@ -6546,6 +6547,274 @@ fn review_alert_waits_for_its_repository_and_ignores_superseded_verification() {
     assert_eq!(app.active, Some(wanted));
     assert!(app.sidebar_open);
     assert_eq!(app.sidebar_panel, WorktreePanel::PullRequests);
+}
+
+/// A repository that stays unreadable is read again every few seconds, so
+/// its error is told once, and not again after it is dismissed.
+#[test]
+fn a_repository_error_is_told_once_until_the_repository_reads_again() {
+    let mut app = editor();
+    let id = add(&mut app, "/workspace", None);
+    app.tab_mut(id).unwrap().git = true;
+    let read = |app: &mut Editor, result: Result<RepositorySnapshot, String>| {
+        drop(app.refresh_snapshot(id, false));
+        drop(app.update(Message::Snapshot(id, Box::new(result))));
+    };
+    app.push_notice("An earlier save failed".into());
+    read(&mut app, Err("gone".into()));
+    read(&mut app, Err("gone".into()));
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed\ngone")
+    );
+
+    drop(app.update(Message::Dismiss));
+    read(&mut app, Err("gone".into()));
+    assert_eq!(app.notices_text(), None);
+    assert!(!app.has_notices());
+
+    read(&mut app, Ok(changes_snapshot(Vec::new())));
+    read(&mut app, Err("gone".into()));
+    assert_eq!(app.notices_text().as_deref(), Some("gone"), "a new failure");
+    read(&mut app, Ok(changes_snapshot(Vec::new())));
+    assert_eq!(app.notices_text(), None);
+
+    read(&mut app, Err("gone".into()));
+    drop(app.update(Message::CloseTab(id)));
+    assert!(app.tab(id).is_none());
+    assert_eq!(app.notices_text(), None, "no tab shows it any more");
+}
+
+#[test]
+fn a_finished_git_action_clears_only_its_own_worktrees_git_notice() {
+    let mut app = editor();
+    let id = add(&mut app, "/workspace", None);
+    let other = add(&mut app, "/other", None);
+    let finish = |app: &mut Editor, id, result| drop(app.update(Message::Mutation(id, result)));
+    let applied = || Ok(MutationOutcome::Applied { paths: Vec::new() });
+    app.push_notice("An earlier save failed".into());
+    finish(&mut app, id, Err("push refused".into()));
+    finish(&mut app, other, applied());
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed\npush refused")
+    );
+    finish(&mut app, id, applied());
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed")
+    );
+
+    // The same failure after a dismissal is a new one.
+    finish(&mut app, id, Err("push refused".into()));
+    drop(app.update(Message::Dismiss));
+    finish(&mut app, id, Err("push refused".into()));
+    assert_eq!(app.notices_text().as_deref(), Some("push refused"));
+}
+
+#[test]
+fn a_message_joins_the_unread_ones_and_is_not_repeated_beside_them() {
+    let mut app = editor();
+    let card = add(&mut app, "/workspace", None);
+    app.push_notice("An earlier save failed".into());
+    for _ in 0..2 {
+        drop(app.update(Message::Opened(0, Err("No such file".into()))));
+    }
+    drop(
+        app.update(Message::Checkout(checkout::Action::JournalLoaded(Err(
+            "locked".into(),
+        )))),
+    );
+    drop(
+        app.update(Message::Repository(RepositoryAction::LinesRefused {
+            card,
+            reason: "Those lines changed",
+        })),
+    );
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some(
+            "An earlier save failed\nNo such file\n\
+             Worktree creation unavailable: locked\nThose lines changed."
+        )
+    );
+}
+
+/// Trying again answers for the last try, and for nothing else.
+#[test]
+fn a_success_replaces_the_failure_of_the_same_action() {
+    use cagents_ui_kit::file_manager::RevealOutcome;
+    let mut app = editor();
+    app.push_notice("An earlier save failed".into());
+    drop(app.update(Message::FileRevealed(Err("no file manager".into()))));
+    drop(app.update(Message::ImageEncoded(
+        app.clipboard_copy,
+        Err("too large".into()),
+    )));
+    drop(app.update(Message::FileRevealed(Ok(RevealOutcome::Selected))));
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed\nCould not copy the image: too large\nShown in file manager")
+    );
+}
+
+#[test]
+fn a_shortcut_error_goes_once_the_shortcut_is_valid() {
+    let mut app = editor();
+    app.push_notice("An earlier save failed".into());
+    drop(app.update(Message::ShortcutChanged(
+        EditorShortcut::Back,
+        "Ctrl+Tab".into(),
+    )));
+    assert_ne!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed")
+    );
+    drop(app.update(Message::ShortcutChanged(
+        EditorShortcut::Back,
+        "Alt+Left".into(),
+    )));
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed")
+    );
+}
+
+#[test]
+fn a_review_alert_without_its_repository_says_so_once_and_is_dropped_by_dismiss() {
+    use cagents::notifications::{Target, review::ReviewRequest};
+    use cagents_ui_kit::notifications_ui::Action as Observed;
+    use notification_ui::Action;
+    let request = ReviewRequest {
+        host: "github.com".into(),
+        port: None,
+        owner: "o".into(),
+        repository: "r".into(),
+        number: 51,
+        viewer: "viewer".into(),
+        request: "first".into(),
+    };
+    let activate = |app: &mut Editor| {
+        drop(app.update(Message::Notification(Action::Observed(
+            Observed::Activated(Target::PullRequest(request.clone())),
+        ))));
+    };
+    let open_repository =
+        |app: &mut Editor| {
+            let id = add(app, "/wanted", None);
+            drop(app.tab_mut(id).unwrap().review.set_source(Some(
+                pull_request_review::ReviewSource {
+                    repository: request.repository_key(),
+                    worktree: "/wanted".into(),
+                },
+            )));
+            id
+        };
+    // Any message: the alert is looked at again after each.
+    let settle = |app: &mut Editor| drop(app.update(Message::DismissClipboardRead));
+    let waiting = |app: &Editor| {
+        app.notices_text()
+            .is_some_and(|text| text.contains("Open this review's repository"))
+    };
+
+    let mut app = editor();
+    app.push_notice("An earlier save failed".into());
+    activate(&mut app);
+    settle(&mut app);
+    assert!(waiting(&app));
+    assert!(
+        app.notices_text()
+            .unwrap()
+            .starts_with("An earlier save failed\n")
+    );
+    drop(app.update(Message::Dismiss));
+    settle(&mut app);
+    assert_eq!(app.notices_text(), None);
+
+    // Dismissing gave up on the alert, so the repository opens as usual.
+    open_repository(&mut app);
+    let other = add(&mut app, "/other", None);
+    drop(app.update(Message::Notification(Action::Verified {
+        request: request.clone(),
+        result: Ok(()),
+    })));
+    assert_eq!(app.active, Some(other));
+
+    // Without a dismissal the notice goes once the repository is open, and
+    // the saved tabs get to bring that about before anything is said.
+    let mut app = editor();
+    app.restoring_session = true;
+    activate(&mut app);
+    assert_eq!(app.notices_text(), None);
+    drop(app.update(Message::SessionOpened(0, Vec::new(), Vec::new())));
+    assert!(waiting(&app));
+    let wanted = open_repository(&mut app);
+    add(&mut app, "/other", None);
+    settle(&mut app);
+    assert_eq!(app.notices_text(), None);
+    drop(app.update(Message::Notification(Action::Verified {
+        request: request.clone(),
+        result: Ok(()),
+    })));
+    assert_eq!(app.active, Some(wanted));
+    assert_eq!(app.notices_text(), None);
+}
+
+#[test]
+fn a_review_alert_outage_is_told_once_and_goes_when_the_daemon_is_back() {
+    use cagents_ui_kit::notifications_ui::Action as Observed;
+    use notification_ui::Action;
+    let mut app = editor();
+    let observe = |app: &mut Editor, observed| {
+        drop(app.update(Message::Notification(Action::Observed(observed))));
+    };
+    let failed = || Observed::Failed("connection closed".into());
+    app.push_notice("An earlier save failed".into());
+    observe(&mut app, failed());
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed\nReview alerts: connection closed")
+    );
+    observe(&mut app, Observed::Snapshot(Default::default()));
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed")
+    );
+
+    observe(&mut app, failed());
+    drop(app.update(Message::Dismiss));
+    observe(&mut app, failed());
+    assert_eq!(app.notices_text(), None);
+}
+
+#[test]
+fn a_failed_review_report_is_told_only_when_failures_last() {
+    use notification_ui::Action;
+    let mut app = editor();
+    let report = |app: &mut Editor, result| {
+        drop(app.update(Message::Notification(Action::Reported(result))));
+    };
+    let failed = || Err("connection closed".into());
+    report(&mut app, failed());
+    report(&mut app, failed());
+    assert_eq!(app.notices_text(), None, "a daemon still restarting");
+
+    // Reports have been failing for a minute.
+    let mut outage = cagents_ui_kit::notifications_ui::Outage::default();
+    outage.failed(Instant::now().checked_sub(Duration::from_secs(60)).unwrap());
+    app.notifications.report_outage = outage;
+    report(&mut app, failed());
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("Review alerts: connection closed")
+    );
+    drop(app.update(Message::Dismiss));
+    report(&mut app, failed());
+    assert_eq!(app.notices_text(), None);
+
+    report(&mut app, Ok(()));
+    report(&mut app, failed());
+    assert_eq!(app.notices_text(), None, "a new outage starts over");
 }
 
 #[test]
@@ -7477,7 +7746,7 @@ fn deleting_a_symlink_notifies_a_canonicalized_tab_and_leaves_direct_tabs_alone(
     app.notice = None;
     delete_permanently(&mut app, tab_b, "link_b.txt");
     assert!(!root.join("link_b.txt").exists());
-    assert!(app.notice.is_none());
+    assert!(app.notices_text().is_none());
     assert_eq!(
         app.tab(tab_b).unwrap().runtime.selected_path(),
         Some(Path::new("sub/b.txt"))
@@ -7523,7 +7792,7 @@ fn deleting_a_symlink_target_still_closes_clean_tabs_and_prompts_dirty_tabs() {
         tab.runtime.editor_text().as_deref(),
         Some("unsaved inner\n")
     );
-    assert!(app.notice.is_none());
+    assert!(app.notices_text().is_none());
 }
 
 #[test]
@@ -8986,7 +9255,7 @@ fn clicking_a_deleted_change_opens_its_diff() {
     assert_eq!(context.diff_state, Some("Loading"));
     assert!(runtime.comparison_old_path().is_none());
     assert!(app.tab(id).unwrap().pending_file.is_none());
-    assert!(app.notice.is_none());
+    assert!(app.notices_text().is_none());
     let repeated = duplicate_custom_ids(&mut app.view());
     assert!(
         repeated.is_empty(),
@@ -9061,7 +9330,7 @@ fn clicking_a_renamed_change_opens_the_diff_against_its_old_path() {
         runtime.comparison_old_path().as_deref(),
         Some(Path::new("original.txt"))
     );
-    assert!(app.notice.is_none());
+    assert!(app.notices_text().is_none());
 }
 
 #[test]
@@ -9116,7 +9385,7 @@ fn a_change_row_waits_for_autosave_or_opens_beside_unsaved_edits() {
         app.tab(id).unwrap().runtime.selected_path(),
         Some(Path::new("notes.txt"))
     );
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
 }
 
 #[test]
@@ -9223,7 +9492,7 @@ fn dirty_tab(auto_save: bool) -> (tempfile::TempDir, PathBuf, Editor, CardId) {
 fn autosave_saves_the_file_being_left_and_then_opens_the_one_asked_for() {
     let (_parent, root, mut app, id) = dirty_tab(true);
     let task = app.request_file(id, "b.txt".into());
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert!(
         app.tab(id)
             .unwrap()
@@ -9241,7 +9510,7 @@ fn autosave_saves_the_file_being_left_and_then_opens_the_one_asked_for() {
     assert_eq!(tab.runtime.selected_path(), Some(Path::new("b.txt")));
     assert_eq!(tab.title, "b.txt");
     assert_eq!(app.tabs.len(), 1);
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     // Back returns to the file that was saved on the way out.
     let task = app.update(Message::Navigate(Direction::Back));
     run_tasks(&mut app, task);
@@ -9335,6 +9604,54 @@ fn closing_with_autosave_saves_and_closes_without_asking() {
         "typed alpha"
     );
     assert!(!app.closed_tabs.is_empty());
+}
+
+#[test]
+fn closing_two_files_of_one_folder_saves_both_without_asking() {
+    use cosmic::iced::futures::StreamExt;
+    let (_parent, root, mut app, first) = dirty_tab(true);
+    let task = app.add(
+        Opened {
+            root: root.clone(),
+            file: Some("b.txt".into()),
+            snapshot: None,
+            language: None,
+            symlinks: Vec::new(),
+        },
+        true,
+    );
+    run_tasks(&mut app, task);
+    let second = app.active.unwrap();
+    assert_ne!(first, second);
+    paste(&mut app, second, "typed ");
+    let closes = Task::batch([
+        app.update(Message::CloseTab(first)),
+        app.update(Message::CloseTab(second)),
+    ]);
+    let saves = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut saves = Vec::new();
+            let mut due = iced::runtime::task::into_stream(closes).unwrap();
+            while let Some(action) = due.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                    saves.push(app.update(message));
+                }
+            }
+            saves
+        });
+    // The second waits for the first rather than being refused.
+    for id in [first, second] {
+        assert!(app.tab(id).unwrap().runtime.is_saving());
+    }
+    run_tasks(&mut app, Task::batch(saves));
+    assert_eq!(app.closing, None);
+    assert!(app.tabs.is_empty());
+    for (file, text) in [("a.txt", "typed alpha"), ("b.txt", "typed beta")] {
+        assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), text);
+    }
 }
 
 /// Runs `task` as [`run_tasks`] does, pasting `typed` into `id` once,
@@ -9580,7 +9897,7 @@ fn a_closed_tab_whose_file_is_gone_reopens_on_its_folder() {
     let reopened = &app.tabs[0];
     assert_eq!(reopened.runtime.descriptor.worktree, root);
     assert_eq!(reopened.runtime.selected_path(), None);
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
 }
 
 #[test]
@@ -9732,12 +10049,12 @@ fn copy_image_copies_the_pixels_a_tab_shows() {
         .into_rgba8();
     assert_eq!(decoded.dimensions(), (3, 2));
     assert!(decoded.pixels().all(|pixel| pixel.0 == [10, 20, 30, 200]));
-    assert_eq!(app.notice.as_deref(), Some("Copied image"));
+    assert_eq!(app.notices_text().as_deref(), Some("Copied image"));
 
-    app.notice = None;
+    drop(app.update(Message::Dismiss));
     let stale = app.clipboard_copy - 1;
     drop(app.update(Message::ImageEncoded(stale, Ok(png))));
-    assert_eq!(app.notice, None);
+    assert_eq!(app.notices_text(), None);
 }
 
 #[test]
@@ -9750,7 +10067,7 @@ fn external_links_route_through_shared_system_url_opener() {
     let task = app.open_external_link(url.clone());
     run_tasks_observing(&mut app, task, |_| {});
     assert_eq!(*opened.lock().unwrap(), vec![url]);
-    assert_eq!(app.notice, None);
+    assert_eq!(app.notices_text(), None);
 }
 
 /// #7841: Escape gives up the keyboard in the standalone editor's buffer

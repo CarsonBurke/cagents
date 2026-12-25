@@ -28,6 +28,18 @@ impl Checkout {
 }
 
 async fn loaded(path: &Path) -> (RepositoryRuntime, CardId, crate::operation_recovery::Shared) {
+    let custody = crate::operation_recovery::Shared::default();
+    let (runtime, card) = loaded_file(path, "file.txt", &custody).await;
+    (runtime, card, custody)
+}
+
+/// A pane of the window `custody` belongs to, showing `file`, which holds
+/// `baseline`.
+async fn loaded_file(
+    path: &Path,
+    file: &str,
+    custody: &crate::operation_recovery::Shared,
+) -> (RepositoryRuntime, CardId) {
     let card = CardId::new();
     let mut runtime = RepositoryRuntime::new_directory(RepositoryView {
         project: ProjectId::new(),
@@ -38,7 +50,7 @@ async fn loaded(path: &Path) -> (RepositoryRuntime, CardId, crate::operation_rec
     });
     let task = runtime.update(RepositoryAction::OpenFile {
         card,
-        path: "file.txt".into(),
+        path: file.into(),
     });
     let trace = finish(&mut runtime, task).await;
     assert_eq!(
@@ -48,9 +60,116 @@ async fn loaded(path: &Path) -> (RepositoryRuntime, CardId, crate::operation_rec
         trace.details
     );
     assert!(runtime.original_read_attested);
-    let custody = crate::operation_recovery::Shared::default();
     assert!(runtime.configure_save_recovery(custody.clone(), vec![path.to_owned()]));
-    (runtime, card, custody)
+    (runtime, card)
+}
+
+/// Starts the automatic save `runtime` owes, as its timer does.
+async fn start_due_save(runtime: &mut RepositoryRuntime, card: CardId) -> Task<RepositoryAction> {
+    let mut due = iced::runtime::task::into_stream(runtime.auto_save_now(card)).unwrap();
+    let Some(iced::runtime::Action::Output(due @ RepositoryAction::AutoSaveDue { .. })) =
+        due.next().await
+    else {
+        panic!("no save was due");
+    };
+    runtime.update(due)
+}
+
+#[tokio::test]
+async fn a_save_due_while_another_file_is_written_waits_its_turn_and_lands() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::a_save_due_while_another_file_is_written_waits_its_turn_and_lands",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    let other = directory.path().join("other.txt");
+    std::fs::write(directory.path().join("file.txt"), "baseline").unwrap();
+    std::fs::write(&other, "baseline").unwrap();
+    let (mut first, first_card, custody) = loaded(directory.path()).await;
+    let (mut second, second_card) = loaded_file(directory.path(), "other.txt", &custody).await;
+    insert(&mut first, first_card, '!');
+    insert(&mut second, second_card, '?');
+    let first_save = start_due_save(&mut first, first_card).await;
+    let second_save = start_due_save(&mut second, second_card).await;
+    assert!(first.is_saving());
+    assert!(second.is_saving(), "{:?}", second.save_error());
+    {
+        let mut waiting = std::pin::pin!(finish(&mut second, second_save));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("two saves ran at once in one worktree"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "baseline");
+        finish(&mut first, first_save).await;
+        waiting.await;
+    }
+    for runtime in [&first, &second] {
+        assert!(!runtime.is_dirty());
+        assert_eq!(runtime.save_error(), None);
+    }
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "?baseline");
+    assert!(!custody.lock().unwrap().is_pending());
+}
+
+#[tokio::test]
+async fn a_second_pane_saving_the_same_file_waits_and_then_meets_the_newer_text() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::a_second_pane_saving_the_same_file_waits_and_then_meets_the_newer_text",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    let file = directory.path().join("file.txt");
+    std::fs::write(&file, "baseline").unwrap();
+    let (mut first, first_card, custody) = loaded(directory.path()).await;
+    let (mut second, second_card) = loaded_file(directory.path(), "file.txt", &custody).await;
+    insert(&mut first, first_card, '!');
+    insert(&mut second, second_card, '?');
+    let first_save = first.request_save(first_card, false);
+    let second_save = second.request_save(second_card, false);
+    assert!(second.is_saving(), "{:?}", second.save_error());
+    finish(&mut first, first_save).await;
+    finish(&mut second, second_save).await;
+    assert!(!first.is_dirty());
+    assert!(second.has_save_conflict());
+    assert!(second.is_dirty());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "!baseline");
+}
+
+#[tokio::test]
+async fn a_waiting_save_is_refused_when_the_one_before_it_is_interrupted() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::a_waiting_save_is_refused_when_the_one_before_it_is_interrupted",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    let file = directory.path().join("file.txt");
+    std::fs::write(&file, "baseline").unwrap();
+    let (mut runtime, card, custody) = loaded(directory.path()).await;
+    let running = crate::operation_recovery::begin_operation(
+        &custody,
+        directory.path().to_owned(),
+        runtime.retained_editor_root().unwrap(),
+    )
+    .unwrap();
+    running.start();
+    insert(&mut runtime, card, '!');
+    let save = runtime.request_save(card, false);
+    assert!(runtime.is_saving(), "{:?}", runtime.save_error());
+    drop(running);
+    finish(&mut runtime, save).await;
+    assert!(runtime.is_dirty());
+    assert!(
+        runtime
+            .save_error()
+            .is_some_and(|error| error.starts_with("Resolve or finish earlier")),
+        "{:?}",
+        runtime.save_error()
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "baseline");
 }
 
 #[tokio::test]
