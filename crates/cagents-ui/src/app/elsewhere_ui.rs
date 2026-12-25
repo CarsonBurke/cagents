@@ -264,6 +264,20 @@ impl Cagents {
         self.elsewhere_links.here.and_then(|_| endpoint.device_id())
     }
 
+    /// The computers with projects in the list that can be linked, but for
+    /// those that aren't answering.
+    pub(super) fn answering_elsewhere(&self) -> Vec<DeviceEndpoint> {
+        let mut endpoints = self.device_mirrors.observed();
+        endpoints.retain(|&endpoint| {
+            let (computer, link) = (computer(endpoint), self.link_id(endpoint));
+            link.is_some()
+                && self.sidebar_model.elsewhere.iter().any(|project| {
+                    project.computer == computer && project.link == link && project.away.is_none()
+                })
+        });
+        endpoints
+    }
+
     fn shown_elsewhere(&self, endpoint: DeviceEndpoint) -> Shown {
         let activity = self.device_activity(endpoint);
         let loss = activity

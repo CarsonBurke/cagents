@@ -7,10 +7,10 @@
 //! be offered for one, or be handed one by a mistaken match on a path. A row
 //! names the computer it is on, and pressing it goes there.
 //!
-//! A project the person linked with one here is listed with it: its channels
-//! follow this window's own, under one header, each with its computer beside
-//! it. It stays a project of its own type, so the header's commands still
-//! reach only this window's copy.
+//! A project the person linked with one here, or that is a clone of the same
+//! repository, is listed with it: its channels follow this window's own, under
+//! one header, each with its computer beside it. It stays a project of its own
+//! type, so the header's commands still reach only this window's copy.
 
 use std::{rc::Rc, sync::Arc};
 
@@ -50,15 +50,15 @@ pub struct ElsewhereProject {
     /// while the project can't be linked: until its daemon and this window's
     /// have each said theirs.
     pub link: Option<DeviceId>,
-    /// What the project is listed with, if the person linked it: only itself
-    /// while none of the others is listed.
+    /// What the project is listed with, if it was linked or matched with
+    /// another: only itself while none of the others is listed.
     pub joined: Option<ElsewhereJoin>,
 }
 
-/// What a linked [`ElsewhereProject`] is listed with.
+/// What a linked or matched [`ElsewhereProject`] is listed with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElsewhereJoin {
-    /// This window's copy of the project, if one is linked. Its header and
+    /// This window's copy of the project, if it has one. Its header and
     /// rows lead while the window lists it.
     pub here: Option<PathBuf>,
     /// The first of the other computers' copies, which leads otherwise. It
@@ -130,8 +130,8 @@ impl ElsewhereProject {
         })
     }
 
-    /// The menu line that ends the project's link. It gives a copy `shown`
-    /// with another a row of its own again; one listed alone has that.
+    /// The menu line that takes the project out of its group. It gives a copy
+    /// `shown` with another a row of its own again; one listed alone has that.
     pub(in crate::sidebar) fn separation(&self, shown: bool) -> Option<(String, SidebarAction)> {
         let label = if shown {
             format!("List {}’s copy separately", self.owner())

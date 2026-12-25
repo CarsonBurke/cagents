@@ -1,10 +1,14 @@
-//! Which projects of the person's computers they list as one (#5592).
+//! Which projects of the person's computers are listed as one (#5592).
 //!
-//! The person links a project on another computer with one here, and takes
-//! the two apart again. What they said is kept on this computer, in
-//! [`project_catalog`], by each project's device ID and path, so linking asks
-//! no other computer anything. A link changes only where rows are listed:
-//! each still acts on its own computer.
+//! Projects that are certainly clones of one repository are matched, by what
+//! each computer tells of its own ([`elsewhere_origins`]). The person links a
+//! project on another computer with any here, and takes two apart again, for
+//! good. What they said is kept on this computer, in [`project_catalog`], by
+//! each project's device ID and path, so linking asks no other computer
+//! anything. Being listed together changes only where rows are: each still
+//! acts on its own computer.
+//!
+//! [`elsewhere_origins`]: super::elsewhere_origins
 //!
 //! Nothing is read, watched or kept while the window lists no other computer.
 
@@ -17,12 +21,13 @@ use std::{
 use crate::{
     device::DeviceId,
     file_watch::{FileWatch, Target},
-    project_catalog::{self, CatalogError, Location},
+    project_catalog::{self, CatalogError, Checkout, Location},
     sidebar::{ElsewhereFocus, ElsewhereJoin, ElsewhereKey, ElsewhereProject},
 };
 
 use super::*;
 use super::{
+    elsewhere_origins::{self, Origins},
     elsewhere_ui::mentioned,
     notice_row::NoticeAction,
     notices::{NoticeKey, Raised, TransientNotice},
@@ -53,6 +58,23 @@ pub(super) struct Links {
     asked: bool,
     /// What the notice of the last separation can undo.
     separated: Option<Separated>,
+    /// What each computer tells of where its projects come from.
+    pub(super) origins: Origins,
+    /// The list that the computers asked for them were last chosen for.
+    asked_for: Option<AskedFor>,
+}
+
+/// The list's revision, this window's computer, and whether the links can be
+/// read: without them nobody knows what the person keeps apart.
+type AskedFor = (u64, Option<DeviceId>, bool);
+
+/// Which projects are listed together, as read from the links and what the
+/// computers told.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Listed {
+    groups: Vec<BTreeSet<Location>>,
+    /// Those whose history would tell whether they belong together.
+    needed: BTreeSet<Location>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +99,16 @@ struct Separated {
     location: Location,
     name: String,
     device: String,
-    from: Partner,
+    from: Left,
+}
+
+/// What a project was taken away from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Left {
+    partner: Partner,
+    /// Whether the person had linked the two, rather than both being clones
+    /// of one repository.
+    linked: bool,
 }
 
 /// A change to the links that the person asked for.
@@ -110,7 +141,11 @@ enum Wanted {
         here: Option<DeviceId>,
         /// Whether the window shows it with another.
         shown: bool,
+        /// One the window has it with, which the links may not know of.
+        with: Option<Partner>,
     },
+    /// No longer kept apart from this project, which it was matched with.
+    Again(Partner),
 }
 
 /// Why a change was not saved.
@@ -145,9 +180,10 @@ enum Told {
         answers: bool,
         /// Whether the watch watches the file.
         armed: bool,
-        groups: Result<Vec<BTreeSet<Location>>, String>,
+        listed: Result<Listed, String>,
     },
-    Saved(Box<Change>, Result<Option<Partner>, Failure>),
+    Origins(elsewhere_origins::Arrived),
+    Saved(Box<Change>, Result<Option<Left>, Failure>),
     Undo,
 }
 
@@ -155,7 +191,10 @@ impl Event {
     /// Whether it changes only the rows of other computers, which it sets
     /// itself.
     pub(super) fn is_background(&self) -> bool {
-        matches!(self.0, Told::Changed(_) | Told::Read { .. })
+        matches!(
+            self.0,
+            Told::Changed(_) | Told::Read { .. } | Told::Origins(_)
+        )
     }
 }
 
@@ -178,10 +217,15 @@ impl Links {
         let answers = std::mem::take(&mut self.answers);
         let armed = self.armed;
         let watch = self.watch.get_or_insert_with(FileWatch::here).clone();
+        let evidence = self.origins.evidence();
         cosmic::task::future(async move {
             let id = watch.id();
-            let (armed, groups) = tokio::task::spawn_blocking(move || {
-                arm_and_load(project_catalog::path(), armed, &watch)
+            let (armed, listed) = tokio::task::spawn_blocking(move || {
+                let observed: Vec<Checkout> = evidence
+                    .iter()
+                    .flat_map(|told| told.iter().cloned())
+                    .collect();
+                arm_and_load(project_catalog::path(), armed, &watch, &observed)
             })
             .await
             .unwrap_or_else(|error| (armed, Err(std::io::Error::other(error))));
@@ -189,14 +233,18 @@ impl Links {
                 watch: id,
                 answers,
                 armed,
-                groups: groups.map_err(|error| error.to_string()),
+                listed: listed.map_err(|error| error.to_string()),
             })
         })
     }
 
     fn subscription(&self) -> Option<Subscription<Message>> {
         let watch = self.watch.as_ref()?;
-        Some(Subscription::run_with(Changes(watch.clone()), changes))
+        let origins = self.origins.subscriptions().into_iter();
+        Some(Subscription::batch(
+            std::iter::once(Subscription::run_with(Changes(watch.clone()), changes))
+                .chain(origins.map(|told| told.map(|arrived| message(Told::Origins(arrived))))),
+        ))
     }
 }
 
@@ -220,7 +268,8 @@ fn arm_and_load(
     path: std::io::Result<PathBuf>,
     armed: bool,
     watch: &FileWatch,
-) -> (bool, std::io::Result<Vec<BTreeSet<Location>>>) {
+    observed: &[Checkout],
+) -> (bool, std::io::Result<Listed>) {
     let path = match path {
         Ok(path) => path,
         Err(error) => return (armed, Err(error)),
@@ -229,16 +278,19 @@ fn arm_and_load(
     if !armed {
         watch.arm(watched(&path));
     }
-    (true, load(&path))
+    (true, load(&path, observed))
 }
 
-fn load(path: &Path) -> std::io::Result<Vec<BTreeSet<Location>>> {
-    // Only what the person linked is listed together.
-    Ok(project_catalog::load(path)?.groups(&[]))
+fn load(path: &Path, observed: &[Checkout]) -> std::io::Result<Listed> {
+    let catalog = project_catalog::load(path)?;
+    Ok(Listed {
+        groups: catalog.groups(observed),
+        needed: catalog.needs_history(observed),
+    })
 }
 
 /// Saves `change`, and says what it took the project away from.
-fn save(path: &Path, change: &Change) -> Result<Option<Partner>, Failure> {
+fn save(path: &Path, change: &Change) -> Result<Option<Left>, Failure> {
     let location = &change.location;
     project_catalog::update(path, |catalog| match &change.to {
         Wanted::With {
@@ -263,23 +315,35 @@ fn save(path: &Path, change: &Change) -> Result<Option<Partner>, Failure> {
             catalog.add_location(&partner.at, &partner.name, location.clone())?;
             Ok(None)
         }
-        Wanted::Alone { here, .. } => {
-            let Some(project) = catalog.claimed(location) else {
+        Wanted::Alone { here, with, .. } => {
+            let linked = catalog.claimed(location).and_then(|project| {
+                let others = || project.locations().filter(|at| *at != location);
+                let at = others()
+                    .find(|at| Some(at.device) == *here)
+                    .or_else(|| others().next())?;
+                Some(Left {
+                    partner: Partner {
+                        at: at.clone(),
+                        name: project.name.clone(),
+                    },
+                    linked: true,
+                })
+            });
+            let matched = || {
+                with.clone().map(|partner| Left {
+                    partner,
+                    linked: false,
+                })
+            };
+            let Some(from) = linked.or_else(matched) else {
                 return Ok(None);
             };
-            let others = || project.locations().filter(|at| *at != location);
-            let Some(at) = others()
-                .find(|at| Some(at.device) == *here)
-                .or_else(|| others().next())
-            else {
-                return Ok(None);
-            };
-            let from = Partner {
-                at: at.clone(),
-                name: project.name.clone(),
-            };
-            catalog.separate(location, &from.at)?;
+            catalog.separate(location, &from.partner.at)?;
             Ok(Some(from))
+        }
+        Wanted::Again(partner) => {
+            catalog.forget_separation(location, &partner.at);
+            Ok(None)
         }
     })
     .map_err(|error| Failure::Unsaved(error.to_string()))?
@@ -291,8 +355,8 @@ fn save(path: &Path, change: &Change) -> Result<Option<Partner>, Failure> {
     })
 }
 
-/// What each of `projects` is listed with, if it is linked at all: a partner
-/// that isn't listed now can still be separated. `here` is this window's
+/// What each of `projects` is listed with, if it is in a group at all: a
+/// partner that isn't listed now can still be separated. `here` is this window's
 /// computer.
 fn joins(
     groups: &[BTreeSet<Location>],
@@ -377,9 +441,12 @@ impl Cagents {
             self.relist_elsewhere(|_| false);
             self.elsewhere_links.owed = true;
         }
+        let forgot = self.ask_for_origins();
         let read = if self.elsewhere_links.watch.is_none() {
             // The experiment may have been turned on since the window opened.
             crate::device::offer_local_identity();
+            self.elsewhere_links.read()
+        } else if forgot {
             self.elsewhere_links.read()
         } else {
             Task::none()
@@ -388,7 +455,38 @@ impl Cagents {
         read
     }
 
-    /// Lists each project with those it is linked with. Rows move only while
+    /// Has each listed computer that answers, and this window's own, say where
+    /// its projects come from. What one no longer listed told is forgotten,
+    /// and the answer is whether any was.
+    fn ask_for_origins(&mut self) -> bool {
+        let links = &self.elsewhere_links;
+        let listed = &self.sidebar_model.elsewhere;
+        let now = (
+            sidebar::SharedRevisioned::revision(listed),
+            links.here,
+            links.unreadable,
+        );
+        if links.asked_for == Some(now) {
+            return false;
+        }
+        let mut endpoints = if links.unreadable {
+            Vec::new()
+        } else {
+            self.answering_elsewhere()
+        };
+        // This computer's projects matter only beside another's.
+        if !endpoints.is_empty() {
+            endpoints.push(crate::device::registry().primary());
+        }
+        let links = &mut self.elsewhere_links;
+        links.asked_for = Some(now);
+        links.origins.ask(&endpoints);
+        links
+            .origins
+            .keep(links.here, &self.sidebar_model.elsewhere)
+    }
+
+    /// Lists each project with those it belongs with. Rows move only while
     /// the pointer isn't over them, or because the person just asked.
     fn place_linked_projects(&mut self) {
         let links = &mut self.elsewhere_links;
@@ -424,13 +522,20 @@ impl Cagents {
                 watch,
                 answers,
                 armed,
-                groups,
+                listed,
             } if self.elsewhere_links.is(watch) => {
                 self.elsewhere_links.armed = armed;
                 let outrun = std::mem::take(&mut self.elsewhere_links.reading) == Reading::Outrun;
                 self.elsewhere_links.asked |= answers;
-                self.links_read(groups);
+                self.links_read(listed);
                 if outrun {
+                    self.elsewhere_links.read()
+                } else {
+                    Task::none()
+                }
+            }
+            Told::Origins(arrived) => {
+                if self.elsewhere_links.origins.hear(arrived) {
                     self.elsewhere_links.read()
                 } else {
                     Task::none()
@@ -443,19 +548,20 @@ impl Cagents {
         }
     }
 
-    fn links_read(&mut self, groups: Result<Vec<BTreeSet<Location>>, String>) {
-        match groups {
-            Ok(groups) => {
+    fn links_read(&mut self, listed: Result<Listed, String>) {
+        match listed {
+            Ok(Listed { groups, needed }) => {
                 if std::mem::take(&mut self.elsewhere_links.unreadable) {
                     self.resolve_notice(NoticeKey::ProjectLinks);
                 }
                 let links = &mut self.elsewhere_links;
+                links.origins.want(needed);
                 if links.groups != groups {
                     links.groups = groups;
                     links.owed = true;
                 }
             }
-            // The rows stay as they are: what the person linked is still so.
+            // The rows stay as they are: what was listed together is still so.
             Err(error) => {
                 if std::mem::replace(&mut self.elsewhere_links.unreadable, true) {
                     return;
@@ -470,7 +576,9 @@ impl Cagents {
                 self.status = Some(
                     TransientNotice::warning(
                         Raised::Background,
-                        format!("cagents can’t read which projects you joined, so {shown}."),
+                        format!(
+                            "cagents can’t read which projects you joined or separated, so {shown}."
+                        ),
                     )
                     .with_details(format!("{}{file}", crate::ui_controls::sentence(&error)))
                     .with_key(NoticeKey::ProjectLinks),
@@ -499,6 +607,36 @@ impl Cagents {
             .filter(|project| project.link == Some(device))
             .map(|project| project.repository.clone())
             .collect()
+    }
+
+    /// One of those the project at `location` is listed with now, this
+    /// window's own before another.
+    fn partner_of(&self, location: &Location) -> Option<Partner> {
+        let links = &self.elsewhere_links;
+        let group = links.groups.iter().find(|group| group.contains(location))?;
+        let others = || group.iter().filter(|at| *at != location);
+        let at = others()
+            .find(|at| Some(at.device) == links.here)
+            .or_else(|| others().next())?;
+        let name = if Some(at.device) == links.here {
+            self.sidebar_model
+                .projects
+                .iter()
+                .find(|own| own.repository == at.path)
+                .map(|own| own.name.clone())
+        } else {
+            self.listed_at(at).map(|row| row.name.clone())
+        };
+        Some(Partner {
+            at: at.clone(),
+            // One that isn't listed now has no other name here.
+            name: name.unwrap_or_else(|| {
+                at.path.file_name().map_or_else(
+                    || at.path.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            }),
+        })
     }
 
     fn lists_here(&self, repository: &Path) -> bool {
@@ -539,7 +677,7 @@ impl Cagents {
         save_soon(change)
     }
 
-    /// Ends the link of the project at `location`.
+    /// Lists the project at `location` on its own from now on.
     pub(super) fn separate_elsewhere(&mut self, location: Location) -> Task<Message> {
         let Some(row) = self.listed_at(&location) else {
             return self.refuse_stale_link();
@@ -550,11 +688,12 @@ impl Cagents {
         let change = Change {
             name: row.name.clone(),
             device: mentioned(&row.computer.target).to_owned(),
-            location,
             to: Wanted::Alone {
                 here: self.elsewhere_links.here,
                 shown,
+                with: self.partner_of(&location),
             },
+            location,
         };
         save_soon(change)
     }
@@ -573,23 +712,28 @@ impl Cagents {
             location,
             name,
             device,
-            from,
+            from: Left { partner, linked },
         }) = self.elsewhere_links.separated.take()
         else {
             return Task::none();
         };
-        let place = if self.elsewhere_links.here == Some(from.at.device) {
-            self.lists_here(&from.at.path).then(|| "here".into())
-        } else {
-            self.listed_at(&from.at)
-                .map(|project| format!("on {}", mentioned(&project.computer.target)))
-        };
-        save_soon(Change {
-            to: Wanted::With {
-                partner: from,
+        let to = if linked {
+            let place = if self.elsewhere_links.here == Some(partner.at.device) {
+                self.lists_here(&partner.at.path).then(|| "here".into())
+            } else {
+                self.listed_at(&partner.at)
+                    .map(|project| format!("on {}", mentioned(&project.computer.target)))
+            };
+            Wanted::With {
+                partner,
                 place,
                 listed: self.listed_on(location.device),
-            },
+            }
+        } else {
+            Wanted::Again(partner)
+        };
+        save_soon(Change {
+            to,
             location,
             name,
             device,
@@ -599,7 +743,7 @@ impl Cagents {
     fn link_saved(
         &mut self,
         change: Change,
-        saved: Result<Option<Partner>, Failure>,
+        saved: Result<Option<Left>, Failure>,
     ) -> Task<Message> {
         let from = match saved {
             Ok(from) => from,
@@ -632,13 +776,25 @@ impl Cagents {
                     },
                 ));
             }
+            // Whether they still match is known only once the links are read.
+            Wanted::Again(_) => {
+                self.status = Some(TransientNotice::success(
+                    Raised::Asked,
+                    format!("{name} on {device} can be shown with its other copies again."),
+                ));
+            }
             Wanted::Alone { shown, .. } => {
+                let said = if shown {
+                    format!("{name} on {device} has its own row again.")
+                } else {
+                    format!("{name} on {device} is no longer joined with another project.")
+                };
                 let notice = TransientNotice::success(
                     Raised::Asked,
-                    if shown {
-                        format!("{name} on {device} has its own row again.")
+                    if from.is_some() {
+                        format!("{said} cagents won’t join it again by itself.")
                     } else {
-                        format!("{name} on {device} is no longer joined with another project.")
+                        said
                     },
                 );
                 self.status = Some(match from {
@@ -721,6 +877,10 @@ fn refusal(change: &Change, failure: &Failure) -> TransientNotice {
         (Failure::Unsaved(reason), Wanted::With { partner, .. }) => warning(format!(
             "Couldn’t join {name} on {device} with {}. Nothing changed.",
             partner.name
+        ))
+        .with_details(crate::ui_controls::sentence(reason)),
+        (Failure::Unsaved(reason), Wanted::Again(_)) => warning(format!(
+            "Couldn’t undo that. {name} on {device} is still listed separately."
         ))
         .with_details(crate::ui_controls::sentence(reason)),
         (Failure::Unsaved(reason), Wanted::Alone { .. }) => warning(format!(

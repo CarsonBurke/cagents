@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     model::{ChannelId, RepositoryId},
+    project_catalog::{History, origin::FetchUrl},
     sidebar::{ElsewhereChannel, ElsewhereComputer},
 };
 
@@ -71,6 +72,21 @@ fn window(groups: Vec<BTreeSet<Location>>) -> Cagents {
     app
 }
 
+/// What is listed together of what the person linked alone.
+fn load(path: &Path) -> std::io::Result<Vec<BTreeSet<Location>>> {
+    super::load(path, &[]).map(|listed| listed.groups)
+}
+
+/// A clone at [`PATH`] on `device` of the repository every other one is of.
+fn clone_on(device: &str) -> Checkout {
+    Checkout {
+        location: at(device, PATH),
+        closed: false,
+        origin: FetchUrl::parse("https://github.com/acme/app").and_then(|url| url.identity(None)),
+        history: History::Complete(BTreeSet::from(["1".repeat(40)])),
+    }
+}
+
 fn joined(app: &Cagents) -> Vec<bool> {
     app.sidebar_model
         .elsewhere
@@ -89,7 +105,10 @@ fn read(app: &mut Cagents, answers: bool, groups: Result<Vec<BTreeSet<Location>>
         watch,
         answers,
         armed: true,
-        groups,
+        listed: groups.map(|groups| Listed {
+            groups,
+            ..Listed::default()
+        }),
     })));
     app.place_linked_projects();
 }
@@ -126,6 +145,7 @@ fn alone(device: &str, target: &str) -> Change {
         to: Wanted::Alone {
             here: Some(id(HERE)),
             shown: true,
+            with: None,
         },
         ..beside_here(device, target)
     }
@@ -203,13 +223,14 @@ fn undoing_a_separation_joins_the_same_projects_again() {
     assert_eq!(load(&path).unwrap(), linked);
 
     let from = save(&path, &alone(STUDIO, "studio")).unwrap().unwrap();
-    assert_eq!(from.at, at(HERE, PATH));
+    assert!(from.linked);
+    assert_eq!(from.partner.at, at(HERE, PATH));
     assert!(load(&path).unwrap().is_empty());
     assert_eq!(save(&path, &alone(STUDIO, "studio")), Ok(None));
 
     let undo = Change {
         to: Wanted::With {
-            partner: from,
+            partner: from.partner,
             place: Some("here".into()),
             listed: vec![PATH.into()],
         },
@@ -330,18 +351,19 @@ fn a_copy_linked_with_nothing_listed_can_be_separated() {
     change.to = Wanted::Alone {
         here: Some(id(HERE)),
         shown: false,
+        with: None,
     };
     let from = save(&path, &change).unwrap();
-    assert_eq!(from.as_ref().unwrap().at, at(ATTIC, PATH));
+    assert_eq!(from.as_ref().unwrap().partner.at, at(ATTIC, PATH));
     assert!(load(&path).unwrap().is_empty());
     drop(app.update_elsewhere_links(Event(Told::Saved(Box::new(change), Ok(from.clone())))));
     assert_eq!(
         said(&app),
-        "app on studio is no longer joined with another project."
+        "app on studio is no longer joined with another project. cagents won’t join it again by itself."
     );
     let mut undone = others;
     undone.to = Wanted::With {
-        partner: from.unwrap(),
+        partner: from.unwrap().partner,
         place: None,
         listed: vec![PATH.into()],
     };
@@ -359,14 +381,14 @@ fn a_read_without_a_place_to_watch_leaves_that_to_the_next() {
     let directory = tempfile::tempdir().unwrap();
     let watch = FileWatch::here();
     let nowhere = Err(std::io::Error::other("no home directory"));
-    let (armed, groups) = arm_and_load(nowhere, false, &watch);
-    assert!(!armed && groups.is_err());
+    let (armed, listed) = arm_and_load(nowhere, false, &watch, &[]);
+    assert!(!armed && listed.is_err());
     let path = directory.path().join("project-locations.json");
-    let (armed, groups) = arm_and_load(Ok(path), armed, &watch);
-    assert!(armed && groups.unwrap().is_empty());
+    let (armed, listed) = arm_and_load(Ok(path), armed, &watch, &[]);
+    assert!(armed && listed.unwrap().groups.is_empty());
     // One that was watched stays so.
     let nowhere = Err(std::io::Error::other("no home directory"));
-    assert!(arm_and_load(nowhere, armed, &watch).0);
+    assert!(arm_and_load(nowhere, armed, &watch, &[]).0);
 }
 
 /// A file cagents can't read joins nothing and is left as it is, and what was
@@ -481,15 +503,21 @@ fn a_stale_menu_changes_nothing() {
 fn a_separation_offers_its_undo_once() {
     let mut app = window(Vec::new());
     let separated = |app: &mut Cagents| {
-        let from = Partner {
-            at: at(HERE, PATH),
-            name: "app".into(),
+        let from = Left {
+            partner: Partner {
+                at: at(HERE, PATH),
+                name: "app".into(),
+            },
+            linked: true,
         };
         drop(app.update_elsewhere_links(Event(Told::Saved(
             Box::new(alone(STUDIO, "studio")),
             Ok(Some(from)),
         ))));
-        assert_eq!(said(app), "app on studio has its own row again.");
+        assert_eq!(
+            said(app),
+            "app on studio has its own row again. cagents won’t join it again by itself."
+        );
         assert!(app.separation_undo().is_some());
     };
     separated(&mut app);
@@ -609,6 +637,64 @@ fn a_search_that_finds_only_a_linked_channel_goes_to_it() {
     assert_eq!(computer.target, "studio");
 }
 
+/// Clones of one repository are listed together without a word from the
+/// person, whose word still goes first: what they took apart stays so while
+/// both match, until they undo it, and then nothing keeps the two together but
+/// what they are.
+#[test]
+fn a_matched_project_is_separated_until_the_person_undoes_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("project-locations.json");
+    let observed = [clone_on(HERE), clone_on(STUDIO)];
+    let pair = BTreeSet::from([at(HERE, PATH), at(STUDIO, PATH)]);
+    let listed = super::load(&path, &observed).unwrap();
+    assert_eq!(listed.groups, [pair.clone()]);
+    assert_eq!(listed.needed, pair);
+    assert!(!path.exists(), "a match is not the person's word");
+
+    let mut app = window(listed.groups);
+    app.place_linked_projects();
+    assert_eq!(joined(&app), [true, false]);
+    let partner = app.partner_of(&at(STUDIO, PATH)).unwrap();
+    assert_eq!(partner.at, at(HERE, PATH));
+    assert!(app.separate_elsewhere(at(STUDIO, PATH)).units() > 0);
+    let mut change = alone(STUDIO, "studio");
+    change.to = Wanted::Alone {
+        here: Some(id(HERE)),
+        shown: true,
+        with: Some(partner.clone()),
+    };
+    let left = save(&path, &change).unwrap();
+    assert!(!left.as_ref().unwrap().linked);
+    assert!(super::load(&path, &observed).unwrap().groups.is_empty());
+    drop(app.update_elsewhere_links(Event(Told::Saved(Box::new(change.clone()), Ok(left)))));
+    assert_eq!(
+        said(&app),
+        "app on studio has its own row again. cagents won’t join it again by itself."
+    );
+    assert!(app.update_elsewhere_links(Event(Told::Undo)).units() > 0);
+
+    change.to = Wanted::Again(partner);
+    assert_eq!(save(&path, &change), Ok(None));
+    assert_eq!(super::load(&path, &observed).unwrap().groups, [pair]);
+    assert!(load(&path).unwrap().is_empty(), "nothing was linked");
+    drop(app.update_elsewhere_links(Event(Told::Saved(Box::new(change), Ok(None)))));
+    assert_eq!(
+        said(&app),
+        "app on studio can be shown with its other copies again."
+    );
+}
+
+/// Without the file nobody knows what the person took apart, so clones of one
+/// repository aren't joined either, and no computer is asked.
+#[test]
+fn an_unreadable_catalog_matches_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("project-locations.json");
+    std::fs::write(&path, "{ not a catalog").unwrap();
+    assert!(super::load(&path, &[clone_on(HERE), clone_on(STUDIO)]).is_err());
+}
+
 /// A window that lists one computer reads, watches and keeps nothing for
 /// links, and its list is drawn as it was; one that stops listing others lets
 /// go of what it had.
@@ -627,6 +713,8 @@ fn one_computer_asks_reads_and_watches_nothing() {
     assert!(app.elsewhere_links_subscription().is_none());
     assert_eq!(app.elsewhere_links.reading, Reading::No);
     assert_eq!(app.elsewhere_links.here, None);
+    assert_eq!(app.elsewhere_links.asked_for, None);
+    assert!(app.elsewhere_links.origins.asked().is_empty());
     assert_eq!(
         sidebar::SharedRevisioned::revision(&app.sidebar_model.elsewhere),
         revision

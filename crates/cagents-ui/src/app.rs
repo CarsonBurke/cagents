@@ -61,6 +61,7 @@ mod dispatch;
 #[cfg(test)]
 mod dispatch_tests;
 mod elsewhere_links;
+mod elsewhere_origins;
 mod elsewhere_ui;
 mod github_avatar;
 mod index_changes;

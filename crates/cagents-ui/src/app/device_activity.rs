@@ -216,7 +216,7 @@ impl Topic {
 /// The connection a watch waits on, which the window closes when it stops
 /// watching: nothing else would wake it.
 #[derive(Clone, Default)]
-struct Socket(Arc<Mutex<Connection>>);
+pub(super) struct Socket(Arc<Mutex<Connection>>);
 
 #[derive(Default)]
 enum Connection {
@@ -228,7 +228,7 @@ enum Connection {
 }
 
 impl Socket {
-    fn hold(&self, stream: &UnixStream) -> std::io::Result<()> {
+    pub(super) fn hold(&self, stream: &UnixStream) -> std::io::Result<()> {
         let mut connection = self.0.lock().unwrap();
         if matches!(*connection, Connection::Stopped) {
             return Err(std::io::ErrorKind::Interrupted.into());
@@ -239,14 +239,14 @@ impl Socket {
 
     /// Closes the connection of a watch that ended, so the daemon doesn't
     /// keep it through the wait before the next.
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.close(|connection| match connection {
             Connection::Stopped => Connection::Stopped,
             _ => Connection::Connecting,
         });
     }
 
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         self.close(|_| Connection::Stopped);
     }
 
@@ -271,7 +271,7 @@ impl Drop for Watching {
 
 /// Whether the daemon answered, and only doesn't tell what was asked, as an
 /// older one. It isn't lost. One too busy now is asked again like a lost one.
-fn doesnt_tell(error: &ControlError) -> bool {
+pub(super) fn doesnt_tell(error: &ControlError) -> bool {
     matches!(
         error,
         ControlError::Remote {

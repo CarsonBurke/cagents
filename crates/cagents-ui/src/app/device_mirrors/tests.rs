@@ -332,6 +332,25 @@ fn each_device_keeps_its_own_registry() {
     drop(app.settle_elsewhere_links());
     assert_eq!(app.sidebar_model.elsewhere[0].link, studio.device_id());
 
+    // Away since before, it is asked nothing, and so this one isn't either.
+    assert!(app.elsewhere_links.origins.asked().is_empty());
+    let back = |endpoint| device_activity::Arrived {
+        endpoint,
+        told: device_activity::Told::Sessions(Default::default()),
+    };
+    app.device_activity_arrived(back(studio));
+    drop(app.settle_elsewhere_links());
+    let primary = crate::device::registry().primary();
+    assert_eq!(app.elsewhere_links.origins.asked(), [studio, primary]);
+    // What it told is kept while it is away again, so that its rows stay
+    // where they are.
+    let told = app.elsewhere_links.origins.told(studio, Vec::new());
+    assert!(app.elsewhere_links.origins.hear(told));
+    app.device_activity_arrived(lost(studio));
+    drop(app.settle_elsewhere_links());
+    assert!(app.elsewhere_links.origins.asked().is_empty());
+    assert_eq!(app.elsewhere_links.origins.evidence().len(), 1);
+
     // A linked project keeps its place while its computer is away, and when
     // it answers with other channels.
     let join = Some(sidebar::ElsewhereJoin {

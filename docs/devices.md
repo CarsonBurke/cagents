@@ -284,18 +284,34 @@ With **Settings > Experiments > Show several computers in one window**, which
 is off unless you turn it on, the sidebar also lists the projects and channels
 of your other computers, after this window's own. Each project names its
 computer, and each channel shows whether an agent in it works, waits for you
-or finished unread. Two computers with the same folder have two projects, unless
-you show them as one.
+or finished unread.
 
-To show another computer's project with one of this window's, right-click its
-header, open **Show with a project here** and choose the project. Its channels
-are then listed under that project, after this window's own, each with its
-computer's name. If you close that project here, the other computers' copies
-share a header that names their computers. **List fw16's copy separately** in
-the header's menu gives the copy its own row again, and the notice that says so
-offers **Undo**. A joined project can be left as the only one listed, for example
-when the other was closed. Its menu then has **Separate from projects not listed
-now**. cagents joins nothing by itself.
+A repository you have a clone of on several of these computers is one project in
+the list. Its channels on the other computers follow this window's own, each with
+its computer's name. If you close that project here, the other computers' copies
+share a header that names their computers. **List fw16's copy separately** in the
+header's menu gives the copy its own row again, for good: cagents doesn't join it
+by itself after that. The notice that says so offers **Undo**.
+
+cagents joins two projects only when both of these are so:
+
+- `origin` leads to the same repository on GitHub, GitLab, Codeberg or Bitbucket,
+  whether over HTTPS or SSH.
+- Their branches go back to a common first commit.
+
+The same folder or name isn't enough, nor is a fork. Projects stay apart when a
+computer has a second clone of the repository among its projects, open or closed,
+when a clone is shallow, and when the address or the history can't be read for
+certain, such as over an SSH jump host. A submodule is never joined. Each computer
+reads its own repositories, asks no server, and tells this window only which
+repository each project is, with the first commits where they decide something. It
+leaves out passwords and addresses elsewhere. A computer whose cagents is older
+doesn't tell, so nothing is joined with its projects unless you do it.
+
+To join projects that cagents doesn't, right-click another computer's header,
+open **Show with a project here** and choose the project. A joined project can be
+left as the only one listed, for example when the other was closed. Its menu then
+has **Separate from projects not listed now**.
 
 This changes only the list. Files, channels and agents stay on their own
 computers, and everything else in the header's menu acts on this window's copy,
@@ -305,9 +321,9 @@ row has the keyboard, and a message says where that row is. A project has at mos
 one copy from each computer. A project joined or separated in another window
 moves only once your pointer has left the list.
 
-What you joined is kept on this computer, in `project-locations.json` beside
-`devices.json`, by each computer's ID and the project's folder. Your other
-computers don't know of it. If the folder is moved there, or the project closed
+What you joined or separated is kept on this computer, in
+`project-locations.json` beside `devices.json`, by each computer's ID and the
+project's folder. Your other computers don't know of it. If the folder is moved there, or the project closed
 for good, join the project's new row in its place: the old one gives way. A
 computer whose cagents is too old to report an ID is listed as before, but its
 projects can't be joined.
