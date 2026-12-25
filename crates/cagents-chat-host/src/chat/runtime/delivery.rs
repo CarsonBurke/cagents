@@ -453,6 +453,11 @@ impl Deliveries {
     }
 }
 
+/// Opens the copy of a ledger at `path` as a start does, but repairs nothing.
+pub fn try_out(path: &Path) -> Result<(), String> {
+    Ledger::at(path, |path, connect| connect(path)).map(drop)
+}
+
 fn initialize(db: &Connection) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(

@@ -1048,6 +1048,15 @@ struct Inner {
 
 pub(super) const FILE_NAME: &str = "work.sqlite3";
 
+/// Opens the copy at `path` and reads what a start does.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    store.pins()?;
+    store.session_activity()?;
+    store.tickets()?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(in crate::host) struct Handle(Arc<Inner>);
 

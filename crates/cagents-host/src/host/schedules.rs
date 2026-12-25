@@ -54,6 +54,11 @@ use crate::{
 };
 
 pub(super) const FILE_NAME: &str = "schedules.sqlite3";
+
+/// Opens the copy at `path` and reads what a start does.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    Store::open(path)?.load().map(drop)
+}
 /// How often it looks again with nothing due, in case a wake was missed.
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
 /// How often it looks again while something due waits for its conversation,

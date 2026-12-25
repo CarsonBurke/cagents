@@ -100,10 +100,20 @@ pub(super) fn repair_pending_feedback(host: &SharedHost) {
     }
 }
 
+pub(super) const FILE_NAME: &str = "candidates.sqlite3";
+
+/// Opens the copy at `path` as a start does and reads what goes on from it.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let store = store::Store::open(path)?;
+    store.active()?;
+    store.pending_feedback()?;
+    Ok(())
+}
+
 impl Handle {
     pub(super) fn open() -> Result<Self, String> {
         let dirs = crate::instance::project_dirs().ok_or("The data directory is unavailable")?;
-        Self::at(&dirs.data_dir().join("candidates.sqlite3"))
+        Self::at(&dirs.data_dir().join(FILE_NAME))
     }
 
     fn at(path: &Path) -> Result<Self, String> {
