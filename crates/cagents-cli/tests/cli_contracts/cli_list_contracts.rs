@@ -489,6 +489,7 @@ impl Listing {
                         paused_because: None,
                         visibility: automations::Visibility::Headless,
                         event: None,
+                        command: None,
                         builtin: None,
                     }]
                 } else {
@@ -562,6 +563,8 @@ impl Listing {
                         account: None,
                         said: None,
                         stopped_by: None,
+                        command: None,
+                        agreed_command: None,
                     }]
                 } else {
                     vec![]

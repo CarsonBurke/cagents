@@ -117,6 +117,7 @@ pub enum Capability {
     SearchFiles,
     ChatWaitingWork,
     SendOnce,
+    ChatTaskStop,
     ProjectTrust,
     ChatReopens,
     LinkedPrompts,
@@ -131,6 +132,8 @@ pub enum Capability {
     WorkFetch,
     ProjectTrustV2,
     ChatRequestTimes,
+    DaemonShutdownWaiting,
+    WorktreeRemovalBlocker,
 }
 
 impl Capability {
@@ -220,6 +223,7 @@ impl Capability {
         Self::SearchFiles,
         Self::ChatWaitingWork,
         Self::SendOnce,
+        Self::ChatTaskStop,
         Self::ProjectTrust,
         Self::ChatReopens,
         Self::LinkedPrompts,
@@ -232,6 +236,8 @@ impl Capability {
         Self::WorkFetch,
         Self::ProjectTrustV2,
         Self::ChatRequestTimes,
+        Self::DaemonShutdownWaiting,
+        Self::WorktreeRemovalBlocker,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -323,6 +329,7 @@ impl Capability {
             Self::SearchFiles => "device.files.search.v1",
             Self::ChatWaitingWork => "chat.waiting_work.v1",
             Self::SendOnce => "agent.send_once.v1",
+            Self::ChatTaskStop => "chat.stop_task.v1",
             Self::ProjectTrust => "project.trust.v1",
             Self::ChatReopens => "chat.reopens.v1",
             // No request: the daemon shows a prompt a linked computer's
@@ -337,6 +344,8 @@ impl Capability {
             Self::WorkFetch => "work.fetch.v1",
             Self::ProjectTrustV2 => "project.trust.v2",
             Self::ChatRequestTimes => "chat.request_times.v1",
+            Self::DaemonShutdownWaiting => "daemon.shutdown_waiting.v1",
+            Self::WorktreeRemovalBlocker => "worktree.removal_blocker.v1",
         }
     }
 

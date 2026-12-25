@@ -12,7 +12,7 @@ use crate::chat::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -279,6 +279,8 @@ struct Omp {
     history_retry: Option<HistoryRetry>,
     history_recovery_deadline: Option<Instant>,
     history_messages: MessageOccurrences,
+    /// The steps of the history being loaded whose result hasn't come yet.
+    history_steps: BTreeSet<String>,
     messages: MessageKeys,
     saved_outcome: Option<saved_outcome::SavedOutcome>,
     /// The failure that ended the latest exchange across history pages. A live
@@ -2581,6 +2583,7 @@ impl Omp {
             self.history_error = Some(None);
             self.history_opening = Some(None);
             self.history_messages = MessageOccurrences::default();
+            self.history_steps.clear();
             self.compacted_at = None;
             self.earlier = None;
             if let Some(saved) = &mut self.saved_outcome {
@@ -2606,6 +2609,7 @@ impl Omp {
         self.history_error = None;
         self.history_opening = None;
         self.history_messages = MessageOccurrences::default();
+        self.history_steps.clear();
         self.compacted_at = None;
         if self
             .earlier
@@ -2673,6 +2677,38 @@ impl Omp {
             writes: vec![self.request("get_state")],
             ..Step::default()
         })
+    }
+
+    /// Notes which of `items`, read from the history, still wait for a result.
+    fn observe_history_steps(&mut self, items: &[Item]) {
+        for item in items {
+            match item.content.status() {
+                Some(ToolStatus::Running) => {
+                    self.history_steps.insert(item.id.clone());
+                }
+                Some(_) => {
+                    self.history_steps.remove(&item.id);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Ends the steps the loaded history has no result for: the process that
+    /// ran them ended first. A turn that began meanwhile may own the last.
+    fn stop_history_steps(&mut self, step: &mut Step) {
+        let steps = std::mem::take(&mut self.history_steps);
+        if self.activity.is_busy() {
+            return;
+        }
+        step.events
+            .extend(steps.into_iter().map(|id| Event::ToolSettlement {
+                parent: None,
+                id,
+                status: ToolStatus::Stopped,
+                exit_code: None,
+                detail: None,
+            }));
     }
 
     /// Offers what came before the compaction the loaded history starts from,

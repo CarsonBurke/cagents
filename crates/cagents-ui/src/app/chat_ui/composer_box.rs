@@ -51,6 +51,9 @@ pub(in crate::app) struct State {
     draft: Option<CardState>,
     /// The one an earlier window kept, until the box first opens.
     kept: Option<UnsentChat>,
+    /// An older quick-chat draft that gave way to a later save, offered in
+    /// the box's composer history until edited, sent, or expired.
+    aside: Option<UnsentChat>,
     shown: bool,
     keyboard: Keyboard,
     /// The control the box opened over, which has the keyboard back after.
@@ -101,6 +104,22 @@ impl State {
 
     pub(in crate::app) fn card_mut(&mut self, id: CardId) -> Option<&mut CardState> {
         self.draft.as_mut().filter(|card| card.id == id)
+    }
+
+    pub(in crate::app) fn draft_card(&self) -> Option<CardId> {
+        self.draft.as_ref().map(|card| card.id)
+    }
+
+    pub(in crate::app) fn sent_card(&self) -> Option<CardId> {
+        self.sent
+    }
+
+    pub(in crate::app) fn restore_aside(&mut self, chat: Option<UnsentChat>) {
+        self.aside = chat.filter(|chat| quick_chat_aside_prompt(chat).is_some());
+    }
+
+    pub(in crate::app) fn clear_aside(&mut self) {
+        self.aside = None;
     }
 
     /// Whether keys go on to the control the box opened over.
@@ -217,6 +236,20 @@ impl BoxAction {
             Self::Early(EarlyKey::Send) | Self::Clipboard(..) | Self::WaitedForPicture(_)
         )
     }
+}
+
+/// What a quick chat kept aside offers in composer history, with inline image
+/// tokens stripped to match how quick chat displays its pictures.
+pub(in crate::app) fn quick_chat_aside_prompt(
+    chat: &UnsentChat,
+) -> Option<cagents_ui_composer::history::Prompt> {
+    let text = attachment_inserts::without_references(&chat.text, &chat.attachments);
+    (!text.trim().is_empty() || !chat.attachments.is_empty()).then(|| {
+        cagents_ui_composer::history::Prompt {
+            text,
+            attachments: chat.attachments.clone(),
+        }
+    })
 }
 
 fn message(action: BoxAction) -> cosmic::Action<Message> {
@@ -489,11 +522,26 @@ impl Cagents {
             *text = attachment_inserts::without_references(text, images);
         }
         let opened = self.open_chat_draft(card, session);
+        let aside = self
+            .quick_chat
+            .aside
+            .as_ref()
+            .and_then(quick_chat_aside_prompt);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.show_pictures_above(true);
             runtime
                 .composer
                 .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            if let Some(prompt) = aside {
+                let current_text = runtime.composer.text();
+                if prompt.text.trim_end_matches('\n') != current_text.trim_end_matches('\n')
+                    || prompt.attachments != runtime.attachments
+                {
+                    runtime
+                        .history
+                        .remember_aside(prompt.text, prompt.attachments);
+                }
+            }
         }
         opened
     }

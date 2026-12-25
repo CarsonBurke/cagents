@@ -112,6 +112,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::ChangePicked { .. }
         | SidebarAction::ChangePage { .. }
         | SidebarAction::OpenCommit { .. }
+        | SidebarAction::CommitCommand { .. }
         | SidebarAction::CloseCommit { .. }
         | SidebarAction::ShowMoreCommitFiles { .. }
         | SidebarAction::OpenCommitFile { .. }

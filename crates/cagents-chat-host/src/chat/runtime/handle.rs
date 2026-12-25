@@ -892,6 +892,26 @@ impl Handle {
             Owner::Remote(remote) => remote.interrupt_turn(turn.generation),
         }
     }
+    /// Whether the conversation's owner knows [`Self::stop_task`].
+    pub fn stops_tasks(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => true,
+            Owner::Remote(remote) => remote.state().stops_one_task,
+        }
+    }
+    /// Stops the one task the snapshot's `left_running` lists as `item`, and
+    /// waits up to 10 seconds to hear how that went.
+    pub fn stop_task(&self, item: String) -> Result<(), Rejection> {
+        if !self.stops_tasks() {
+            return Err(Rejection::Refused(
+                "This chat can't stop one command until its agent is restarted".into(),
+            ));
+        }
+        match &self.0 {
+            Owner::Local(local) => local.stop_task(item),
+            Owner::Remote(remote) => remote.stop_task(item),
+        }
+    }
     pub fn update_native_source(
         &self,
         source: chat::Session,
@@ -1720,6 +1740,31 @@ impl Handle {
                 .unwrap_or_else(|p| p.into_inner())
                 .antigravity_policy(),
             _ => None,
+        }
+    }
+    /// The goal a stopped conversation was still to finish.
+    pub fn unfinished_goal(&self) -> Option<String> {
+        match &self.0 {
+            Owner::Local(local) if local.is_completed() => local
+                .0
+                .stopped_continuity
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unfinished_goal(),
+            _ => None,
+        }
+    }
+
+    /// Has the conversation say that `goal` stayed with the account it moved
+    /// from, unless it has one here.
+    pub fn goal_stayed_behind(&self, goal: String) -> Result<(), String> {
+        match &self.0 {
+            Owner::Local(local) => local
+                .enqueue_actor_command(super::ActorCommand::GoalStayedBehind(goal))
+                .map(drop)
+                .map_err(String::from),
+            // Only Claude runs in one, whose goals move with its history.
+            Owner::Remote(_) => Ok(()),
         }
     }
 

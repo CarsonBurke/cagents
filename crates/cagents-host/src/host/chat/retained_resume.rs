@@ -272,6 +272,22 @@ fn unconfirmed_retired_startup(
     Ok(true)
 }
 
+fn unconfirmed_retired_pending_startup(
+    ownership: &NativeActorOwnership,
+    retirement: &NativeActorRetirement,
+    verified: &crate::chat::runtime::VerifiedRetirement,
+) -> Result<bool, String> {
+    if !ownership.is_pending()
+        || !retirement.is_pending()
+        || retirement.confirmed_session().is_some()
+        || verified.receipt().confirmed_session.is_some()
+    {
+        return Ok(false);
+    }
+    validate_retired_identity(ownership, retirement, &retirement_evidence(verified))?;
+    Ok(true)
+}
+
 fn validate_evidence(
     source: &Session,
     ownership: &NativeActorOwnership,
@@ -707,15 +723,30 @@ fn inspect_retirement(host: &SharedHost, source: &Session) -> Result<ResumeRetir
                 continue;
             }
             if ownership.is_pending() {
-                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-                let retirement = registry.native_actor_retirement_for_start(ownership.actor())?;
+                let retirement = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .native_actor_retirement_for_start(ownership.actor())?;
                 let archived = match retirement.as_ref() {
                     Some(retirement) => registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
                         .archived_history_for_start(source, &ownership, retirement, &proof.boot_id)?
                         .is_some(),
                     None => false,
                 };
                 if !archived {
+                    if let Some(retirement) = retirement.as_ref()
+                        && retirement.is_pending()
+                        && retirement.confirmed_session().is_none()
+                        && let crate::chat::runtime::RetirementInspection::Verified(receipt) =
+                            Handle::inspect_retained_retirement(ownership.owner(), &proof)
+                                .map_err(SetupError::Unavailable)?
+                        && unconfirmed_retired_pending_startup(&ownership, retirement, &receipt)
+                            .map_err(SetupError::Invalid)?
+                    {
+                        continue;
+                    }
                     return Err("Pending cleanup intent never grants disk resume authority".into());
                 }
             }
@@ -930,10 +961,26 @@ pub(super) fn unnamed_conversation_for_start(
             if ownership.source().id != source.id {
                 continue;
             }
-            found = true;
             if ownership.is_pending() {
+                let retirement = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .native_actor_retirement_for_start(ownership.actor())?;
+                if let Some(retirement) = retirement.as_ref()
+                    && retirement.is_pending()
+                    && retirement.confirmed_session().is_none()
+                    && ownership.owner().boot == proof.boot_id
+                    && let crate::chat::runtime::RetirementInspection::Verified(receipt) =
+                        Handle::inspect_retained_retirement(ownership.owner(), &proof)
+                            .map_err(SetupError::Unavailable)?
+                    && unconfirmed_retired_pending_startup(&ownership, retirement, &receipt)
+                        .map_err(SetupError::Invalid)?
+                {
+                    continue;
+                }
                 return Err("Pending cleanup intent never grants disk resume authority".into());
             }
+            found = true;
             let retirement = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1108,18 +1155,33 @@ pub(super) fn prepare_resume_verified_for_start(
                 continue;
             };
             let archived = if ownership.is_pending() || retirement.is_pending() {
-                Some(
-                    registry
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .archived_history_for_start(
-                            source,
-                            &ownership,
-                            &retirement,
-                            &proof.boot_id,
-                        )?
-                        .ok_or("Pending cleanup intent never grants disk resume authority")?,
-                )
+                match registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .archived_history_for_start(source, &ownership, &retirement, &proof.boot_id)?
+                {
+                    Some(archived) => Some(archived),
+                    None => {
+                        if ownership.is_pending()
+                            && retirement.is_pending()
+                            && retirement.confirmed_session().is_none()
+                            && let crate::chat::runtime::RetirementInspection::Verified(receipt) =
+                                Handle::inspect_retained_retirement(ownership.owner(), &proof)
+                                    .map_err(SetupError::Unavailable)?
+                            && unconfirmed_retired_pending_startup(
+                                &ownership,
+                                &retirement,
+                                &receipt,
+                            )
+                            .map_err(SetupError::Invalid)?
+                        {
+                            continue;
+                        }
+                        return Err(
+                            "Pending cleanup intent never grants disk resume authority".into()
+                        );
+                    }
+                }
             } else {
                 None
             };
