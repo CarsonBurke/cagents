@@ -1819,6 +1819,33 @@ impl NamedEnvelope {
     }
 }
 
+/// The daemon's last word on a connection, before it closes it: what it has not
+/// answered by then, it has not taken, so a client can ask the next daemon the
+/// same without doing it twice. A connection that ends without this word leaves
+/// open what became of the rest.
+///
+/// Only a client that offered [`Capability::DaemonLeaving`] is told. The name
+/// says all of it: a reader leaves the payload alone, which can gain facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leaving;
+
+impl Leaving {
+    /// The frame that says it, which answers no request.
+    pub fn envelope(proof: HostSessionProof) -> Result<NamedEnvelope, FrameError> {
+        NamedEnvelope::new(
+            super::PROTOCOL_VERSION,
+            0,
+            proof,
+            Capability::DaemonLeaving,
+            Self,
+        )
+    }
+
+    pub fn is_said_by(frame: &NamedEnvelope) -> bool {
+        frame.request_id == 0 && frame.capability() == Some(Capability::DaemonLeaving)
+    }
+}
+
 pub enum Frame<T> {
     Baseline(T),
     Named(NamedEnvelope),

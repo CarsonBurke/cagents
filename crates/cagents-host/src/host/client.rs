@@ -553,8 +553,9 @@ fn serve_connection_inner<R: Into<Answer>>(
                 let _ = push_error(&delivery, &host, envelope.request_id, error);
                 break;
             }
-            // Resume continues to negotiate only identity, when explicitly offered.
-            let identity = Capabilities::only(Capability::DeviceIdentity);
+            // A client that resumes is answered only what it goes on with.
+            let resumable =
+                Capabilities::only(Capability::DeviceIdentity).with(Capability::DaemonLeaving);
             let capabilities = if older.is_none() && resume.is_empty() {
                 let Ok(offer) = offer else {
                     let _ = push_error(
@@ -574,8 +575,8 @@ fn serve_connection_inner<R: Into<Answer>>(
                 offer
                     .ok()
                     .flatten()
-                    .filter(|offer| offer.contains(Capability::DeviceIdentity))
-                    .map(|_| identity)
+                    .map(|offer| resumable.intersect(offer))
+                    .filter(|answer| *answer != Capabilities::default())
             } else {
                 None
             };
