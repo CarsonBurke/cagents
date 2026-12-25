@@ -10046,7 +10046,7 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
             chat::Recovery::Busy,
             crate::terminal_ipc::DAEMON_BUSY,
             chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned(),
-            "Send again in a moment.",
+            "Send it again in a moment.",
             None,
         ),
         (
