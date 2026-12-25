@@ -644,7 +644,7 @@ impl Codex {
             .any(|pending| !matches!(pending, Pending::GoalStop { until: None, .. }))
     }
 
-    fn send_prompt(
+    pub(super) fn send_prompt(
         &mut self,
         text: String,
         attachments: Vec<Attachment>,
