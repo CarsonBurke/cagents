@@ -655,6 +655,10 @@ pub(super) fn notice_restore_id(id: u64) -> String {
     format!("chrome.notices.restore.{id}")
 }
 
+pub(super) fn notice_release_notes_id(id: u64) -> String {
+    format!("chrome.notices.release-notes.{id}")
+}
+
 pub(super) fn notice_show_window_id(id: u64) -> String {
     format!("chrome.notices.show-window.{id}")
 }
