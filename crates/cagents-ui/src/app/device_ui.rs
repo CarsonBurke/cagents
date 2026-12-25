@@ -140,9 +140,10 @@ pub(super) struct State {
     worktree_source: Option<WorktreeSource>,
     /// A channel's Recreate worktree that the device is carrying out.
     recreating: Option<Recreating>,
-    /// One the device was asked for and didn't answer, as when the connection
-    /// was lost: the next listing of its project says whether it was made.
-    unanswered_recreation: Option<UnansweredRecreation>,
+    /// Those the device was asked for and didn't answer, as when the
+    /// connection was lost, by the worktree's path: the next listing of its
+    /// project says whether it was made.
+    unanswered_recreations: BTreeMap<PathBuf, UnansweredRecreation>,
     commit_message: String,
     commit_message_edited: bool,
     /// The folder `commit_message` was typed for.
@@ -568,38 +569,74 @@ impl Recreating {
 /// worktree made.
 struct UnansweredRecreation {
     recreating: Recreating,
-    /// How many listings in a row found Git still making it.
-    unfinished: usize,
+    /// When a listing first found the worktree locked, which Git keeps it
+    /// while it makes it.
+    unfinished_since: Option<Instant>,
+    /// It stayed locked for so long that the window said so, and lists its
+    /// project for it no more.
+    gave_up: bool,
     /// A listing didn't have it, so the window said it wasn't made. Git may
     /// only not have come to it yet.
     denied: bool,
+    /// The listing that is yet to be asked for; one at a time, however often
+    /// the project is listed meanwhile.
+    due: Option<uuid::Uuid>,
 }
 
 impl UnansweredRecreation {
-    /// Git was found still making it so often that it may have been stopped.
-    fn gave_up(&self) -> bool {
-        self.unfinished > UNFINISHED_RECREATION_READS.len()
+    fn new(recreating: Recreating) -> Self {
+        Self {
+            recreating,
+            unfinished_since: None,
+            gave_up: false,
+            denied: false,
+            due: None,
+        }
+    }
+
+    /// Has the project listed again after `wait`, unless that is to come.
+    fn list_again(&mut self, wait: Duration) -> Task<Message> {
+        if self.due.is_some() {
+            return Task::none();
+        }
+        let due = uuid::Uuid::new_v4();
+        self.due = Some(due);
+        let path = self.recreating.path.clone();
+        cosmic::task::future(async move {
+            tokio::time::sleep(wait).await;
+            Message::Device(Action::RecreationDue { path, due })
+        })
     }
 }
 
-/// How long after each listing that finds Git still making an unanswered
-/// Recreate's worktree its project is listed again. Together they outlast the
-/// 30 seconds the device gives Git.
-const UNFINISHED_RECREATION_READS: [Duration; 6] = [
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-    Duration::from_secs(8),
-    Duration::from_secs(8),
-    Duration::from_secs(8),
-];
+/// How a listing that has an unanswered Recreate's worktree shows it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecreationLock {
+    /// Git's own, in the words it has in English.
+    Initializing,
+    /// For another reason, which may be Git's own in another language.
+    Other,
+}
+
+/// How long an unanswered Recreate's worktree may stay locked before the
+/// window says that it wasn't finished: longer than the 30 seconds the device
+/// gives Git.
+const UNFINISHED_RECREATION_LIMIT: Duration = Duration::from_secs(35);
+
+/// How long until the project of an unanswered Recreate found locked for
+/// `waited` is listed again: soon at first, then less often. `None` once Git
+/// has had all the time it gets.
+fn unfinished_recreation_read(waited: Duration) -> Option<Duration> {
+    (waited < UNFINISHED_RECREATION_LIMIT)
+        .then(|| waited.clamp(Duration::from_secs(2), Duration::from_secs(8)))
+}
 
 /// How long after a listing without an unanswered Recreate's worktree its
 /// project is listed once more, in case Git had yet to begin.
 const DENIED_RECREATION_READ: Duration = Duration::from_secs(4);
 
 /// Why Git locks a worktree while it is making it, and leaves it locked if it
-/// is stopped partway.
+/// is stopped partway. Git says it in its own language.
 const GIT_INITIALIZING: &str = "initializing";
 
 /// Whether a device refused to create a worktree because its starting branch
@@ -692,7 +729,7 @@ impl Default for State {
             worktree_branch: String::new(),
             worktree_source: None,
             recreating: None,
-            unanswered_recreation: None,
+            unanswered_recreations: BTreeMap::new(),
             commit_message: String::new(),
             commit_message_edited: false,
             commit_directory: PathBuf::new(),
@@ -1050,15 +1087,26 @@ impl Cagents {
         self.device_project_reread(project_id);
         let stale = self.device_ui.probe.predates_return(project_id);
         // Git lists a worktree before it has checked its files out.
-        let initializing = result
-            .iter()
-            .flat_map(|navigation| &navigation.worktrees)
-            .filter(|row| row.locked && row.lock_reason.as_deref() == Some(GIT_INITIALIZING))
-            .map(|row| row.path.clone())
-            .collect::<Vec<_>>();
+        let locked = result.as_ref().ok().map(|navigation| {
+            navigation
+                .worktrees
+                .iter()
+                .filter(|row| row.locked)
+                .map(|row| {
+                    let lock = if row.lock_reason.as_deref() == Some(GIT_INITIALIZING) {
+                        RecreationLock::Initializing
+                    } else {
+                        RecreationLock::Other
+                    };
+                    (row.path.clone(), lock)
+                })
+                .collect::<HashMap<_, _>>()
+        });
         let settled = self.device_project_read_settled(project_id, result);
-        let recreation = self.settle_unanswered_recreation(project_id, &initializing);
-        let task = Task::batch([settled, recreation]);
+        let recreations = locked.map_or_else(Task::none, |locked| {
+            self.settle_unanswered_recreations(project_id, &locked, Instant::now())
+        });
+        let task = Task::batch([settled, recreations]);
         // Whatever this read found, its row says what it waits for, or
         // stops saying so. A read sent before the device came back, on the
         // connection the outage took, leaves it waiting for the probe's next
@@ -1641,7 +1689,9 @@ impl Cagents {
             path: missing.path,
             reloading: false,
         };
-        self.device_ui.unanswered_recreation = None;
+        self.device_ui
+            .unanswered_recreations
+            .remove(&recreating.path);
         self.resolve_notice(NoticeKey::DeviceRecreate(recreating.path.clone()));
         self.device_ui.recreating = Some(recreating);
         self.start_device_operation(operation, DirectoryRead::default())
@@ -1719,11 +1769,10 @@ impl Cagents {
                 };
                 let (repository, project_id) = (project.repository.clone(), project.id);
                 recreating.reloading = true;
-                self.device_ui.unanswered_recreation = Some(UnansweredRecreation {
-                    recreating: recreating.clone(),
-                    unfinished: 0,
-                    denied: false,
-                });
+                self.device_ui.unanswered_recreations.insert(
+                    recreating.path.clone(),
+                    UnansweredRecreation::new(recreating.clone()),
+                );
                 self.device_ui.recreating = Some(recreating);
                 return self.repository_load_task(repository, Some(project_id), false);
             }
@@ -1784,104 +1833,135 @@ impl Cagents {
         }
     }
 
-    /// Says how a Recreate the device didn't answer went, once it has listed
-    /// the project's worktrees again, `initializing` those that Git was still
-    /// making. A read that failed leaves it open.
-    fn settle_unanswered_recreation(
+    /// Says how the Recreates the device didn't answer went, once it has
+    /// listed the project's worktrees again, `locked` those that are. The
+    /// device makes no worktree whose record was locked before, and Git
+    /// leaves no lock on one it finished, so a lock soon afterwards means
+    /// that Git is still making it, whatever language it says so in.
+    fn settle_unanswered_recreations(
         &mut self,
         project_id: ProjectId,
-        initializing: &[PathBuf],
+        locked: &HashMap<PathBuf, RecreationLock>,
+        now: Instant,
     ) -> Task<Message> {
+        let paths = self
+            .device_ui
+            .unanswered_recreations
+            .iter()
+            .filter(|(_, asked)| asked.recreating.project_id == project_id)
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        Task::batch(
+            paths
+                .into_iter()
+                .map(|path| self.settle_unanswered_recreation(path, locked, now)),
+        )
+    }
+
+    fn settle_unanswered_recreation(
+        &mut self,
+        path: PathBuf,
+        locked: &HashMap<PathBuf, RecreationLock>,
+        now: Instant,
+    ) -> Task<Message> {
+        let Some(asked) = self.device_ui.unanswered_recreations.get_mut(&path) else {
+            return Task::none();
+        };
+        // A project that couldn't be read leaves it open.
         let Some(project) = self
             .sidebar_model
-            .project(project_id)
+            .project(asked.recreating.project_id)
             .filter(|project| project.unreachable.is_none())
         else {
             return Task::none();
         };
-        let Some(mut asked) = self
-            .device_ui
-            .unanswered_recreation
-            .take_if(|asked| asked.recreating.project_id == project_id)
-        else {
-            return Task::none();
-        };
-        let path = asked.recreating.path.clone();
-        // Whether it is listed, and if so whether Git was done with it.
-        let made = worktree_ui::listed_worktree(project, &self.known_worktree_roots, &path)
-            .map(|listed| !initializing.iter().any(|path| path == listed));
-        let key = NoticeKey::DeviceRecreate(path.clone());
+        let listed = worktree_ui::listed_worktree(project, &self.known_worktree_roots, &path)
+            .map(|listed| locked.get(listed).copied());
         let device = crate::device::selected().map_or("The device", |device| device.name.as_str());
         let name = asked.recreating.name();
-        let (notice, again) = match made {
-            Some(true) if asked.denied => {
-                self.resolve_notice(key);
-                return Task::none();
-            }
-            Some(true) => {
-                self.status = Some(asked.recreating.made_notice().with_key(key));
-                return Task::none();
-            }
-            Some(false) => {
+        let (notice, again) = match listed {
+            Some(Some(lock)) => {
                 asked.denied = false;
-                asked.unfinished = asked.unfinished.saturating_add(1);
-                let again = UNFINISHED_RECREATION_READS
-                    .get(asked.unfinished - 1)
-                    .copied();
-                let notice = if asked.unfinished == 1 {
-                    Some(format!(
-                        "{device} is still recreating {name}. This updates once it's done."
-                    ))
-                } else if asked.unfinished == UNFINISHED_RECREATION_READS.len() + 1 {
-                    Some(format!(
-                        "{device} hasn't finished recreating {name}, so files may be missing from \
-                         it. If it stays that way, run `git worktree remove -f -f {}` in the \
-                         project there, then recreate it.",
-                        cagents::pull_request_signals::shell_quote(&path.to_string_lossy())
-                    ))
-                } else {
-                    None
-                };
-                (notice, again)
+                let first = asked.unfinished_since.is_none();
+                let since = *asked.unfinished_since.get_or_insert(now);
+                match unfinished_recreation_read(now.saturating_duration_since(since)) {
+                    Some(wait) => (
+                        first.then(|| {
+                            format!(
+                                "{device} is still recreating {name}. This updates once it's done."
+                            )
+                        }),
+                        asked.list_again(wait),
+                    ),
+                    None if std::mem::replace(&mut asked.gave_up, true) => (None, Task::none()),
+                    None => (
+                        Some(match lock {
+                            RecreationLock::Initializing => format!(
+                                "{device} hasn't finished recreating {name}, so files may be \
+                                 missing from it. If it stays that way, run \
+                                 `git worktree remove -f -f {}` in a terminal in the project's \
+                                 main checkout on {device}. This deletes that folder and \
+                                 everything in it, including anything added since. Then recreate \
+                                 it.",
+                                crate::process::shell_quote(&path.to_string_lossy())
+                            ),
+                            RecreationLock::Other => format!(
+                                "The {name} worktree on {device} is still locked, so it may be \
+                                 incomplete. Check its files before you use it."
+                            ),
+                        }),
+                        Task::none(),
+                    ),
+                }
             }
-            // Removed as that notice said to, or otherwise since.
-            None if asked.gave_up() => {
-                self.resolve_notice(key);
-                return Task::none();
-            }
-            None if asked.denied => (None, None),
-            None => {
+            None if !asked.denied && !asked.gave_up => {
                 asked.denied = true;
-                asked.unfinished = 0;
+                asked.unfinished_since = None;
                 // Git may have been about to list it.
                 (
                     Some(format!("{device} didn't recreate {name}. Try again.")),
-                    Some(DENIED_RECREATION_READ),
+                    asked.list_again(DENIED_RECREATION_READ),
                 )
+            }
+            None if asked.denied => (None, Task::none()),
+            // Finished, or removed since the window said that it wasn't.
+            Some(None) | None => {
+                let made = (listed.is_some() && !asked.denied && !asked.gave_up)
+                    .then(|| asked.recreating.made_notice());
+                self.device_ui.unanswered_recreations.remove(&path);
+                let key = NoticeKey::DeviceRecreate(path);
+                match made {
+                    Some(made) => self.status = Some(made.with_key(key)),
+                    // It takes back what the window said.
+                    None => self.resolve_notice(key),
+                }
+                return Task::none();
             }
         };
         if let Some(notice) = notice {
-            self.status = Some(TransientNotice::warning(Raised::Asked, notice).with_key(key));
+            self.status = Some(
+                TransientNotice::warning(Raised::Asked, notice)
+                    .with_key(NoticeKey::DeviceRecreate(path)),
+            );
         }
-        let listings = asked.unfinished;
-        self.device_ui.unanswered_recreation = Some(asked);
-        again.map_or_else(Task::none, |wait| {
-            cosmic::task::future(async move {
-                tokio::time::sleep(wait).await;
-                Message::Device(Action::RecreationDue { path, listings })
-            })
-        })
+        again
     }
 
     /// Lists the project of the unanswered Recreate at `path` again, unless
-    /// it was settled, asked for anew or listed since.
-    fn unanswered_recreation_due(&mut self, path: &Path, listings: usize) -> Task<Message> {
-        let Some(project) = self
+    /// it was settled or asked for anew since `due` was set.
+    fn unanswered_recreation_due(&mut self, path: &Path, due: uuid::Uuid) -> Task<Message> {
+        let Some(asked) = self
             .device_ui
-            .unanswered_recreation
-            .as_ref()
-            .filter(|asked| asked.recreating.path == path && asked.unfinished == listings)
-            .and_then(|asked| self.sidebar_model.project(asked.recreating.project_id))
+            .unanswered_recreations
+            .get_mut(path)
+            .filter(|asked| asked.due == Some(due))
+        else {
+            return Task::none();
+        };
+        asked.due = None;
+        let Some(project) = self
+            .sidebar_model
+            .project(asked.recreating.project_id)
             // One that can't be read is tried again by itself.
             .filter(|project| project.unreachable.is_none())
         else {
@@ -2209,8 +2289,8 @@ impl Cagents {
             }
             return Task::none();
         }
-        if let Action::RecreationDue { path, listings } = action {
-            return self.unanswered_recreation_due(&path, listings);
+        if let Action::RecreationDue { path, due } = action {
+            return self.unanswered_recreation_due(&path, due);
         }
         if let Action::Menu(open) = action {
             if !(open && self.settings.show_status_bar && !self.modal_is_open()) {

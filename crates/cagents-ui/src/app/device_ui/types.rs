@@ -309,10 +309,10 @@ pub enum Action {
         result: Result<Reply, crate::device_service::Unanswered>,
     },
     /// The project of an unanswered Recreate at `path` is due to be listed
-    /// again, `listings` having found Git still making the worktree.
+    /// again, as `due` arranged.
     RecreationDue {
         path: PathBuf,
-        listings: usize,
+        due: uuid::Uuid,
     },
     ImageLoaded {
         generation: u64,
