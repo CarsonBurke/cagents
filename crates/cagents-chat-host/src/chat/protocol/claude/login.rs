@@ -88,6 +88,13 @@ impl Login {
         )
     }
 
+    /// The conversation was cleared. What Claude signs in with, and a check
+    /// under way, are the process's.
+    pub(super) fn forget_refusal(&mut self) {
+        self.refused = None;
+        self.reopened = None;
+    }
+
     /// The history the process resumed has been replayed.
     pub(super) fn resumed(&mut self) {
         self.reopened = self
@@ -263,14 +270,22 @@ mod tests {
             ends(keyed("ANTHROPIC_API_KEY")),
             Some(ClaudeLogin::External)
         );
-        let launched = Claude {
+        let launched = || Claude {
             login: Login {
                 launched_with: true,
                 ..Login::default()
             },
             ..Claude::default()
         };
-        assert_eq!(ends(launched), Some(ClaudeLogin::External));
+        assert_eq!(ends(launched()), Some(ClaudeLogin::External));
+        // `/clear` starts another conversation in the same process.
+        let mut cleared = launched();
+        cleared.login.said(Some(&report()));
+        cleared
+            .receive(json!({"type":"conversation_reset"}))
+            .unwrap();
+        assert!(cleared.login.refused.is_none());
+        assert_eq!(ends(cleared), Some(ClaudeLogin::External));
     }
 
     #[test]

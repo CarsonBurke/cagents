@@ -847,7 +847,7 @@ fn retry_checks_holders_of_skipped_replacements() {
             let reason = result
                 .err()
                 .expect("Retry must preserve the skipped holder");
-            assert!(reason.contains("process 4242"), "{reason}");
+            assert!(reason.contains("PID 4242"), "{reason}");
         } else {
             assert_eq!(result.unwrap().session.id, next);
         }
@@ -904,7 +904,7 @@ fn retry_refuses_beside_the_holder_of_a_terminal_with_no_recorded_exit() {
     let Err(reason) = recovered else {
         panic!("nothing should start beside the holder");
     };
-    assert!(reason.contains("process 4242"), "{reason}");
+    assert!(reason.contains("PID 4242"), "{reason}");
 }
 
 /// An unreadable holder record is unknown, and its OS error isn't for the reader.
@@ -954,7 +954,7 @@ fn retry_refuses_beside_a_native_holder_of_a_terminal_that_exited() {
     let Err(reason) = recovered else {
         panic!("nothing should start beside the holder");
     };
-    assert!(reason.contains("process 4242"), "{reason}");
+    assert!(reason.contains("PID 4242"), "{reason}");
 }
 
 /// A terminal listed with no exit was handed over and may still be running in
@@ -992,7 +992,7 @@ fn retry_refuses_beside_the_holder_of_a_terminal_listed_without_an_exit() {
     let Err(reason) = recovered else {
         panic!("nothing should start beside the holder");
     };
-    assert!(reason.contains("process 4242"), "{reason}");
+    assert!(reason.contains("PID 4242"), "{reason}");
 }
 
 /// The refusal is shown on the pane, so it names the process to stop and not
@@ -2709,7 +2709,9 @@ fn a_lost_agents_pane_proof_names_the_retained_conversation_without_retiring_it(
             .unwrap_err();
         server.join().unwrap();
         assert!(crate::close_proof::kept_for_held_agent(&kept), "{kept:?}");
-        assert!(!kept.reason.contains("4242"), "{kept:?}");
+        // An ID can hold these digits by chance.
+        let reason = kept.reason.replace(&held.id.to_string(), "");
+        assert!(!reason.contains("4242"), "{kept:?}");
         assert_eq!(
             kept.reason
                 .contains(&format!("cagents agent close {}", held.id)),

@@ -49,6 +49,7 @@ mod device_health;
 mod device_keys;
 mod device_load_ui;
 mod device_mirrors;
+mod device_project_trust;
 mod device_reconnect;
 mod device_refusals;
 mod device_source_watch;
@@ -126,6 +127,8 @@ use lsp_ui::{LspInspectorState, PendingLspJump};
 pub use message::{Message, SourceControlRead};
 use notice_row::{Listed, NoticeAction, NoticeContent, actions_view};
 use notices::*;
+pub use opening::Opening;
+use overlay_stack::ModalLayer;
 use projection_state::*;
 use repository_load::*;
 use routing::*;
@@ -145,9 +148,12 @@ pub use worktree_pr_refresh::{ArchivedPrRefresh, ArchivedWorktreePr, LoadedRepos
 mod macos_window;
 mod merge_pull_request;
 mod notification_ui;
+mod opening;
 mod operation_recovery_ui;
 mod overlay_stack;
 mod palette_ui;
+#[cfg(test)]
+mod pane_divider_tests;
 mod pane_follow;
 mod pane_inspector;
 mod pane_retention;
@@ -209,6 +215,7 @@ mod update_ui;
 mod work_ui;
 mod workspace_model_sync;
 mod worktrees_pane;
+use workspace_model_sync::LeavingBy;
 #[cfg(test)]
 use workspace_model_sync::{TestModelRequests, test_model_channel};
 mod slots;
@@ -871,7 +878,7 @@ impl Cagents {
         self.acknowledge_active_pane()
     }
 
-    fn bootstrap(strict: bool) -> Result<Bootstrap, String> {
+    fn bootstrap(strict: bool, repair: bool) -> Result<Bootstrap, String> {
         // Publish the stopped-pane display index before shared views arrive.
         if let Err(error) = crate::upgrade::floor::load() {
             tracing::warn!(%error, "Stopped update panes could not be indexed at startup");
@@ -922,6 +929,11 @@ impl Cagents {
             crate::device::offer_local_identity();
         }
         let default_database_path = SessionRuntime::default_database_path().ok();
+        let opened = if repair {
+            SessionRuntime::open_or_repair_default()
+        } else {
+            SessionRuntime::open_default()
+        };
         let (
             session,
             restored,
@@ -930,7 +942,8 @@ impl Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
-        ) = match SessionRuntime::open_default() {
+            damaged_copy,
+        ) = match opened {
             Ok((mut session, restored)) => {
                 let (projects, worktrees) = session.take_catalog();
                 let save_health = SaveHealthState::new(session.database_path().to_owned());
@@ -959,6 +972,7 @@ impl Cagents {
                 }
                 let warnings = session.restore_warnings().to_vec();
                 let unread_device_layouts = session.unread_device_layouts();
+                let damaged_copy = session.damaged_copy().map(Path::to_owned);
                 (
                     Some(session),
                     restored,
@@ -967,12 +981,14 @@ impl Cagents {
                     Some(save_health),
                     warnings,
                     unread_device_layouts,
+                    damaged_copy,
                 )
             }
             Err(error) => {
                 if strict {
                     return Err(format!("could not restore this window: {error}"));
                 }
+                tracing::error!(%error, "this window's saved state could not be opened");
                 let save_health = SaveHealthState::writer_unavailable(default_database_path);
                 (
                     None,
@@ -982,6 +998,7 @@ impl Cagents {
                     Some(save_health),
                     Vec::new(),
                     0,
+                    None,
                 )
             }
         };
@@ -1000,11 +1017,20 @@ impl Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
+            damaged_copy,
+            keeps_stopping: false,
             settings_problem,
         })
     }
 
-    pub fn load_startup(first_frame_probe: bool) -> Result<Startup, String> {
+    /// `repair` is whether to replace a damaged database of the window, rather
+    /// than fail to open it, and `keeps_stopping` whether to open it on Home
+    /// because it [stopped](Opening) with what it showed last.
+    pub fn load_startup(
+        first_frame_probe: bool,
+        repair: bool,
+        keeps_stopping: bool,
+    ) -> Result<Startup, String> {
         #[cfg(feature = "latency-harness")]
         if crate::latency_fixture::Fixture::from_env().is_some() {
             return Ok(Startup {
@@ -1015,7 +1041,7 @@ impl Cagents {
             });
         }
         let strict = first_frame_probe || instance::ui_launch_handshake_requested();
-        let mut bootstrap = Self::bootstrap(strict)?;
+        let mut bootstrap = Self::bootstrap(strict, repair)?;
         let view = bootstrap
             .session
             .as_ref()
@@ -1031,7 +1057,7 @@ impl Cagents {
                     .transpose()
             })
             .transpose();
-        let window_view = match view {
+        let mut window_view = match view {
             Ok(view) => view.flatten(),
             Err(error) if strict => return Err(format!("could not restore window view: {error}")),
             Err(error) => {
@@ -1043,6 +1069,11 @@ impl Cagents {
                 None
             }
         };
+        if keeps_stopping {
+            tracing::warn!("this window kept stopping as it opened, so it opens on Home");
+            show_home(&mut bootstrap.workspace, window_view.as_mut());
+            bootstrap.keeps_stopping = true;
+        }
         // A window that keeps no state records nothing for the others.
         let pull_request_memory = if bootstrap.session.is_some() {
             pull_request_ui::PullRequestMemory::opening()
@@ -1530,6 +1561,8 @@ impl Application for Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
+            damaged_copy,
+            keeps_stopping,
             settings_problem,
         } = startup.bootstrap;
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
@@ -1621,7 +1654,9 @@ impl Application for Cagents {
             );
         }
         let activation_rx = activation_rx.unwrap_or_else(|| async_channel::unbounded().1);
-        let settings_ui = settings_ui::State::from_settings(&settings);
+        let mut settings_ui = settings_ui::State::from_settings(&settings);
+        settings_ui.device_trust = crate::device::selected()
+            .map(|device| device_project_trust::State::new(device.name.clone()));
         let shared_views = shared_views::State::for_workspace(&durable);
         let project_ui = project_ui::State::for_workspace(&durable, &projects);
         let workspace_history = crate::tab_history::TabHistory::from_recent(
@@ -1859,6 +1894,12 @@ impl Application for Cagents {
             input_focus: keyboard_focus::State::default(),
             reported_title_save: ReportedTitleSave::default(),
         };
+        if let Some(kept) = damaged_copy {
+            app.notices.record(damaged_window_notice(&kept));
+        }
+        if keeps_stopping {
+            app.notices.record(keeps_stopping_notice());
+        }
         // One notice per lost card, not a single joined line, so distinct
         // failures stay distinct. The alternative this replaces was losing
         // cards with no diagnostic anywhere in the UI.
@@ -2587,6 +2628,9 @@ impl Application for Cagents {
         if self.dispatching == 0 && !moves_only_camera && self.note_refused_starts() {
             self.owe_projection(OwedProjection::full());
         }
+        if self.dispatching == 0 {
+            self.settle_strip_move();
+        }
         // Whatever the update did to the strip, once every handler it ran
         // has finished, the workspace's slots follow it, and the strip
         // follows the mode. Scrolling and frames change neither.
@@ -2651,6 +2695,7 @@ impl Application for Cagents {
             task
         };
         self.cancel_stale_terminal_transfers();
+        self.sync_device_protections();
         self.cancel_stale_device_opens();
         // An agent can come to wait, or be answered, without owing the
         // projection that names the window.
@@ -2670,6 +2715,7 @@ impl Application for Cagents {
             Some(focus) => Task::batch([task, focus]),
             None => task,
         };
+        self.explain_first_send_holds();
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
         self.note_shell();
@@ -2793,6 +2839,8 @@ fn spawn_browser(
             opener: None,
             typing: None,
             address_error: false,
+            unverified: false,
+            cut_off: false,
             cursor: None,
             handle,
             ime: None,

@@ -19,21 +19,31 @@ use std::path::{Path, PathBuf};
 /// on, as they spell it; `None` where they leave it to the provider's default.
 pub fn configured(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
     (provider == Provider::Claude)
-        .then(|| claude_configured(recipe, claude_managed_directory()))
+        .then(|| {
+            // A chat starts without the files of a project that is off.
+            // Settings that can't be read may say so of any.
+            let off = crate::instance::settings_path()
+                .and_then(|path| crate::project_trust::readable(crate::settings::read_file(&path)))
+                .is_none_or(|settings| {
+                    let home = recipe.environment.get("HOME").map(Path::new);
+                    crate::project_trust::is_off_around(&recipe.working_directory, home, &settings)
+                });
+            claude_configured(recipe, claude_managed_directory(), off)
+        })
         .flatten()
 }
 
 /// Claude Code writes each settings file's `env` over the environment it
 /// started with, reads `ANTHROPIC_MODEL` from the result, and only without
 /// one reads `model` from its settings. The strongest file wins each time.
-fn claude_configured(recipe: &LaunchRecipe, managed: &Path) -> Option<String> {
+fn claude_configured(recipe: &LaunchRecipe, managed: &Path, off: bool) -> Option<String> {
     const VARIABLE: &str = "ANTHROPIC_MODEL";
     // A conversation started again from an agent's keeps the model that one
     // was launched with, which outranks every setting.
     if let Some(model) = super::fresh::claude_option(&recipe.arguments, "--model") {
         return Some(model.to_owned()).filter(|model| model != "default");
     }
-    let layers = claude_layers(recipe, managed);
+    let layers = claude_layers(recipe, managed, off);
     let named = |value: &Value| value.as_str().map(|value| value.trim().to_owned());
     layers
         .iter()
@@ -49,8 +59,9 @@ fn claude_configured(recipe: &LaunchRecipe, managed: &Path) -> Option<String> {
 }
 
 /// The settings Claude Code reads for `recipe`, strongest first: managed
-/// policy, the project's personal and shared files, and the account's own.
-fn claude_layers(recipe: &LaunchRecipe, managed: &Path) -> Vec<Value> {
+/// policy, the project's personal and shared files unless it is `off`, and the
+/// account's own.
+fn claude_layers(recipe: &LaunchRecipe, managed: &Path, off: bool) -> Vec<Value> {
     let mut layers = claude_managed_settings(managed);
     layers.reverse();
     let directory = recipe.working_directory.as_path();
@@ -79,6 +90,7 @@ fn claude_layers(recipe: &LaunchRecipe, managed: &Path) -> Vec<Value> {
         project
             .into_iter()
             .flatten()
+            .filter(|_| !off)
             .chain(account)
             .filter_map(|path| claude_policy_file(&path)),
     );
@@ -167,7 +179,7 @@ mod tests {
         }
 
         fn configured(&self) -> Option<String> {
-            claude_configured(&self.recipe, &self.root.path().join("managed"))
+            claude_configured(&self.recipe, &self.root.path().join("managed"), false)
         }
     }
 
@@ -207,6 +219,19 @@ mod tests {
             fixture.recipe.arguments = arguments.iter().map(ToString::to_string).collect();
             assert_eq!(fixture.configured().as_deref(), model, "{arguments:?}");
         }
+    }
+
+    #[test]
+    fn a_project_that_is_off_names_no_model() {
+        let fixture = Fixture::new();
+        fixture.write("project/.claude/settings.json", r#"{"model":"sonnet"}"#);
+        fixture.write("project/.claude/settings.local.json", r#"{"model":"opus"}"#);
+        fixture.write("account/settings.json", r#"{"model":"haiku"}"#);
+        let managed = fixture.root.path().join("managed");
+        assert_eq!(
+            claude_configured(&fixture.recipe, &managed, true).as_deref(),
+            Some("haiku")
+        );
     }
 
     #[test]

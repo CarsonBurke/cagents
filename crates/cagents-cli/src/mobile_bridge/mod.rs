@@ -196,7 +196,9 @@ fn admitted(socket: &Path, claim: Claim) -> Result<(Scope, Option<ControlClient>
         (Some(access::Reply::Connected(allowed)), _) => Ok((allowed.into(), Some(lease))),
         (None, Claim::Unnamed(allowed)) => Ok((allowed.into(), None)),
         (None, Claim::Phone(_)) => Err(Unserved::Lost(
-            "The computer's cagents is still running an older version. Restart it there.".into(),
+            cagents::device_service::older_service_on_phone(
+                "The computer's cagents is still running an older version.",
+            ),
         )),
         (Some(_), _) => Err(Unserved::Lost(
             "The computer's cagents background service gave an unexpected answer.".into(),

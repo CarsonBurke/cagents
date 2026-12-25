@@ -544,6 +544,24 @@ fn authorize(host: &SharedHost, lineage: Lineage, owner: &Owner) -> Result<(), P
     }
 }
 
+/// Detaches the agents driving `browser` when dropped, so that no way out of
+/// a take-over, a failure included, leaves one driving the page. Who controls
+/// the pane is then read again, which returns it to them only if the record
+/// still says it is theirs.
+struct TakeOver<'a> {
+    host: &'a SharedHost,
+    browser: BrowserId,
+}
+
+impl Drop for TakeOver<'_> {
+    fn drop(&mut self) {
+        if let Some(bridge) = self.host.services().browser_cdp() {
+            bridge.taken_over(self.browser);
+            bridge.owners_changed();
+        }
+    }
+}
+
 fn set_control(
     host: &SharedHost,
     browser: BrowserId,
@@ -554,6 +572,11 @@ fn set_control(
             "A browser pane ends when the session that opened it closes; take it over or return it instead",
         ));
     }
+    let taking = if control == BrowserControl::Person {
+        Some(TakeOver { host, browser })
+    } else {
+        None
+    };
     let registry = execution::registry(host).map_err(unavailable)?;
     let before = registry
         .lock()
@@ -566,22 +589,16 @@ fn set_control(
             "The session that opened browser pane {browser} closed, so it is yours for good"
         )));
     }
+    // The agents are detached before anyone is told whose the page is, and
+    // before any read that can fail.
+    drop(taking);
+    // Publishes the new control, also one an earlier request saved but
+    // reported as failed.
+    execution::announce(host, &registry);
     let model = snapshot(host, None)?;
-    let mut after = before.clone();
+    let mut after = before;
     after.agent.control = control;
-    let pane = describe(&model, &after).ok_or_else(|| unknown(browser))?;
-    if before.agent.control != control {
-        // The agents driving a pane the person took over are detached before
-        // the person is told it is theirs.
-        if control == BrowserControl::Person
-            && let Some(bridge) = host.services().browser_cdp()
-        {
-            bridge.taken_over(browser);
-        }
-        // Publishes the new control.
-        execution::announce(host, &registry);
-    }
-    Ok(pane)
+    describe(&model, &after).ok_or_else(|| unknown(browser))
 }
 
 /// The view holding the first pane that `matches`, and its index there.

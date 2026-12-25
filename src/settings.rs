@@ -10,7 +10,9 @@ use std::{
 pub use cagents_repository::DEFAULT_MANAGED_WORKTREE_DIRECTORY;
 mod file;
 mod shortcuts;
-pub use file::{FileProblem, FileRead, UnusedValues, adopt_file, read_file, save_if_missing};
+pub use file::{
+    FileProblem, FileRead, UnusedValues, adopt_file, change_file, read_file, save_if_missing,
+};
 #[cfg(feature = "ui")]
 pub use file::{apply_changes, keep_copy, reset};
 use serde::{Deserialize, Serialize};
@@ -947,11 +949,10 @@ pub enum Experiment {
 impl Experiment {
     /// Every experiment this build offers, in the order Settings lists them.
     /// Settings hides its Experimental page when this is empty.
-    pub const ALL: &'static [Self] = &[
-        Self::MultiDeviceWindow,
-        Self::WorkspaceView,
-        Self::SidebarCheckouts,
-    ];
+    ///
+    /// `MultiDeviceWindow` is left out until its sidebar shows what the title
+    /// promises. A settings file that turns it on keeps it on.
+    pub const ALL: &'static [Self] = &[Self::WorkspaceView, Self::SidebarCheckouts];
 
     /// The experiment's stable name: its key under `[experiments]` in
     /// settings.toml. Never reuse a retired key for a different experiment.
@@ -1883,8 +1884,10 @@ const FIRST_SHORTCUT_DEFAULTS_REVISION: u32 = 1;
 /// changed with this build's default.
 ///
 /// Revision 2 turned on `focus_follows_mouse`; revision 3 hid the sidebar's
-/// checkouts by default; revision 4 showed context usage as the share used.
-pub const PREFERENCE_DEFAULTS_REVISION: u32 = 4;
+/// checkouts by default; revision 4 showed context usage as the share used;
+/// revision 5 gave Candidates a pull request filter of its own, apart from the
+/// one it shared with Worktrees.
+pub const PREFERENCE_DEFAULTS_REVISION: u32 = 5;
 
 /// The revision a file without `preference_defaults_revision` is at.
 const FIRST_PREFERENCE_DEFAULTS_REVISION: u32 = 1;
@@ -1904,6 +1907,9 @@ const RETIRED_PREFERENCE_DEFAULTS: &[(&str, u32, RetiredPreference)] = &[
         RetiredPreference::String(AccountUsageDisplay::Left.key()),
     ),
 ];
+
+/// The first revision at which Candidates keeps its own pull request filter.
+const OWN_CANDIDATES_FILTER_REVISION: u32 = 5;
 
 /// A retired default, as the file wrote it.
 #[derive(Clone, Copy)]
@@ -3479,6 +3485,17 @@ fn save_chosen(
     settings: &AppSettings,
     chosen: &dyn Fn(&[Segment]) -> bool,
 ) -> Result<(), SettingsError> {
+    save_replacing(path, settings, &[], chosen)
+}
+
+/// [`save_chosen`], keeping nothing the file has under the names in
+/// `replaced`.
+fn save_replacing(
+    path: &Path,
+    settings: &AppSettings,
+    replaced: &[&str],
+    chosen: &dyn Fn(&[Segment]) -> bool,
+) -> Result<(), SettingsError> {
     let settings = settings.clone().validate()?;
     let parent = settings_parent(path)?;
     prepare_private_directory(parent)?;
@@ -3487,7 +3504,10 @@ fn save_chosen(
 
     let mut document = written(&settings)?;
     // Whatever a newer build wrote, and this one cannot represent, survives.
-    if let Some(current) = current_document(path)? {
+    if let Some(mut current) = current_document(path)? {
+        for name in replaced {
+            current.remove(*name);
+        }
         keep_foreign_settings(&current, &mut document, chosen);
     }
     let mut document = toml::to_string_pretty(&document)?;
@@ -3680,6 +3700,19 @@ fn adopt_preference_defaults(table: &mut toml::Table) {
                 );
             }
         }
+    }
+    // Both views listed what `work_pull_request_filter` said, so work without
+    // a pull request was chosen for Candidates too. Later the same value is
+    // the Worktrees view's alone.
+    if revision < OWN_CANDIDATES_FILTER_REVISION
+        && let Some(filter) = table
+            .get("work_pull_request_filter")
+            .filter(|filter| filter.as_str() == Some("without"))
+            .cloned()
+    {
+        table
+            .entry("candidates_pull_request_filter")
+            .or_insert(filter);
     }
     table.insert(
         "preference_defaults_revision".to_owned(),

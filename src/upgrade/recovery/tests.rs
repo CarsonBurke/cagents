@@ -645,6 +645,49 @@ fn explicit_recovery_request_binds_original_census_windows_and_typed_origin() {
 }
 
 #[test]
+fn a_captured_terminal_may_have_finished_but_not_belong_to_another_daemon() {
+    for (foreign, accepted) in [(false, true), (true, false)] {
+        let root = crate::test_fixture::tempdir().unwrap();
+        let preparation = preparation(root.path());
+        let path = &preparation.authority.checkpoint_path;
+        let checkpoint = checkpoint(&preparation, "Prepared");
+        save(path, &checkpoint);
+        let source = preparation.authority.source.clone();
+        let mut census = preparation.authority.census.clone();
+        let mut other = census.terminals[0].clone();
+        other.id = TerminalId::new();
+        other.continuity = if foreign {
+            TerminalContinuity::DetachedSameBoot {
+                host_session_id: source.host_session_id.clone(),
+                boot_id: source.boot_id.clone(),
+                host_incarnation: HostIncarnation::new("another-daemon"),
+            }
+        } else {
+            TerminalContinuity::RelaunchAvailable {
+                recipe: other.launch.clone(),
+                last_exit: None,
+            }
+        };
+        census.terminals.push(other);
+        persist_bound_capture(
+            path,
+            &CapturedCensus {
+                producer: Some(CaptureProducer::Acknowledged {
+                    job: preparation.authority.job.clone(),
+                    request_hash: preparation.authority.job_request_hash.clone(),
+                }),
+                source,
+                checkpoint_hash: Some(digest(&checkpoint)),
+                census,
+                windows: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(PendingRecovery::inspect_at(path).is_ok(), accepted);
+    }
+}
+
+#[test]
 fn explicit_recovery_uses_exact_census_bytes_with_unknown_fields() {
     let root = crate::test_fixture::tempdir().unwrap();
     let preparation = preparation(root.path());
@@ -3908,6 +3951,69 @@ fn daemon_upgrade_retention_keeps_the_active_bundle_and_expires_an_older_one() {
         retention::collect_at(&active.checkpoint, serving, expired).unwrap(),
         0
     );
+}
+
+/// An archive that nothing can decode must not end cleanup for good, nor cost
+/// what it may be the only sign of.
+#[test]
+fn daemon_upgrade_retention_works_around_an_archive_it_cannot_decode() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, SystemTime},
+    };
+
+    let files = settled_files();
+    complete_files(&files);
+    let old = settled_files();
+    let hash = &old.record.checkpoint_hash;
+    let expired = SystemTime::now() + retention::GRACE + Duration::from_secs(1);
+    let serving = files.record.successor.as_ref().unwrap();
+    let collect = || retention::collect_at(&files.checkpoint, serving, expired);
+    let beside = |name: &str| files.checkpoint.with_file_name(name);
+    let finished = [
+        archive_path(&files.checkpoint, hash),
+        beside(&recovery_name(hash)),
+    ];
+    let mut capture = CapturedCensus {
+        producer: None,
+        source: old.record.source.clone(),
+        checkpoint_hash: None,
+        census: Census::default().into(),
+        windows: Vec::new(),
+    };
+    capture.source.host_incarnation = HostIncarnation::new("earlier-update");
+    let proposed = capture_path(&files.checkpoint, &capture.source).unwrap();
+    save(&proposed, &serde_json::to_vec(&capture).unwrap());
+    capture.checkpoint_hash = Some("b".repeat(64));
+    let bound = bound_capture_path(&files.checkpoint, &"b".repeat(64));
+    save(&bound, &serde_json::to_vec(&capture).unwrap());
+
+    let undecodable = beside("daemon-upgrade.abandoned.json");
+    let mut incomplete: serde_json::Value = serde_json::from_slice(&old.checkpoint_bytes).unwrap();
+    incomplete["proof"]["boot_id"] = "".into();
+    let incomplete = serde_json::to_vec(&incomplete).unwrap();
+    for bytes in [b"{".as_slice(), incomplete.as_slice()] {
+        save(&undecodable, bytes);
+        save(&finished[0], &old.checkpoint_bytes);
+        save(&finished[1], &old.outcome_bytes);
+        assert_eq!(collect().unwrap(), 2, "only the finished update expires");
+        assert!(finished.iter().all(|path| !path.exists()));
+        assert!(proposed.exists() && bound.exists());
+        assert_eq!(fs::read(&undecodable).unwrap(), bytes);
+    }
+
+    // One that can't be read says nothing yet, not even that it is damaged.
+    save(&finished[0], &old.checkpoint_bytes);
+    save(&finished[1], &old.outcome_bytes);
+    fs::set_permissions(&undecodable, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(collect().is_err());
+    assert!(finished.iter().all(|path| path.exists()));
+    assert!(proposed.exists() && bound.exists());
+
+    // Without it, the captures expire, too.
+    fs::remove_file(&undecodable).unwrap();
+    assert_eq!(collect().unwrap(), 4);
+    assert!(!proposed.exists() && !bound.exists());
 }
 
 #[test]
