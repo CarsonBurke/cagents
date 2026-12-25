@@ -37,9 +37,9 @@ pub(super) struct Face {
     /// The button's label and its shaped width, measured as it changes rather
     /// than on every layout of the tab strip.
     chip: Option<(&'static str, f32)>,
-    /// Whether this window said that it was updated, and so also says when
-    /// the linked computers have followed.
-    said_updated: bool,
+    /// The version this window announced as updated, while waiting for linked
+    /// computers to follow.
+    said_updated: Option<String>,
     /// Last rendered `(news, exceptions)` for the active updated notice, so
     /// identical status updates do not re-record it.
     last_updated_notice: Option<(String, Vec<String>)>,
@@ -246,23 +246,24 @@ impl Cagents {
         let notice_update = if status.here.updated.is_some() {
             let news = status.updated();
             let exceptions = status.exceptions();
-            let waiting =
-                !went_back_by_choice && !status.computers.is_empty() && status.all_run().is_none();
-            self.update_ui.face.said_updated = waiting;
+            let waiting = !went_back_by_choice
+                && status.computer_counts().is_some()
+                && status.all_run().is_none();
+            self.update_ui.face.said_updated = waiting.then(|| running.clone());
             self.update_ui.face.last_updated_notice =
                 waiting.then(|| (news.clone(), exceptions.clone()));
             task = seen(running.clone());
             Some((news, exceptions))
-        } else if self.update_ui.face.said_updated {
-            if status.computers.is_empty() {
-                self.update_ui.face.said_updated = false;
+        } else if let Some(announced) = self.update_ui.face.said_updated.as_deref() {
+            if announced != running || status.computer_counts().is_none() {
+                self.update_ui.face.said_updated = None;
                 self.update_ui.face.last_updated_notice = None;
                 None
             } else {
                 let next = (status.updated(), status.exceptions());
                 let all_done = status.all_run().is_some();
                 if all_done {
-                    self.update_ui.face.said_updated = false;
+                    self.update_ui.face.said_updated = None;
                 }
                 if self.update_ui.face.last_updated_notice.as_ref() != Some(&next) {
                     self.update_ui.face.last_updated_notice = (!all_done).then(|| next.clone());
@@ -382,15 +383,30 @@ impl Cagents {
     }
 
     /// Someone puts away the notice `id`, or every one. A version that didn't
-    /// work here is then no news in any window.
-    pub(in crate::app) fn put_update_news_aside(&self, id: Option<u64>) -> Task<Message> {
-        Task::batch(self.notices.recent().filter_map(|entry| {
-            let Some(NoticeKey::WentBack(version)) = &entry.notice.key else {
-                return None;
-            };
-            id.is_none_or(|id| entry.id == id)
-                .then(|| seen(version.clone()))
-        }))
+    /// work here is then no news in any window, and a dismissed updated notice
+    /// stops re-opening for intermediate linked-computer updates.
+    pub(in crate::app) fn put_update_news_aside(&mut self, id: Option<u64>) -> Task<Message> {
+        let mut clear_updated = false;
+        let seen_went_back: Vec<_> = self
+            .notices
+            .recent()
+            .filter(|entry| id.is_none_or(|id| entry.id == id))
+            .filter_map(|entry| match &entry.notice.key {
+                Some(NoticeKey::WentBack(version)) => Some(seen(version.clone())),
+                Some(NoticeKey::Updated(version))
+                    if self.update_ui.face.said_updated.as_deref() == Some(version.as_str()) =>
+                {
+                    clear_updated = true;
+                    None
+                }
+                _ => None,
+            })
+            .collect();
+        if clear_updated {
+            self.update_ui.face.said_updated = None;
+            self.update_ui.face.last_updated_notice = None;
+        }
+        Task::batch(seen_went_back)
     }
 
     pub(super) fn face_control(&self) -> Option<Element<'_, Message>> {

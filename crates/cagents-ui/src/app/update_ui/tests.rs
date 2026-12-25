@@ -2697,6 +2697,78 @@ fn linked_computer_progress_updates_the_single_notice_in_place() {
 }
 
 #[test]
+fn dismissing_or_superseding_updated_notice_stops_linked_progress_reopens() {
+    let three = |running: &str, updated: Option<&str>, workstation: &str, laptop: &str| {
+        serde_json::json!({
+            "here": {"running": running, "updated": updated},
+            "computers": [
+                {"name": "workstation", "state": workstation},
+                {"name": "laptop", "state": laptop},
+            ],
+        })
+    };
+
+    // Dismissing or hiding the updated notice stops later progress updates
+    // from popping it back open.
+    let ways: [fn(u64) -> Message; 4] = [
+        Message::DismissNotice,
+        |_| Message::DismissAllNotices,
+        |_| Message::DismissStatus,
+        |id| {
+            Message::NoticeRow(crate::app::notice_row::Action::PutAway(
+                crate::app::notice_row::Source::Logged(id),
+            ))
+        },
+    ];
+    for put_away in ways {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        stands(
+            &mut app,
+            three("0.2.21", Some("0.2.20"), "updating", "asleep"),
+        );
+        let id = app.notices.recent().next().unwrap().id;
+        drop(app.update(put_away(id)));
+        stands(&mut app, three("0.2.21", None, "updated", "asleep"));
+        stands(&mut app, three("0.2.21", None, "updated", "updated"));
+        assert!(
+            app.notices.answers().next().is_none(),
+            "dismissed or hidden updated notice must not re-open"
+        );
+    }
+
+    // If this computer moves to a different version seen elsewhere while
+    // waiting on linked computers, do not falsely announce the new version.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    stands(
+        &mut app,
+        three("0.2.21", Some("0.2.20"), "updating", "asleep"),
+    );
+    app.notices.clear();
+    stands(&mut app, three("0.2.22", None, "updated", "updated"));
+    assert!(said(&app).is_empty());
+    // Nor does returning to 0.2.21 without `updated` re-open it.
+    stands(&mut app, three("0.2.21", None, "updated", "updated"));
+    assert!(said(&app).is_empty());
+
+    // Apart-only computers do not leave `said_updated` waiting.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {"running": "0.2.21", "updated": "0.2.20"},
+            "computers": [{"name": "server", "state": "apart"}],
+        }),
+    );
+    assert_eq!(said(&app), ["Updated to 0.2.21"]);
+    app.notices.clear();
+    stands(&mut app, three("0.2.21", None, "updated", "updated"));
+    assert!(
+        said(&app).is_empty(),
+        "apart-only update must not leave said_updated waiting"
+    );
+}
+
+#[test]
 fn a_version_that_did_not_work_is_told_until_somebody_has_seen_it() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let back = serde_json::json!({

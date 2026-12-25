@@ -127,17 +127,29 @@ impl Computer {
     }
 
     /// One calm line for Settings -> About naming this linked computer and
-    /// where its update stands.
-    pub fn about_line(&self) -> String {
+    /// where its update stands, or `None` when nothing meaningful is known yet.
+    pub fn about_line(&self) -> Option<String> {
         let name = &self.name;
         match self.state.as_str() {
-            Self::UPDATED => format!("{name} — up to date"),
-            Self::ASLEEP => format!("{name} — updates when it's back"),
-            Self::APART => format!("{name} — managed separately"),
-            _ => match self.says.as_deref().filter(|says| !says.is_empty()) {
-                Some(says) => format!("{name} — {says}"),
-                None => format!("{name} — updating…"),
-            },
+            Self::UPDATED => Some(format!("{name} — up to date")),
+            Self::APART => Some(format!("{name} — managed separately")),
+            state => {
+                if let Some(says) = self
+                    .says
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|says| !says.is_empty())
+                {
+                    return Some(format!("{name} — {says}"));
+                }
+                match state {
+                    "updating" => Some(format!("{name} — updating…")),
+                    "preparing" => Some(format!("{name} — getting update ready")),
+                    "ready" => Some(format!("{name} — ready to update")),
+                    Self::ASLEEP => Some(format!("{name} — updates when it's back")),
+                    _ => None,
+                }
+            }
         }
     }
 }
@@ -296,9 +308,12 @@ impl Status {
         self.computers.iter().filter_map(Computer::line).collect()
     }
 
-    /// Every linked computer and where it stands, for Settings -> About.
+    /// Every linked computer with a known update state, for Settings -> About.
     pub fn linked_computers(&self) -> Vec<String> {
-        self.computers.iter().map(Computer::about_line).collect()
+        self.computers
+            .iter()
+            .filter_map(Computer::about_line)
+            .collect()
     }
 
     /// Where updates stand, for the page about this version.
@@ -484,16 +499,29 @@ mod tests {
         status.computers = vec![
             computer("amd", Computer::UPDATED, None),
             computer("workstation", "updating", None),
+            computer("builder", "preparing", None),
+            computer("studio", "ready", None),
             computer("laptop", Computer::ASLEEP, None),
+            computer(
+                "mini",
+                Computer::ASLEEP,
+                Some("cagents isn't running there. It updates once it is"),
+            ),
             computer("server", Computer::APART, Some("stays on 0.2.20")),
             computer("mac", "cant", Some("needs 3 GB more space on the disk")),
+            computer("idle", "unknown", None),
+            computer("future", "a later word", None),
+            computer("blank", "unknown", Some("   ")),
         ];
         assert_eq!(
             status.linked_computers(),
             [
                 "amd — up to date",
                 "workstation — updating…",
+                "builder — getting update ready",
+                "studio — ready to update",
                 "laptop — updates when it's back",
+                "mini — cagents isn't running there. It updates once it is",
                 "server — managed separately",
                 "mac — needs 3 GB more space on the disk",
             ]

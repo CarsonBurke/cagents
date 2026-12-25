@@ -315,7 +315,10 @@ impl Cagents {
                 let mut recorded = Task::none();
                 match source {
                     Source::Logged(id) => {
-                        recorded = self.put_update_failure_aside(Some(id));
+                        recorded = Task::batch([
+                            self.put_update_failure_aside(Some(id)),
+                            self.put_update_news_aside(Some(id)),
+                        ]);
                         self.notices.put_away(id);
                     }
                     Source::Stop(id) => self
