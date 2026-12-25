@@ -640,7 +640,6 @@ fn claude_default_mode_in(
 }
 
 /// The `permissions.defaultMode` the settings file at `path` sets.
-#[cfg(any(feature = "host", feature = "ui"))]
 fn claude_mode_setting(path: &std::path::Path) -> Result<Option<String>, ()> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -672,7 +671,6 @@ fn claude_mode_setting(path: &std::path::Path) -> Result<Option<String>, ()> {
 }
 
 /// The mode the settings of the account at `root` start a conversation in.
-#[cfg(any(feature = "host", feature = "ui"))]
 fn claude_account_default_mode(
     root: &std::path::Path,
     homes: Option<&crate::account::home::Homes>,

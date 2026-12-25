@@ -1716,7 +1716,7 @@ mod codex {
     pub(super) struct Own {
         /// The person's, and the computer's, whose last one is its
         /// administrator's.
-        configurations: Vec<toml::Table>,
+        pub(super) configurations: Vec<toml::Table>,
         requirements: toml::Table,
     }
 
