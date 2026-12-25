@@ -21,7 +21,8 @@ its last turn longest ago among the Claude chats that:
   in the background or a monitor, since stopping Claude ends those. A task
   whose end Claude doesn't report keeps its chat until it does;
 - the daemon owes nothing: no automation owns them, no message waits for
-  them, and their agent has no run or launch unfinished;
+  them, no window holds follow-ups to send them later, such as after a usage
+  limit resets, and their agent has no run or launch unfinished;
 - no transition such as a start, close or return to the terminal holds.
 
 The conversation stays open where it was and looks like any finished chat, with
