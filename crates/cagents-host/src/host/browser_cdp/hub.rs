@@ -48,7 +48,7 @@ use crate::{
     agent_execution::Lineage,
     browser_agent::{
         BrowserAgent, BrowserControl,
-        devtools::{Notice, Report},
+        devtools::{self, Notice, Report},
     },
     model::{BrowserId, TerminalId},
 };
@@ -70,6 +70,9 @@ pub(super) const SESSION_ENDED: &str = "The agent session this endpoint was mint
 pub(super) const NOW_SANDBOXED: &str =
     "This agent may run in a sandbox now, so it can no longer drive browser panes";
 const NO_TARGET: &str = "No target with given id found";
+/// Why a command was not sent to the browser.
+const BUSY: &str = "The browser is not keeping up";
+const TOO_LARGE: &str = "This command is too large to send to the browser";
 
 /// The target id of each agent's virtual browser.
 const BROWSER_TARGET: &str = "cagents-browser";
@@ -109,6 +112,11 @@ const CLIENT_BYTES: usize = 256 << 20;
 /// Bytes that may wait for a window to read them; a command beyond them is
 /// refused until the window catches up.
 const RELAY_BYTES: usize = 128 << 20;
+/// What the hub's own messages may take beyond [`RELAY_BYTES`], as the rest
+/// of [`RELAY_QUEUE`] is theirs: each is a few hundred bytes at most, and a
+/// detach that isn't sent would leave an agent's session on a page the
+/// person took over.
+const RELAY_RESERVE: usize = 1 << 20;
 
 /// The bytes a queue holds, taken as a message is queued and given back as
 /// its reader writes it out.
@@ -507,7 +515,7 @@ impl Relay {
         }
     }
 
-    /// Sends `method` on `session`, numbered for `call`. `false` when the
+    /// Sends `method` on `session`, numbered for `call`, or says why the
     /// relay can't take it.
     fn call(
         &mut self,
@@ -515,23 +523,23 @@ impl Relay {
         method: &str,
         params: Option<&RawValue>,
         session: Option<&str>,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         if self.gone {
-            return false;
+            return Err(BUSY);
         }
         let asker = call.asker();
-        let limit = if asker.is_some() {
-            RELAY_AGENT_MESSAGES
+        let (messages, room) = if asker.is_some() {
+            (RELAY_AGENT_MESSAGES, RELAY_BYTES)
         } else {
-            RELAY_QUEUE
+            (RELAY_QUEUE, RELAY_BYTES + RELAY_RESERVE)
         };
-        if !self.link.waiting.take(1, limit) {
+        if !self.link.waiting.take(1, messages) {
             // The window stopped reading even the hub's own calls: the
             // relay ends, and its reader removes it.
             if asker.is_none() {
                 (self.link.end)();
             }
-            return false;
+            return Err(BUSY);
         }
         let id = self.next_call;
         self.next_call = if id >= LAST_CALL { FIRST_CALL } else { id + 1 };
@@ -543,12 +551,21 @@ impl Relay {
         };
         let Ok(message) = serde_json::to_vec(&message) else {
             self.link.waiting.give(1);
-            return false;
+            return Err(BUSY);
         };
         let bytes = message.len();
-        if !self.link.queued.take(bytes, RELAY_BYTES) {
+        // The hub's own session and number may take a command past what a
+        // frame carries, and one the relay can't write ends it for everyone.
+        if devtools::header(devtools::Kind::Cdp, bytes).is_err() {
             self.link.waiting.give(1);
-            return false;
+            return Err(TOO_LARGE);
+        }
+        if !self.link.queued.take(bytes, room) {
+            self.link.waiting.give(1);
+            if asker.is_none() {
+                (self.link.end)();
+            }
+            return Err(BUSY);
         }
         match self.link.sender.try_send(ToWindow::Cdp(message)) {
             Ok(()) => {
@@ -556,18 +573,18 @@ impl Relay {
                     *self.in_flight.entry(asker).or_default() += 1;
                 }
                 self.calls.insert(id, call);
-                true
+                Ok(())
             }
             Err(TrySendError::Full(_)) => {
                 self.link.queued.give(bytes);
                 self.link.waiting.give(1);
                 (self.link.end)();
-                false
+                Err(BUSY)
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.link.queued.give(bytes);
                 self.link.waiting.give(1);
-                false
+                Err(BUSY)
             }
         }
     }
@@ -580,7 +597,7 @@ impl Relay {
         session: Option<&str>,
     ) -> bool {
         let params = serde_json::value::to_raw_value(&params).ok();
-        self.call(call, method, params.as_deref(), session)
+        self.call(call, method, params.as_deref(), session).is_ok()
     }
 
     /// Removes `session` and the sessions attached through it, answering
@@ -1792,7 +1809,7 @@ impl Hub {
                 };
                 let found = self.relays.get_mut(&relay).expect("the session's relay");
                 if !found.call_value(call, "Page.setDownloadBehavior", page, Some(session)) {
-                    refuse(self, "The browser is not keeping up");
+                    refuse(self, BUSY);
                 }
                 return;
             }
@@ -1830,17 +1847,20 @@ impl Hub {
             policy::Verdict::Refuse(message) => return refuse(self, &message),
         }
         let found = self.relays.get_mut(&relay).expect("the session's relay");
-        if method.starts_with("Emulation.") {
-            found.emulation.insert(target, session.to_owned());
-        }
         let params = rewritten.as_deref().or(params);
         let call = Call::Client {
             client: key,
             id,
             session: Some(session.to_owned()),
         };
-        if !found.call(call, &method, params, Some(session)) {
-            refuse(self, "The browser is not keeping up");
+        match found.call(call, &method, params, Some(session)) {
+            // Only what the browser is sent makes the page's emulation this
+            // session's.
+            Ok(()) if method.starts_with("Emulation.") => {
+                found.emulation.insert(target, session.to_owned());
+            }
+            Ok(()) => {}
+            Err(reason) => refuse(self, reason),
         }
     }
 
@@ -1986,7 +2006,7 @@ impl Hub {
                     None,
                 );
                 if !sent {
-                    refuse(self, "The browser is not keeping up");
+                    refuse(self, BUSY);
                 }
             }
             "Target.detachFromTarget" => {
@@ -2027,7 +2047,7 @@ impl Hub {
                     json!({ "sessionId": session }),
                     None,
                 ) {
-                    refuse(self, "The browser is not keeping up");
+                    refuse(self, BUSY);
                 }
             }
             "Target.activateTarget" => match string(&params, "targetId")

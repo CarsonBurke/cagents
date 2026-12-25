@@ -140,6 +140,9 @@ pub(super) enum NoticeKey {
     /// Browser profile storing cookies without a system keyring, said once.
     #[cfg(target_os = "linux")]
     BrowserKeyring,
+    /// Taking this page over from its agent. The page becoming the person's,
+    /// or its agent going, withdraws it.
+    BrowserTakeOver(crate::model::BrowserId),
     /// Saving the reservation for this already running terminal.
     TerminalSave(CardId, TerminalId),
     /// Starting or restoring the terminal in this card.
