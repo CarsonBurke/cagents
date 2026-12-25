@@ -8,12 +8,15 @@ seeded SIGKILLs to the private daemon, restarts it as the CLI or app would,
 and verifies external crash-only invariants.
 """
 
+from __future__ import annotations
+
 import sys
 
 sys.dont_write_bytecode = True
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import fcntl
 import json
 import math
@@ -63,7 +66,7 @@ SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 LINE_RE = re.compile(r"^(T\d+)-LINE-(\d{6})$")
 OSC_SIZE_RE = re.compile(r"\x1b\]7717;cagents-size=\d+x\d+\x07")
 LOST_OUTPUT_MARKER = "Earlier terminal output was not kept when cagents restarted."
-UNIX_PATH_LIMIT = 107
+UNIX_PATH_LIMIT = 103 if sys.platform == "darwin" else 107
 KNOWN_TRANSIENT_HELPER_FLAGS = (
     "--cagents-terminal-root",
     "--cagents-probe-launcher",
@@ -143,6 +146,40 @@ def validate_instance_name(name):
     return name
 
 
+def is_darwin():
+    """Return True when running on macOS (checked dynamically for unit tests)."""
+    return sys.platform == "darwin"
+
+
+def unix_path_limit():
+    return 103 if is_darwin() else 107
+
+
+def default_temp_dir():
+    return "/private/tmp" if is_darwin() else "/var/tmp"
+
+
+def make_private_root(prefix="tr"):
+    """Create a fresh private root short enough for Unix sockets on this OS."""
+    if not is_darwin():
+        return tempfile.mkdtemp(prefix=prefix, dir="/var/tmp")
+    # macOS sun_path is 103 bytes and /private/tmp/ is 13 bytes; a 1-char prefix
+    # plus 4 base36 chars yields an 18-byte root so cagents-development-<instance>
+    # native-holder sockets stay within 103 bytes.
+    alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+    short_prefix = prefix[:1] or "t"
+    base = Path("/private/tmp")
+    for _ in range(1000):
+        suffix = "".join(secrets.choice(alphabet) for _ in range(4))
+        candidate = base / f"{short_prefix}{suffix}"
+        try:
+            os.mkdir(candidate, 0o700)
+            return str(candidate)
+        except FileExistsError:
+            continue
+    raise RuntimeError("could not allocate a unique short root under /private/tmp")
+
+
 def validate_root_path(root, instance, *, real_home=None):
     """Validate that root is private, safe, outside Git, and short enough for sockets."""
     raw = Path(root)
@@ -159,16 +196,22 @@ def validate_root_path(root, instance, *, real_home=None):
         and (resolved.is_relative_to(home_real) or home_real.is_relative_to(resolved))
     ):
         raise ValueError("root must not overlap the real HOME")
-    allowed_prefixes = ("/var/tmp/", "/tmp/", "/dev/shm/")
+    if is_darwin():
+        allowed_prefixes = ("/private/tmp/", "/private/var/tmp/", "/var/tmp/", "/tmp/")
+        allowed_desc = "/private/tmp, /private/var/tmp, /var/tmp or /tmp"
+    else:
+        allowed_prefixes = ("/var/tmp/", "/tmp/", "/dev/shm/")
+        allowed_desc = "/var/tmp, /tmp or /dev/shm"
     if not any(text.startswith(prefix) for prefix in allowed_prefixes):
-        raise ValueError(f"root must be under /var/tmp, /tmp or /dev/shm: {text}")
+        raise ValueError(f"root must be under {allowed_desc}: {text}")
     if git_ancestry.enclosing_checkout(resolved) is not None:
         raise ValueError(f"root must be outside any Git checkout: {text}")
     # Longest Unix socket path: <root>/rt/cagents-development-<instance>/native-holders/<uuid>
+    limit = unix_path_limit()
     longest = len(f"{text}/rt/cagents-development-{instance}/native-holders/") + 36
-    if longest > UNIX_PATH_LIMIT:
+    if longest > limit:
         raise ValueError(
-            f"root path too long for Unix sockets ({longest} > {UNIX_PATH_LIMIT} bytes): {text}"
+            f"root path too long for Unix sockets ({longest} > {limit} bytes): {text}"
         )
     return resolved
 
@@ -1226,9 +1269,302 @@ def run_provider_work(history, turn_str, step_str):
 # Process & Scope Inspection (strictly scoped to private root)
 # ---------------------------------------------------------------------------
 
+_DARWIN_LIBC = None
+_DARWIN_LIBPROC = None
+_DARWIN_ARGMAX = None
+_DARWIN_SOL_LOCAL = 0
+_DARWIN_LOCAL_PEERPID = 0x002
+_DARWIN_CTL_KERN = 1
+_DARWIN_KERN_ARGMAX = 8
+_DARWIN_KERN_PROCARGS2 = 49
+_DARWIN_PROC_ALL_PIDS = 1
+_DARWIN_PROC_UID_ONLY = 4
+_DARWIN_PROC_PPID_ONLY = 6
+_DARWIN_PROC_PIDTBSDINFO = 3
+_DARWIN_BSDINFO_SIZE = 136
+_DARWIN_PIDPATH_MAX = 4096
+_DARWIN_STATE_MAP = {1: "I", 2: "R", 3: "S", 4: "T", 5: "Z"}
+
+
+def _darwin_libc():
+    global _DARWIN_LIBC
+    if _DARWIN_LIBC is None:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.getpeereid.argtypes = [
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.getpeereid.restype = ctypes.c_int
+        lib.sysctl.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        lib.sysctl.restype = ctypes.c_int
+        _DARWIN_LIBC = lib
+    return _DARWIN_LIBC
+
+
+def _darwin_libproc():
+    global _DARWIN_LIBPROC
+    if _DARWIN_LIBPROC is None:
+        try:
+            lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        except OSError:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+        lib.proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_listpids.restype = ctypes.c_int
+        _DARWIN_LIBPROC = lib
+    return _DARWIN_LIBPROC
+
+
+def _darwin_argmax():
+    global _DARWIN_ARGMAX
+    if _DARWIN_ARGMAX is None:
+        libc = _darwin_libc()
+        mib = (ctypes.c_int * 2)(_DARWIN_CTL_KERN, _DARWIN_KERN_ARGMAX)
+        argmax = ctypes.c_int(0)
+        size = ctypes.c_size_t(ctypes.sizeof(argmax))
+        if libc.sysctl(mib, 2, ctypes.byref(argmax), ctypes.byref(size), None, 0) == 0 and argmax.value > 0:
+            _DARWIN_ARGMAX = min(int(argmax.value), 4 * 1024 * 1024)
+        else:
+            _DARWIN_ARGMAX = 262144
+    return _DARWIN_ARGMAX
+
+
+def parse_darwin_procargs2(raw):
+    """Parse XNU KERN_PROCARGS2 bytes into (argv_bytes, env_bytes) or None."""
+    if not raw or len(raw) < 4:
+        return None
+    argc = struct.unpack_from("i", raw, 0)[0]
+    if argc < 0:
+        return None
+    rest = raw[4:]
+    nul = rest.find(b"\0")
+    if nul == -1:
+        return ([], []) if argc == 0 else None
+    pos = nul
+    length = len(rest)
+    while pos < length and rest[pos] == 0:
+        pos += 1
+    parts = rest[pos:].split(b"\0")
+    if len(parts) < argc:
+        return None
+    argv = parts[:argc]
+    env = []
+    for entry in parts[argc:]:
+        if not entry:
+            break
+        env.append(entry)
+    return argv, env
+
+
+def _darwin_procargs2(pid):
+    try:
+        libc = _darwin_libc()
+        limit = _darwin_argmax()
+        buf = ctypes.create_string_buffer(limit)
+        size = ctypes.c_size_t(limit)
+        mib = (ctypes.c_int * 3)(_DARWIN_CTL_KERN, _DARWIN_KERN_PROCARGS2, int(pid))
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        return parse_darwin_procargs2(buf.raw[: size.value])
+    except OSError:
+        return None
+
+
+def _darwin_list_pids(selector, argument):
+    lib = _darwin_libproc()
+    entry = ctypes.sizeof(ctypes.c_int)
+    needed = lib.proc_listpids(selector, argument, None, 0)
+    if needed <= 0:
+        return []
+    capacity = needed // entry + 64
+    for _ in range(4):
+        buf = (ctypes.c_int * capacity)()
+        written = lib.proc_listpids(selector, argument, buf, capacity * entry)
+        if written <= 0:
+            return []
+        count = written // entry
+        if count < capacity:
+            return [int(buf[i]) for i in range(count) if buf[i] > 0]
+        capacity *= 2
+    return [int(buf[i]) for i in range(min(count, capacity)) if buf[i] > 0]
+
+
+def parse_darwin_bsdinfo(raw, expected_pid=None):
+    """Parse 136-byte Darwin struct proc_bsdinfo into (state, ppid, start_ticks) or None."""
+    if not raw or len(raw) != _DARWIN_BSDINFO_SIZE:
+        return None
+    status = struct.unpack_from("I", raw, 4)[0]
+    pid = struct.unpack_from("I", raw, 12)[0]
+    ppid = struct.unpack_from("I", raw, 16)[0]
+    start_sec, start_usec = struct.unpack_from("QQ", raw, 120)
+    if expected_pid is not None and pid != int(expected_pid):
+        return None
+    return _DARWIN_STATE_MAP.get(status, "S"), int(ppid), int(start_sec * 1_000_000 + start_usec)
+
+
+def proc_exe(pid):
+    """Return executable path of `pid`, or empty string if unreadable/exited."""
+    if is_darwin():
+        try:
+            buf = ctypes.create_string_buffer(_DARWIN_PIDPATH_MAX)
+            length = _darwin_libproc().proc_pidpath(int(pid), buf, _DARWIN_PIDPATH_MAX)
+            if length <= 0:
+                return ""
+            return os.fsdecode(buf.raw[:length])
+        except OSError:
+            return ""
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return ""
+
+
+def proc_cmdline(pid):
+    """Return process argv as list[bytes], or empty list if unreadable/exited."""
+    if is_darwin():
+        parsed = _darwin_procargs2(pid)
+        return parsed[0] if parsed is not None else []
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return []
+
+
+def proc_environ(pid):
+    """Return process environment entries as list[bytes], or None if unreadable/exited."""
+    if is_darwin():
+        parsed = _darwin_procargs2(pid)
+        return parsed[1] if parsed is not None else None
+    try:
+        return Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return None
+
+
+def proc_children(pid):
+    """Return direct child PIDs of `pid`."""
+    if is_darwin():
+        return _darwin_list_pids(_DARWIN_PROC_PPID_ONLY, int(pid))
+    children = []
+    try:
+        for thread in os.listdir(f"/proc/{pid}/task"):
+            children += Path(f"/proc/{pid}/task/{thread}/children").read_text().split()
+    except OSError:
+        pass
+    return [int(child) for child in children]
+
+
+def list_candidate_pids():
+    """Return candidate PIDs owned by this user (or all /proc PIDs on Linux)."""
+    if is_darwin():
+        return _darwin_list_pids(_DARWIN_PROC_UID_ONLY, os.geteuid())
+    return [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit()]
+
+
+def peer_credentials(sock):
+    """Return (pid, uid) for a connected AF_UNIX socket."""
+    if is_darwin():
+        pid = struct.unpack(
+            "i", sock.getsockopt(_DARWIN_SOL_LOCAL, _DARWIN_LOCAL_PEERPID, struct.calcsize("i"))
+        )[0]
+        libc = _darwin_libc()
+        euid = ctypes.c_uint32()
+        egid = ctypes.c_uint32()
+        if libc.getpeereid(sock.fileno(), ctypes.byref(euid), ctypes.byref(egid)) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        return pid, int(euid.value)
+    pid, uid, _ = struct.unpack(
+        "3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    )
+    return pid, uid
+
+
+class ProcessPin:
+    """Darwin process lifetime pin backed by kqueue EVFILT_PROC/NOTE_EXIT.
+
+    Implements ``fileno()`` so ``select.select([pin], [], [], timeout)`` detects
+    process exit, while retaining the underlying ``kqueue`` until ``close()``.
+    """
+
+    def __init__(self, pid):
+        self.pid = int(pid)
+        self.kq = select.kqueue()
+        try:
+            event = select.kevent(
+                self.pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            self.kq.control([event], 0, 0)
+            stat_info = read_proc_stat(self.pid)
+            self.start_ticks = stat_info[2] if stat_info else None
+        except BaseException:
+            self.kq.close()
+            raise
+
+    def fileno(self):
+        return self.kq.fileno()
+
+    def exited(self):
+        ready, _, _ = select.select([self.kq], [], [], 0)
+        return bool(ready)
+
+    def send_signal(self, sig):
+        if self.exited():
+            raise ProcessLookupError(f"pinned pid {self.pid} already exited")
+        stat_info = read_proc_stat(self.pid)
+        if stat_info is None or (self.start_ticks is not None and stat_info[2] != self.start_ticks):
+            raise ProcessLookupError(f"pinned pid {self.pid} no longer matches start time")
+        os.kill(self.pid, sig)
+
+    def close(self):
+        if self.kq is not None:
+            kq, self.kq = self.kq, None
+            kq.close()
+
+
+def close_process_pin(pin):
+    """Close either a Linux integer pidfd or a Darwin ProcessPin."""
+    if pin is None:
+        return
+    if isinstance(pin, int):
+        os.close(pin)
+    else:
+        pin.close()
+
 
 def read_proc_stat(pid):
     """Return (state, ppid, start_ticks) or None if process exited."""
+    if is_darwin():
+        try:
+            buf = ctypes.create_string_buffer(_DARWIN_BSDINFO_SIZE)
+            written = _darwin_libproc().proc_pidinfo(
+                int(pid), _DARWIN_PROC_PIDTBSDINFO, 0, buf, _DARWIN_BSDINFO_SIZE
+            )
+            if written != _DARWIN_BSDINFO_SIZE:
+                return None
+            return parse_darwin_bsdinfo(buf.raw, expected_pid=pid)
+        except OSError:
+            return None
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         after = raw.rpartition(")")[2].split()
@@ -1239,6 +1575,8 @@ def read_proc_stat(pid):
 
 def read_proc_cgroup_scope(pid):
     """Return cagents-session-*.scope relative cgroup path if present, else None."""
+    if is_darwin():
+        return None
     try:
         for line in Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace").splitlines():
             parts = line.split(":", 2)
@@ -1259,19 +1597,23 @@ def discover_root_processes(root):
     rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
     matched = {}
     all_ppids = {}
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
+    cached_argv = {}
+    for pid in list_candidate_pids():
         stat_info = read_proc_stat(pid)
         if stat_info is None:
             continue
         state, ppid, start_ticks = stat_info
         all_ppids[pid] = (state, ppid, start_ticks)
-        try:
-            env_parts = (entry / "environ").read_bytes().split(b"\0")
-        except OSError:
-            continue
+        if is_darwin():
+            parsed = _darwin_procargs2(pid)
+            if parsed is None:
+                continue
+            argv_bytes, env_parts = parsed
+            cached_argv[pid] = argv_bytes
+        else:
+            env_parts = proc_environ(pid)
+            if env_parts is None:
+                continue
         if home_marker in env_parts or rt_marker in env_parts:
             matched[pid] = (state, ppid, start_ticks)
 
@@ -1286,15 +1628,17 @@ def discover_root_processes(root):
 
     rows = []
     for pid, (state, ppid, start_ticks) in sorted(matched.items()):
-        proc = Path(f"/proc/{pid}")
-        try:
-            exe = os.readlink(proc / "exe")
-        except OSError:
-            exe = ""
-        try:
-            argv = (proc / "cmdline").read_bytes().rstrip(b"\0").decode(errors="replace").split("\0")
-        except OSError:
-            argv = []
+        exe = proc_exe(pid)
+        if is_darwin():
+            argv_bytes = cached_argv.get(pid)
+            if argv_bytes is None:
+                argv_bytes = proc_cmdline(pid)
+            argv = [part.decode(errors="replace") for part in argv_bytes]
+        else:
+            try:
+                argv = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").decode(errors="replace").split("\0")
+            except OSError:
+                argv = []
         # Re-read stat to guard against PID reuse.
         confirm = read_proc_stat(pid)
         if confirm is None or confirm[2] != start_ticks:
@@ -1312,90 +1656,98 @@ def discover_root_processes(root):
 
 
 def verify_owned_daemon(root, runtime_subdir, expected_daemon_exe):
-    """Return authenticated (pid, pidfd) of this root's cagentsd via SO_PEERCRED + lock + environ.
+    """Return authenticated (pid, pin) of this root's cagentsd via peer creds + lock + environ.
 
-    The pidfd is opened BEFORE inspecting /proc and cagentsd.lock so PID reuse cannot
-    substitute another process between verification and signal delivery. Caller owns pidfd.
+    The pin (Linux pidfd or Darwin kqueue ProcessPin) is opened BEFORE inspecting
+    process metadata and cagentsd.lock so PID reuse cannot substitute another process
+    between verification and signal delivery. Caller owns pin and must release it
+    with ``close_process_pin`` or ``kill_pidfd``.
     """
     sock_path = runtime_subdir / "cagentsd.sock"
     lock_path = runtime_subdir / "cagentsd.lock"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         peer.settimeout(5.0)
         peer.connect(str(sock_path))
-        pid, uid, _ = struct.unpack(
-            "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-        )
+        pid, uid = peer_credentials(peer)
     if uid != os.getuid():
         raise RuntimeError(f"socket peer uid {uid} != {os.getuid()}")
-    pidfd = os.pidfd_open(pid)
+    pidfd = ProcessPin(pid) if is_darwin() else os.pidfd_open(pid)
     try:
-        # Confirm the pinned descriptor still refers to a live process before checking /proc.
+        # Confirm the pinned descriptor still refers to a live process before inspecting it.
         ready, _, _ = select.select([pidfd], [], [], 0)
         if ready:
             raise RuntimeError(f"socket peer pid {pid} exited before verification")
-        proc = Path(f"/proc/{pid}")
-        exe = Path(os.readlink(proc / "exe"))
+        exe_text = proc_exe(pid)
+        if not exe_text:
+            raise RuntimeError(f"could not read executable path of socket peer pid {pid}")
+        exe = Path(exe_text)
         if exe.resolve() != expected_daemon_exe.resolve():
             raise RuntimeError(f"socket peer exe {exe} != {expected_daemon_exe}")
-        env_parts = (proc / "environ").read_bytes().split(b"\0")
+        env_parts = proc_environ(pid)
         if (
-            f"HOME={root}/home".encode() not in env_parts
+            env_parts is None
+            or f"HOME={root}/home".encode() not in env_parts
             or f"XDG_RUNTIME_DIR={root}/rt".encode() not in env_parts
         ):
             raise RuntimeError("socket peer does not belong to this torture root")
         lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
         if lock_data.get("pid") != pid:
             raise RuntimeError(f"cagentsd.lock pid {lock_data.get('pid')} != socket peer {pid}")
-        # Re-check pidfd liveness after reading /proc so the process could not have been reaped.
+        # Re-check pin liveness after reading metadata so the process could not have been reaped.
         ready, _, _ = select.select([pidfd], [], [], 0)
         if ready:
             raise RuntimeError(f"socket peer pid {pid} exited during verification")
         return pid, pidfd
     except BaseException:
-        os.close(pidfd)
+        close_process_pin(pidfd)
         raise
 
 
 def kill_pidfd(pid, pidfd, *, timeout=15.0):
-    """Send SIGKILL to an already-authenticated pidfd, wait for exit, and close pidfd."""
+    """Send SIGKILL to an already-authenticated pidfd/ProcessPin, wait for exit, and close it."""
     try:
         t_kill = time.monotonic()
-        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        if isinstance(pidfd, int):
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        else:
+            pidfd.send_signal(signal.SIGKILL)
         ready, _, _ = select.select([pidfd], [], [], timeout)
         if not ready:
             raise RuntimeError(f"pinned daemon pid {pid} did not exit within {timeout}s after SIGKILL")
         return t_kill
     finally:
-        os.close(pidfd)
+        close_process_pin(pidfd)
 
 
 def signal_owned_process(proc, sig, root):
-    """Pin a discovered root process via pidfd, re-verify start_ticks + environ, then signal.
+    """Pin a discovered root process, re-verify start_ticks + environ, then signal.
 
     Returns whether the signal was sent."""
     pid = proc["pid"]
     try:
-        fd = os.pidfd_open(pid)
+        pin = ProcessPin(pid) if is_darwin() else os.pidfd_open(pid)
     except OSError:
         return False
     try:
         stat_info = read_proc_stat(pid)
         if stat_info is None or stat_info[2] != proc["start_ticks"]:
             return False
-        try:
-            env_parts = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-        except OSError:
+        env_parts = proc_environ(pid)
+        if env_parts is None:
             return False
         home_marker = f"HOME={root}/home".encode()
         rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
         if home_marker not in env_parts and rt_marker not in env_parts:
             return False
-        signal.pidfd_send_signal(fd, sig)
+        if isinstance(pin, int):
+            signal.pidfd_send_signal(pin, sig)
+        else:
+            pin.send_signal(sig)
         return True
     except (ProcessLookupError, PermissionError, OSError):
         return False
     finally:
-        os.close(fd)
+        close_process_pin(pin)
 
 
 def end_root_processes(root):
@@ -1443,9 +1795,10 @@ class TortureRun:
             self.root.mkdir(mode=0o700, parents=False, exist_ok=self.root_is_prepared)
             self._created_root = True
         else:
-            # Pre-validate the 19-byte mkdtemp path budget before creating anything on disk.
-            validate_root_path("/var/tmp/tr12345678", self.instance)
-            raw = tempfile.mkdtemp(prefix="tr", dir="/var/tmp")
+            # Pre-validate the default temp path budget before creating anything on disk.
+            sample = "/private/tmp/t1234" if is_darwin() else "/var/tmp/tr12345678"
+            validate_root_path(sample, self.instance)
+            raw = make_private_root("t" if is_darwin() else "tr")
             try:
                 self.root = validate_root_path(raw, self.instance)
             except BaseException:
@@ -1531,18 +1884,36 @@ class TortureRun:
 
     @property
     def data_home(self):
+        if is_darwin():
+            return self.home / "Library/Application Support"
         return self.root / "data"
 
     @property
     def workspace_db_path(self):
         data_root = self.data_home
         candidates = []
-        if self.runtime_subdir is not None:
-            candidates.append(data_root / self.runtime_subdir.name.lower() / "workspace-model.sqlite3")
-        candidates.append(
-            data_root / f"cagents-development-{self.instance.lower()}" / "workspace-model.sqlite3"
-        )
-        candidates.append(data_root / "cagents" / "workspace-model.sqlite3")
+        if is_darwin():
+            if self.runtime_subdir is not None:
+                candidates.append(
+                    data_root / f"dev.cagents.{self.runtime_subdir.name}" / "workspace-model.sqlite3"
+                )
+                candidates.append(
+                    data_root / f"dev.cagents.{self.runtime_subdir.name.lower()}" / "workspace-model.sqlite3"
+                )
+            candidates.append(
+                data_root / f"dev.cagents.cagents-development-{self.instance}" / "workspace-model.sqlite3"
+            )
+            candidates.append(
+                data_root / f"dev.cagents.cagents-development-{self.instance.lower()}" / "workspace-model.sqlite3"
+            )
+            candidates.append(data_root / "dev.cagents.cagents" / "workspace-model.sqlite3")
+        else:
+            if self.runtime_subdir is not None:
+                candidates.append(data_root / self.runtime_subdir.name.lower() / "workspace-model.sqlite3")
+            candidates.append(
+                data_root / f"cagents-development-{self.instance.lower()}" / "workspace-model.sqlite3"
+            )
+            candidates.append(data_root / "cagents" / "workspace-model.sqlite3")
         for cand in candidates:
             if cand.is_file():
                 return cand
@@ -1585,13 +1956,18 @@ class TortureRun:
         }
         for var, path in paths.items():
             require_fixture_home(var, path)
-        base_path = strip_mise_shims(f"{self.binaries}:{self.root}/bin:/usr/local/bin:/usr/bin:/bin")
+        sys_path = (
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            if is_darwin()
+            else "/usr/local/bin:/usr/bin:/bin"
+        )
+        base_path = strip_mise_shims(f"{self.binaries}:{self.root}/bin:{sys_path}")
         result = {
             **{k: str(v) for k, v in paths.items()},
             "USER": os.environ.get("USER", "torture"),
             "LOGNAME": os.environ.get("LOGNAME", os.environ.get("USER", "torture")),
             "SHELL": "/bin/bash",
-            "LANG": "C.UTF-8",
+            "LANG": "en_US.UTF-8" if is_darwin() else "C.UTF-8",
             "TZ": "UTC",
             "GIT_ALLOW_PROTOCOL": "file",
             "GIT_CONFIG_NOSYSTEM": "1",
@@ -1739,7 +2115,7 @@ class TortureRun:
         self.socket_path = Path(data["data"]["socket"])
         self.runtime_subdir = self.socket_path.parent
         pid, pidfd = verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
-        os.close(pidfd)
+        close_process_pin(pidfd)
         return pid
 
     def read_holder_records(self, kind_dir):
@@ -3346,7 +3722,7 @@ class TortureRun:
             ready, _, _ = select.select([pinned_fd], [], [], wait_secs)
             t_kill = time.monotonic()
         finally:
-            os.close(pinned_fd)
+            close_process_pin(pinned_fd)
         if worker is not None:
             worker.join(timeout=25.0)
 
@@ -3437,7 +3813,7 @@ class TortureRun:
                 new_pid, check_fd = verify_owned_daemon(
                     self.root, self.runtime_subdir, self.daemon_bin
                 )
-                os.close(check_fd)
+                close_process_pin(check_fd)
         else:
             new_pid = self.start_daemon()
             rc, st, _, err = self.cli("daemon", "status", check=False, timeout=30.0)
@@ -4109,20 +4485,21 @@ class TortureRun:
             end_root_processes(self.root)
 
         # Check systemd transient scopes recorded during this run are no longer populated.
-        populated_scopes = []
-        for scope in sorted(self.recorded_scopes):
-            events_file = Path("/sys/fs/cgroup") / scope.lstrip("/") / "cgroup.events"
-            try:
-                if "populated 1" in events_file.read_text(encoding="utf-8"):
-                    populated_scopes.append(scope)
-            except OSError:
-                pass
-        if populated_scopes:
-            self.record_failure(
-                "populated_scopes_after_teardown",
-                "processes",
-                f"scopes still populated after teardown: {populated_scopes}",
-            )
+        if not is_darwin():
+            populated_scopes = []
+            for scope in sorted(self.recorded_scopes):
+                events_file = Path("/sys/fs/cgroup") / scope.lstrip("/") / "cgroup.events"
+                try:
+                    if "populated 1" in events_file.read_text(encoding="utf-8"):
+                        populated_scopes.append(scope)
+                except OSError:
+                    pass
+            if populated_scopes:
+                self.record_failure(
+                    "populated_scopes_after_teardown",
+                    "processes",
+                    f"scopes still populated after teardown: {populated_scopes}",
+                )
 
         if not self.options.keep and self._created_root:
             shutil.rmtree(self.root, ignore_errors=True)

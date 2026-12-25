@@ -928,5 +928,135 @@ class EndingProcessesTests(unittest.TestCase):
         self.assertEqual(self.signals([]), [])
 
 
+class DarwinPlatformTests(unittest.TestCase):
+    def test_darwin_path_budget_and_allowed_prefixes(self):
+        with unittest.mock.patch.object(torture.sys, "platform", "darwin"):
+            self.assertTrue(torture.is_darwin())
+            self.assertEqual(torture.unix_path_limit(), 103)
+            self.assertEqual(torture.default_temp_dir(), "/private/tmp")
+            # 18-byte /private/tmp/t1a2b + /rt/cagents-development-torture/native-holders/<uuid> = 101 <= 103.
+            self.assertEqual(
+                torture.validate_root_path("/private/tmp/t1a2b", "torture", real_home="/Users/tester"),
+                Path("/private/tmp/t1a2b"),
+            )
+            # 23-byte /private/tmp/tr12345678 exceeds Darwin's 103-byte sun_path limit (106 > 103).
+            with self.assertRaisesRegex(ValueError, "103 bytes"):
+                torture.validate_root_path("/private/tmp/tr12345678", "torture", real_home="/Users/tester")
+            # /dev/shm is Linux-only.
+            with self.assertRaisesRegex(ValueError, "/private/tmp"):
+                torture.validate_root_path("/dev/shm/t1", "torture", real_home="/Users/tester")
+
+    def test_darwin_workspace_db_and_env(self):
+        with tempfile.TemporaryDirectory(prefix="td", dir="/var/tmp") as directory:
+            root = Path(directory)
+            for program in ("cagents", "cagentsd"):
+                (root / program).write_text("#!/bin/sh\n")
+                (root / program).chmod(0o755)
+            (root / fixture_home.FIXTURE_ROOT_MARKER).touch()
+            options = torture.build_parser().parse_args(
+                ["run", "--binaries", directory, "--root", directory, "--instance", "mac"]
+            )
+            with (
+                unittest.mock.patch.object(torture.sys, "platform", "darwin"),
+                unittest.mock.patch.object(torture.TortureRun, "root_is_prepared", True),
+                unittest.mock.patch.object(torture, "validate_root_path", return_value=root),
+            ):
+                run = torture.TortureRun(options)
+                run.runtime_subdir = root / "rt/cagents-development-mac"
+                self.assertEqual(run.data_home, root / "home/Library/Application Support")
+                expected_db = (
+                    root / "home/Library/Application Support/dev.cagents.cagents-development-mac/workspace-model.sqlite3"
+                )
+                self.assertEqual(run.workspace_db_path, expected_db)
+                env = run.env()
+                path_parts = env["PATH"].split(os.pathsep)
+                self.assertIn("/opt/homebrew/bin", path_parts)
+                self.assertLess(path_parts.index("/opt/homebrew/bin"), path_parts.index("/usr/bin"))
+                self.assertEqual(env["LANG"], "en_US.UTF-8")
+
+    def test_darwin_procargs2_and_bsdinfo_parsers(self):
+        raw = (
+            torture.struct.pack("i", 3)
+            + b"/Users/me/Library/Application Support/cagents-install/versions/0.2.20/bin/cagentsd\0\0\0"
+            + b"cagentsd\0--supervised\0--flag\0"
+            + b"HOME=/private/tmp/t1a2b/home\0XDG_RUNTIME_DIR=/private/tmp/t1a2b/rt\0"
+            + b"APP_DIR=/Users/me/Library/Application Support/cagents\0\0"
+            + b"executable_path=/ignored\0"
+        )
+        parsed = torture.parse_darwin_procargs2(raw)
+        self.assertIsNotNone(parsed)
+        argv, env = parsed
+        self.assertEqual(argv, [b"cagentsd", b"--supervised", b"--flag"])
+        self.assertEqual(
+            env,
+            [
+                b"HOME=/private/tmp/t1a2b/home",
+                b"XDG_RUNTIME_DIR=/private/tmp/t1a2b/rt",
+                b"APP_DIR=/Users/me/Library/Application Support/cagents",
+            ],
+        )
+        self.assertEqual(torture.parse_darwin_procargs2(torture.struct.pack("i", 0) + b"/bin/x"), ([], []))
+        self.assertIsNone(torture.parse_darwin_procargs2(b"\x01\x00"))
+        self.assertIsNone(torture.parse_darwin_procargs2(torture.struct.pack("i", -1) + b"/bin/x\0"))
+
+        bsd = bytearray(torture._DARWIN_BSDINFO_SIZE)
+        torture.struct.pack_into("I", bsd, 4, 3)  # SSLEEP -> "S"
+        torture.struct.pack_into("I", bsd, 12, 4242)
+        torture.struct.pack_into("I", bsd, 16, 1001)
+        torture.struct.pack_into("QQ", bsd, 120, 1700000000, 123456)
+        self.assertEqual(
+            torture.parse_darwin_bsdinfo(bytes(bsd), expected_pid=4242),
+            ("S", 1001, 1700000000_123456),
+        )
+        torture.struct.pack_into("I", bsd, 4, 5)  # SZOMB -> "Z"
+        self.assertEqual(torture.parse_darwin_bsdinfo(bytes(bsd), expected_pid=4242)[0], "Z")
+        self.assertIsNone(torture.parse_darwin_bsdinfo(bytes(bsd), expected_pid=9999))
+        self.assertIsNone(torture.parse_darwin_bsdinfo(b"short"))
+
+    def test_darwin_process_pin_and_cgroup_noop(self):
+        class FakeKqueue:
+            def __init__(self):
+                self.events = []
+                self.closed = False
+
+            def control(self, changelist, max_events, timeout):
+                self.events.extend(changelist)
+                return []
+
+            def fileno(self):
+                return 77
+
+            def close(self):
+                self.closed = True
+
+        fake_kq = FakeKqueue()
+        with (
+            unittest.mock.patch.object(torture.sys, "platform", "darwin"),
+            unittest.mock.patch.object(torture.select, "kqueue", return_value=fake_kq, create=True),
+            unittest.mock.patch.object(
+                torture.select, "kevent", side_effect=lambda ident, **kw: (ident, kw), create=True
+            ),
+            unittest.mock.patch.object(torture.select, "KQ_FILTER_PROC", -5, create=True),
+            unittest.mock.patch.object(torture.select, "KQ_EV_ADD", 1, create=True),
+            unittest.mock.patch.object(torture.select, "KQ_EV_ENABLE", 4, create=True),
+            unittest.mock.patch.object(torture.select, "KQ_NOTE_EXIT", 0x80000000, create=True),
+            unittest.mock.patch.object(torture, "read_proc_stat", return_value=("S", 1, 555)),
+        ):
+            self.assertIsNone(torture.read_proc_cgroup_scope(1234))
+            pin = torture.ProcessPin(1234)
+            self.assertEqual(pin.fileno(), 77)
+            self.assertEqual(pin.start_ticks, 555)
+            with (
+                unittest.mock.patch.object(torture.select, "select", return_value=([], [], [])),
+                unittest.mock.patch.object(torture.os, "kill") as killed,
+            ):
+                pin.send_signal(torture.signal.SIGKILL)
+                killed.assert_called_once_with(1234, torture.signal.SIGKILL)
+            torture.close_process_pin(pin)
+            self.assertTrue(fake_kq.closed)
+            # Closing a second time is safe.
+            torture.close_process_pin(pin)
+
+
 if __name__ == "__main__":
     unittest.main()
