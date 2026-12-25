@@ -1045,39 +1045,34 @@ fn the_form_that_was_open_opens_again_with_what_was_written() {
 
 #[test]
 fn cancelling_a_command_draft_returns_focus_to_the_control_that_opened_it() {
+    fn focused(effect: Option<Effect>) -> Option<widget::Id> {
+        match effect {
+            Some(Effect::Focus(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     // Cancelling a new command with nothing open behind it returns to New command.
     let mut state = State::default();
     state.start_new();
-    assert_eq!(
-        state.update(Action::CancelEdit),
-        Some(Effect::Focus(new_id()))
-    );
+    assert_eq!(focused(state.update(Action::CancelEdit)), Some(new_id()));
 
     // Cancelling an edit of an open saved command returns to its Edit button.
     let mut state = State::default();
     open(&mut state, command("Review PR", 3));
-    assert_eq!(state.update(Action::Edit), Some(Effect::Focus(name_id())));
-    assert_eq!(
-        state.update(Action::CancelEdit),
-        Some(Effect::Focus(edit_id()))
-    );
+    assert_eq!(focused(state.update(Action::Edit)), Some(name_id()));
+    assert_eq!(focused(state.update(Action::CancelEdit)), Some(edit_id()));
 
     // Discarding a dirty edit through the confirmation prompt also returns to Edit.
-    assert_eq!(state.update(Action::Edit), Some(Effect::Focus(name_id())));
+    assert_eq!(focused(state.update(Action::Edit)), Some(name_id()));
     type_name(&mut state, "Changed");
     assert_eq!(
-        state.update(Action::CancelEdit),
-        Some(Effect::Focus(keep_editing_id()))
+        focused(state.update(Action::CancelEdit)),
+        Some(keep_editing_id())
     );
-    assert_eq!(
-        state.update(Action::DiscardDraft),
-        Some(Effect::Focus(edit_id()))
-    );
+    assert_eq!(focused(state.update(Action::DiscardDraft)), Some(edit_id()));
 
     // Cancelling a new command opened while a saved command is open returns to New command.
-    assert_eq!(state.update(Action::New), Some(Effect::Focus(name_id())));
-    assert_eq!(
-        state.update(Action::CancelEdit),
-        Some(Effect::Focus(new_id()))
-    );
+    assert_eq!(focused(state.update(Action::New)), Some(name_id()));
+    assert_eq!(focused(state.update(Action::CancelEdit)), Some(new_id()));
 }
