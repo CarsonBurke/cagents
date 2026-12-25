@@ -754,6 +754,13 @@ const STREAMS_PER_MASTER: usize = 8;
 const MASTER_PERSIST_SECONDS: u32 = 60;
 /// How long SSH tries to reach a device before giving up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often SSH asks a server it hears nothing from whether it is there, and
+/// how many times before it gives the connection up.
+const SSH_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const SSH_ALIVE_COUNT: u32 = 3;
+/// How long SSH keeps a connection that has fallen silent: the last question
+/// has an interval to be answered in too.
+const SSH_GIVES_UP: Duration = SSH_ALIVE_INTERVAL.saturating_mul(SSH_ALIVE_COUNT + 1);
 /// Exceeds `ConnectTimeout`. A stream still connected then without a master
 /// either cannot multiplex here or is authenticating unusually slowly, so later
 /// streams stop waiting on one for `MULTIPLEX_RETRY`.
@@ -1872,12 +1879,13 @@ fn ssh_options(command: &mut Command) {
     command.env_remove(crate::agent_execution::AUTHORITY_ENV);
     command.args(["-T", "-o", "BatchMode=yes", "-o"]);
     command.arg(format!("ConnectTimeout={}", CONNECT_TIMEOUT.as_secs()));
-    command.args([
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-    ]);
+    command.arg("-o");
+    command.arg(format!(
+        "ServerAliveInterval={}",
+        SSH_ALIVE_INTERVAL.as_secs()
+    ));
+    command.arg("-o");
+    command.arg(format!("ServerAliveCountMax={SSH_ALIVE_COUNT}"));
 }
 /// Conversations and terminals are text, which shrinks several times over,
 /// and a chat opens only once its window has crossed. Only the connections

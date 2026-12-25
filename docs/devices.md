@@ -264,6 +264,11 @@ started from, one device at a time. When this computer cannot update the
 device, such as one whose cagents was not installed with `install.sh`, the
 banner says why instead of offering to.
 
+A device that hears nothing from a window for two and a half minutes, as when
+the window's computer went to sleep, ends that window's connections itself. The
+person then no longer counts as reading there, and other windows can size its
+terminals.
+
 ## Links to a device's localhost
 
 In a device's window, a link to `http://localhost:5173`, `http://0.0.0.0:5173`
