@@ -588,7 +588,7 @@ fn start_successor(
                 &handle,
                 source.launch.session_id.as_deref().unwrap(),
                 false,
-                Instant::now() + OPENING_SAVED,
+                Instant::now() + opening_patience(host, id),
                 || crate::daemon::termination_requested() || host.shutting_down(),
             ))
         },
