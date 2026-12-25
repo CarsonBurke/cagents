@@ -282,6 +282,8 @@ struct Asked {
     file: PathBuf,
     /// The version of the file the text is an edit of.
     base: blake3::Hash,
+    /// The byte order mark a save puts before the text, or nothing.
+    mark: &'static str,
     revision: u64,
 }
 
@@ -295,16 +297,17 @@ impl UnsavedCopy {
     }
 
     /// Keeps `text`, the buffer of `file` at `revision` made from the version
-    /// `base` of it, answering the work that writes it unless some is under
-    /// way already, which then takes this text.
+    /// `base` of it and saved after `mark`, answering the work that writes it
+    /// unless some is under way already, which then takes this text.
     pub(crate) fn keep(
         &self,
         file: &Path,
         base: blake3::Hash,
+        mark: &'static str,
         revision: u64,
         text: impl FnOnce() -> TextSnapshot,
     ) -> Option<impl Future<Output = ()> + Send + 'static> {
-        self.keep_with(STORE.get()?, file, base, revision, text)
+        self.keep_with(STORE.get()?, file, base, mark, revision, text)
     }
 
     fn keep_with(
@@ -312,6 +315,7 @@ impl UnsavedCopy {
         store: &'static Store,
         file: &Path,
         base: blake3::Hash,
+        mark: &'static str,
         revision: u64,
         text: impl FnOnce() -> TextSnapshot,
     ) -> Option<impl Future<Output = ()> + Send + 'static> {
@@ -324,6 +328,7 @@ impl UnsavedCopy {
         let asked = Asked {
             file: file.to_owned(),
             base,
+            mark,
             revision,
         };
         copy.asked = Some(asked.clone());
@@ -397,11 +402,13 @@ enum Turn {
     NothingLeft,
 }
 
-/// Puts all of `text` on disk in `directory`, not yet as anybody's copy.
-fn write_unfinished(directory: &Path, text: &str) -> io::Result<PathBuf> {
+/// Puts all of `text` on disk in `directory` after its `mark`, not yet as
+/// anybody's copy.
+fn write_unfinished(directory: &Path, mark: &str, text: &str) -> io::Result<PathBuf> {
     let path = directory.join(format!("{UNFINISHED}{}", uuid::Uuid::new_v4()));
     let mut file = private_file(&path)?;
-    file.write_all(text.as_bytes())
+    file.write_all(mark.as_bytes())
+        .and_then(|()| file.write_all(text.as_bytes()))
         .and_then(|()| file.sync_all())
         .inspect_err(|_| remove(&path))?;
     Ok(path)
@@ -420,7 +427,7 @@ fn write_next(store: &Store, shared: &Mutex<Copy>) -> Turn {
     // Written beside the last copy, which is only removed once this one is
     // whole and has its name: a crash at any point leaves one of them.
     let written = store.session().and_then(|directory| {
-        let unfinished = write_unfinished(&directory, &text.text())?;
+        let unfinished = write_unfinished(&directory, asked.mark, &text.text())?;
         let path = directory.join(format!(
             "{}{}-{}",
             copy_prefix(&asked.file),
@@ -478,7 +485,9 @@ mod tests {
 
     /// Asks for `text` to be kept and writes it, as the timer would.
     fn keep(copy: &UnsavedCopy, store: &'static Store, file: &Path, revision: u64, text: &str) {
-        let _work = copy.keep_with(store, file, version("base"), revision, || snapshot(text));
+        let _work = copy.keep_with(store, file, version("base"), "", revision, || {
+            snapshot(text)
+        });
         assert_eq!(write_next(store, &copy.0), Turn::Done);
     }
 
@@ -545,7 +554,7 @@ mod tests {
         end(before);
         let whole = after.find(file).unwrap();
 
-        let unfinished = write_unfinished(whole.copy.parent().unwrap(), "all o").unwrap();
+        let unfinished = write_unfinished(whole.copy.parent().unwrap(), "", "all o").unwrap();
         assert_eq!(after.find(file).as_ref(), Some(&whole));
 
         // Newer and under its own name, but cut inside a letter.
@@ -574,9 +583,9 @@ mod tests {
         let (before, after) = (store(root.path()), store(root.path()));
         let file = Path::new("/project/notes.txt");
         let copy = UnsavedCopy::default();
-        let _work = copy.keep_with(before, file, version("base"), 1, || snapshot("typed"));
+        let _work = copy.keep_with(before, file, version("base"), "", 1, || snapshot("typed"));
         assert!(
-            copy.keep_with(before, file, version("base"), 1, || unreachable!(
+            copy.keep_with(before, file, version("base"), "", 1, || unreachable!(
                 "already asked for"
             ))
             .is_none()
@@ -595,7 +604,7 @@ mod tests {
         // Something else stands where the copies go.
         fs::write(&before.directory, "").unwrap();
         let copy = UnsavedCopy::default();
-        let _work = copy.keep_with(before, file, version("base"), 1, || snapshot("typed"));
+        let _work = copy.keep_with(before, file, version("base"), "", 1, || snapshot("typed"));
         assert_eq!(write_next(before, &copy.0), Turn::Failed);
         fs::remove_file(&before.directory).unwrap();
         assert_eq!(write_next(before, &copy.0), Turn::Done);

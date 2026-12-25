@@ -814,8 +814,14 @@ fn scalar_position_on_disk(path: &Path, at: LspPosition) -> Result<LspPosition, 
         .ok_or_else(|| format!("line {} is past the end of the file", at.line + 1))?
         .map_err(|error| error.to_string())?;
     let line = String::from_utf8_lossy(&line);
+    // Only the first line can begin with the mark, which servers don't count.
+    let line = if at.line == 0 {
+        cagents_ui_kit::editor::without_byte_order_mark(&line)
+    } else {
+        &line
+    };
     let scalar = editor_assistance::scalar_position_in_text(
-        &repository_widget::LspChangeText::from(line.as_ref()),
+        &repository_widget::LspChangeText::from(line),
         LspPosition::new(0, at.character),
     )?;
     Ok(LspPosition::new(at.line, scalar.character))

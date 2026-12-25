@@ -830,8 +830,8 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
     }
 }
 
-/// An older copy kept the byte order mark as text, which the file still has
-/// once.
+/// A copy keeps the byte order mark, which the file still has once; some older
+/// ones left it out.
 #[tokio::test]
 async fn edits_a_crash_left_behind_do_not_double_a_byte_order_mark() {
     if test_support::isolated_test(
@@ -873,6 +873,60 @@ async fn edits_a_crash_left_behind_do_not_double_a_byte_order_mark() {
             "\u{feff}my text",
             "{left:?}"
         );
+    }
+}
+
+/// Edits a crash left behind keep the byte order mark of a file that has since
+/// gone, and leave it out of one written again without it.
+#[tokio::test]
+async fn edits_a_crash_left_behind_keep_the_byte_order_mark_of_a_deleted_file() {
+    if test_support::isolated_test(
+        "repository_widget::live_tests::edits_a_crash_left_behind_keep_the_byte_order_mark_of_a_deleted_file",
+    ) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    let copies = copies.path().join("unsaved");
+    crate::editor::unsaved::keep_in(copies.clone());
+    let root = retained_save_tests::Checkout::new();
+    let path = root.path().join("live.txt");
+    std::fs::write(&path, "\u{feff}text").unwrap();
+    let (card, mut runtime) = opened(root.path(), "live.txt").await;
+    // A save would take the copy away.
+    runtime.set_auto_save(false);
+    type_text(card, &mut runtime, "mine").await;
+    // The copy waits for typing to pause.
+    tokio::time::pause();
+    let task = runtime.auto_save_task(card);
+    settle(&mut runtime, task).await;
+    tokio::time::resume();
+    let process = std::fs::read_dir(&copies).unwrap().next().unwrap();
+    let left = std::fs::read_dir(process.unwrap().path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|copy| !copy.ends_with("lock"))
+        .expect("a copy of the edits");
+    let left = std::fs::read_to_string(left).unwrap();
+    assert_eq!(left, "\u{feff}mine");
+    drop(runtime);
+
+    for (on_disk, saved) in [(None, "\u{feff}mine"), (Some("newer"), "mine")] {
+        crate::editor::unsaved::leave_for_test(&copies, &path, "\u{feff}text", &left);
+        match on_disk {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        let (card, mut runtime) = opened(root.path(), "live.txt").await;
+        assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
+        assert_eq!(runtime.editor_text().as_deref(), Some("mine"));
+        if on_disk.is_some() {
+            let task = runtime.update(RepositoryAction::KeepBufferVersion { card });
+            settle(&mut runtime, task).await;
+        }
+        let task = runtime.request_save(card, false);
+        settle(&mut runtime, task).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        assert!(!runtime.is_dirty() && !runtime.has_save_conflict());
     }
 }
 

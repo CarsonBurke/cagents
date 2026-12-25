@@ -2235,7 +2235,7 @@ fn refactor_notice(
 /// (an edit the reader can undo), Compare, or Keep mine. Every other disk or
 /// save problem says what happened beside the one or two commands that
 /// resolve it.
-fn disk_notice<'a>(
+pub(super) fn disk_notice<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     document: &'a EditorDocument,
@@ -2248,6 +2248,11 @@ fn disk_notice<'a>(
     }
     let choosable = !runtime.is_saving() && !runtime.has_editor_recovery();
     let reload = (!runtime.is_saving()).then_some(RepositoryAction::Reload { card });
+    // No save starts while an earlier one's file is still to be recovered.
+    let save = |overwrite| {
+        (runtime.can_save() && !runtime.has_editor_recovery())
+            .then_some(RepositoryAction::Save { card, overwrite })
+    };
     // What the failing component reported, beneath what it means.
     let mut cause = None;
     let (heading, detail, actions): (
@@ -2339,11 +2344,6 @@ fn disk_notice<'a>(
             .as_deref()
             .filter(|_| !document.error_from_document_watch);
         cause = problem.cause().filter(|_| save_error.is_none());
-        let save = |overwrite| {
-            runtime
-                .can_save()
-                .then_some(RepositoryAction::Save { card, overwrite })
-        };
         let overwrite = || {
             button::secondary("Overwrite")
                 .description("Save your text over what is there now")
@@ -2429,10 +2429,7 @@ fn disk_notice<'a>(
             vec![
                 button::primary("Retry save")
                     .description("Write your text to the file again")
-                    .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
-                        card,
-                        overwrite: false,
-                    }))
+                    .on_press_maybe(save(false))
                     .into(),
                 button::secondary("Reload")
                     .description(if document.dirty {
@@ -2459,10 +2456,7 @@ fn disk_notice<'a>(
             actions.push(
                 button::secondary("Overwrite")
                     .description("Save your edits over the file on disk")
-                    .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
-                        card,
-                        overwrite: true,
-                    }))
+                    .on_press_maybe(save(true))
                     .into(),
             );
         } else if document.write_protection == super::WriteProtection::Refused {
@@ -2477,10 +2471,7 @@ fn disk_notice<'a>(
                 vec![
                     button::primary("Save anyway")
                         .description("Save your text; the file keeps its permissions")
-                        .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
-                            card,
-                            overwrite: true,
-                        }))
+                        .on_press_maybe(save(true))
                         .into(),
                 ],
             ));
