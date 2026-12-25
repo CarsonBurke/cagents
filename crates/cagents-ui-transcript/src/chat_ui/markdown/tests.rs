@@ -1229,6 +1229,79 @@ fn every_header_cell_is_strong_whatever_is_strong_in_it() {
     }
 }
 
+/// A block straight under a tight list item's text follows that text, which
+/// has no end of its own there, however the answer arrives.
+#[test]
+fn a_block_under_a_list_items_text_leaves_the_text_above_it() {
+    for (source, expected) in [
+        (
+            "- Results:\n  | Case | Time |\n  |---|---|\n  | a | 1 s |\n",
+            vec![
+                "paragraph Results:",
+                "table",
+                "column None",
+                "paragraph Case",
+                "column None",
+                "paragraph Time",
+                "row",
+                "cell",
+                "paragraph a",
+                "cell",
+                "paragraph 1 s",
+                "/table",
+            ],
+        ),
+        (
+            "- Step one\n  ### Details\n  more\n",
+            vec!["paragraph Step one", "heading H3 Details", "paragraph more"],
+        ),
+        (
+            "- Before\n  ***\n  after\n",
+            vec!["paragraph Before", "rule", "paragraph after"],
+        ),
+        (
+            "- See ![plot](p.png)\n  # Next\n",
+            vec!["paragraph See ", "image p.png  plot", "heading H1 Next"],
+        ),
+        (
+            "- Sum: $$x^2$$\n  ```\n  code\n  ```\n",
+            vec!["paragraph Sum:", "paragraph x^2", "code None code\n"],
+        ),
+        (
+            "- Sum: $$x^2$$\n  | H |\n  |---|\n",
+            vec![
+                "paragraph Sum:",
+                "paragraph x^2",
+                "table",
+                "column None",
+                "paragraph H",
+                "/table",
+            ],
+        ),
+    ] {
+        let mut item = vec!["list None", "bullet"];
+        item.extend(expected);
+        item.extend(["/bullet", "/list"]);
+        assert_eq!(
+            native_outline(Content::parse(source).items()),
+            item,
+            "{source:?}"
+        );
+        let mut streamed = Content::new();
+        let mut previous = 0;
+        for end in (1..=source.len()).filter(|end| source.is_char_boundary(*end)) {
+            streamed.push_str(&source[previous..end]);
+            assert_eq!(
+                native_outline(streamed.items()),
+                native_outline(Content::parse(&source[..end]).items()),
+                "{:?}",
+                &source[..end]
+            );
+            previous = end;
+        }
+    }
+}
+
 #[test]
 fn partial_table_rows_keep_their_header_context_at_every_utf8_boundary() {
     for source in [

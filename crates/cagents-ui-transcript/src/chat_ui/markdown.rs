@@ -2604,6 +2604,24 @@ fn parse_with<'a>(
             produce_batch(state, stack, inline_items.take(), source)
         }
     };
+    // Ends the text so far, and the blocks set apart from it, such as display
+    // math. A tight list item's text has no end of its own before a block that
+    // follows it, so every block starts with this, before its own scope.
+    let flush = {
+        let produce = produce.clone();
+        let flush_inline = flush_inline.clone();
+        move |state: &mut State,
+              stack: &mut Vec<Scope>,
+              spans: &mut SpanBuffer,
+              source: Range<usize>| {
+            if spans.is_empty() {
+                flush_inline(state, stack, source)
+            } else {
+                let text = Item::Paragraph(spans.finish(true));
+                produce(state, stack, text, source)
+            }
+        }
+    };
     let mut inline_heading = None;
 
     let parser = parser.into_offset_iter();
@@ -2627,14 +2645,7 @@ fn parse_with<'a>(
         {
             past_nesting = 1;
             opening_line = false;
-            if !spans.is_empty() {
-                let _ = produce(
-                    state.borrow_mut(),
-                    &mut stack,
-                    Item::Paragraph(spans.finish(true)),
-                    source.clone(),
-                );
-            }
+            let _ = flush(state.borrow_mut(), &mut stack, &mut spans, source.clone());
             let typed = math_source(markdown[source.clone()].trim_end()).into_owned();
             return produce(
                 state.borrow_mut(),
@@ -2662,8 +2673,9 @@ fn parse_with<'a>(
         match event {
             pulldown_cmark::Event::Start(tag) => match tag {
                 pulldown_cmark::Tag::Heading { level, .. } if !metadata => {
+                    let prev = flush(state.borrow_mut(), &mut stack, &mut spans, source);
                     inline_heading = Some(level);
-                    None
+                    prev
                 }
                 pulldown_cmark::Tag::Paragraph if !metadata => {
                     inline_heading = None;
@@ -2733,18 +2745,7 @@ fn parse_with<'a>(
                     None
                 }
                 pulldown_cmark::Tag::List(first_item) if !metadata => {
-                    // Blocks already set apart from a paragraph, such as display
-                    // math, belong before the new scope, not in it.
-                    let prev = if spans.is_empty() {
-                        flush_inline(state.borrow_mut(), &mut stack, source)
-                    } else {
-                        produce(
-                            state.borrow_mut(),
-                            &mut stack,
-                            Item::Paragraph(spans.finish(true)),
-                            source,
-                        )
-                    };
+                    let prev = flush(state.borrow_mut(), &mut stack, &mut spans, source);
 
                     stack.push(Scope::List(List {
                         start: first_item,
@@ -2763,18 +2764,7 @@ fn parse_with<'a>(
                     None
                 }
                 pulldown_cmark::Tag::BlockQuote(_kind) if !metadata => {
-                    // Blocks already set apart from a paragraph, such as display
-                    // math, belong before the new scope, not in it.
-                    let prev = if spans.is_empty() {
-                        flush_inline(state.borrow_mut(), &mut stack, source)
-                    } else {
-                        produce(
-                            state.borrow_mut(),
-                            &mut stack,
-                            Item::Paragraph(spans.finish(true)),
-                            source,
-                        )
-                    };
+                    let prev = flush(state.borrow_mut(), &mut stack, &mut spans, source);
 
                     stack.push(Scope::Quote(Vec::new()));
                     opening_line = true;
@@ -2787,22 +2777,15 @@ fn parse_with<'a>(
                     code_block = true;
                     code_language = (!language.is_empty()).then(|| language.into_string());
 
-                    if spans.is_empty() {
-                        None
-                    } else {
-                        produce(
-                            state.borrow_mut(),
-                            &mut stack,
-                            Item::Paragraph(spans.finish(true)),
-                            source,
-                        )
-                    }
+                    flush(state.borrow_mut(), &mut stack, &mut spans, source)
                 }
                 pulldown_cmark::Tag::MetadataBlock(_) => {
                     metadata = true;
                     None
                 }
                 pulldown_cmark::Tag::Table(alignment) => {
+                    let prev = flush(state.borrow_mut(), &mut stack, &mut spans, source);
+
                     stack.push(Scope::Table {
                         columns: Vec::with_capacity(alignment.len()),
                         alignment,
@@ -2810,7 +2793,7 @@ fn parse_with<'a>(
                         rows: Vec::new(),
                     });
 
-                    None
+                    prev
                 }
                 pulldown_cmark::Tag::TableHead => {
                     table_head = true;
@@ -2857,28 +2840,10 @@ fn parse_with<'a>(
                     None
                 }
                 pulldown_cmark::TagEnd::Paragraph if !metadata => {
-                    if spans.is_empty() {
-                        flush_inline(state.borrow_mut(), &mut stack, source)
-                    } else {
-                        produce(
-                            state.borrow_mut(),
-                            &mut stack,
-                            Item::Paragraph(spans.finish(true)),
-                            source,
-                        )
-                    }
+                    flush(state.borrow_mut(), &mut stack, &mut spans, source)
                 }
                 pulldown_cmark::TagEnd::Item if !metadata => {
-                    if spans.is_empty() {
-                        flush_inline(state.borrow_mut(), &mut stack, source)
-                    } else {
-                        produce(
-                            state.borrow_mut(),
-                            &mut stack,
-                            Item::Paragraph(spans.finish(true)),
-                            source,
-                        )
-                    }
+                    flush(state.borrow_mut(), &mut stack, &mut spans, source)
                 }
                 pulldown_cmark::TagEnd::List(_) if !metadata => {
                     let scope = stack.pop()?;
@@ -2969,16 +2934,7 @@ fn parse_with<'a>(
                     None
                 }
                 pulldown_cmark::TagEnd::TableCell => {
-                    if !spans.is_empty() {
-                        let _ = produce(
-                            state.borrow_mut(),
-                            &mut stack,
-                            Item::Paragraph(spans.finish(true)),
-                            source.clone(),
-                        );
-                    }
-
-                    let _ = flush_inline(state.borrow_mut(), &mut stack, source.clone());
+                    let _ = flush(state.borrow_mut(), &mut stack, &mut spans, source);
 
                     let Scope::Table {
                         alignment,
@@ -3187,6 +3143,7 @@ fn parse_with<'a>(
                 None
             }
             pulldown_cmark::Event::Rule => {
+                let _ = flush(state.borrow_mut(), &mut stack, &mut spans, source.clone());
                 produce(state.borrow_mut(), &mut stack, Item::Rule, source)
             }
             pulldown_cmark::Event::TaskListMarker(done) => {
