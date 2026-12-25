@@ -639,15 +639,17 @@ impl Cagents {
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             Err(error) => {
-                self.status = Some(
-                    self.fail_runtime_notice(
+                let notice = self
+                    .fail_runtime_notice(
                         Raised::asked_if(requested),
                         card,
                         error,
                         PaneFailure::Open,
                     )
-                    .with_key(NoticeKey::TerminalStart(card)),
-                );
+                    .with_key(NoticeKey::TerminalStart(card));
+                if requested || !self.startup_pane_notice_covers(card) {
+                    self.status = Some(notice);
+                }
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
         }
