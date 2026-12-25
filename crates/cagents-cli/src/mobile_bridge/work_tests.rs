@@ -176,6 +176,19 @@ impl Computer {
         self.checkout.repository.to_string_lossy().into_owned()
     }
 
+    /// What the daemon is asked for a worktree that is there already.
+    fn finds_a_worktree(&self) -> [ClientRequest; 2] {
+        [
+            ClientRequest::ReadWorkspaceModel,
+            ClientRequest::DeviceOperation {
+                operation: device_service::Operation::Git {
+                    root: self.checkout.main.clone(),
+                    operation: device_service::GitOperation::Worktrees,
+                },
+            },
+        ]
+    }
+
     fn channel(
         &mut self,
         repository: &Path,
@@ -355,6 +368,17 @@ impl Computer {
                     } => ServerMessage::Response {
                         response: ServerResponse::DeviceOperation {
                             reply: device_service::Reply::Accounts(accounts.clone()),
+                        },
+                    },
+                    ClientRequest::DeviceOperation {
+                        operation:
+                            device_service::Operation::Git {
+                                operation: device_service::GitOperation::Worktrees,
+                                ..
+                            },
+                    } => ServerMessage::Response {
+                        response: ServerResponse::DeviceOperation {
+                            reply: device_service::Reply::Text(String::new()),
                         },
                     },
                     ClientRequest::DeviceOperation {
@@ -782,7 +806,7 @@ fn a_new_worktree_is_made_as_the_desktop_makes_one_and_a_retry_finds_it() {
         json!({"project": computer.project_id(), "branch": "feature"}),
     );
     assert_eq!(done.unwrap(), Done::Worktree("feature".into()));
-    assert_eq!(asked, [ClientRequest::ReadWorkspaceModel]);
+    assert_eq!(asked, computer.finds_a_worktree());
 }
 
 #[test]
@@ -1533,7 +1557,8 @@ fn a_worktree_whose_answer_was_lost_is_found_when_asked_again() {
     computer.make_worktree = MakeWorktree::Make;
     let (done, asked) = ask(&computer, "lost");
     assert_eq!(done.unwrap(), Done::Worktree("lost".into()));
-    assert_eq!(asked, [ClientRequest::ReadWorkspaceModel]);
+    // It waits for the daemon, which may still be setting the worktree up.
+    assert_eq!(asked, computer.finds_a_worktree());
 
     // A repeat sent while the first was still being made is refused by
     // Git, and answers with what the first made.

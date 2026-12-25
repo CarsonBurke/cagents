@@ -1025,7 +1025,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     let deadline = std::time::Instant::now() + CHECKOUT_BUDGET;
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let lock = mutation_lock(root.clone());
-    let guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+    let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut command = git_command(&root);
     let staging = matches!(&operation, GitOperation::Stage { .. });
     let mut created = None;
@@ -1143,8 +1143,8 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     if !output.success {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
     }
-    // Other changes to the repository needn't wait for the copies.
-    drop(guard);
+    // Still under the lock, which whoever asks for the same worktree again
+    // waits for before going to work in it.
     let setup = created
         .as_deref()
         .or(made.as_deref())

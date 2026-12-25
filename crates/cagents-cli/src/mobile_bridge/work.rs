@@ -1233,8 +1233,19 @@ fn create_worktree(
             .then_some(name)
         })
     };
-    if let Some(name) = on_branch(project) {
-        return Ok(name);
+    if on_branch(project).is_some() {
+        // The request that made it may still be running its hook or copying
+        // the project's setup files. The daemon lists the worktrees once that
+        // is over.
+        control
+            .device_operation(device_service::Operation::Git {
+                root: root.clone(),
+                operation: device_service::GitOperation::Worktrees,
+            })
+            .map_err(|error| unsure(error, "The worktree may not be ready yet"))?;
+        if let Some(name) = on_branch(project) {
+            return Ok(name);
+        }
     }
     let folder = branch_folder(branch)?;
     let created = control.device_operation(device_service::Operation::Git {

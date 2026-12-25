@@ -1445,7 +1445,8 @@ main checkout) under the branch's name with each `/` as `-`. The branch
 can't start with `-`, and its folder name is at most 80 letters, digits,
 dots, hyphens and underscores. If the project already has a worktree on
 that branch, with its files written, it answers with that one, so repeating a
-request whose answer was lost is safe. A branch without a worktree that
+request whose answer was lost is safe. It first waits for a request that is
+still making or setting up a worktree there. A branch without a worktree that
 stands at the main checkout's commit, as one that was stopped leaves, is used
 as it is. Git may still refuse a name, or any other branch that already
 exists, with `bad_request`. A repository with no main checkout, such as a
