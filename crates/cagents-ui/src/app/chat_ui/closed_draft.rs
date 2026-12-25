@@ -171,7 +171,7 @@ impl Runtime {
         let kept = if has_text || self.has_unsent_words_or_attachments() {
             "Closed in another window. Your chat and unsent draft are kept here. Copy the draft into another chat, or discard its text. Attachments remain until you remove them."
         } else {
-            "Closed in another window. Your chat is kept here. It has no unsent draft."
+            "Closed in another window. Your chat is kept here."
         };
         widget::column::with_children(vec![
             design::body(kept).into(),
