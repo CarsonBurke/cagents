@@ -7,7 +7,8 @@ use std::sync::Weak;
 
 type Label = (Option<Icon>, String);
 
-/// How long a stopped turn has to end before the chat says it hasn't.
+/// How long a stopped turn has to end before the chat says it hasn't, unless
+/// its provider is [known to take longer](Runtime::stop_patience).
 const STOP_PATIENCE: Duration = Duration::from_secs(10);
 
 /// A turn that Stop was pressed for in this window.
@@ -19,7 +20,7 @@ pub(super) struct StoppedTurn {
     pressed: Instant,
     /// Stop was pressed for it before that too.
     again: bool,
-    /// [`STOP_PATIENCE`] has passed since.
+    /// [`Runtime::stop_patience`] has passed since.
     overdue: bool,
 }
 
@@ -279,10 +280,29 @@ impl Runtime {
             overdue: false,
         });
         let target = self.target;
+        let patience = self.stop_patience();
         cosmic::task::future(async move {
-            tokio::time::sleep(STOP_PATIENCE).await;
+            tokio::time::sleep(patience).await;
             Message::ChatUi(Action::StopOverdue(target, pressed))
         })
+    }
+
+    /// How long the turn under way has to end once it is stopped. Oh My Pi
+    /// hears no Stop while it prepares a message, and the turn lasts until it
+    /// is known that nothing comes of that.
+    pub(super) fn stop_patience(&self) -> Duration {
+        let preparing = self.session.launch.provider == Provider::Omp
+            && self.commands.outgoing().any(|message| {
+                chat::omp_rpc::slash_name(message.prompt.text()).is_some()
+                    || message.prompt.attachments.iter().any(|attachment| {
+                        attachment.reference.is_some() || chat::is_image_path(&attachment.path)
+                    })
+            });
+        if preparing {
+            chat::omp_rpc::STOPPED_PREPARATION_GRACE + STOP_PATIENCE
+        } else {
+            STOP_PATIENCE
+        }
     }
 
     /// The Stop made at `pressed` has had its time, unless its turn ended or

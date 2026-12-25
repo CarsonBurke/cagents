@@ -2310,6 +2310,40 @@ mod tests {
             assert!(runtime.failures.is_empty());
         }
 
+        /// Oh My Pi hears no Stop while it prepares a message, which can take
+        /// longer than any other stopped turn has.
+        #[test]
+        fn a_stopped_message_that_oh_my_pi_prepares_has_longer_to_end() {
+            for (text, prepared) in [
+                ("/review files", true),
+                ("Check the docs", false),
+                ("/tmp/log.txt shows what?", false),
+            ] {
+                let mut app = crate::app::tests::context_inspector_test_app(false);
+                let card = live_chat_for_provider(
+                    &mut app,
+                    crate::agent::Provider::Omp,
+                    Some(KNOWN_THREAD),
+                );
+                sending(&mut app, card, text);
+                settle(&mut app, card, Ok(()));
+                publish(&mut app, card, |snapshot| snapshot.busy = true);
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.commands.outgoing().count(), 1, "{text}");
+                let grace = chat::omp_rpc::STOPPED_PREPARATION_GRACE;
+                assert_eq!(runtime.stop_patience() > grace, prepared, "{text}");
+
+                // Its turn has begun, and hears a Stop like any other.
+                publish(&mut app, card, |snapshot| {
+                    snapshot.turn_generation += 1;
+                    snapshot.items.push(user_text("begun", text));
+                });
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.commands.outgoing().count(), 0, "{text}");
+                assert!(runtime.stop_patience() < grace, "{text}");
+            }
+        }
+
         #[test]
         fn returning_the_provider_queue_keeps_edits_to_the_refused_prompt() {
             let mut app = crate::app::tests::context_inspector_test_app(false);
