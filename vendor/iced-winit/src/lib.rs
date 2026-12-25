@@ -478,9 +478,25 @@ where
                                         .primary_monitor()
                                         .into_iter()
                                         .chain(event_loop.available_monitors())
-                                        .filter_map(|monitor| {
-                                            conversion::monitor_bounds(&monitor)
+                                        .collect();
+                                    // On X11 a place in logical pixels means
+                                    // nothing between monitors that scale
+                                    // differently.
+                                    let scale = monitors
+                                        .first()
+                                        .map(|monitor| monitor.scale_factor());
+                                    if platform_specific::is_x11()
+                                        && monitors.iter().any(|monitor| {
+                                            Some(monitor.scale_factor())
+                                                != scale
                                         })
+                                    {
+                                        settings.position =
+                                            core::window::Position::Default;
+                                    }
+                                    let monitors: Vec<_> = monitors
+                                        .iter()
+                                        .filter_map(conversion::monitor_bounds)
                                         .collect();
                                     (settings.position, settings.size) =
                                         conversion::within(
@@ -494,6 +510,7 @@ where
                                     settings.exit_on_close_request;
 
                                 let visible = settings.visible;
+                                let maximized = settings.maximized;
 
                                 #[cfg(target_arch = "wasm32")]
                                 let target =
@@ -601,6 +618,7 @@ where
                                         window,
                                         exit_on_close_request,
                                         make_visible: visible,
+                                        maximized,
                                         on_open,
                                         resize_border,
                                     }),
@@ -923,6 +941,7 @@ enum Event<Message: 'static> {
         window: Arc<dyn winit::window::Window>,
         exit_on_close_request: bool,
         make_visible: bool,
+        maximized: bool,
         on_open: oneshot::Sender<window::Id>,
         resize_border: u32,
     },
@@ -1148,6 +1167,7 @@ async fn run_instance<P>(
                 window,
                 exit_on_close_request,
                 make_visible,
+                maximized,
                 on_open,
                 resize_border,
             } => {
@@ -1240,6 +1260,11 @@ async fn run_instance<P>(
 
                 if make_visible {
                     window.raw.set_visible(true);
+                    // X11 window managers disregard what a window asked for
+                    // before it was shown.
+                    if maximized && platform_specific::is_x11() {
+                        window.raw.set_maximized(true);
+                    }
                 } else {
                     window.visibility.withhold();
                 }

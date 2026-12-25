@@ -523,7 +523,12 @@ pub enum Message {
         tiled: bool,
         right_edge_tiled: bool,
     },
-    WindowFilled(window::Id, window_lifecycle::WindowFill),
+    WindowFilled {
+        window: window::Id,
+        fill: window_lifecycle::WindowFill,
+        /// The size the window had when it was asked.
+        asked_at: Option<iced::Size>,
+    },
     ActivateUi {
         token: Option<String>,
     },

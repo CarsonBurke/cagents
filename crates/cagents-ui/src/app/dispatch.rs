@@ -2271,11 +2271,15 @@ impl Cagents {
                     geometry.observe_position(position, ui_scale);
                 })
             }
-            Message::WindowFilled(window, fill) => {
+            Message::WindowFilled {
+                window,
+                fill,
+                asked_at,
+            } => {
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_observed(|geometry, _| geometry.observe_queried_fill(fill))
+                self.window_observed(|geometry, _| geometry.observe_queried_fill(fill, asked_at))
             }
             Message::WindowResized { window, size } => {
                 // A popup is sized to its menu: taken for the window, it

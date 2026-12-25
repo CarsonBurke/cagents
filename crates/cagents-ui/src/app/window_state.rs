@@ -127,14 +127,10 @@ pub struct Startup {
 }
 
 impl Startup {
-    /// `settings` for this window, which opens as it was last, or as the
-    /// program it takes the window over from shows it.
+    /// `settings` for this window, which opens as it was last. A program that
+    /// is replaced saves that right before.
     pub fn placed(&self, settings: iced::window::Settings) -> iced::window::Settings {
-        let settings = WindowFrame::of(self.window_view.as_ref()).placed(settings);
-        match self.succession.as_ref().and_then(|with| with.window()) {
-            Some(now) => now.placed(settings),
-            None => settings,
-        }
+        WindowFrame::of(self.window_view.as_ref()).placed(settings)
     }
 }
 

@@ -7572,15 +7572,22 @@ fn content_stays_out_of_the_resize_border_of_a_free_right_edge() {
         window_edge_message(&state(WindowState::MAXIMIZED), main).expect("window state event"),
     );
     assert_eq!(app.window_edge_inset(), 0.0);
-    let maximized = window_lifecycle::WindowFill {
-        maximized: true,
-        fullscreen: false,
+    let filled = |window, maximized| Message::WindowFilled {
+        window,
+        fill: window_lifecycle::WindowFill {
+            maximized,
+            fullscreen: false,
+        },
+        asked_at: None,
     };
-    let _ = app.update(Message::WindowFilled(main, Default::default()));
+    // An answer the state has overtaken.
+    let _ = app.update(filled(main, false));
+    assert_eq!(app.window_edge_inset(), 0.0);
+    app.window_geometry = Default::default();
     assert_eq!(app.window_edge_inset(), design::WINDOW_RESIZE_BORDER);
-    let _ = app.update(Message::WindowFilled(window::Id::unique(), maximized));
+    let _ = app.update(filled(window::Id::unique(), true));
     assert_eq!(app.window_edge_inset(), design::WINDOW_RESIZE_BORDER);
-    let _ = app.update(Message::WindowFilled(main, maximized));
+    let _ = app.update(filled(main, true));
     assert_eq!(app.window_edge_inset(), 0.0);
     assert!(window_edge_message(&iced::Event::Window(window::Event::Focused), main).is_none());
 }
