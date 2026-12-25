@@ -1424,7 +1424,7 @@ impl iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> for Displa
     }
 
     fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
-        tree.diff_children(std::slice::from_ref(&self.content));
+        tree.diff_children(std::slice::from_mut(&mut self.content));
     }
 
     fn layout(
@@ -1442,10 +1442,10 @@ impl iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> for Displa
             let size = limits.resolve(Length::Fill, Length::Shrink, child.size());
             return iced::advanced::layout::Node::with_children(size, vec![child]);
         }
-        let child = self
-            .content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits);
+        let child =
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &limits.loose());
         let available = self.room.get();
         let size = child.size();
         if !available.is_finite() {
@@ -1774,7 +1774,7 @@ mod tests {
 
     #[test]
     fn ordered_tasks_keep_native_numbers_checked_state_and_copied_markers() {
-        use iced::advanced::{layout, widget::Tree};
+        use iced::advanced::{Layout, layout, widget::Tree};
         use iced_accessibility::accesskit::{Role, Toggled};
 
         let source = "8. [x] Finished\n9. [ ] Pending\n   1. [x] Nested finished\n   2. Ordinary nested item\n\n- [ ] Unordered pending\n- Ordinary bullet\n";
@@ -3211,13 +3211,16 @@ mod tests {
         let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
         let wide_tex = r"\sum_{i=1}^{n} a_i x^i + \sum_{j=1}^{m} b_j y^j + \sum_{k=1}^{p} c_k z^k = \int_0^\infty f(t)\,dt";
         let md = format!("$$\n{wide_tex}\n$$");
-        let items: Vec<_> = markdown::parse(&md).collect();
-        let markdown::Item::Paragraph(text) = &items[0] else {
+        let content = markdown::Content::parse(&md);
+        let markdown::Item::Paragraph(text) = &content.items()[0] else {
             panic!("expected display math paragraph");
         };
         let formula = text.display_formula().expect("display formula").clone();
         let natural = formula.advance() * settings.text_size.0;
-        let target = Target::new(CardId::new());
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
         let logical = selectable_prose::Logical {
             identity: 42,
             start: 0,
@@ -3225,7 +3228,7 @@ mod tests {
         let renderer = crate::app::tests::headless_renderer();
 
         // Helper laying out `paragraph(...)` at `column_width` and returning
-        // (outer_size, inner_content_size, formula_child_position_x, logical_bounds_mid_byte).
+        // (outer_size, inner_content_size, formula_child_position_x, selectable_size, logical_bounds_mid_byte).
         let probe = |column_width: f32| {
             let mut element = paragraph(
                 settings,
