@@ -2,13 +2,6 @@
 
 use super::*;
 
-/// Whether `id` is still being opened. A conversation changing accounts is
-/// until the move has ended: its process is closed again if it doesn't open
-/// the conversation, and has yet to be given the settings it had.
-fn changes_owner(state: &HostState, id: TerminalId) -> bool {
-    state.chat_spawning.contains_key(&id) || state.account_moves.values().any(|moved| *moved == id)
-}
-
 pub(super) fn attach(
     host: &SharedHost,
     client: ClientId,
@@ -16,6 +9,21 @@ pub(super) fn attach(
 ) -> Result<ServerResponse, ProtocolError> {
     if let Some(response) = upgrade_resolution::attach(host, client, &session)? {
         return Ok(response);
+    }
+    // Until a change of account has ended, the conversation's new process is
+    // closed again if it doesn't open it, and may lack the settings it had.
+    // The process is hosted only once the change is on record.
+    let moving = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .account_moves
+            .values()
+            .any(|moved| *moved == session.id)
+    };
+    if moving {
+        return Err(retryable_unavailable(
+            "Native chat ownership is changing; retry its normal attach after the transition finishes",
+        ));
     }
     native_recovery::reconnect_held_agent(host, session.id)?;
     validate_proof(session.proof.as_ref(), host.proof())?;
@@ -39,7 +47,7 @@ pub(super) fn attach(
     let stopped_launch = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(session.proof.as_ref(), state.proof())?;
-        if changes_owner(&state, session.id) {
+        if state.chat_spawning.contains_key(&session.id) {
             return Err(retryable_unavailable(
                 "Native chat ownership is changing; retry its normal attach after the transition finishes",
             ));
@@ -55,7 +63,7 @@ pub(super) fn attach(
     }
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     validate_proof(session.proof.as_ref(), state.proof())?;
-    if changes_owner(&state, session.id) {
+    if state.chat_spawning.contains_key(&session.id) {
         return Err(retryable_unavailable(
             "Native chat ownership is changing; retry its normal attach after the transition finishes",
         ));
