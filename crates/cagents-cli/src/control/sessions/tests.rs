@@ -43,6 +43,7 @@ fn sessions_wide(
         again: &format!("{program} ls"),
         widened: false,
         answerers_left_out: 0,
+        elsewhere: &Elsewhere::default(),
     };
     sessions_human(directory, placement, &listing, WIDE, now)
 }
@@ -203,6 +204,7 @@ fn a_large_state_lists_in_a_bounded_page() {
         again: "cagents ls",
         widened: true,
         answerers_left_out: 0,
+        elsewhere: &Elsewhere::default(),
     };
     let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
     let (lines, bytes) = size(&human);
@@ -310,6 +312,7 @@ fn long_account_labels_give_way_beside_a_shells_whole_id() {
         again: "cagents ls",
         widened: true,
         answerers_left_out: 0,
+        elsewhere: &Elsewhere::default(),
     };
     let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
     assert!(
@@ -679,6 +682,194 @@ pub(in crate::control) fn live(session: Entry) -> Member {
         background: None,
         standing: None,
     }
+}
+
+fn remote_row(
+    id: &str,
+    title: &str,
+    owner: cagents::device_trust::RowOwner,
+) -> cagents::device_trust::ElsewhereRow {
+    use cagents::device_trust::{DirectoryRow, ElsewhereRow, RowOwner, RowState};
+    let session: TerminalId = id.parse().unwrap();
+    let yours = matches!(owner, RowOwner::Yours(_));
+    ElsewhereRow {
+        row: DirectoryRow {
+            session,
+            lineage: Lineage(session),
+            agent: yours.then(|| "51c3e8a2-0000-4000-8000-000000000002".parse().unwrap()),
+            run: None,
+            name: None,
+            provider: Some("codex".into()),
+            title: Some(title.into()),
+            project: Some("api".into()),
+            terminal: false,
+            state: RowState::Working,
+            owner,
+        },
+        yours,
+    }
+}
+
+/// `ls --all` names the computer each session runs on once any runs on a
+/// linked device, by handles `send` and `agent` take as they are, and says
+/// which devices it could not list. `--json` marks only the device's rows.
+#[test]
+fn sessions_on_linked_devices_list_with_their_device() {
+    use cagents::device_trust::{DeviceSessions, RelayState, RowOwner, RowState};
+
+    const MINE: &str = "7c0fba49-0000-4000-8000-000000000001";
+    const SHARED: &str = "3e81d0aa-0000-4000-8000-000000000001";
+    const SHELL: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    let mut here = entry();
+    here.relation = Relation::Peer;
+    here.delegation = None;
+    here.view_scope = None;
+    here.title = Some("Fix login".into());
+    let caller = Lineage("00000000-0000-4000-8000-0000000000aa".parse().unwrap());
+    let mut newer = remote_row(SHARED, "Port the parser", RowOwner::Other);
+    newer.row.provider = Some("newcomer".into());
+    newer.row.state = RowState::LeftRunning;
+    let mut shell = remote_row(SHELL, "htop", RowOwner::Person);
+    shell.row.provider = None;
+    shell.row.terminal = true;
+    shell.row.state = RowState::Unknown;
+    let device = |name: &str, state, rows, left_out| DeviceSessions {
+        device: name.into(),
+        state,
+        rows,
+        left_out,
+    };
+    let devices = vec![
+        device(
+            "lab",
+            RelayState::Connected,
+            vec![
+                remote_row(MINE, "Run the tests", RowOwner::Yours(caller)),
+                newer.clone(),
+                shell,
+                // One that runs here is never listed as the device's.
+                remote_row(&here.id.to_string(), "Impostor", RowOwner::Person),
+            ],
+            2,
+        ),
+        device(
+            "nas",
+            RelayState::BackingOff {
+                reason: "timed out".into(),
+            },
+            Vec::new(),
+            0,
+        ),
+        device("older", RelayState::NeedsUpdate, Vec::new(), 0),
+        device("rack", RelayState::Connected, vec![newer], 0),
+        device("studio", RelayState::Connecting, Vec::new(), 0),
+    ];
+    let mut directory = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![live(here)],
+    };
+    let elsewhere = Elsewhere::join(devices, &mut directory);
+    assert_eq!(directory.sessions.len(), 4);
+    let listing = Listing {
+        program: "cagents",
+        again: "cagents ls --all",
+        widened: false,
+        answerers_left_out: 0,
+        elsewhere: &elsewhere,
+    };
+    let human = sessions_human(&directory, &BTreeMap::new(), &listing, WIDE, 0);
+    let table = human.split("\nhint:").next().unwrap();
+    assert_eq!(
+        table,
+        [
+            "SESSION                                   DEVICE     PROVIDER  STATE         CONTEXT",
+            "lab:7c0fba49                              lab        codex     working       [api]; \"Run the tests\"; my agent lab:51c3e8a2",
+            "00000000                                  local      claude    waiting       [Fixture]; /fixture/linked; \"Fix login\"",
+            "lab:3e81d0aa                              lab, rack  newcomer  left running  [api]; \"Port the parser\"",
+            "lab:aaaaaaaa-0000-4000-8000-000000000001  lab        shell     -             [api]; \"htop\"",
+            "(+2 more chats and terminals on lab)",
+            "(nas is out of reach, so what runs there isn't listed: timed out)",
+            "(older needs a newer cagents before what runs there can be listed; update it with `cagents device update older`)",
+            "(still connecting to studio, so what runs there isn't listed yet)",
+        ]
+        .join("\n"),
+        "{human}"
+    );
+
+    let rows = |selected: &[String]| {
+        let data = listing_json_with(
+            json!({}),
+            &directory.sessions,
+            None,
+            selected,
+            0,
+            &elsewhere,
+        );
+        data["sessions"].as_array().unwrap().clone()
+    };
+    let full = rows(&[]);
+    assert!(full[0].get("device").is_none(), "{}", full[0]);
+    assert_eq!(
+        full[1],
+        json!({
+            "id": MINE,
+            "device": "lab",
+            "relation": "child",
+            "provider": "codex",
+            "state": "working",
+            "title": "Run the tests",
+            "project": "api",
+            "agent": "51c3e8a2-0000-4000-8000-000000000002"
+        })
+    );
+    assert_eq!(full[2]["provider"], "newcomer");
+    assert_eq!(full[2]["state"], "left_running");
+    assert_eq!(
+        rows(&["device".into()]),
+        [Value::Null, json!("lab"), json!("lab"), json!("lab")]
+            .map(|device| json!({ "device": device }))
+    );
+}
+
+/// With nothing running here and a device out of reach, a listing still says
+/// so, in no more columns than it has.
+#[test]
+fn an_empty_listing_still_says_which_devices_it_lacks() {
+    use cagents::device_trust::{DeviceSessions, RelayState};
+    let mut directory = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: Vec::new(),
+    };
+    let elsewhere = Elsewhere::join(
+        vec![DeviceSessions {
+            device: "lab".into(),
+            state: RelayState::BackingOff {
+                reason: "x".repeat(300),
+            },
+            rows: Vec::new(),
+            left_out: 0,
+        }],
+        &mut directory,
+    );
+    let listing = Listing {
+        program: "cagents",
+        again: "cagents ls --all",
+        widened: false,
+        answerers_left_out: 0,
+        elsewhere: &elsewhere,
+    };
+    let bounds = Bounds {
+        rows: 20,
+        width: 80,
+    };
+    let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, 0);
+    let mut lines = human.lines();
+    assert_eq!(lines.next(), Some("No live chats or terminals"));
+    let note = lines.next().unwrap();
+    assert!(note.starts_with("(lab is out of reach, "), "{note}");
+    assert!(note.ends_with("…)") && note.chars().count() == 80, "{note}");
 }
 
 #[test]
@@ -1269,6 +1460,7 @@ fn a_listing_says_how_many_prompt_answering_sessions_it_left_out() {
             again: &format!("{program} ls"),
             widened: false,
             answerers_left_out: left_out,
+            elsewhere: &Elsewhere::default(),
         };
         sessions_human(&directory(scope), &BTreeMap::new(), &listing, bounds, 0)
     };

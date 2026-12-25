@@ -10,12 +10,15 @@ pub enum DeviceCommand {
     Link {
         /// A device name from devices.json.
         name: String,
-        /// Also let agents on this computer start and drive agents there.
+        /// Also let agents on this computer start and drive agents there, and
+        /// list the chats and terminals running there.
         #[arg(long)]
         allow_agents: bool,
     },
     /// Let agents on this computer start and drive agents on a linked device.
-    #[command(after_help = "Run it in a system terminal outside cagents.")]
+    #[command(
+        after_help = "Run it in a system terminal outside cagents. Agents here can then also list the chats and terminals running there, with their titles and projects, in `cagents ls --all`."
+    )]
     AllowAgents {
         /// A linked device's name.
         name: String,

@@ -2,7 +2,8 @@ use super::{FIELDS_HELP, PathBuf};
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct SessionsArgs {
-    /// List every open project, and the agents of automations that answer
+    /// List every open project, the chats and terminals on linked devices
+    /// that agents here may use, and the agents of automations that answer
     /// permission prompts, which other listings leave out. With --channel,
     /// list that channel, those agents included.
     #[arg(long, conflicts_with = "project")]
@@ -71,6 +72,7 @@ impl FieldsArgs {
 /// selects from.
 pub const FIELDS: &[&str] = &[
     "id",
+    "device",
     "relation",
     "provider",
     "surface",
