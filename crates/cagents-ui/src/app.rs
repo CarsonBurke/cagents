@@ -1070,26 +1070,12 @@ impl Cagents {
         // again would not mend it.
         let view = saved.and_then(|value| {
             value
-                .map(|value| serde_json::from_str::<WindowView>(&value))
+                .map(|value| serde_json::from_str(&value).and_then(WindowView::read))
                 .transpose()
                 .map_err(|error| error.to_string())
         });
-        let mut window_view = match view {
-            Ok(view) => view,
-            Err(error) => {
-                // The next save replaces it, and another version may read it.
-                if let Some(session) = &bootstrap.session {
-                    session.operation_store().keep_unread_window_view();
-                }
-                bootstrap.status.push(StartupFailure {
-                    headline: "Couldn't restore this window's layout, so it opened with the default one.",
-                    cause: error,
-                    key: None,
-                });
-                None
-            }
-        };
         let mut carried = carried_state::State::default();
+        let mut carried_view = None;
         if let Some(session) = &bootstrap.session {
             let workspace = &mut bootstrap.workspace;
             carried = carried_state::State::open(&session.operation_store(), workspace.id);
@@ -1099,7 +1085,28 @@ impl Cagents {
                 .map(|warning| warning.card)
                 .collect();
             carried.put_back_chats(workspace, &unrestored);
+            // The same view as the saved one or a newer one: it is written as
+            // it changes.
+            carried_view = carried.take_view(workspace);
         }
+        if view.is_err()
+            && let Some(session) = &bootstrap.session
+        {
+            // The next save replaces it, and another version may read it.
+            session.operation_store().keep_unread_window_view();
+        }
+        let mut window_view = match (carried_view, view) {
+            (Some(view), _) => Some(view),
+            (None, Ok(view)) => view,
+            (None, Err(error)) => {
+                bootstrap.status.push(StartupFailure {
+                    headline: "Couldn't restore this window's layout, so it opened with the default one.",
+                    cause: error,
+                    key: None,
+                });
+                None
+            }
+        };
         if keeps_stopping {
             tracing::warn!("this window kept stopping as it opened, so it opens on Home");
             show_home(&mut bootstrap.workspace, window_view.as_mut());
@@ -1136,6 +1143,10 @@ impl Cagents {
             self.worktree_offsets.clone_from(&view.worktree_offsets);
             self.channel_offsets.clone_from(&view.channel_offsets);
             self.slots_ui.slots.clone_from(&view.slots);
+            self.slots_ui.saved_offset = view.slots_offset;
+            self.settings_persistence
+                .unknown_view
+                .clone_from(&view.unknown);
             self.put_away.restore(view.put_away.clone());
             self.project_ui
                 .acknowledged_merged_worktree_notices
@@ -1154,6 +1165,7 @@ impl Cagents {
         self.slots_ui.ready = true;
         let scope = self.restore_workspace_scope(view.is_some(), scope_project);
         let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
+        self.slots_ui.saved_offset = None;
         let entered_from = if self.slots_shown() {
             self.ensure_slots_entered_from()
         } else {
