@@ -504,11 +504,11 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(format!(
+                let details = format!(
                     "Terminal save failed\nPane: {card}\nTerminal: {terminal}\n{}",
                     entry.failure.error.diagnostics
-                ))
+                );
+                chat_ui::copy_saying(details, "Copied details")
             }
             Action::Retry(card, terminal) => {
                 let Some(entry) = self.terminal_save.entries.get(&card) else {

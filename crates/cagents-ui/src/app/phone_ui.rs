@@ -105,7 +105,7 @@ pub enum Action {
     /// Does what the phone's question asks.
     Confirm,
     CancelQuestion,
-    Copy(String),
+    CopyHostKey(String),
     /// Shows or hides how a phone reaches this computer.
     Details(bool),
 }
@@ -921,10 +921,7 @@ impl Cagents {
                     }
                 }
             }
-            Action::Copy(text) => {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(text).map(cosmic::Action::App)
-            }
+            Action::CopyHostKey(text) => chat_ui::copy_saying(text, "Copied host key fingerprint"),
         }
     }
 
@@ -1759,7 +1756,7 @@ fn connect_section(network: &host::Network) -> Element<'_, Message> {
                     .into(),
                 crate::ui_controls::icon_button(Icon::Copy, "Copy host key fingerprint")
                     .compact()
-                    .on_press(Message::Phone(Action::Copy(host_key.clone())))
+                    .on_press(Message::Phone(Action::CopyHostKey(host_key.clone())))
                     .into(),
             ])
             .spacing(space::XS)

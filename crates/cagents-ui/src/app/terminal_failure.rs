@@ -1544,11 +1544,9 @@ impl Cagents {
                 .diagnostic_is_current(&intent)
                 .then(|| self.terminal_details(intent.source.card))
                 .flatten()
-                .map(|details| {
-                    chat_ui::invalidate_copy_intent();
-                    iced::clipboard::write(details.copy_text()).map(cosmic::Action::App)
-                })
-                .unwrap_or_else(Task::none),
+                .map_or_else(Task::none, |details| {
+                    chat_ui::copy_saying(details.copy_text(), "Copied details")
+                }),
             Action::NewTerminal(card) => self
                 .failed_pane_directory(card)
                 .map_or_else(Task::none, |directory| self.add_terminal(directory)),

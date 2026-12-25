@@ -263,6 +263,7 @@ fn blocked_failed_card_leads_with_fresh_and_disables_it_while_closing() {
 #[test]
 fn blocked_recovery_keeps_permanent_diagnostics_only_under_details() {
     use iced::futures::StreamExt;
+    let _context = text_copy::isolated_context();
     for raw in [
         "Daemon proof changed",
         "The saved conversation could not be reopened yet, so nothing was restarted or resent. Retained actor requires completed retirement",
@@ -284,13 +285,14 @@ fn blocked_recovery_keeps_permanent_diagnostics_only_under_details() {
         );
         assert!(labels(&tree).contains(&raw), "exact original is disclosed");
         let task = app.update(copy.pop().unwrap());
-        let effects = iced::futures::executor::block_on(
-            iced::runtime::task::into_stream(task)
-                .unwrap()
-                .collect::<Vec<_>>(),
+        assert_eq!(super::tests::answer_text_write(&mut app, task, Ok(())), raw);
+        let logged = app.notices.entries.iter().map(|entry| &entry.notice);
+        assert!(
+            app.status
+                .iter()
+                .chain(logged)
+                .any(|notice| notice.message == "Copied details")
         );
-        assert!(effects.iter().any(|effect| matches!(effect,
-            iced::runtime::Action::Clipboard(iced::runtime::clipboard::Action::Write { contents, .. }) if contents == raw)));
 
         // Same native id, different launch is a different source. Neither a
         // stale Copy nor expanded state is inherited by that replacement.
