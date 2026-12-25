@@ -476,6 +476,7 @@ impl Registry {
     /// Publish after authenticating installation/adoption and before exposing
     /// a handle that accepts input. This is a known-owner census, not launch
     /// authority; only that exact helper's authenticated route may refresh it.
+    #[cfg(test)]
     pub(in crate::host) fn register_native_actor_ownership(
         &mut self,
         actor: Uuid,
@@ -484,6 +485,22 @@ impl Registry {
         scope: Result<&LaunchAccountScope, &str>,
     ) -> Result<(), String> {
         self.register_native_actor_phase(actor, owner, source, scope, NativeActorPhase::Installed)
+    }
+
+    /// Publish an already-prepared ownership row after authenticating
+    /// installation/adoption and before exposing a handle that accepts input.
+    /// Callers prepare `prepared` before locking the registry so account-home
+    /// revalidation never holds the registry mutex or SQLite write lock.
+    pub(in crate::host) fn register_prepared_native_actor_ownership(
+        &mut self,
+        prepared: &PreparedNativeActorOwnership,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        register_native_actor_phase_in(&tx, prepared)?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Record exact authenticated cleanup intent before adoption/installation.
@@ -506,87 +523,8 @@ impl Registry {
         scope: Result<&LaunchAccountScope, &str>,
         phase: NativeActorPhase,
     ) -> Result<(), String> {
-        validate_actor_source(actor, owner, source, phase)?;
-        let scope = match scope {
-            Ok(scope)
-                if scope.provider == source.launch.provider
-                    && scope.canonical_home.is_absolute() =>
-            {
-                if phase == NativeActorPhase::Installed {
-                    scope.revalidate()?;
-                }
-                Ok(scope.clone())
-            }
-            Ok(_) => return Err("Retained actor census account provider changed".into()),
-            Err(reason) => Err(reason.chars().take(4096).collect()),
-        };
-        let ownership = NativeActorOwnership {
-            phase,
-            actor,
-            owner: owner.clone(),
-            source: source.clone(),
-            scope,
-        };
-        let encoded = serde_json::to_string(&ownership).map_err(|e| e.to_string())?;
-        if encoded.len() > MAX_RECEIPT_BYTES {
-            return Err("Retained actor census exceeds its metadata bound".into());
-        }
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
-        let previous: Option<String> = tx
-            .query_row(
-                "SELECT ownership FROM native_actor_ownerships WHERE actor=?1",
-                [actor.to_string()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        if let Some(previous) = previous {
-            if previous.len() > MAX_RECEIPT_BYTES {
-                return Err("Stored actor census exceeds its metadata bound".into());
-            }
-            let previous: NativeActorOwnership =
-                serde_json::from_str(&previous).map_err(|e| e.to_string())?;
-            if previous.actor != actor
-                || previous.owner != *owner
-                || previous.source.id != source.id
-            {
-                return Err("Retained actor census changed its exact helper".into());
-            }
-            if !same_scope(&previous.scope, &ownership.scope) {
-                return Err("Retained actor census changed its captured physical account".into());
-            }
-            // A repeated pending discovery may contain the original pre-ID
-            // descriptor even after a successful installation. Never regress it.
-            let compatible = if phase == NativeActorPhase::Pending && !previous.is_pending() {
-                compatible_source(source, &previous.source)
-            } else {
-                compatible_source(&previous.source, source)
-            };
-            if !compatible {
-                return Err("Retained actor census changed its immutable source".into());
-            }
-            let retired: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM native_actor_retirements WHERE actor=?1)",
-                    [actor.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            if retired {
-                return Err("A finally retired actor cannot be registered as a new writer".into());
-            }
-            if phase == NativeActorPhase::Pending {
-                // A cleanup intent is immutable, including its original raw
-                // source. A current authenticated projection may only promote
-                // it through the Installed path.
-                return tx.commit().map_err(|e| e.to_string());
-            }
-        }
-        tx.execute("INSERT INTO native_actor_ownerships(actor,ownership) VALUES (?1,?2) ON CONFLICT(actor) DO UPDATE SET ownership=excluded.ownership",params![actor.to_string(),encoded]).map_err(|e|e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
+        let prepared = PreparedNativeActorOwnership::prepare(actor, owner, source, scope, phase)?;
+        self.register_prepared_native_actor_ownership(&prepared)
     }
 
     /// Refresh helper-authenticated metadata of an existing installed actor.
@@ -951,6 +889,128 @@ impl Registry {
             .map(|encoded| NativeActorRetirement::decode(actor, &encoded))
             .transpose()
     }
+}
+
+/// Validated and serialized ownership row prepared before taking the registry
+/// mutex or SQLite write transaction so account-home revalidation never holds
+/// either lock.
+pub(in crate::host) struct PreparedNativeActorOwnership {
+    ownership: NativeActorOwnership,
+    encoded: String,
+}
+
+impl PreparedNativeActorOwnership {
+    pub(in crate::host) fn prepare_installed(
+        actor: Uuid,
+        owner: &Record,
+        source: &chat::Session,
+        scope: Result<&LaunchAccountScope, &str>,
+    ) -> Result<Self, String> {
+        Self::prepare(actor, owner, source, scope, NativeActorPhase::Installed)
+    }
+
+    fn prepare(
+        actor: Uuid,
+        owner: &Record,
+        source: &chat::Session,
+        scope: Result<&LaunchAccountScope, &str>,
+        phase: NativeActorPhase,
+    ) -> Result<Self, String> {
+        validate_actor_source(actor, owner, source, phase)?;
+        let scope = match scope {
+            Ok(scope)
+                if scope.provider == source.launch.provider
+                    && scope.canonical_home.is_absolute() =>
+            {
+                if phase == NativeActorPhase::Installed {
+                    scope.revalidate()?;
+                }
+                Ok(scope.clone())
+            }
+            Ok(_) => return Err("Retained actor census account provider changed".into()),
+            Err(reason) => Err(reason.chars().take(4096).collect()),
+        };
+        let ownership = NativeActorOwnership {
+            phase,
+            actor,
+            owner: owner.clone(),
+            source: source.clone(),
+            scope,
+        };
+        let encoded = serde_json::to_string(&ownership).map_err(|e| e.to_string())?;
+        if encoded.len() > MAX_RECEIPT_BYTES {
+            return Err("Retained actor census exceeds its metadata bound".into());
+        }
+        Ok(Self { ownership, encoded })
+    }
+
+    pub(super) fn source(&self) -> &chat::Session {
+        &self.ownership.source
+    }
+}
+
+pub(super) fn register_native_actor_phase_in(
+    tx: &rusqlite::Transaction<'_>,
+    prepared: &PreparedNativeActorOwnership,
+) -> Result<(), String> {
+    let ownership = &prepared.ownership;
+    let actor = ownership.actor;
+    let owner = &ownership.owner;
+    let source = &ownership.source;
+    let phase = ownership.phase;
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT ownership FROM native_actor_ownerships WHERE actor=?1",
+            [actor.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(previous) = previous {
+        if previous.len() > MAX_RECEIPT_BYTES {
+            return Err("Stored actor census exceeds its metadata bound".into());
+        }
+        let previous: NativeActorOwnership =
+            serde_json::from_str(&previous).map_err(|e| e.to_string())?;
+        if previous.actor != actor || previous.owner != *owner || previous.source.id != source.id {
+            return Err("Retained actor census changed its exact helper".into());
+        }
+        if !same_scope(&previous.scope, &ownership.scope) {
+            return Err("Retained actor census changed its captured physical account".into());
+        }
+        // A repeated pending discovery may contain the original pre-ID
+        // descriptor even after a successful installation. Never regress it.
+        let compatible = if phase == NativeActorPhase::Pending && !previous.is_pending() {
+            compatible_source(source, &previous.source)
+        } else {
+            compatible_source(&previous.source, source)
+        };
+        if !compatible {
+            return Err("Retained actor census changed its immutable source".into());
+        }
+        let retired: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_actor_retirements WHERE actor=?1)",
+                [actor.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if retired {
+            return Err("A finally retired actor cannot be registered as a new writer".into());
+        }
+        if phase == NativeActorPhase::Pending {
+            // A cleanup intent is immutable, including its original raw
+            // source. A current authenticated projection may only promote
+            // it through the Installed path.
+            return Ok(());
+        }
+    }
+    tx.execute(
+        "INSERT INTO native_actor_ownerships(actor,ownership) VALUES (?1,?2) ON CONFLICT(actor) DO UPDATE SET ownership=excluded.ownership",
+        params![actor.to_string(), &prepared.encoded],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]

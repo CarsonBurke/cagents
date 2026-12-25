@@ -1577,6 +1577,10 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 }
 
 pub fn read_boot_id() -> io::Result<BootId> {
+    static CACHED: std::sync::OnceLock<BootId> = std::sync::OnceLock::new();
+    if let Some(boot) = CACHED.get() {
+        return Ok(boot.clone());
+    }
     let value = kernel_boot_id()?;
     let value = value.trim();
     if value.is_empty() || value.len() > 128 {
@@ -1585,7 +1589,9 @@ pub fn read_boot_id() -> io::Result<BootId> {
             "kernel boot ID is empty or implausibly long",
         ));
     }
-    Ok(BootId::new(value))
+    let boot = BootId::new(value);
+    let _ = CACHED.set(boot.clone());
+    Ok(boot)
 }
 
 /// The kernel's identifier for the current boot, which changes on every boot.

@@ -536,11 +536,17 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
             if ownership.owner().boot != proof.boot_id {
                 continue;
             }
-            let retired = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .native_actor_retirement(ownership.actor())?;
-            if let Some(retired) = retired {
+            let retired = {
+                let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                match store.native_actor_retirement(ownership.actor())? {
+                    Some(retired) => {
+                        let needs_stop = store.needs_stop_chat_process(retired.source())?;
+                        Some((retired, needs_stop))
+                    }
+                    None => None,
+                }
+            };
+            if let Some((retired, needs_stop)) = retired {
                 // A crash can follow receipt commit but precede capability
                 // retirement. The existing process-identity CAS preserves any
                 // newer authority; this grants no execution from an archive.
@@ -549,7 +555,14 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 // would undo the resumable stop. An explicit Close interrupted
                 // between its receipt and registry commit stays open but
                 // closable, since the receipt proves its process ended.
-                crate::host::agent_execution::stopped(host, retired.source())?;
+                if needs_stop
+                    || host
+                        .chat_presentation()
+                        .completed_execution_instance_for_process(retired.source())
+                        .is_some()
+                {
+                    crate::host::agent_execution::stopped(host, retired.source())?;
+                }
                 continue;
             }
             let retirement = Handle::inspect_retained_retirement(ownership.owner(), &proof)?;
@@ -566,11 +579,15 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 // when its Agent was closed or its captured home was replaced.
                 // Re-read phase after any normal recovery/promotion and never
                 // turn this census into permission to send provider input.
-                let pending = registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .native_actor_ownership(ownership.actor())?
-                    .is_some_and(|current| current.is_pending());
+                let pending = ownership.is_pending()
+                    && registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .native_actor_ownership(ownership.actor())?
+                        .is_some_and(|current| current.is_pending());
+                if !pending {
+                    continue;
+                }
                 let attached = host
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -582,8 +599,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                             .actor_identity()
                             .is_some_and(|identity| identity.instance == ownership.actor())
                     });
-                if pending
-                    && !attached
+                if !attached
                     && let Err(error) =
                         close_unattached(host, ownership.source(), Some(ownership.owner().clone()))
                 {
