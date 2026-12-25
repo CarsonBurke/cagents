@@ -1735,6 +1735,7 @@ pub(in crate::host) struct RestoredUpgrade {
 pub(super) struct RestoreFinalization {
     store: Arc<crate::upgrade::handoff::Store>,
     interrupted_setups: bool,
+    lost_terminals: bool,
     #[cfg(target_os = "macos")]
     restoring_digest: Option<String>,
 }
@@ -1749,7 +1750,7 @@ impl RestoredUpgrade {
     pub(in crate::host) fn checkpoint_digest_for_removal(&self) -> Option<&str> {
         self.finalization
             .as_ref()
-            .filter(|finalization| !finalization.interrupted_setups)
+            .filter(|finalization| !finalization.interrupted_setups && !finalization.lost_terminals)
             .and_then(|finalization| finalization.restoring_digest.as_deref())
     }
 
@@ -1768,10 +1769,16 @@ impl RestoredUpgrade {
             return Ok(());
         };
         let store = &finalization.store;
-        let result = if finalization.interrupted_setups {
+        let result = if finalization.lost_terminals {
+            // This archive also serves an interrupted setup of the same update.
+            store.archive_lost_terminal().map(|evidence| {
+                tracing::warn!(evidence = %evidence.display(),
+                    "A terminal was lost in the update; its checkpoint was preserved and other sessions were restored");
+            })
+        } else if finalization.interrupted_setups {
             store.archive_interrupted_setup().map(|evidence| {
                 tracing::warn!(evidence = %evidence.display(),
-                    "An interrupted worktree setup or a lost terminal requires explicit review; its checkpoint was preserved and other sessions were restored");
+                    "Interrupted worktree setup requires explicit review; its checkpoint was preserved and other sessions were restored");
             })
         } else {
             store.remove()
@@ -2011,6 +2018,7 @@ pub(in crate::host) fn stage_installed_carried_terminals(
         finalization: Some(RestoreFinalization {
             store,
             interrupted_setups: false,
+            lost_terminals: false,
             restoring_digest: None,
         }),
     }))
@@ -2614,8 +2622,8 @@ pub(super) fn restore_upgrade_checkpoint(
         unattached: unattached.iter().map(|chat| chat.summary.id).collect(),
         finalization: Some(RestoreFinalization {
             store,
-            // A lost terminal's checkpoint is evidence worth keeping too.
-            interrupted_setups: interrupted_setups || lost_terminals,
+            interrupted_setups,
+            lost_terminals,
             #[cfg(target_os = "macos")]
             restoring_digest: Some(restoring_digest),
         }),

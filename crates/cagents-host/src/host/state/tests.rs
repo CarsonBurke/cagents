@@ -2895,6 +2895,7 @@ fn a_carried_terminal_that_certainly_ended_does_not_stop_startup() {
                 host_incarnation: old.host_incarnation.clone(),
             },
         };
+        let id = source.id;
         if let Some((holder, root)) = processes {
             Record {
                 version: 4,
@@ -2902,7 +2903,7 @@ fn a_carried_terminal_that_certainly_ended_does_not_stop_startup() {
                 kind: Kind::Terminal,
                 application: crate::instance::APPLICATION_ID.into(),
                 boot: crate::daemon::read_boot_id().unwrap(),
-                terminal: source.id,
+                terminal: id,
                 holder: holder.clone(),
                 root: root.clone(),
             }
@@ -2929,21 +2930,19 @@ fn a_carried_terminal_that_certainly_ended_does_not_stop_startup() {
         ));
         let restored = restore_upgrade_from(&host, store, &empty_proc, Some(&holders));
         assert!(host.lock().unwrap().terminals.is_empty(), "{case}");
-        let kept = Store::open(directory.path()).unwrap().load().unwrap();
-        let archives = fs::read_dir(directory.path())
+        let store = Store::open(directory.path()).unwrap();
+        let kept = store.load().unwrap();
+        // What the next start saves conversation IDs from.
+        let archived: Vec<_> = store
+            .abandoned_checkpoints()
             .unwrap()
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("daemon-upgrade.interrupted-setup.")
-            })
-            .count();
+            .flat_map(|saved| saved.unwrap().carried)
+            .map(|carried| carried.source.id)
+            .collect();
         if ended {
             assert_eq!(restored, Ok(Vec::new()), "{case}");
             assert!(kept.is_none(), "{case}");
-            assert_eq!(archives, 1, "{case}: the evidence is kept");
+            assert_eq!(archived, [id], "{case}: the evidence is kept");
         } else {
             let refusal = restored.unwrap_err();
             assert!(
@@ -2951,7 +2950,7 @@ fn a_carried_terminal_that_certainly_ended_does_not_stop_startup() {
                 "{case}: {refusal}"
             );
             assert_eq!(kept.unwrap().phase, Phase::Ready, "{case}");
-            assert_eq!(archives, 0, "{case}");
+            assert!(archived.is_empty(), "{case}");
         }
     }
 }

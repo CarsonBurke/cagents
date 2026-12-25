@@ -3936,16 +3936,22 @@ fn daemon_upgrade_retention_expires_only_unreferenced_captures() {
         0
     );
 
-    // A deliberately interrupted archive remains the only copy of some panes.
-    let interrupted = files.checkpoint.with_file_name(format!(
-        "daemon-upgrade.interrupted-setup.{}.json",
-        uuid::Uuid::new_v4()
-    ));
-    fs::rename(&files.checkpoint, &interrupted).unwrap();
-    assert_eq!(
-        retention::collect_at(&files.checkpoint, serving, expired).unwrap(),
-        0
-    );
+    // An archive of an update that didn't finish remains the only copy of some
+    // panes.
+    let mut interrupted = files.checkpoint.clone();
+    for kind in ["interrupted-setup", "lost-terminal"] {
+        let archive = files.checkpoint.with_file_name(format!(
+            "daemon-upgrade.{kind}.{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        fs::rename(&interrupted, &archive).unwrap();
+        interrupted = archive;
+        assert_eq!(
+            retention::collect_at(&files.checkpoint, serving, expired).unwrap(),
+            0,
+            "{kind}"
+        );
+    }
 
     // A Ready publication continues to require the exact original capture.
     let ready = files

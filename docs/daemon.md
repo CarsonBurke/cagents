@@ -661,9 +661,10 @@ example after a reboot), when only the log names it for manual recovery from
 provider storage. A carried terminal that ended before its new daemon adopted
 it, because the computer restarted or because its holder and its program are
 both recorded as gone, is not run again: startup goes on without it, archives
-the checkpoint beside the others, and its card recovers from its saved record.
-Failures that concern the checkpoint itself still stop startup and keep it
-replayable.
+the checkpoint as `daemon-upgrade.lost-terminal.<id>.json`, and its card
+recovers from its saved record. Conversation IDs that only that archive holds
+are saved from it, as from an abandoned update's. Failures that concern the
+checkpoint itself still stop startup and keep it replayable.
 
 An interrupted checkpoint is never blindly replayed. Opening cagents then says
 that an update was interrupted, and its **Open cagents** button starts without
