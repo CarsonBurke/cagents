@@ -254,8 +254,13 @@ impl Acp {
                 let mut step = Step::default();
                 // Antigravity takes bypass only as a switch of its process:
                 // crossing it starts the conversation again in a new one,
-                // once the running one is idle.
-                if (mode == BYPASS) != self.bypass {
+                // once the running one is idle. Muse has it as a mode.
+                let own_bypass = self
+                    .profile
+                    .modes
+                    .iter()
+                    .any(|(_, meaning)| *meaning == BYPASS);
+                if !own_bypass && (mode == BYPASS) != self.bypass {
                     if !self.restarts() {
                         return Err(if self.bypass {
                             format!(
