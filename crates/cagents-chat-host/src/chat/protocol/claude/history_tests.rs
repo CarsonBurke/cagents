@@ -918,6 +918,34 @@ fn long_conversation() -> Fixture {
     })
 }
 
+/// What `adapter` says once an earlier page is no longer on its way.
+fn arrived(adapter: &mut dyn Adapter) -> Step {
+    crate::test_timing::wait_for("the rest of the transcript", || {
+        adapter
+            .refresh_metadata()
+            .filter(|step| step.events.contains(&Event::HistoryLoading(false)))
+    })
+}
+
+/// The earlier page `adapter` hands over, once it has read what it needs.
+fn earlier(adapter: &mut dyn Adapter) -> Result<Step, String> {
+    let asked = adapter.command(Command::LoadEarlier)?;
+    if !asked.events.contains(&Event::HistoryLoading(true)) {
+        return Ok(asked);
+    }
+    assert_eq!(asked.events.len(), 1, "it only says that it is loading");
+    let mut read = arrived(adapter);
+    read.events
+        .retain(|event| *event != Event::HistoryLoading(false));
+    match read.events.pop() {
+        Some(Event::HistoryError(error)) => Err(error),
+        last => {
+            read.events.extend(last);
+            Ok(read)
+        }
+    }
+}
+
 /// The rows of each page a reader hands over, from the newest to the oldest,
 /// and everything else it says about the conversation.
 fn read_to_the_start(adapter: &mut dyn Adapter) -> (Vec<Vec<Item>>, Vec<Event>) {
@@ -942,7 +970,7 @@ fn read_to_the_start(adapter: &mut dyn Adapter) -> (Vec<Vec<Item>>, Vec<Event>) 
         if !more.expect("each step hands over a page") {
             return (pages, about);
         }
-        step = adapter.command(Command::LoadEarlier).unwrap();
+        step = earlier(adapter).unwrap();
     }
 }
 
@@ -1054,11 +1082,38 @@ fn a_page_nobody_asked_for_never_reads_the_rest_of_a_conversation() {
     assert!(pages.len() < expected.len());
     assert!(page.fill_earlier().unwrap().is_none());
     // Someone pages back, and it goes on from there.
-    pages.push(rows(page.command(Command::LoadEarlier).unwrap()));
+    pages.push(rows(earlier(page.as_mut()).unwrap()));
     assert_eq!(pages, expected[..pages.len()]);
     // From then on a page is only a page.
     pages.push(rows(page.fill_earlier().unwrap().unwrap()));
     assert_eq!(pages, expected[..pages.len()]);
+}
+
+#[test]
+fn a_page_on_its_way_is_not_read_twice() {
+    let fixture = long_conversation();
+    let mut page = opened_from_its_end(&fixture);
+    page.initialize().unwrap();
+    while page.fill_earlier().unwrap().is_some() {}
+    let asked = page.command(Command::LoadEarlier).unwrap();
+    assert_eq!(asked.events, [Event::HistoryLoading(true)]);
+    assert!(page.metadata_wake().is_some());
+    // Asked again before it has come.
+    assert!(
+        page.command(Command::LoadEarlier)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+    assert!(page.fill_earlier().unwrap().is_none());
+    let read = arrived(page.as_mut());
+    let pages = read
+        .events
+        .iter()
+        .filter(|event| matches!(event, Event::History { .. }))
+        .count();
+    assert_eq!(pages, 1);
+    assert_eq!(read.events.last(), Some(&Event::HistoryLoading(false)));
 }
 
 #[test]
@@ -1075,11 +1130,11 @@ fn a_rest_that_cannot_be_read_is_asked_for_again() {
         .open(&fixture.path)
         .unwrap();
     file.set_len(fixture.bytes.len() as u64 / 2).unwrap();
-    page.command(Command::LoadEarlier).unwrap_err();
+    earlier(page.as_mut()).unwrap_err();
     std::fs::write(&fixture.path, &fixture.bytes).unwrap();
     let mut pages = Vec::new();
     loop {
-        let step = page.command(Command::LoadEarlier).unwrap();
+        let step = earlier(page.as_mut()).unwrap();
         let Some((items, has_earlier)) = step.events.into_iter().find_map(|event| match event {
             Event::History {
                 items, has_earlier, ..

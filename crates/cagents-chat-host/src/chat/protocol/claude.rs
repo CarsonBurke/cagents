@@ -1711,6 +1711,7 @@ struct Claude {
     context_result_window: Option<u64>,
     context_usage_stale: bool,
     history: Option<History>,
+    history_rest: history_rest::HistoryRest,
     /// Why a resumed conversation's saved history could not be read. The
     /// provider still resumes it; the transcript says what is missing.
     history_error: Option<String>,

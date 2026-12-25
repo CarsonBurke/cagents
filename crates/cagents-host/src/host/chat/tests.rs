@@ -2784,14 +2784,19 @@ fn missing_claude_directory_restores_a_hosted_history_reader_without_authority()
     handle.close().unwrap();
 }
 
-/// A saved Claude conversation too long to read at once opens on its newest
-/// messages, and paging back reads all of it.
-#[test]
-fn a_long_saved_claude_conversation_opens_from_its_end_and_pages_to_its_start() {
+/// All to one question, so its plan stays the one in hand.
+const LONG_ANSWERS: usize = 300;
+
+/// A saved Claude conversation too long to read at once, which wrote its plan
+/// before its first answer, and `last` after its newest answer.
+fn long_saved_claude(last: Option<Value>) -> (tempfile::TempDir, SharedHost, Session) {
     use std::io::Write as _;
 
-    const TURNS: usize = 300;
-    let (root, host, mut saved) = upgrade_fixture();
+    let (root, host, saved) = upgrade_fixture();
+    let registry =
+        crate::host::model::Registry::at(&root.path().join("long-chat-model.sqlite")).unwrap();
+    host.services()
+        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
     let cwd = root.path().join("deleted-project");
     let config = root.path().join("claude-config");
     let project: String = cwd
@@ -2800,23 +2805,51 @@ fn a_long_saved_claude_conversation_opens_from_its_end_and_pages_to_its_start() 
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let id = "12345678-1234-4234-8234-123456789abc";
+    let mut session = saved.source;
+    let id = session.launch.session_id.clone().unwrap();
     let transcript = config
         .join("projects")
         .join(project)
         .join(format!("{id}.jsonl"));
     std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     let mut file = std::io::BufWriter::new(std::fs::File::create(&transcript).unwrap());
+    let mut parent = None;
+    let mut write = |uuid: String, mut record: Value| {
+        record["uuid"] = json!(uuid);
+        record["parentUuid"] = json!(parent.replace(uuid));
+        record["sessionId"] = json!(id);
+        writeln!(file, "{record}").unwrap();
+    };
     // What a tool kept beside its result makes a transcript long, not its rows.
     let kept = "x".repeat(24 * 1024);
-    for turn in 0..TURNS {
-        let parent = (turn > 0).then(|| format!("answer-{}", turn - 1));
-        let ask = serde_json::json!({"type":"user","uuid":format!("ask-{turn}"),"parentUuid":parent,
-            "sessionId":id,"message":{"role":"user","content":format!("Question {turn}")}});
-        let answer = serde_json::json!({"type":"assistant","uuid":format!("answer-{turn}"),
-            "parentUuid":format!("ask-{turn}"),"sessionId":id,"kept":[&kept, &kept, &kept],
-            "message":{"role":"assistant","content":[{"type":"text","text":format!("Answer {turn}")}]}});
-        writeln!(file, "{ask}\n{answer}").unwrap();
+    write(
+        "ask".into(),
+        json!({"type":"user","message":{"role":"user","content":"Question"}}),
+    );
+    write(
+        "plan".into(),
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"todo","name":"TodoWrite","input":{"todos":[
+                {"content":"Land the fix","status":"in_progress"}
+            ]}},
+            {"type":"tool_use","id":"build","name":"Bash","input":{"command":"make"}}
+        ]}}),
+    );
+    write(
+        "planned".into(),
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"todo","content":"Todos have been modified successfully."}
+        ]}}),
+    );
+    for turn in 0..LONG_ANSWERS {
+        write(
+            format!("answer-{turn}"),
+            json!({"type":"assistant","kept":[&kept, &kept, &kept],
+                "message":{"role":"assistant","content":[{"type":"text","text":format!("Answer {turn}")}]}}),
+        );
+    }
+    if let Some(last) = last {
+        write("last".into(), last);
     }
     drop(file);
     let length = std::fs::metadata(&transcript).unwrap().len();
@@ -2826,53 +2859,86 @@ fn a_long_saved_claude_conversation_opens_from_its_end_and_pages_to_its_start() 
             .is_some(),
         "{length} bytes are read at once"
     );
-    saved.launch.provider = Provider::Claude;
-    saved.launch.recipe.program = "claude".into();
-    saved.launch.recipe.working_directory = cwd;
-    saved.launch.recipe.environment = BTreeMap::from([(
+    session.launch.provider = Provider::Claude;
+    session.launch.recipe.program = "claude".into();
+    session.launch.recipe.working_directory = cwd;
+    session.launch.recipe.environment = BTreeMap::from([(
         "CLAUDE_CONFIG_DIR".into(),
         config.to_string_lossy().into_owned(),
     )]);
-    saved.source.launch = saved.launch.clone();
-    saved.source.proof = None;
-    start(
-        &host,
-        1,
-        saved.source.clone(),
-        None,
-        false,
-        None,
-        Default::default(),
-    )
-    .unwrap();
-    let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&saved.source.id]
+    session.proof = None;
+    (root, host, session)
+}
+
+/// Opens `session` as the Resume picker does.
+fn open_long_saved(host: &SharedHost, session: Session) -> (Handle, chat::Snapshot) {
+    let id = session.id;
+    let response = super::capacity::open_saved_history(host, 1, session).unwrap();
+    assert!(matches!(response, ServerResponse::ChatAttached { .. }));
+    let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&id]
         .handle()
         .clone();
     handle.set_visible(true);
     let opened = crate::test_timing::wait_for("the saved reader to apply its frame", || {
         handle.snapshot(None).filter(|snapshot| snapshot.exited)
     });
+    (handle, opened)
+}
+
+/// A saved Claude conversation too long to read at once opens on its newest
+/// messages, and paging back reads all of it.
+#[test]
+fn a_long_saved_claude_conversation_opens_from_its_end_and_pages_to_its_start() {
+    let (_root, host, session) = long_saved_claude(None);
+    let (handle, opened) = open_long_saved(&host, session);
     let last = opened.items.last().unwrap();
     assert!(
-        matches!(&last.content, chat::ItemContent::Text { text, .. } if text == &format!("Answer {}", TURNS - 1)),
+        matches!(&last.content, chat::ItemContent::Text { text, .. } if text == &format!("Answer {}", LONG_ANSWERS - 1)),
         "{last:?}"
     );
     assert!(opened.has_earlier);
+    assert!(
+        opened.plan.is_empty(),
+        "the plan is only in what was not read yet: {:?}",
+        opened.plan
+    );
     let first = |snapshot: &chat::Snapshot| {
         snapshot.items.first().is_some_and(|item| {
-            matches!(&item.content, chat::ItemContent::Text { text, .. } if text == "Question 0")
+            matches!(&item.content, chat::ItemContent::Text { text, .. } if text == "Question")
         })
     };
+    let error = opened.error.clone();
     let mut snapshot = opened;
-    for _ in 0..TURNS {
+    for _ in 0..LONG_ANSWERS {
         if first(&snapshot) {
             break;
         }
         handle.command(chat::Command::LoadEarlier).unwrap();
-        snapshot = handle.snapshot(None).unwrap();
+        snapshot = crate::test_timing::wait_for("the earlier page", || {
+            handle
+                .snapshot(None)
+                .filter(|snapshot| !snapshot.history_loading)
+        });
+        assert_eq!(snapshot.error, error);
     }
     assert!(first(&snapshot), "{:?}", snapshot.items.first());
     assert!(!snapshot.has_earlier);
+    assert_eq!(snapshot.plan.len(), 1);
+    handle.close().unwrap();
+}
+
+/// Its newest message answers a call from its start, so no end of it is
+/// enough to show that message.
+#[test]
+fn a_long_saved_claude_conversation_whose_end_needs_its_start_is_read_whole() {
+    let (_root, host, session) = long_saved_claude(Some(
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"build","content":"Built"}
+        ]}}),
+    ));
+    let (handle, opened) = open_long_saved(&host, session);
+    assert!(opened.has_earlier);
+    assert_eq!(opened.plan.len(), 1);
     handle.close().unwrap();
 }
 
