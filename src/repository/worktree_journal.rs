@@ -165,7 +165,7 @@ fn missing_registration_at(common_dir: &Path, destination: &Path) -> Option<Remo
 /// worktree had checked out; Git refuses checking a branch out twice, so its
 /// worktree cannot be live elsewhere on that branch. A worktree removed any
 /// other way is found gone once it is asked for again; see
-/// `release_vanished_worktree_creations`.
+/// `RepositoryService::replaced_worktree_creations`.
 ///
 /// Every matching creation is attempted; the failures are returned.
 pub fn release_deleted_worktree_creations<S: WorktreeOperationStore>(
@@ -173,7 +173,8 @@ pub fn release_deleted_worktree_creations<S: WorktreeOperationStore>(
     removed: &RemovedWorktree,
 ) -> Result<(), Vec<S::Error>> {
     let mut failures = Vec::new();
-    let creations = applied_worktree_creations(store, removed).map_err(|error| vec![error])?;
+    let creations = applied_worktree_creations(store, |journal| journal.created(removed))
+        .map_err(|error| vec![error])?;
     for operation in creations {
         if let Err(error) = store.release_worktree_creation(operation.id) {
             failures.push(error);
@@ -186,42 +187,9 @@ pub fn release_deleted_worktree_creations<S: WorktreeOperationStore>(
     }
 }
 
-/// Releases the identities of applied creations at the destination of
-/// `request` whose worktree is gone: no folder is there, and Git keeps no
-/// record of it at any path. An agent, another window or the daemon removes a
-/// worktree without telling this journal, and asking for it again is what says
-/// that it may be made again. A replay of the request that made it says
-/// nothing of the kind, so that one's own creation is kept.
-fn release_vanished_worktree_creations<S: WorktreeOperationStore>(
-    store: &S,
-    request: &CreateWorktreeRequest,
-) -> Result<(), S::Error> {
-    let destination = request.destination.as_path();
-    let gone = |path: &Path| matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound);
-    if !gone(destination) {
-        return Ok(());
-    }
-    for operation in store.journaled_worktree_operations()? {
-        if operation.status != PendingOperationStatus::Applied
-            || operation.id == request.operation_id
-        {
-            continue;
-        }
-        let vanished = WorktreeJournal::deserialize(&operation.payload).is_ok_and(|journal| {
-            journal.request.destination == destination
-                && journal.admin_dir.as_deref().is_none_or(gone)
-                && missing_registration_at(&journal.common_dir, destination).is_none()
-        });
-        if vanished {
-            store.release_worktree_creation(operation.id)?;
-        }
-    }
-    Ok(())
-}
-
 fn applied_worktree_creations<S: WorktreeOperationStore>(
     store: &S,
-    removed: &RemovedWorktree,
+    wanted: impl Fn(&WorktreeJournal) -> bool,
 ) -> Result<Vec<PendingOperation>, S::Error> {
     Ok(store
         .journaled_worktree_operations()?
@@ -229,7 +197,7 @@ fn applied_worktree_creations<S: WorktreeOperationStore>(
         .filter(|operation| {
             operation.status == PendingOperationStatus::Applied
                 && WorktreeJournal::deserialize(&operation.payload)
-                    .is_ok_and(|journal| journal.created(removed))
+                    .is_ok_and(|journal| wanted(&journal))
         })
         .collect())
 }
@@ -748,22 +716,13 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             created_at_unix_ms: created_at,
             updated_at_unix_ms: created_at,
         };
-        if let Err(error) = release_vanished_worktree_creations(store, &journal.request) {
-            // Admission still refuses whatever this left held.
-            tracing::warn!(%error, "could not release the creations of removed worktrees");
-        }
-        // Recreating a missing worktree takes over its identity only once
-        // the replacement operation can be recorded.
-        let admission = if journal.request.replaces_missing
-            && let Some(removed) =
-                missing_registration_at(&journal.common_dir, &journal.request.destination)
-        {
-            applied_worktree_creations(store, &removed).and_then(|creations| {
+        // What this creation replaces is let go only once this one can be
+        // recorded.
+        let admission = self
+            .replaced_worktree_creations(store, &journal, cancellation)
+            .and_then(|creations| {
                 store.begin_operation_replacing_worktree_creations(&operation, &creations)
-            })
-        } else {
-            store.begin_operation(&operation)
-        };
+            });
         if let Err(error) = admission {
             emit(WorktreeProgressStage::Finished);
             let state = if error.to_string().contains("lease is occupied") {
@@ -1144,6 +1103,61 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         let report = finish_worktree_journal(store, &journal, &payload, created_at, &emit);
         self.guard_created_pr_checkout_report(&journal, report)
+    }
+
+    /// The applied creations that `journal` replaces. Recreating a missing
+    /// worktree takes over the one that made it. Any other creation follows
+    /// those of the same worktree that is gone: an agent, another window or
+    /// the daemon removes one without telling this store, and asking for it
+    /// again says that it may be made again. A replay of the request that made
+    /// it says nothing of the kind, and the store never replaces an operation
+    /// with itself.
+    fn replaced_worktree_creations<S: WorktreeOperationStore>(
+        &self,
+        store: &S,
+        journal: &WorktreeJournal,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<PendingOperation>, S::Error> {
+        let missing = if journal.request.replaces_missing {
+            missing_registration_at(&journal.common_dir, &journal.request.destination)
+        } else {
+            None
+        };
+        let identity = journal_identity(&journal.common_dir, &journal.request);
+        applied_worktree_creations(store, |prior| {
+            missing
+                .as_ref()
+                .is_some_and(|missing| prior.created(missing))
+                || (journal_identity(&prior.common_dir, &prior.request) == identity
+                    && self.created_worktree_is_gone(prior, cancellation))
+        })
+    }
+
+    /// Whether what `journal` made is neither in its folder nor registered with
+    /// Git at any path. Without the administrative directory, which follows a
+    /// worktree that is moved, only Git's list can tell. Whatever can't be
+    /// read counts as still there.
+    fn created_worktree_is_gone(
+        &self,
+        journal: &WorktreeJournal,
+        cancellation: &CancellationToken,
+    ) -> bool {
+        let gone = |path: &Path| matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound);
+        let request = &journal.request;
+        if !gone(&request.destination) {
+            return false;
+        }
+        if let Some(admin_dir) = &journal.admin_dir {
+            return gone(admin_dir);
+        }
+        let branch = request.branch.full_ref();
+        self.list_worktrees(&request.repository, cancellation)
+            .is_ok_and(|listed| {
+                listed.iter().all(|worktree| {
+                    worktree.path != request.destination
+                        && worktree.branch.as_deref() != Some(branch.as_str())
+                })
+            })
     }
 
     pub(super) fn prepare_worktree_journal(

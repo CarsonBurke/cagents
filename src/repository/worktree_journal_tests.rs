@@ -437,6 +437,79 @@ fn a_worktree_removed_elsewhere_can_be_created_again() {
     assert!(!fixture.holds(first.operation_id));
 }
 
+/// What is gone is let go only together with recording what replaces it.
+#[test]
+fn a_creation_that_cannot_be_recorded_releases_nothing() {
+    let mut fixture = Fixture::new();
+    fixture.resolve(fixture.input("foo"));
+    let first = fixture.run(&CancellationToken::new());
+    assert_eq!(first.state, WorktreeOperationState::Created, "{first:?}");
+    let destination = fixture.request.destination.clone();
+    fixture.git(&["worktree", "remove", destination.to_str().unwrap()]);
+
+    fixture.resolve(fixture.input("bar"));
+    fixture.prepare();
+    let taken = fixture.request.operation_id;
+    fixture.resolve(fixture.input("foo"));
+    fixture.request.operation_id = taken;
+    let rejected = fixture.run(&CancellationToken::new());
+    assert_eq!(
+        rejected.state,
+        WorktreeOperationState::JournalWriteFailed,
+        "{rejected:?}"
+    );
+    assert!(fixture.holds(first.operation_id));
+}
+
+/// A creation journaled before administrative directories were recorded is
+/// gone only once Git lists its branch and its folder nowhere.
+#[test]
+fn a_moved_worktree_without_its_admin_dir_keeps_its_creation() {
+    let mut fixture = Fixture::new();
+    fixture.resolve(fixture.input("foo"));
+    let first = fixture.run(&CancellationToken::new());
+    assert_eq!(first.state, WorktreeOperationState::Created, "{first:?}");
+    let recorded = fixture
+        .store
+        .journaled_worktree_operation(first.operation_id)
+        .unwrap()
+        .unwrap();
+    let mut journal = fixture.journal(first.operation_id);
+    journal.admin_dir = None;
+    fixture
+        .store
+        .update_operation(
+            first.operation_id,
+            &recorded.payload,
+            &serde_json::to_value(&journal).unwrap(),
+            PendingOperationStatus::Applied,
+        )
+        .unwrap();
+    let destination = fixture.request.destination.clone();
+    let moved = destination.with_file_name("moved");
+    fixture.git(&[
+        "worktree",
+        "move",
+        destination.to_str().unwrap(),
+        moved.to_str().unwrap(),
+    ]);
+
+    fixture.request.operation_id = OperationId::new();
+    let refused = fixture.run(&CancellationToken::new());
+    assert_eq!(
+        refused.state,
+        WorktreeOperationState::LeaseConflict,
+        "{refused:?}"
+    );
+    assert!(fixture.holds(first.operation_id));
+
+    fixture.git(&["worktree", "remove", moved.to_str().unwrap()]);
+    fixture.resolve(fixture.input("foo"));
+    let again = fixture.run(&CancellationToken::new());
+    assert_eq!(again.state, WorktreeOperationState::Created, "{again:?}");
+    assert!(!fixture.holds(first.operation_id));
+}
+
 /// A worktree whose folder was deleted without Git is still registered
 /// there, holding its branch. Recreating it in the same folder takes that
 /// registration over, while another folder for the branch still refuses.
