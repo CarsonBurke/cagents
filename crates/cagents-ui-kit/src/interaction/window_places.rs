@@ -359,6 +359,12 @@ fn may_move(event: &Event) -> bool {
     }
 }
 
+/// Whether another page may open by `event`. Its lists can have the names of
+/// those that were still to appear.
+fn may_lead_elsewhere(event: &Event) -> bool {
+    may_move(event) && !matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
+}
+
 impl<Message> Widget<Message, Theme, Renderer> for WindowPlaces<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -441,6 +447,8 @@ impl<Message> Widget<Message, Theme, Renderer> for WindowPlaces<'_, Message> {
                     self.owed.give_up();
                 }
             }
+        } else if may_lead_elsewhere(event) {
+            self.owed.give_up();
         } else if uses(event) {
             self.owed.release();
         }
@@ -755,6 +763,20 @@ mod tests {
         // Ended now, the next process still has the whole place.
         assert_eq!(window.told(), Some(200.0));
         assert_eq!(window.frames(50, None, &[]).to_bits(), 200.0_f32.to_bits());
+    }
+
+    #[test]
+    fn a_list_that_appears_once_the_person_went_elsewhere_is_left_alone() {
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        for (used, place) in [(wheel(), Some(200.0)), (press, None)] {
+            let mut window = Window::open(Places {
+                scrolled: Scrolled::from([("page".to_owned(), 200.0)]),
+                focused: None,
+            });
+            window.frames(1, None, &[used]);
+            let owed = window.owed.0.borrow();
+            assert_eq!(owed.lists.get("page").map(|list| list.offset), place);
+        }
     }
 
     #[test]
