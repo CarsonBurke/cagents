@@ -1492,9 +1492,15 @@ fn launch_ui(
     {
         return Ok(already_running_ui_output());
     }
-    let placed = follow_placement
-        .then(|| placed_device(slot.unwrap_or(instance::PRIMARY_WINDOW)))
-        .flatten();
+    let (placed, unread_placement) = if follow_placement {
+        match cagents::device::placement::reopens_on(slot.unwrap_or(instance::PRIMARY_WINDOW)) {
+            Ok(placed) => (placed, None),
+            // It opens on this computer, and says why.
+            Err(cause) => (None, Some(cause)),
+        }
+    } else {
+        (None, None)
+    };
     let device = placed
         .clone()
         .or_else(|| cagents::device::selected().map(|device| device.name.clone()));
@@ -1530,7 +1536,8 @@ fn launch_ui(
     // tries: should the window open, that screen's Try again just raises it.
     if device.is_some()
         && !caller_reports_startup_failure
-        && slot.is_some_and(instance::device_reconnect_showing)
+        && let Some(slot) = slot
+        && instance::raise_device_reconnect(slot).map_err(|error| AppError::new("launch", error))?
     {
         return Ok(already_running_ui_output());
     }
@@ -1555,6 +1562,9 @@ fn launch_ui(
         }
         if caller_reports_startup_failure {
             command.arg(instance::CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT);
+        }
+        if let Some(cause) = &unread_placement {
+            command.args([instance::UNREAD_PLACEMENT_ARGUMENT, cause]);
         }
 
         if let Some(slot) = slot {
@@ -1583,30 +1593,6 @@ fn launch_ui(
         data: json!({ "launched": true, "executable": executable }),
         human: "cagents-ui started".to_owned(),
     })
-}
-
-/// The saved device that window `slot` of this computer last switched to.
-/// A device no longer saved here, or that this version can't connect to,
-/// leaves the window on this computer.
-fn placed_device(slot: &str) -> Option<String> {
-    let device = cagents::device::placement::device(slot)
-        .inspect_err(|error| tracing::warn!(%error, "could not read which device a window shows"))
-        .ok()??;
-    match cagents::device::saved(&device) {
-        Ok(Some(_)) => Some(device),
-        Ok(None) => {
-            tracing::warn!(
-                device,
-                slot,
-                "the device a window showed is no longer saved"
-            );
-            None
-        }
-        Err(error) => {
-            tracing::warn!(device, slot, %error, "could not use the device a window showed");
-            None
-        }
-    }
 }
 
 /// The error a command reports when the selected device could not be

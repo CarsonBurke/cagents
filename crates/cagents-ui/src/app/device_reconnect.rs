@@ -72,6 +72,8 @@ pub enum ReconnectMessage {
     /// Copies a command the reason names.
     CopyCommand(String),
     Close,
+    /// A launch asked for this window, so the screen comes forward.
+    Raise(Option<String>),
 }
 
 #[derive(Debug)]
@@ -88,11 +90,47 @@ enum Phase {
     },
 }
 
+/// What makes this the screen for its window: launches find it, and another
+/// screen stays away. The listener goes first, since dropping it removes its
+/// socket's path, which would be the next screen's once the hold is free.
+struct Showing {
+    launches: Option<(
+        async_channel::Receiver<crate::instance::UiActivation>,
+        crate::instance::UiActivationListener,
+    )>,
+    _hold: crate::instance::OwnedLock,
+}
+
+impl Showing {
+    /// `None` when another screen already explains device window `slot`.
+    fn claim(slot: &str) -> std::io::Result<Option<Self>> {
+        let Some(hold) = crate::instance::hold_device_reconnect(slot)? else {
+            return Ok(None);
+        };
+        let (sender, activations) = async_channel::unbounded();
+        let launches = crate::instance::UiActivationListener::bind_device_reconnect(slot, sender)
+            .inspect_err(
+                |error| tracing::warn!(%error, "launches cannot raise the reconnect screen"),
+            )
+            .ok()
+            .map(|listener| (activations, listener));
+        Ok(Some(Self {
+            launches,
+            _hold: hold,
+        }))
+    }
+}
+
 struct Reconnect {
     core: Core,
     request: Request,
     phase: Phase,
+    /// Held until the screen leaves.
+    showing: Option<Showing>,
     opening_here: bool,
+    /// The device couldn't be reached, or didn't answer. Anything else, a
+    /// fault on this computer included, isn't told as a lost connection.
+    unreached: bool,
     /// The network didn't get to the device, so it may only be asleep.
     away: bool,
     /// How often the window was tried since the device was last away. A press
@@ -117,6 +155,7 @@ impl Reconnect {
         reachability: Option<Reachability>,
     ) -> Task<ReconnectMessage> {
         self.phase = Phase::Checking;
+        self.unreached = reachability.is_some();
         let asleep = crate::device::may_be_asleep(reachability, &reason);
         if asleep {
             self.woken = 0;
@@ -199,11 +238,30 @@ impl Reconnect {
 
     fn failed_title(&self) -> String {
         let device = &self.request.device;
-        if self.retries == 0 {
-            format!("Couldn't reconnect to {device}")
+        // A device that needs an update was reached, but can't be used.
+        let what = if self.unreached || matches!(self.phase, Phase::Needs { .. }) {
+            format!("reconnect to {device}")
         } else {
-            format!("Still couldn't reconnect to {device}")
+            format!("open {device}'s window")
+        };
+        if self.retries == 0 {
+            format!("Couldn't {what}")
+        } else {
+            format!("Still couldn't {what}")
         }
+    }
+
+    /// Ends the screen. A launch from here on opens the window itself rather
+    /// than raise a screen that is going: this process stays until what it was
+    /// waiting for, such as a device that doesn't answer, is over.
+    fn leave(&mut self) -> Task<ReconnectMessage> {
+        if let Some(showing) = self.showing.take()
+            && let Some((activations, _)) = &showing.launches
+        {
+            // Refuses a launch that is already asking.
+            activations.close();
+        }
+        iced::exit()
     }
 
     /// When the last attempt was made, once the person has tried again.
@@ -260,11 +318,11 @@ fn open_here(device: &str, slot: &str) -> Result<(), String> {
 
 impl cosmic::Application for Reconnect {
     type Executor = cosmic::executor::Default;
-    type Flags = Request;
+    type Flags = (Request, Option<Showing>);
     type Message = ReconnectMessage;
     const APP_ID: &'static str = "dev.cagents.Cagents.DeviceReconnect";
 
-    fn init(core: Core, request: Request) -> (Self, Task<ReconnectMessage>) {
+    fn init(core: Core, (request, showing): Self::Flags) -> (Self, Task<ReconnectMessage>) {
         // The spinner is all that moves here; let it turn at full rate.
         crate::ui_controls::animate_activity(true);
         let reason = request.reason.clone();
@@ -273,7 +331,9 @@ impl cosmic::Application for Reconnect {
             core,
             request,
             phase: Phase::Checking,
+            showing,
             opening_here: false,
+            unreached: false,
             away: false,
             woken: 0,
             wait: 0,
@@ -298,6 +358,18 @@ impl cosmic::Application for Reconnect {
         Some(ReconnectMessage::Close)
     }
 
+    fn subscription(&self) -> Subscription<ReconnectMessage> {
+        let launches = self.showing.as_ref().and_then(|it| it.launches.as_ref());
+        match launches {
+            Some((activations, _)) => Subscription::run_with(
+                UiActivationSource(activations.clone()),
+                ui_activation_stream,
+            )
+            .map(|activation| ReconnectMessage::Raise(activation.token)),
+            None => Subscription::none(),
+        }
+    }
+
     fn update(&mut self, message: ReconnectMessage) -> Task<ReconnectMessage> {
         match message {
             ReconnectMessage::Diagnosed(failure) => {
@@ -318,7 +390,7 @@ impl cosmic::Application for Reconnect {
                 // One that is only opening can still fail, and leaves this
                 // screen to say so.
                 if std::mem::replace(&mut self.seen_open, true) {
-                    return iced::exit();
+                    return self.leave();
                 }
                 self.look_later()
             }
@@ -345,7 +417,7 @@ impl cosmic::Application for Reconnect {
                 self.last_retry = Some(std::time::SystemTime::now());
                 self.connect()
             }
-            ReconnectMessage::Connected(Ok(())) => iced::exit(),
+            ReconnectMessage::Connected(Ok(())) => self.leave(),
             ReconnectMessage::Connected(Err((reason, reachability))) => {
                 self.diagnose(reason, reachability)
             }
@@ -419,13 +491,24 @@ impl cosmic::Application for Reconnect {
             ReconnectMessage::CopyCommand(command) => {
                 iced::clipboard::write(command).map(cosmic::Action::App)
             }
-            ReconnectMessage::Close => iced::exit(),
+            ReconnectMessage::Close => self.leave(),
+            ReconnectMessage::Raise(token) => {
+                self.core
+                    .main_window_id()
+                    .map_or_else(Task::none, |window| {
+                        window_lifecycle::raise_window(
+                            window,
+                            cosmic::app::cosmic::windowing_system(),
+                            token,
+                        )
+                    })
+            }
             ReconnectMessage::OpenedHere(result) => {
                 if !std::mem::take(&mut self.opening_here) {
                     return Task::none();
                 }
                 match result {
-                    Ok(()) => iced::exit(),
+                    Ok(()) => self.leave(),
                     Err(error) => {
                         self.notice = Some(error);
                         Task::none()
@@ -455,7 +538,12 @@ impl cosmic::Application for Reconnect {
             Phase::Checking => {
                 rows.push(waiting(format!("Checking {device}…")));
                 rows.push(
-                    design::body(format!("This window couldn't reconnect to {device}.")).into(),
+                    design::body(if self.unreached {
+                        format!("This window couldn't reconnect to {device}.")
+                    } else {
+                        format!("{device}'s window couldn't open.")
+                    })
+                    .into(),
                 );
             }
             Phase::Connecting => {
@@ -577,12 +665,12 @@ pub fn run_device_reconnect(request: Request) -> Result<(), Box<dyn std::error::
     request.validate()?;
     // One screen per window: another start that failed the same way leaves
     // this one to explain it.
-    let Some(_showing) = crate::instance::hold_device_reconnect(&request.slot)? else {
+    let Some(showing) = Showing::claim(&request.slot)? else {
         return Ok(());
     };
     type Shell = Cosmic<Reconnect>;
     cosmic::icon_theme::set_default(cosmic::config::icon_theme());
-    let request = std::cell::RefCell::new(Some(request));
+    let flags = std::cell::RefCell::new(Some((request, Some(showing))));
     iced::daemon(
         move || {
             let (window, open) = window::open(window::Settings {
@@ -603,7 +691,7 @@ pub fn run_device_reconnect(request: Request) -> Result<(), Box<dyn std::error::
             core.set_main_window_id(Some(window));
             let (shell, task) = Shell::init((
                 core,
-                request
+                flags
                     .borrow_mut()
                     .take()
                     .expect("reconnect screen initialized once"),
@@ -639,7 +727,9 @@ mod tests {
                 reachability: None,
             },
             phase,
+            showing: None,
             opening_here: false,
+            unreached: false,
             away: false,
             woken: 0,
             wait: 0,
@@ -654,13 +744,14 @@ mod tests {
     fn its_spinner_turns_at_full_rate() {
         assert!(!crate::ui_controls::activity_animates());
         let request = screen(Phase::Checking).request;
-        let _ = <Reconnect as cosmic::Application>::init(Core::default(), request);
+        let _ = <Reconnect as cosmic::Application>::init(Core::default(), (request, None));
         assert!(crate::ui_controls::activity_animates());
     }
 
     #[test]
     fn a_device_that_cannot_be_reached_offers_another_try() {
         let mut screen = screen(Phase::Checking);
+        drop(screen.diagnose("refused".into(), Some(Reachability::Unreachable)));
         // Checking an unreachable device takes its SSH timeouts; this
         // computer's window stays a choice meanwhile.
         assert!(!screen.committed());
@@ -677,7 +768,10 @@ mod tests {
         // A second press while connecting starts nothing more.
         let _ = screen.update(ReconnectMessage::Retry);
         assert!(matches!(screen.phase, Phase::Connecting));
-        let _ = screen.update(ReconnectMessage::Connected(Err(("refused".into(), None))));
+        let _ = screen.update(ReconnectMessage::Connected(Err((
+            "refused".into(),
+            Some(Reachability::Unreachable),
+        ))));
         assert!(matches!(screen.phase, Phase::Checking));
         // A device that refuses at once still shows the attempt was made.
         let _ = screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(
@@ -698,6 +792,87 @@ mod tests {
                 .tried_again()
                 .is_some_and(|tried| tried.starts_with("Tried again 2 times"))
         );
+    }
+
+    #[test]
+    fn a_fault_on_this_computer_is_not_told_as_a_lost_connection() {
+        let mut screen = screen(Phase::Checking);
+        let fault = "could not open the saved window: disk I/O error";
+        for title in [
+            "Couldn't open build-host's window",
+            "Still couldn't open build-host's window",
+        ] {
+            drop(screen.diagnose(fault.into(), None));
+            drop(
+                screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(
+                    fault.into(),
+                ))),
+            );
+            assert_eq!(screen.failed_title(), title);
+            assert!(!screen.away, "waiting for the device wouldn't help");
+            drop(screen.update(ReconnectMessage::Retry));
+        }
+        // The next try can fail for another reason.
+        drop(screen.update(ReconnectMessage::Connected(Err((
+            "No route to host".into(),
+            Some(Reachability::Unreachable),
+        )))));
+        assert_eq!(
+            screen.failed_title(),
+            "Still couldn't reconnect to build-host"
+        );
+    }
+
+    /// Closing doesn't end an attempt that is still under way, which keeps the
+    /// screen's process, so the process must not pass for the screen. Runs in
+    /// a process of its own, whose runtime directory no other window uses.
+    #[test]
+    fn a_launch_opens_the_window_once_its_screen_is_closed_while_connecting() {
+        const ROOT: &str = "CAGENTS_TEST_RECONNECT_ROOT";
+        if std::env::var_os(ROOT).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::device_reconnect::tests::a_launch_opens_the_window_once_its_screen_is_closed_while_connecting",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(ROOT, root.path())
+                .env("HOME", root.path())
+                .env("XDG_RUNTIME_DIR", root.path())
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && output.contains("1 passed"),
+                "{output}{}",
+                String::from_utf8_lossy(&child.stderr),
+            );
+            return;
+        }
+
+        let mut closing = screen(Phase::Connecting);
+        let slot = closing.request.slot.clone();
+        let raise = || crate::instance::raise_device_reconnect(&slot).unwrap();
+        let showing = Showing::claim(&slot).unwrap().unwrap();
+        let heard = showing.launches.as_ref().unwrap().0.clone();
+        closing.showing = Some(showing);
+        assert!(raise(), "the screen comes forward");
+        assert!(heard.try_recv().is_ok());
+        assert!(Showing::claim(&slot).unwrap().is_none());
+
+        // The attempt has not answered, and `closing` is still here.
+        drop(closing.update(ReconnectMessage::Close));
+        assert!(!raise(), "the launch opens the window itself");
+        assert!(heard.is_closed());
+
+        // Should that fail too, its own screen is found, also once the
+        // closed one's process ends.
+        let next = Showing::claim(&slot).unwrap().unwrap();
+        drop(closing);
+        assert!(raise());
+        assert!(next.launches.as_ref().unwrap().0.try_recv().is_ok());
     }
 
     /// A laptop that was asleep when this computer restarted gets its window
