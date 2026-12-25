@@ -77,6 +77,9 @@ pub(super) enum NoticeKey {
     ChatAttach(CardId),
     /// Saving the account that one sign-in produced.
     SignIn(uuid::Uuid),
+    /// This account is listed, but needs signing in again before it can be
+    /// used. Opening its sign-in withdraws this.
+    AccountSignIn(crate::account::AccountId),
     /// Adding an existing account home from the accounts table.
     AccountLink,
     /// Removing or forgetting this account.
@@ -159,9 +162,15 @@ pub(super) enum NoticeKey {
     /// Saved panes that still need attention after the window opens.
     StartupPaneRecovery,
     ClipboardRead,
+    /// Copying something that took a moment to prepare. The next such copy
+    /// replaces this, or withdraws it.
+    ClipboardWrite,
     /// A slot the workspace has no room for, past Panes side by side.
     SlotLimit,
     WindowCloseSave,
+    /// A confirmed update waiting for this window to be ready. The window
+    /// getting ready, or the update ending, withdraws it.
+    UpdateWaiting,
     /// A job whose update could not be verified.
     UpdateVerification(String),
     /// Deleting this channel, which stopped short.
@@ -188,6 +197,14 @@ pub(super) enum NoticeKey {
     AskedLines(CardId),
     /// Pinning a card of the Work board. Pinning again withdraws it.
     WorkPin,
+    /// Reading this device project, which lost the connection. An outage the
+    /// window's banner names withdraws it.
+    ProjectLost(ProjectId),
+    /// Following this project's Git state as it changes. Its folder being
+    /// gone withdraws it.
+    GitWatch(ProjectId),
+    /// Reading this project's Git status. Its folder being gone withdraws it.
+    GitStatus(ProjectId),
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
     /// The pane that last left the channel this window shows, and the way to
@@ -501,6 +518,13 @@ impl NoticeLog {
             .any(|entry| entry.notice.key.as_ref() == Some(&key))
     }
 
+    /// Whether the report standing for `key` says `message`.
+    pub(super) fn says(&self, key: NoticeKey, message: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.notice.key.as_ref() == Some(&key) && entry.notice.message == message)
+    }
+
     /// Withdraws whatever `key` last reported, because its condition no
     /// longer holds.
     pub(super) fn resolve(&mut self, key: NoticeKey) {
@@ -751,6 +775,35 @@ pub(super) fn damaged_window_notice(kept: &std::path::Path) -> TransientNotice {
     ))
 }
 
+/// The background service replaced its damaged registry, as `report` has it.
+pub(super) fn damaged_registry_notice(report: &crate::damaged_database::Report) -> TransientNotice {
+    use crate::damaged_database::Loss;
+    let lost = match report.loss {
+        Loss::Arrangement => "Panes, channels, projects or saved commands can be missing.",
+        Loss::Work => {
+            "Agents that were working are marked as interrupted, so nothing is done twice. Messages that were waiting for an agent, panes, channels, projects or saved commands can be missing."
+        }
+        Loss::Automations => {
+            "Automations are off so that none runs twice: check them and turn on the ones you want. Agents that were working are marked as interrupted. Messages that were waiting for an agent, panes, channels, projects or saved commands can be missing."
+        }
+        Loss::Everything => {
+            "Your automations, saved commands and the agents' records couldn't be read. Panes, channels and projects come back only as far as a window had them open."
+        }
+    };
+    TransientNotice::warning(
+        Raised::Background,
+        if report.loss == Loss::Everything {
+            "The background service's saved data was damaged and it started with new data."
+        } else {
+            "The background service's saved data was damaged. What could still be read is back."
+        },
+    )
+    .with_details(format!(
+        "{lost} Conversations are not affected. The damaged file is kept at {}.",
+        report.kept.display()
+    ))
+}
+
 /// Says that panes this window showed of other devices are missing from it,
 /// if `unread` layouts of theirs could not be restored. Not a count of
 /// devices: a damaged value may have held any number of them.
@@ -767,7 +820,7 @@ pub(super) fn device_layouts_restore_notice(unread: usize) -> Option<TransientNo
 }
 
 pub(super) fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
-    TransientNotice::error(Raised::Background, "Return to terminal is not saved")
+    TransientNotice::error(Raised::Background, "A chat's move to a terminal is not saved")
         .with_details(
             "The terminal keeps running in this pane, but the change is not saved. If saving does not recover, close the pane: that ends the terminal and clears this notice.",
         )

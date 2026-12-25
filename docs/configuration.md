@@ -150,7 +150,7 @@ work_stale_after_days = 7
 candidates_enabled = true
 terminal_keeps_shell_keys = true
 shortcut_defaults_revision = 11
-preference_defaults_revision = 4
+preference_defaults_revision = 5
 
 [keyboard_shortcuts]
 new_terminal = ["Ctrl+Shift+T"]
@@ -293,7 +293,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `delete_finished_worktrees` | boolean | `false` | On Linux, deletes a worktree a day after its pull request merged if it holds no unsaved work and nothing in cagents uses it, and keeps its branch; see [Delete finished worktrees by themselves](user-guide.md#delete-finished-worktrees-by-themselves). Set it under **Settings → Projects → Work** for the computer the window runs on; the daemon reads it from this file |
 | `candidates_enabled` | boolean | `true` | Offers [candidates](user-guide.md#candidates), your open pull requests and branches in progress as one list to go through. When `false`, the window removes the Candidates view, its header button, its links on worktrees and pull request chats, the **Open candidates** palette entry and shortcut, and stops reading candidates from the daemon. The `open_candidates` chords then go to any other action you bind them to, and come back when candidates are turned on if they are still free. The `cagents candidates` commands still work. Set it under **Settings → Projects → Work** |
 | `work_pull_request_filter` | string | `"any"` | Which work the Worktrees view lists by its pull request: `"any"`, `"with"` or `"without"` |
-| `candidates_pull_request_filter` | string | `"with"` | The same for the Candidates view |
+| `candidates_pull_request_filter` | string | `"with"` | The tab the Candidates view opens on: `"with"` for **Pull requests**, as `"any"` also does, or `"without"` for **Branches** |
 | `terminal_keeps_shell_keys` | boolean | `true` | While a terminal has focus, gives the program in it the default shortcuts that shells and terminal programs use too. When `false`, those shortcuts act in cagents. Set it under **Settings → Keyboard**; see [Keys a terminal keeps](#keys-a-terminal-keeps) |
 | `check_for_updates` | boolean | `true` | Looks for a new release at startup, every six hours, and on opening **Settings → About** when the last check is over 15 minutes old. A check that cannot reach the release server is retried with backoff, and About offers **Try again**. With this off, About's **Check for updates** checks on request |
 | `update_providers_automatically` | boolean | `true` | Lets the daemon check enrolled provider CLIs at startup and every four hours. Run `cagents provider status` for the last result |
@@ -303,9 +303,9 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `language_servers` | array of tables | built-in list | See [Language servers](#language-servers). An empty list turns off language servers |
 | `shortcut_defaults_revision` | integer | `11` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `palette_recents` | array of strings | `[]` | What was last run from the command palette. Written by cagents |
-| `preference_defaults_revision` | integer | `4` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
+| `preference_defaults_revision` | integer | `5` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
-| `experiments.*` | boolean | absent (off) | Features still being worked out, turned on under **Settings → Experimental**. Each key names one experiment, such as `multi_device_window`, `workspace_view` or `sidebar_checkouts`; turning one off removes its key. A key this version does not offer, from a newer version or a retired experiment, is kept and ignored. See [Experiments](experiments.md) |
+| `experiments.*` | boolean | absent (off) | Features still being worked out, turned on under **Settings → Experimental**. Each key names one experiment, such as `workspace_view` or `sidebar_checkouts`; turning one off removes its key. A key this version does not offer, from a newer version or a retired experiment, is kept and ignored. See [Experiments](experiments.md) |
 | `new_agents.start_with` | string | `"last_used"` | `"fixed"` while a default is set for new chats, by **Make default** in a chat's model or permission menu. See [New chats](#new-chats) |
 | `new_agents.made.models`, `new_agents.made.permission_modes` | arrays of strings | absent | The harnesses, by command, whose model and permission mode are defaults. When absent with `"fixed"`, as an older version leaves it, all of them are |
 | `new_agents.harness` | string | absent | The agent new chats start on, by its command, such as `"claude"`: the default, or the one last used. A name this version doesn't know is ignored and kept |
@@ -610,8 +610,11 @@ them back as version 3 the next time it saves.
   before revision 2, becomes `true`. `sidebar_worktrees = "grouped"`, the
   default before revision 3, becomes `"hidden"`; `"expanded"` is kept.
   `context_usage_display = "left"`, the default before revision 4, becomes
-  `"used"`. The next save records `preference_defaults_revision = 4`, after
-  which an old default chosen again is kept.
+  `"used"`. Before revision 5 the Candidates view shared
+  `work_pull_request_filter`, so `"without"` there is copied to
+  `candidates_pull_request_filter`. The next save records
+  `preference_defaults_revision = 5`, after which an old default chosen again
+  is kept.
 - **Newer shortcuts:** a `[keyboard_shortcuts]` table that lacks a newer action
   gets its default chord. These actions are `new_channel` (Ctrl+Shift+G),
   `clone_pane` (Ctrl+Shift+D), `cycle_pane_width` (Alt+W),

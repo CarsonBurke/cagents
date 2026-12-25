@@ -28,7 +28,7 @@ macro_rules! checks {
 pub(super) const CHECKS: &str = checks!();
 /// Review and check state, which GitHub computes per pull request (a hundred
 /// rollups can time out a query), so it is asked for open ones alone, as is
-/// the description, of which only its first sentence is kept.
+/// the description, of which only what it opens with is kept.
 pub(super) const REVIEW: &str =
     concat!("body mergeable mergeStateStatus reviewDecision ", checks!());
 /// Further pages of one pull request's checks, at the commit they belong to.
@@ -76,7 +76,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let open = usize::from(open.clamp(1, 100));
         let first_page = open.min(OPEN_PAGE);
         let query = format!(
-            "query CagentsAuthoredPullRequests($open:String!,$all:String!,$openLimit:Int!,$allLimit:Int!,$openCursor:String){{viewer{{login}} {} all:search(query:$all,type:ISSUE,first:$allLimit){{nodes{{...on PullRequest{{{IDENTITY}}}}}}}}}",
+            "query CagentsAuthoredPullRequests($owner:String!,$name:String!,$open:String!,$all:String!,$openLimit:Int!,$allLimit:Int!,$openCursor:String){{viewer{{login}} repository(owner:$owner,name:$name){{nameWithOwner}} {} all:search(query:$all,type:ISSUE,first:$allLimit){{nodes{{...on PullRequest{{{IDENTITY}}}}}}}}}",
             open_search()
         );
         let search = format!(
@@ -88,6 +88,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
             repository,
             &query,
             vec![
+                ("owner", repository.owner.as_str().into()),
+                ("name", repository.name.as_str().into()),
                 ("open", open_query.as_str().into()),
                 ("all", search.into()),
                 ("openLimit", GraphQlValue::Int(first_page as i64)),
@@ -95,6 +97,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
             ],
             cancellation,
         )?;
+        // A search may find nothing under a renamed repository's old name,
+        // which would read as having no pull requests.
+        if let Some(current) = data
+            .pointer("/repository/nameWithOwner")
+            .and_then(serde_json::Value::as_str)
+            && !current.eq_ignore_ascii_case(&format!("{}/{}", repository.owner, repository.name))
+        {
+            return Err(GitHubError::Renamed(current.to_owned()));
+        }
         let viewer = viewer_login(&data)?.to_owned();
         let all = data
             .pointer_mut("/all/nodes")
@@ -403,6 +414,33 @@ mod tests {
         })
     }
 
+    /// Its searches can be empty either way, so the name tells a renamed
+    /// repository from one without pull requests.
+    #[test]
+    fn a_listing_under_a_repositorys_old_name_says_it_was_renamed() {
+        let list = |name: &str| {
+            let response = serde_json::json!({"data": {
+                "viewer": {"login": "me"},
+                "repository": {"nameWithOwner": name},
+                "open": open_page_with_nodes(vec![], None),
+                "all": {"nodes": []},
+            }});
+            let executor = Arc::new(Answer(Mutex::default(), response.to_string()));
+            let listing = GitHubService::new("gh", executor.clone()).authored_pull_requests(
+                &GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
+                50,
+                100,
+                &CancellationToken::new(),
+            );
+            assert_eq!(executor.0.lock().unwrap().len(), 1);
+            listing
+        };
+        let error = list("new-owner/repo").unwrap_err();
+        assert!(error.answers_another_repository(), "{error:?}");
+        assert!(list("owner/rate_limit").unwrap_err().rate_limit().is_none());
+        assert!(list("Owner/Repo").unwrap().open.is_empty());
+    }
+
     #[test]
     fn one_document_reads_both_searches_and_the_viewer() {
         let mut checked = node(2, "OPEN");
@@ -464,7 +502,10 @@ mod tests {
         assert_eq!(listing.open[0].additions, Some(7));
         assert_eq!(listing.open[0].changed_files, Some(3));
         // Of its description, only what that says first is kept.
-        assert_eq!(listing.open[0].summary.as_deref(), Some("Says what broke."));
+        assert_eq!(
+            listing.open[0].summary.as_deref(),
+            Some("Says what broke. And why.")
+        );
         assert_eq!(listing.open[0].body, None);
         assert_eq!(listing.open[1].summary, None);
         let carded = listing.open[0].to_work(true);
