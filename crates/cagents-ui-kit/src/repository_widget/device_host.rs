@@ -14,6 +14,7 @@ use std::{
 
 use super::{
     CommittedChoice, FileListRead, RepositoryFile, ResolvedBasis, base_candidates, file_list_read,
+    last_commit,
 };
 use crate::{
     device_folders::DeviceSession,
@@ -25,9 +26,9 @@ use crate::{
     file_watch::FileWatch,
     fs_safety::FileRevision,
     repository::{
-        DiffBasis, DiffContent, FileInventoryDigest, HeadState, HistoryRequest, HistoryRevision,
-        RepoPath, RepositoryReply, RepositoryRequest, SnapshotOptions, SnapshotRead,
-        ValidatedRefName,
+        CommitSummary, DiffBasis, DiffContent, FileInventoryDigest, HeadState, HistoryRequest,
+        HistoryRevision, RepoPath, RepositoryReply, RepositoryRequest, SnapshotOptions,
+        SnapshotRead, ValidatedRefName,
         editor_file::{
             FileReadReply, FileReadRequest, FileWriteOutcome, FileWriteRequest, SaveExpectation,
         },
@@ -430,33 +431,29 @@ pub(super) fn resolve_basis(
                 }),
             }
         }
-        CommittedChoice::LastCommit => last_commit(session, worktree, None),
+        CommittedChoice::LastCommit => {
+            history(session, worktree, HistoryRevision::Head, None).map(|page| last_commit(&page))
+        }
     }
 }
 
-/// [`super::last_commit`], asked of the device's Git.
-pub(super) fn last_commit(
+/// [`super::read_history`], asked of the device's Git.
+pub(super) fn history(
     session: &mut dyn DeviceSession,
     worktree: &Path,
+    revision: HistoryRevision,
     path: Option<RepoPath>,
-) -> Result<ResolvedBasis, String> {
-    let page = ask(
+) -> Result<Vec<CommitSummary>, String> {
+    ask(
         session,
         RepositoryRequest::History(HistoryRequest {
             worktree: worktree.to_owned(),
-            revision: HistoryRevision::Head,
+            revision,
             page: 0,
             path,
         }),
     )
-    .and_then(RepositoryReply::into_history)?;
-    Ok(match page.first() {
-        Some(commit) => ResolvedBasis::Ready(DiffBasis::CommitToParent {
-            oid: commit.oid.clone(),
-            parent: commit.parents.first().cloned(),
-        }),
-        None => ResolvedBasis::NoCommit,
-    })
+    .and_then(RepositoryReply::into_history)
 }
 
 /// [`super::resolved_branch_basis`], asked of the device's Git.
