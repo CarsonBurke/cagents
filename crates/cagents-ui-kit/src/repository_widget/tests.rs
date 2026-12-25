@@ -2682,8 +2682,14 @@ fn scroll_rails_keep_content_clear_of_every_thumb_and_their_junction() {
         content.size().height > viewport.size().height,
         "the fixture has to overflow for a thumb to exist"
     );
-    let prose = occupied(content);
-    let right = content.size().width - (prose.x + prose.width);
+    // The page takes the pane's width, so that a drag can start beside the
+    // padded column it holds.
+    let column = content
+        .children()
+        .first()
+        .expect("the page holds the column");
+    let prose = occupied(column);
+    let right = content.size().width - (column.bounds().x + prose.x + prose.width);
     assert!(
         right >= rail - 0.5,
         "preview prose ends {right} from the right edge, inside the {rail} rail"
