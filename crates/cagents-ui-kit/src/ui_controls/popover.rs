@@ -317,6 +317,7 @@ pub fn menu_anchor<'a, Message: Clone + 'a>(
         opener: None,
         closes: Outside::Menu,
         holds_keys: true,
+        holds_typing: false,
         in_window: false,
         placed: None,
     })
@@ -426,6 +427,7 @@ pub fn surface_popover<'a, Message: Clone + 'a>(
         opener: Some(close.opener),
         closes: close.closes,
         holds_keys: false,
+        holds_typing: false,
         in_window: false,
         placed,
     })
@@ -523,6 +525,7 @@ pub fn surface_overlay_anchor<'a, Message: Clone + 'a>(
         opener: None,
         closes: Outside::BeyondAnchor,
         holds_keys: false,
+        holds_typing: false,
         in_window: false,
         placed,
     })
@@ -1303,6 +1306,9 @@ struct Dismissal<'a, Message> {
     /// goes on, so a key held down when the menu opened, such as a modifier,
     /// is let go of in the content too.
     holds_keys: bool,
+    /// Whether what the reader types stops at the open menu when no row of it
+    /// takes it, rather than reaching the surface it was opened on.
+    holds_typing: bool,
     /// Whether the popover is drawn in this window, as the overlay of
     /// `content`, rather than as a surface of its own.
     in_window: bool,
@@ -1429,6 +1435,8 @@ struct OutsidePress<'a, Message> {
     /// The anchor in view in the window, whose presses are left to the [`Dismissal`].
     anchor: Option<iced::Rectangle>,
     answered: &'a mut usize,
+    /// Whether typing stops here, as over a menu.
+    holds_typing: bool,
 }
 
 impl<Message: Clone> iced::advanced::Overlay<Message, cosmic::Theme, cosmic::Renderer>
@@ -1467,6 +1475,18 @@ impl<Message: Clone> iced::advanced::Overlay<Message, cosmic::Theme, cosmic::Ren
         if crate::interaction::press_position(event, cursor).is_some_and(beyond) {
             shell.publish(self.outside.clone());
             *self.answered += 1;
+        }
+        // The menu's own rows have had the key by now. An arrow is theirs to
+        // repeat, so only a key that types or closes the menu is noted.
+        if self.holds_typing {
+            if crate::interaction::types(event) {
+                shell.capture_event();
+                crate::interaction::note_menu_key(event);
+            } else if shell.is_event_captured()
+                && matches!(event, iced::Event::Keyboard(key) if is_escape(key))
+            {
+                crate::interaction::note_menu_key(event);
+            }
         }
     }
 
@@ -1826,6 +1846,7 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
                 in_window: self.in_window,
                 anchor,
                 answered: &mut state.answered,
+                holds_typing: self.holds_typing,
             },
         )))
     }
@@ -2198,8 +2219,9 @@ fn framed<'a, Message: Clone + 'static>(
         content: popup.into(),
         outside: open.then_some(outside),
         opener: Some(opener),
-        closes,
         holds_keys: false,
+        holds_typing: closes == Outside::Menu,
+        closes,
         in_window: true,
         placed: None,
     })

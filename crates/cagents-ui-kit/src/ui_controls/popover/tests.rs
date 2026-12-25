@@ -1054,6 +1054,180 @@ fn a_popover_open_by_itself_leaves_escape_outside_it_to_the_window() {
     );
 }
 
+/// What the reader types while a menu is open over a terminal never reaches
+/// it, nor do the key's repeats and its release, even once the menu has closed.
+/// A chord goes on, and so does the release of a key held down since before it
+/// opened. Escape closes the menu, and goes no further either.
+#[test]
+fn typing_over_a_menu_stops_at_it() {
+    use cosmic::iced::advanced::{clipboard, input_method};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{
+        Event, Point, Size,
+        event::Status,
+        keyboard::{self, Key, Modifiers, key},
+        mouse,
+    };
+
+    let press = |key: Key, code: key::Code, text: Option<&str>, modifiers, repeat| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: text.map(Into::into),
+            repeat,
+        })
+    };
+    let release = |text: &str, code: key::Code| {
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            key: Key::Character(text.into()),
+            modified_key: Key::Character(text.into()),
+            physical_key: key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+        })
+    };
+    let letter = |text: &str, code, repeat| {
+        press(
+            Key::Character(text.into()),
+            code,
+            Some(text),
+            Modifiers::empty(),
+            repeat,
+        )
+    };
+    let mut renderer = headless_renderer();
+    let mut cache = Some(Cache::new());
+    let mut drive = |open: bool, events: &[Event]| {
+        let element: Element<'_, Closed> = crate::interaction::notes_input(popover_menu(
+            iced::widget::Space::new().width(200).height(200),
+            open.then(|| vec![menu_item("Copy", None, Some(Closed::Typed))]),
+            widget::popover::Position::Point(Point::new(40.0, 40.0)),
+            Close::new(
+                Closed::Outside,
+                widget::Id::new("opener"),
+                Closed::Dismissed,
+            ),
+        ));
+        let mut ui = UserInterface::build(
+            element,
+            Size::new(400.0, 400.0),
+            cache.take().expect("the last pass kept its cache"),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            events,
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        cache = Some(ui.into_cache());
+        (statuses, messages)
+    };
+    let mut statuses = |open: bool, events: &[Event]| {
+        let (statuses, messages) = drive(open, events);
+        assert_eq!(messages, Vec::new(), "typing neither picks nor closes");
+        statuses
+    };
+
+    assert_eq!(
+        statuses(true, &[letter("h", key::Code::KeyH, true)]),
+        [Status::Captured],
+        "a repeat of a key held since before"
+    );
+    assert_eq!(
+        statuses(true, &[release("h", key::Code::KeyH)]),
+        [Status::Ignored],
+        "whose release its press's owner still needs"
+    );
+    for (name, event) in [
+        ("a letter", letter("a", key::Code::KeyA, false)),
+        ("Space", letter(" ", key::Code::Space, false)),
+        (
+            "Enter",
+            press(
+                Key::Named(key::Named::Enter),
+                key::Code::Enter,
+                Some("\r"),
+                Modifiers::empty(),
+                false,
+            ),
+        ),
+        (
+            "Backspace",
+            press(
+                Key::Named(key::Named::Backspace),
+                key::Code::Backspace,
+                None,
+                Modifiers::empty(),
+                false,
+            ),
+        ),
+        (
+            "composed text",
+            Event::InputMethod(input_method::Event::Commit("å".into())),
+        ),
+    ] {
+        assert_eq!(statuses(true, &[event]), [Status::Captured], "{name}");
+    }
+    assert_eq!(
+        statuses(true, &[release("a", key::Code::KeyA)]),
+        [Status::Captured]
+    );
+    assert_eq!(
+        statuses(false, &[letter(" ", key::Code::Space, true)]),
+        [Status::Captured],
+        "held on once the menu has closed"
+    );
+    assert_eq!(
+        statuses(false, &[release(" ", key::Code::Space)]),
+        [Status::Captured],
+        "let go of once the menu has closed"
+    );
+    assert_eq!(
+        statuses(
+            true,
+            &[press(
+                Key::Character("k".into()),
+                key::Code::KeyK,
+                None,
+                Modifiers::CTRL,
+                false,
+            )]
+        ),
+        [Status::Ignored],
+        "a chord goes on"
+    );
+    assert_eq!(
+        statuses(false, &[letter("a", key::Code::KeyA, false)]),
+        [Status::Ignored],
+        "closed, it takes nothing"
+    );
+
+    let escape = |repeat| {
+        press(
+            Key::Named(key::Named::Escape),
+            key::Code::Escape,
+            None,
+            Modifiers::empty(),
+            repeat,
+        )
+    };
+    let (status, messages) = drive(true, &[escape(false)]);
+    assert_eq!(status, [Status::Captured]);
+    assert_eq!(messages, [Closed::Dismissed(widget::Id::new("opener"))]);
+    for (event, expected) in [
+        (escape(true), Status::Captured),
+        (escape(false), Status::Ignored),
+    ] {
+        assert_eq!(drive(false, &[event]), (vec![expected], Vec::new()));
+    }
+}
+
 /// A press outside closes the popover without naming anywhere to
 /// return to: focus stays where the press put it.
 #[test]
