@@ -1,7 +1,7 @@
 //! Auto-save scheduling, file/device save writers, disk comparison, and in-place reload for [`RepositoryRuntime`].
 
 use super::*;
-use crate::editor::unsaved::{Edits, Saving, UnsavedCopy, Unwritten};
+use crate::editor::unsaved::{Edits, Place, Saving, UnsavedCopy, Unwritten};
 
 impl RepositoryRuntime {
     /// Whether typing an opening bracket or quote also puts in its closer.
@@ -119,6 +119,19 @@ impl RepositoryRuntime {
         self.unsaved_copy().map(UnsavedCopy::unwritten)
     }
 
+    /// Which file the copy of `document`'s unsaved text belongs to, unless
+    /// none can be kept.
+    fn copy_place(&self, document: &EditorDocument) -> Option<Place> {
+        self.host
+            .place(self.descriptor.worktree.join(&document.source))
+    }
+
+    /// Whether unsaved text stays in this process alone.
+    pub(super) fn cannot_keep_edits(&self) -> bool {
+        matches!(&self.document, DocumentState::Editable(document)
+            if document.dirty && self.copy_place(document).is_none())
+    }
+
     /// The copy of the unsaved text, which has been given all of it. None
     /// without unsaved text, or where it can't be kept.
     fn unsaved_copy(&self) -> Option<&UnsavedCopy> {
@@ -128,9 +141,7 @@ impl RepositoryRuntime {
         if !document.dirty {
             return None;
         }
-        let place = self
-            .host
-            .place(self.descriptor.worktree.join(&document.source))?;
+        let place = self.copy_place(document)?;
         document
             .unsaved_copy
             .take(place, document.edited_version(), document.revision, || {

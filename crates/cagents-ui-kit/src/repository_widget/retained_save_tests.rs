@@ -1245,6 +1245,29 @@ fn runtime_saved_text(baseline: &str, inserted: char) -> String {
     format!("{inserted}{baseline}")
 }
 
+/// An update takes a window with unsaved text, which its copy brings back. It
+/// waits for a save that is on its way.
+#[tokio::test]
+async fn a_running_save_holds_an_update_up_and_unsaved_text_does_not() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::a_running_save_holds_an_update_up_and_unsaved_text_does_not",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    std::fs::write(directory.path().join("file.txt"), "baseline").unwrap();
+    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    assert!(runtime.unwritten_edits().is_none());
+    insert(&mut runtime, card, '!');
+    assert_eq!(runtime.restart_blocker(), None);
+    assert!(runtime.unwritten_edits().is_some());
+    let save = runtime.request_save(card, false);
+    assert!(runtime.restart_blocker().is_some());
+    finish(&mut runtime, save).await;
+    assert_eq!(runtime.restart_blocker(), None);
+    assert!(runtime.unwritten_edits().is_none());
+}
+
 /// Saving from Preview keeps the reader in Preview: the write changes nothing
 /// they are looking at. Only a save that needs them, such as one that finds
 /// the file changed on disk, brings the editor back.

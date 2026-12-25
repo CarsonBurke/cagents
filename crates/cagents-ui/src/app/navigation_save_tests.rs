@@ -500,7 +500,7 @@ async fn a_seen_notice_is_remembered_while_the_settings_file_cannot_be_read() {
 }
 
 /// Asks `app` to get ready for an update, and returns its answer.
-async fn prepare_update(app: &mut Cagents) -> String {
+pub(in crate::app) async fn prepare_update(app: &mut Cagents) -> String {
     let (response, answer) = std::sync::mpsc::sync_channel(1);
     let task = app.update(Message::UiUpdate(instance::UiUpdateRequest {
         action: instance::UiUpdateAction::Prepare,
@@ -547,6 +547,36 @@ async fn an_update_prepares_a_window_whose_settings_file_cannot_be_read() {
     );
     assert!(store.load_window_view().unwrap().is_some());
     assert_eq!(std::fs::read(&path).unwrap(), unreadable);
+}
+
+/// Unsaved text goes through an update in its copy. Where none can be written,
+/// the window stays as it is.
+#[tokio::test]
+async fn an_update_leaves_a_window_whose_unsaved_text_cannot_be_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("update-with-unsaved-text"),
+    )
+    .unwrap();
+    let (mut app, card) = dirty_repository_app();
+    writable_settings(&mut app, directory.path());
+    app.session = Some(session);
+    // Copies have no place in this process.
+    assert_eq!(app.window_update_blocker(), None);
+    let answer = prepare_update(&mut app).await;
+    assert!(
+        answer.starts_with("error: ") && answer.contains("unsaved text"),
+        "{answer}"
+    );
+    assert!(!app.window_exit.update_prepared);
+    assert!(app.dialogs.dirty_repository_close.is_none());
+    assert_eq!(
+        repository_runtime_mut(&mut app, card)
+            .unsaved_text()
+            .as_deref(),
+        Some("unsaved\n")
+    );
 }
 
 /// The update starts the window again from settings.toml, so it waits for a

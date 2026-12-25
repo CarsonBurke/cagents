@@ -398,7 +398,7 @@ impl State {
     }
 
     /// Whether the open file's text is on its way to the device.
-    pub(super) fn saving(&self) -> bool {
+    pub(in crate::app) fn saving(&self) -> bool {
         self.busy && matches!(self.pending, Some(Operation::Write { .. }))
     }
 

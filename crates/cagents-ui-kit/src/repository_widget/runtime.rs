@@ -5467,7 +5467,7 @@ impl RepositoryRuntime {
             Some(
                 "The disk didn't confirm the last save of the open file. Save it again before updating.",
             )
-        } else if self.is_dirty() && self.unwritten_edits().is_none() {
+        } else if self.cannot_keep_edits() {
             Some("Save or discard open editor changes before updating.")
         } else {
             None

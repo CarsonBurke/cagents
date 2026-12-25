@@ -1371,6 +1371,10 @@ impl Cagents {
         if let Some(reason) = self.sending_blocker() {
             return Some(reason.into());
         }
+        // Another form may have closed the dialog over it.
+        if self.device_ui.saving() {
+            return Some("Wait for the device file to be saved before updating.".into());
+        }
         if let Some(reason) = self.parked_chat_restart_blocker() {
             return Some(reason.into());
         }

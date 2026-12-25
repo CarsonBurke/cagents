@@ -8051,6 +8051,62 @@ fn text_typed_in_files_during_a_save_goes_over_what_was_saved() {
     assert_eq!(app.device_ui.edited_older, None);
 }
 
+/// An update has the text of an open file on disk before the window goes, also
+/// what was typed a moment ago, and that of a file in Files which another form
+/// closed over. It waits for a save that is on its way.
+#[test]
+fn an_update_keeps_the_unsaved_text_of_open_files() {
+    use crate::repository_widget::RepositoryRuntime;
+    let directory = std::path::Path::new("/remote/project");
+    let Some(_copies) = after_a_killed_window(
+        "app::device_ui::tests::an_update_keeps_the_unsaved_text_of_open_files",
+        || {
+            let mut app = super::super::tests::context_inspector_test_app(true);
+            let state = tempfile::tempdir().unwrap();
+            super::super::tests::window_close::attach_writer(&mut app, state.path());
+            let card = app.workspace.focused().unwrap();
+            let pane = RepositoryRuntime::dirty_fixture(card);
+            app.cards
+                .insert(card, CardRuntime::Repository(Box::new(pane)));
+            read_in_files(&mut app, directory, "notes.txt", "alpha");
+            type_in_files(&mut app, '!');
+            app.device_ui.open = false;
+            let answer = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(super::super::tests::navigation_saves::prepare_update(
+                    &mut app,
+                ));
+            assert_eq!(answer, "ok");
+
+            app.window_exit.cancel_update_prepare();
+            app.device_ui.open = true;
+            drop(app.update_device(Action::Save));
+            app.device_ui.open = false;
+            assert!(app.device_ui.saving());
+            assert!(app.window_update_blocker().is_some());
+        },
+    ) else {
+        return;
+    };
+    let left = |place: &unsaved::Place| unsaved::find_other_than("", place).map(|left| left.text);
+    assert_eq!(
+        left(&device_place(directory.join("notes.txt"))).as_deref(),
+        Some("!alpha")
+    );
+    let card = CardId::new();
+    let pane = RepositoryRuntime::dirty_fixture(card);
+    let path = pane
+        .descriptor
+        .worktree
+        .join(pane.selected_path().expect("the open file"));
+    assert_eq!(
+        left(&unsaved::Place::new(None, path)).as_deref(),
+        Some("unsaved\n")
+    );
+}
+
 /// Edits of an older version of the file say so until they are saved or
 /// discarded, also once the window that brought them back was killed too.
 #[test]
