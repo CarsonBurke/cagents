@@ -283,6 +283,7 @@ fn transcript_reads_the_saved_provider_of_a_stopped_managed_console() {
         unreachable!();
     };
     spec.surface = Surface::Terminal;
+    request.name = Some("qa".into());
     let accepted = submit(&host, &Authority::default(), request).unwrap();
     let completed = settled(&host, accepted.run.id);
     assert_eq!(completed.state, State::Succeeded, "{:?}", completed.result);
@@ -337,6 +338,9 @@ fn transcript_reads_the_saved_provider_of_a_stopped_managed_console() {
     );
     let abbreviated = read(&host, &Authority::default(), query(&handle[..8], None, 10)).unwrap();
     assert_eq!(abbreviated.entries, page.entries);
+    let by_name = read(&host, &Authority::default(), query("QA", None, 10)).unwrap();
+    assert_eq!(by_name.session.session.id, console);
+    assert_eq!(by_name.entries, page.entries);
     let session_handle = page.session.session.id.to_string();
     assert_ne!(session_handle, handle);
     for alias in [
@@ -361,7 +365,7 @@ fn transcript_reads_the_saved_provider_of_a_stopped_managed_console() {
     assert_eq!(paged, page.entries);
 
     let unregistered = Authority::session(uuid::Uuid::new_v4().to_string());
-    for alias in [&handle, &session_handle, &confirmed] {
+    for alias in ["qa", &handle, &session_handle, &confirmed] {
         let denied = read(&host, &unregistered, query(alias, None, 10)).unwrap_err();
         assert!(denied.contains("No session"), "{denied}");
     }

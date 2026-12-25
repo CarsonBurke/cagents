@@ -76,6 +76,31 @@ fn an_agent_name_matching_another_lineages_id_prefix_is_refused() {
         resolve(&named.id.to_string()).unwrap(),
         Some(Lineage(named_session))
     );
+
+    // Commands that read or change a conversation take an exact name before
+    // the start of an ID, and leave anything else to be found by ID.
+    let called = |handle: &str| agent_called(&store, &Origin::User, handle);
+    assert_eq!(
+        called(" FACE0000-0000 ").unwrap(),
+        Some(named.id.to_string())
+    );
+    for handle in ["face", "nobody", &named.id.to_string()] {
+        assert_eq!(called(handle).unwrap(), None, "{handle}");
+    }
+    // One that has not started says how to give it work.
+    request.name = Some("idle".into());
+    request.idempotency_key = "idle".into();
+    let idle = store.submit_agent(&Origin::User, &request, 1).unwrap();
+    for error in [
+        agent_called(&store, &Origin::User, "idle").unwrap_err(),
+        super::resolve(&store, &[], &Lineage, &Origin::User, "idle").unwrap_err(),
+    ] {
+        assert!(error.contains("has not started"), "{error}");
+        assert!(
+            error.contains(&format!("cagents agent send {}", idle.agent.id)),
+            "{error}"
+        );
+    }
 }
 
 fn prompt_item(text: String) -> chat::Item {

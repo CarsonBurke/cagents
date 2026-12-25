@@ -1,5 +1,5 @@
 use super::{
-    Handle, MIN_HANDLE, SharedHost, caller, directory, earlier, registry, resolve_id,
+    Handle, MIN_HANDLE, SharedHost, agent_called, caller, directory, earlier, registry, resolve_id,
     routing_lineages,
 };
 use crate::{
@@ -45,16 +45,21 @@ pub(in crate::host::agent_execution) fn compact(
 ) -> Result<TrackedCompaction, String> {
     // Like sending a message, compaction requires a valid caller, including
     // when the target is a peer. It confers no other control of the target.
-    caller(host, authority)?;
+    let (origin, _) = caller(host, authority)?;
     if super::defers_for_update(host) {
         return Err("Compaction is paused while cagents updates".into());
     }
     let live = directory::live_sessions(host);
     let registry = registry(host)?;
-    let prefix = name.to_ascii_lowercase();
+    let called = agent_called(
+        &registry.lock().unwrap_or_else(|p| p.into_inner()),
+        &origin,
+        name,
+    )?;
+    let prefix = called.unwrap_or_else(|| name.to_ascii_lowercase());
     if prefix.len() < MIN_HANDLE {
         return Err(format!(
-            "Name the session by at least {MIN_HANDLE} characters of its ID"
+            "Name an agent, or a session by at least {MIN_HANDLE} characters of its ID"
         ));
     }
     let (lineage, lineages) = {

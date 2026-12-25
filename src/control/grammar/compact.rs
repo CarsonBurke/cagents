@@ -1,6 +1,7 @@
 #[derive(Debug, clap::Args)]
 pub struct CompactArgs {
-    /// Session, lineage or agent IDs, or at least four characters of each.
+    /// Open agents' names, or session, lineage or agent IDs, or at least four
+    /// characters of each.
     #[arg(required = true, value_name = "SESSION")]
     pub sessions: Vec<String>,
     /// Wait for each provider to confirm its compaction.

@@ -2187,9 +2187,9 @@ Without a window, as on a headless machine after a reboot, resume them from the
 CLI. `cagents resume` on its own lists the stopped chats that can be
 resumed, with the reason each one stopped, such as an agent whose sign-in
 needs attention, and how many more only their panes in the app can reopen. It
-resumes nothing. Then resume chats by session, lineage or agent ID, or a
-prefix of at least four characters, as `cagents send` takes them, or every
-stopped chat in a scope:
+resumes nothing. Then resume chats by an open agent's name, or by session,
+lineage or agent ID or a prefix of at least four characters, as `cagents send`
+takes them, or every stopped chat in a scope:
 
 ```sh
 cagents resume                      # list what can be resumed

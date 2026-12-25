@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 #[derive(Debug, clap::Args)]
 pub struct ResumeArgs {
-    /// Chats to resume: a session, lineage or agent ID, or at least four
-    /// characters of one, as `cagents send` takes.
+    /// Chats to resume: an open agent's name, or a session, lineage or agent
+    /// ID or at least four characters of one, as `cagents send` takes.
     #[arg(value_name = "SESSION", conflicts_with_all = ["channel", "all", "project", "list"])]
     pub sessions: Vec<String>,
     /// List the stopped chats in scope that can be resumed, and why each
