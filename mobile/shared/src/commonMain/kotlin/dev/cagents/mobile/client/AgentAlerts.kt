@@ -170,7 +170,7 @@ object AgentAlerts {
             if (previous == null && alert.wasShown(shown)) return@mapNotNull null
             val seen = seenKey(alert.entry)?.let { seenInApp.covers(it) } == true
             val same = previous != null && (coveredBy(alert.key, previous) || previous == alert.legacyKey)
-            AlertPost(alert, alerting = !same && !seen && alert.key !in saved)
+            AlertPost(alert, alerting = !same && !seen && !saved.covers(alert.key))
         }
         val wanted = alerts.mapTo(HashSet()) { it.session }
         return AlertPlan(
