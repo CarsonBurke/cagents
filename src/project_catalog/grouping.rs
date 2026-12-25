@@ -57,6 +57,8 @@ impl History {
 /// A project as its own computer describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkout {
+    /// One that its computer couldn't list has a relative path, as no project
+    /// does, and counts as closed.
     pub location: Location,
     /// Whether the person closed it there. It is still a clone somebody has,
     /// so it leaves a second one in doubt, but nothing is listed with it.
@@ -71,12 +73,37 @@ impl Checkout {
             && self.origin == other.origin
             && self.history.contradicts(&other.history)
     }
+
+    /// Whether this can be another clone of `clone`'s repository though its
+    /// address doesn't say so, and its history has to tell.
+    fn leaves_in_doubt(&self, clone: &Self) -> bool {
+        match (&self.origin, &clone.origin) {
+            (Ok(origin), Ok(other)) => origin.may_be_renamed(other),
+            (Err(reason), Ok(_)) => reason.leaves_it_to_history(),
+            (_, Err(_)) => false,
+        }
+    }
+
+    /// Whether this is a second clone of `clone`'s repository as far as anyone
+    /// can tell. One that has a repository's name needs a commit in common for
+    /// that. One without is a second clone until its history says otherwise,
+    /// which a shallow one's never does.
+    fn may_be_second(&self, clone: &Self) -> bool {
+        self.leaves_in_doubt(clone)
+            && match (&self.history, &clone.history) {
+                (History::Complete(one), History::Complete(other)) => !one.is_disjoint(other),
+                (History::Shallow, _) => self.origin.is_err(),
+                _ => true,
+            }
+    }
 }
 
 /// The checkouts of each repository that are the only one of it among their
-/// device's projects, as far as those are known: no other project there is, or
-/// may be, a second clone. One that uses an address nobody can place, such as
-/// `http://`, isn't noticed.
+/// device's projects, as far as their addresses say: no other project there is,
+/// or may be, a second clone. Whether one [`leaves_in_doubt`] is left to its
+/// history.
+///
+/// [`leaves_in_doubt`]: Checkout::leaves_in_doubt
 fn sole_checkouts(observed: &[Checkout]) -> impl Iterator<Item = Vec<&Checkout>> {
     let mut unproven = HashMap::<DeviceId, Vec<&Unproven>>::new();
     for checkout in observed {
@@ -134,33 +161,46 @@ impl Catalog {
 
     /// The checkouts whose history [`groups`](Self::groups) needs before it can
     /// say which are one project: those of a repository that checkouts on two
-    /// devices would be joined for. Reading one can walk every commit, so it is
-    /// asked of no others.
+    /// devices would be joined for, and of the others there that can be a second
+    /// clone of it. Reading one can walk every commit, so it is asked of no
+    /// others. No history changes what is needed: it would be asked for and
+    /// dropped in turn.
     pub fn needs_history(&self, observed: &[Checkout]) -> BTreeSet<Location> {
         let mut needed = HashSet::<&OriginIdentity>::new();
+        let mut joining = Vec::new();
         for clones in sole_checkouts(observed) {
-            let mut joinable = clones
+            let joinable: Vec<&Checkout> = clones
                 .into_iter()
-                .filter(|checkout| !self.kept_apart(&checkout.location));
-            let Some(first) = joinable.next() else {
+                .filter(|checkout| !self.kept_apart(&checkout.location))
+                .collect();
+            let Some(&first) = joinable.first() else {
                 continue;
             };
             let project = self.claimed(&first.location);
             // Those the person linked are together already.
-            let apart =
-                |other: &Checkout| !project.is_some_and(|project| project.holds(&other.location));
-            if joinable.any(apart) {
+            let apart = joinable[1..]
+                .iter()
+                .any(|other| !project.is_some_and(|project| project.holds(&other.location)));
+            if apart {
                 needed.extend(&first.origin);
+                joining.extend(joinable);
             }
         }
         observed
             .iter()
             .filter(|checkout| {
-                !checkout.closed
+                let decides = !checkout.closed
                     && checkout
                         .origin
                         .as_ref()
-                        .is_ok_and(|origin| needed.contains(origin))
+                        .is_ok_and(|origin| needed.contains(origin));
+                // Its computer reads one it couldn't list without being asked.
+                decides
+                    || checkout.location.path.is_absolute()
+                        && joining.iter().any(|clone| {
+                            clone.location.device == checkout.location.device
+                                && checkout.leaves_in_doubt(clone)
+                        })
             })
             .map(|checkout| checkout.location.clone())
             .collect()
@@ -205,7 +245,21 @@ impl Catalog {
 
         // The unit each one is joined to, at first itself.
         let mut joined: Vec<usize> = (0..units.len()).collect();
-        for clones in sole_checkouts(observed) {
+        let mut on = HashMap::<DeviceId, Vec<&Checkout>>::new();
+        for checkout in observed {
+            on.entry(checkout.location.device)
+                .or_default()
+                .push(checkout);
+        }
+        for mut clones in sole_checkouts(observed) {
+            if clones.len() < 2 {
+                continue;
+            }
+            clones.retain(|clone| {
+                !on[&clone.location.device]
+                    .iter()
+                    .any(|other| other.may_be_second(clone))
+            });
             for (index, one) in clones.iter().enumerate() {
                 for other in &clones[index + 1..] {
                     let (to, from) = (unit_of[&one.location], unit_of[&other.location]);

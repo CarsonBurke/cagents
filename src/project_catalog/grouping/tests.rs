@@ -160,12 +160,78 @@ fn an_address_ssh_did_not_resolve_may_be_a_second_clone() {
         ])
     };
     assert!(groups("git@work:Acme/App.git").is_empty());
-    // Wherever it leads, this one is another repository. A company's server
-    // behind a proxy doesn't keep the rest of the computer apart.
+    // Wherever it leads, this one is another repository, as its history says.
+    // A company's server behind a proxy doesn't keep the rest of the computer
+    // apart.
+    let tool = clone_of("git@git.example.com:team/tool.git", at(FW16, "/tool"));
     assert_eq!(
-        groups("git@git.example.com:team/tool.git"),
+        Catalog::default().groups(&[
+            app(laptop.clone()),
+            app(fw16.clone()),
+            with_history(tool, roots(&["b"])),
+        ]),
         [group([&laptop, &fw16])]
     );
+}
+
+/// A second clone can have an address that nobody can place, such as one with
+/// `http://` or another port, or none. Its history gives it away.
+#[test]
+fn a_project_no_address_names_is_a_second_clone_unless_its_history_says_otherwise() {
+    let (laptop, fw16, third) = (at(LAPTOP, "/app"), at(FW16, "/app"), at(THIRD, "/app"));
+    let catalog = Catalog::default();
+    for origin in [
+        FetchUrl::parse("http://github.com/acme/app").unwrap_err(),
+        FetchUrl::parse("https://github.com:8443/acme/app")
+            .unwrap()
+            .identity(None)
+            .unwrap_err(),
+        Unproven::NoOrigin,
+        Unproven::SshUser,
+        Unproven::Unresolved {
+            path: RepositoryPath::parse("old/name").unwrap(),
+        },
+    ] {
+        let with = |history| {
+            let second = unproven(at(FW16, "/second"), origin.clone());
+            [
+                app(laptop.clone()),
+                app(fw16.clone()),
+                app(third.clone()),
+                with_history(second, history),
+            ]
+        };
+        // It leaves out only the computer it is on.
+        let others = [group([&laptop, &third])];
+        for doubtful in [roots(&["a", "b"]), History::Unread, History::Shallow] {
+            assert_eq!(catalog.groups(&with(doubtful)), others, "{origin:?}");
+        }
+        let all = [group([&laptop, &fw16, &third])];
+        for other in [roots(&["b"]), roots(&[])] {
+            assert_eq!(catalog.groups(&with(other)), all, "{origin:?}");
+        }
+    }
+}
+
+/// A forge leads from a repository's old name to its new one, so a clone with
+/// the old one is a second clone.
+#[test]
+fn a_clone_with_the_name_from_before_a_rename_is_a_second_one() {
+    let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
+    let groups = |url: &str, history: History| {
+        let other = with_history(clone_of(url, at(FW16, "/other")), history);
+        Catalog::default()
+            .groups(&[app(laptop.clone()), app(fw16.clone()), other])
+            .len()
+    };
+    let old = "https://github.com/acme/application";
+    assert_eq!(groups(old, roots(&["a"])), 0);
+    assert_eq!(groups(old, History::Unread), 0);
+    // Another repository of the same owner's.
+    assert_eq!(groups(old, roots(&["b"])), 1);
+    assert_eq!(groups(old, History::Shallow), 1);
+    // A fork beside the original is no clone of it.
+    assert_eq!(groups("https://github.com/person/app", roots(&["a"])), 1);
 }
 
 #[test]
@@ -423,7 +489,7 @@ fn a_closed_clone_leaves_the_choice_open_and_joins_nothing() {
 #[test]
 fn only_histories_that_decide_a_match_are_needed() {
     let (laptop, fw16, third) = (at(LAPTOP, "/app"), at(FW16, "/app"), at(THIRD, "/app"));
-    let other = "https://github.com/acme/other";
+    let other = "https://github.com/person/other";
     let observed = [
         app(laptop.clone()),
         app(fw16.clone()),
@@ -433,6 +499,22 @@ fn only_histories_that_decide_a_match_are_needed() {
     let mut catalog = Catalog::default();
     let both = group([&laptop, &fw16]);
     assert_eq!(catalog.needs_history(&observed), both);
+    // One that may be a second clone decides too, also once it is closed, but
+    // only beside one that would be joined.
+    let doubtful = Checkout {
+        closed: true,
+        ..unproven(at(FW16, "/copy"), Unproven::Protocol)
+    };
+    let mut doubted = observed.to_vec();
+    doubted.push(doubtful.clone());
+    doubted.push(unproven(at(THIRD, "/copy"), Unproven::Protocol));
+    let needed = group([&laptop, &fw16, &doubtful.location]);
+    assert_eq!(catalog.needs_history(&doubted), needed);
+    // What it says changes nothing, or it would be asked for in turns.
+    for history in [History::Unread, roots(&["a"]), roots(&["b"])] {
+        doubted[4].history = history;
+        assert_eq!(catalog.needs_history(&doubted), needed);
+    }
     assert!(catalog.needs_history(&observed[..1]).is_empty());
     // Two clones on one computer leave nothing to decide.
     let mut doubled = observed.to_vec();

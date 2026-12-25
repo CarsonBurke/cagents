@@ -15,13 +15,13 @@ fn studio() -> DeviceId {
 }
 
 fn reply(history: History) -> Reply {
-    Reply::new(vec![Project {
+    let project = Project {
         path: "/home/user/app".into(),
         closed: false,
         origin: Origin::Address("https://github.com/acme/app".into()),
         history,
-    }])
-    .unwrap()
+    };
+    Reply::new(vec![project], BTreeSet::new()).unwrap()
 }
 
 /// A daemon that hands each request to the test, which answers it or ends the

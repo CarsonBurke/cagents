@@ -99,6 +99,11 @@ impl RepositoryPath {
         &self.0
     }
 
+    /// The account or groups it is in.
+    fn owner(&self) -> &str {
+        self.0.rsplit_once('/').map_or("", |(owner, _)| owner)
+    }
+
     /// How many names it is made of.
     fn depth(&self) -> usize {
         self.0.split('/').count()
@@ -119,6 +124,16 @@ impl OriginIdentity {
     /// here, so it holds nothing else the configured address did.
     pub fn address(&self) -> String {
         format!("https://{}/{}", self.forge.host(), self.path.as_str())
+    }
+
+    /// Whether `other` could be this repository from before or after it was
+    /// renamed: a forge goes on leading from the old name to the new. A fork
+    /// has another owner, and so does a repository that was given away, which
+    /// nothing here tells from one.
+    pub(super) fn may_be_renamed(&self, other: &Self) -> bool {
+        self.forge == other.forge
+            && self.path != other.path
+            && self.path.owner() == other.path.owner()
     }
 }
 
@@ -158,6 +173,22 @@ impl Unproven {
             Self::Unread => true,
             Self::Unresolved { path } => *path == origin.path,
             _ => false,
+        }
+    }
+
+    /// Whether the project has commits of a repository its address doesn't
+    /// name, so that only they can say it is no second clone.
+    pub(super) fn leaves_it_to_history(&self) -> bool {
+        match self {
+            Self::NoOrigin
+            | Self::Malformed
+            | Self::Protocol
+            | Self::SshUser
+            | Self::Unresolved { .. }
+            | Self::Host
+            | Self::Port
+            | Self::Path => true,
+            Self::Unread | Self::Folder | Self::Missing | Self::Submodule => false,
         }
     }
 }

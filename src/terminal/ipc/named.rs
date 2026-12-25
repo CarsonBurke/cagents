@@ -5979,7 +5979,7 @@ mod tests {
             ],
             |text| project_origins::Request::decode(text)?.encode(),
             &[
-                r#"{"token":"7172e4c501d8bdc9433aaa525e0ca7c2638a77ebbd83efcb63f359f6d7046d86","projects":[{"path":"/project","closed":false,"origin":{"Address":"https://github.com/acme/app"},"history":{"Roots":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}},{"path":"/work","closed":false,"origin":{"Unresolved":"team/tool"},"history":"Unread"},{"path":"/old","closed":true,"origin":"Missing","history":"Shallow"}]}"#,
+                r#"{"token":"7172e4c501d8bdc9433aaa525e0ca7c2638a77ebbd83efcb63f359f6d7046d86","projects":[{"path":"/project","closed":false,"origin":{"Address":"https://github.com/acme/app"},"history":{"Roots":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}},{"path":"/work","closed":false,"origin":{"Unresolved":"team/tool"},"history":"Unread"},{"path":"/old","closed":true,"origin":"Missing","history":"Shallow"}],"left_out":[{"origin":"Unlisted","history":"Unread"}]}"#,
             ],
             |text| project_origins::Reply::decode(text)?.encode(),
         );

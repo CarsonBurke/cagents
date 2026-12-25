@@ -95,6 +95,7 @@ impl Computer {
         self.projects.push(Registered {
             path,
             closed: false,
+            listed: true,
         });
     }
 
@@ -110,12 +111,22 @@ impl Computer {
     }
 
     fn read(&self, fresh: bool) -> Vec<Project> {
-        let mut reader = Reader::new(&self.cancel);
-        reader.git = self.path("git");
-        reader.ssh = self.path("ssh");
-        reader.short = self.short;
+        self.read_all(fresh).0
+    }
+
+    fn read_all(&self, fresh: bool) -> (Vec<Project>, BTreeSet<LeftOut>) {
         self.origins
-            .read_with(&self.projects, &self.histories, fresh, &reader)
+            .read_with(&self.projects, &self.histories, fresh, || {
+                assert!(
+                    self.origins.cache.try_lock().is_err(),
+                    "the time to read runs while another request reads"
+                );
+                let mut reader = Reader::new(&self.cancel);
+                reader.git = self.path("git");
+                reader.ssh = self.path("ssh");
+                reader.short = self.short;
+                reader
+            })
     }
 
     fn origins(&self) -> Vec<Origin> {
@@ -325,7 +336,8 @@ fn a_commit_does_not_walk_the_history_again() {
     git(&app, &["branch", "-q", "-D", "separate"]);
     assert_eq!(computer.history(true), roots(&[&first]));
 
-    // Neither a closed project's history nor another's is read.
+    // Another's history isn't read. A closed project's is once it is asked for,
+    // as it may be a second clone.
     computer.asked();
     assert!(
         !computer
@@ -336,7 +348,61 @@ fn a_commit_does_not_walk_the_history_again() {
     computer.projects[0].closed = true;
     let projects = computer.read(true);
     assert!(projects[0].closed);
-    assert_eq!(projects[0].history, History::Unread);
+    assert_eq!(projects[0].history, roots(&[&first]));
+}
+
+/// Neither the path nor the number of a computer's projects hides a clone.
+#[test]
+fn a_project_that_cannot_be_listed_is_read_all_the_same() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+
+    let mut computer = Computer::new();
+    let app = computer.project("app", URL);
+    let other = computer.project("other", "http://example.com/app");
+    let unnamed = other.with_file_name(OsString::from_vec(b"other-\xff".to_vec()));
+    if fs::rename(&other, &unnamed).is_err() {
+        return; // Not every file system takes such a name.
+    }
+    let first = git(&unnamed, &["rev-parse", "HEAD"]);
+    computer.projects[1].path = unnamed;
+    computer.projects[1].listed = false;
+    let left_out = |history| {
+        BTreeSet::from([LeftOut {
+            origin: Origin::Unlisted,
+            history,
+        }])
+    };
+    let (told, left) = computer.read_all(false);
+    assert_eq!(told.len(), 1);
+    assert_eq!(left, left_out(History::Unread));
+    // Nobody can ask for its history by name, so any history asks for it.
+    computer.histories.insert(app);
+    assert_eq!(computer.read_all(false).1, left_out(roots(&[&first])));
+}
+
+/// An agent that commits and fetches all day has nothing read here.
+#[test]
+fn nothing_a_commit_or_a_fetch_writes_is_watched() {
+    let mut computer = Computer::new();
+    let app = computer.project("app", URL);
+    let other = computer.project("other", "https://github.com/acme/other");
+    let watched = || {
+        let own = computer.directory.path().canonicalize().unwrap();
+        let files: Vec<_> = watched(&computer.projects)
+            .iter()
+            .map(|target| target.path().to_owned())
+            .filter(|path| path.starts_with(&own))
+            .collect();
+        assert_eq!(files.len(), 6);
+        stamps(&files)
+    };
+    let before = watched();
+    commit(&app);
+    let from = format!("file://{}", other.display());
+    let into = "+main:refs/remotes/origin/main";
+    git(&app, &["fetch", "-q", &from, into]);
+    git(&app, &["checkout", "-q", "-b", "topic"]);
+    assert_eq!(watched(), before);
 }
 
 #[test]

@@ -631,7 +631,8 @@ impl Registry {
         project_rows(&self.db)
     }
 
-    /// Every project's key, and whether the person closed it.
+    /// Every project's key, and whether the person closed it: the open ones
+    /// first, and each kind by path.
     pub(super) fn known_projects(&self) -> Result<Vec<(PathBuf, bool)>, String> {
         self.db
             .prepare_cached(
@@ -639,7 +640,7 @@ impl Registry {
                  UNION ALL
                  SELECT repository, 1 FROM closed_projects
                  WHERE repository NOT IN (SELECT repository FROM projects)
-                 ORDER BY 1",
+                 ORDER BY 2, 1",
             )
             .and_then(|mut statement| {
                 statement

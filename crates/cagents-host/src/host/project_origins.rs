@@ -14,7 +14,7 @@ use crate::{
     },
     project_catalog::origin::{FetchUrl, SshHost, Unproven},
     project_location::git_directories,
-    project_origins::{History, MAX_ROOTS, Origin, Project, READING, is_object_id},
+    project_origins::{History, LeftOut, MAX_ROOTS, Origin, Project, READING, is_object_id},
     repository::git_read,
 };
 use std::{
@@ -66,6 +66,9 @@ const OTHER_SSH: [&str; 2] = ["GIT_SSH", "GIT_SSH_COMMAND"];
 pub(in crate::host) struct Registered {
     pub(in crate::host) path: PathBuf,
     pub(in crate::host) closed: bool,
+    /// Whether a reply can list it. What decides if it is a second clone is
+    /// told either way.
+    pub(in crate::host) listed: bool,
 }
 
 #[derive(Default)]
@@ -147,29 +150,32 @@ impl Origins {
     }
 
     /// What is known of `projects`, with the histories of those `histories`
-    /// names, reading only what changed. Everything is looked at again when
-    /// `fresh`. What isn't read when [`READING`] is over, or once `cancel` is
-    /// cancelled, is unread for now.
+    /// names, and, if it names any, of those that can't be listed. Reads only
+    /// what changed, and everything when `fresh`. What isn't read when
+    /// [`READING`] is over, or once `cancel` is cancelled, is unread for now.
     ///
-    /// One request reads at a time. Another then finds most of it read.
+    /// One request reads at a time. Another then finds most of it read, and
+    /// has as long for the rest.
     pub(in crate::host) fn read(
         &self,
         projects: &[Registered],
         histories: &BTreeSet<PathBuf>,
         fresh: bool,
         cancel: &CancellationToken,
-    ) -> Vec<Project> {
-        self.read_with(projects, histories, fresh, &Reader::new(cancel))
+    ) -> (Vec<Project>, BTreeSet<LeftOut>) {
+        self.read_with(projects, histories, fresh, || Reader::new(cancel))
     }
 
-    fn read_with(
+    fn read_with<'a>(
         &self,
         projects: &[Registered],
         histories: &BTreeSet<PathBuf>,
         fresh: bool,
-        reader: &Reader<'_>,
-    ) -> Vec<Project> {
+        reader: impl FnOnce() -> Reader<'a>,
+    ) -> (Vec<Project>, BTreeSet<LeftOut>) {
         let mut cache = lock(&self.cache);
+        // Its time begins now, not while another request was reading.
+        let reader = &reader();
         let Cache {
             projects: kept,
             ssh,
@@ -191,35 +197,46 @@ impl Origins {
             }
         }
         kept.retain(|path, _| projects.iter().any(|project| project.path == *path));
-        projects
-            .iter()
-            .map(|Registered { path, closed }| {
-                let known = kept.entry(path.clone()).or_default();
-                let place = Place::of(path);
-                let files = stamps(&place.files(path));
-                if known.files != files {
-                    known.files = files;
-                    known.origin = None;
-                    if let Some(past) = &mut known.history {
-                        past.current = false;
-                    }
+        let mut told = Vec::with_capacity(projects.len());
+        let mut left_out = BTreeSet::new();
+        for Registered {
+            path,
+            closed,
+            listed,
+        } in projects
+        {
+            let known = kept.entry(path.clone()).or_default();
+            let place = Place::of(path);
+            let files = stamps(&place.files(path));
+            if known.files != files {
+                known.files = files;
+                known.origin = None;
+                if let Some(past) = &mut known.history {
+                    past.current = false;
                 }
-                let origin = known.origin(&place, ssh, reader);
-                let asked = !closed && histories.contains(path);
-                let history = match (&place, &origin) {
-                    (Place::Git(directory), Origin::Address(_)) if asked => {
-                        known.history(directory, reader)
-                    }
-                    _ => History::Unread,
-                };
-                Project {
+            }
+            let origin = known.origin(&place, ssh, reader);
+            let asked = if *listed {
+                histories.contains(path)
+            } else {
+                !histories.is_empty()
+            };
+            let history = match &place {
+                Place::Git(directory) if asked => known.history(directory, reader),
+                _ => History::Unread,
+            };
+            if *listed {
+                told.push(Project {
                     path: path.clone(),
                     closed: *closed,
                     origin,
                     history,
-                }
-            })
-            .collect()
+                });
+            } else {
+                left_out.insert(LeftOut { origin, history });
+            }
+        }
+        (told, left_out)
     }
 }
 

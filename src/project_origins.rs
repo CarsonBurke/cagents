@@ -38,8 +38,8 @@ pub const HOLD: Duration = Duration::from_secs(120);
 /// How long the daemon reads for before it answers with what it has.
 pub const READING: Duration = Duration::from_secs(60);
 
-/// The most projects a computer tells of. One with more tells of none: a second
-/// clone could be among those left out.
+/// The most projects a computer lists. Of any more it tells only what decides
+/// whether they are a second clone of one it lists.
 pub const MAX_PROJECTS: usize = 1024;
 
 /// The most first commits a history has here. One with more counts as unread.
@@ -53,7 +53,8 @@ pub struct Request {
     /// everything again, also at what it can't watch.
     pub seen: Option<String>,
     /// The projects whose history the window needs, as few as decide something.
-    /// Any that isn't a project of the computer's is ignored.
+    /// Any that isn't a project of the computer's is ignored. With any, the
+    /// histories of those it leaves out are told too.
     pub histories: BTreeSet<PathBuf>,
     /// At most [`HOLD`].
     pub hold_seconds: u64,
@@ -64,6 +65,9 @@ pub struct Request {
 pub struct Reply {
     pub token: String,
     pub projects: Vec<Project>,
+    /// The projects it can't list. None of them is matched with anything, and
+    /// each still counts as a clone the computer has.
+    pub left_out: BTreeSet<LeftOut>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,8 +79,16 @@ pub struct Project {
     pub history: History,
 }
 
+/// A project whose path isn't UTF-8, as a path in a [`Reply`] is, or that is
+/// one more than [`MAX_PROJECTS`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LeftOut {
+    pub origin: Origin,
+    pub history: History,
+}
+
 /// Where Git fetches a project from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Origin {
     /// The address of a repository on a listed forge, made from its identity.
     Address(String),
@@ -93,7 +105,7 @@ pub enum Origin {
 }
 
 /// As [`project_catalog::History`](crate::project_catalog::History).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum History {
     /// Also of a project whose history wasn't asked for.
     Unread,
@@ -195,16 +207,25 @@ impl Request {
 }
 
 impl Reply {
-    pub fn new(projects: Vec<Project>) -> Result<Self, String> {
+    pub fn new(projects: Vec<Project>, mut left_out: BTreeSet<LeftOut>) -> Result<Self, String> {
         if projects.len() > MAX_PROJECTS {
             return Err(format!(
                 "This computer has more than {MAX_PROJECTS} projects."
             ));
         }
-        let told = serde_json::to_vec(&projects).map_err(|error| error.to_string())?;
+        if left_out.len() > MAX_PROJECTS {
+            // Too many to tell, so any of them may be a second clone.
+            left_out = BTreeSet::from([LeftOut {
+                origin: Origin::Unread,
+                history: History::Unread,
+            }]);
+        }
+        let told =
+            serde_json::to_vec(&(&projects, &left_out)).map_err(|error| error.to_string())?;
         Ok(Self {
             token: crate::digest::hex(&Sha256::digest(told)),
             projects,
+            left_out,
         })
     }
 
@@ -216,12 +237,24 @@ impl Reply {
         serde_json::from_str(reply).map_err(|error| error.to_string())
     }
 
-    /// The projects as `device`'s. All of them or none: with one left out, a
-    /// second clone would go unnoticed.
+    /// The projects as `device`'s. All of them or none: with one that can't be
+    /// read, a second clone would go unnoticed.
     pub fn checkouts(self, device: DeviceId) -> Result<Vec<Checkout>, String> {
-        if self.projects.len() > MAX_PROJECTS {
+        if self.projects.len().max(self.left_out.len()) > MAX_PROJECTS {
             return Err("It told of too many projects.".into());
         }
+        let unusable = || "It told of a repository in a way no daemon does.".to_owned();
+        let left_out = self.left_out.into_iter().enumerate().map(|(index, left)| {
+            Ok::<_, String>(Checkout {
+                location: Location {
+                    device,
+                    path: format!("left-out/{index}").into(),
+                },
+                closed: true,
+                origin: left.origin.proven().ok_or_else(unusable)?,
+                history: left.history.proven().ok_or_else(unusable)?,
+            })
+        });
         let mut told = HashSet::with_capacity(self.projects.len());
         self.projects
             .into_iter()
@@ -235,7 +268,6 @@ impl Reply {
                 if !path.is_absolute() || !told.insert(path.clone()) {
                     return Err("It told of a project twice, or not where it is.".to_owned());
                 }
-                let unusable = || "It told of a repository in a way no daemon does.".to_owned();
                 Ok(Checkout {
                     location: Location { device, path },
                     closed,
@@ -243,6 +275,7 @@ impl Reply {
                     history: history.proven().ok_or_else(unusable)?,
                 })
             })
+            .chain(left_out)
             .collect()
     }
 }
@@ -265,7 +298,8 @@ mod tests {
     }
 
     fn told(projects: Vec<Project>) -> Result<Vec<Checkout>, String> {
-        let reply = Reply::new(projects).unwrap().encode().unwrap();
+        let reply = Reply::new(projects, BTreeSet::new());
+        let reply = reply.unwrap().encode().unwrap();
         Reply::decode(&reply).unwrap().checkouts(device())
     }
 
@@ -336,14 +370,71 @@ mod tests {
         }
         assert!(told(vec![roots((0..MAX_ROOTS).map(id).collect())]).is_ok());
         let many = (0..=MAX_PROJECTS).map(|index| project(&format!("/{index}"), Origin::Folder));
-        assert!(Reply::new(many.collect()).is_err());
+        assert!(Reply::new(many.collect(), BTreeSet::new()).is_err());
+    }
+
+    /// One that can't be listed is a clone the computer has all the same, and
+    /// only one nobody could read leaves all of its projects in doubt.
+    #[test]
+    fn a_project_left_out_still_counts_as_a_second_clone() {
+        use crate::project_catalog::Catalog;
+
+        const APP: &str = "https://github.com/acme/app";
+        let roots = |id: &str| History::Roots(BTreeSet::from([id.repeat(40)]));
+        let app = || Project {
+            history: roots("a"),
+            ..project("/app", Origin::Address(APP.into()))
+        };
+        let other: DeviceId = "5f0c7c1e-9a51-4f4e-8a3c-1b2d3e4f5a6b".parse().unwrap();
+        let elsewhere = Reply::new(vec![app()], BTreeSet::new()).unwrap();
+        let elsewhere = elsewhere.checkouts(other).unwrap();
+        let matched = |left_out: BTreeSet<LeftOut>| {
+            let reply = Reply::new(vec![app()], left_out).unwrap();
+            let reply = Reply::decode(&reply.encode().unwrap()).unwrap();
+            let mut observed = reply.checkouts(device()).unwrap();
+            observed.extend(elsewhere.iter().cloned());
+            // Nobody can ask for it by a path.
+            let needed = Catalog::default().needs_history(&observed);
+            assert!(needed.iter().all(|location| location.path.is_absolute()));
+            Catalog::default().groups(&observed).len()
+        };
+        let left = |origin, history| BTreeSet::from([LeftOut { origin, history }]);
+        let address = |address: &str| Origin::Address(address.into());
+        assert_eq!(matched(BTreeSet::new()), 1);
+        for (origin, history, expected) in [
+            (address(APP), History::Unread, 0),
+            (address("https://github.com/acme/other"), roots("b"), 1),
+            (address("https://github.com/person/app"), roots("a"), 1),
+            (Origin::Unlisted, roots("a"), 0),
+            (Origin::Unlisted, roots("b"), 1),
+            (Origin::Folder, History::Unread, 1),
+            (Origin::Unread, History::Unread, 0),
+        ] {
+            let left_out = left(origin, history);
+            assert_eq!(matched(left_out.clone()), expected, "{left_out:?}");
+        }
+
+        // More of them than a reply tells leave everything in doubt.
+        let many = (0..=MAX_PROJECTS).map(|index| LeftOut {
+            origin: address(&format!("https://github.com/person/{index}")),
+            history: History::Unread,
+        });
+        let reply = Reply::new(vec![app()], many.collect()).unwrap();
+        assert_eq!(reply.left_out, left(Origin::Unread, History::Unread));
     }
 
     #[test]
     fn a_token_stands_for_what_was_told() {
-        let token = |origin| Reply::new(vec![project("/app", origin)]).unwrap().token;
+        let reply = |origin, left_out| Reply::new(vec![project("/app", origin)], left_out);
+        let token = |origin| reply(origin, BTreeSet::new()).unwrap().token;
         assert_eq!(token(Origin::Folder), token(Origin::Folder));
         assert_ne!(token(Origin::Folder), token(Origin::Missing));
+        let left_out = BTreeSet::from([LeftOut {
+            origin: Origin::NoOrigin,
+            history: History::Unread,
+        }]);
+        let more = reply(Origin::Folder, left_out).unwrap().token;
+        assert_ne!(token(Origin::Folder), more);
     }
 
     #[test]
