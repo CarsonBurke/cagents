@@ -703,6 +703,7 @@ mod tests {
             unused_limit_hold: None,
             restriction,
             claude_usage: None,
+            read_at: None,
         };
         let now = 1_800_000_000_i64;
         let starts = now + 86_400;
