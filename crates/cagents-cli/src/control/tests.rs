@@ -266,6 +266,12 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
     assert!(!routed(&["cagents", "daemon", "store-schema"]));
     // A device's staged build is asked before it is the selected one.
     assert!(!routed(&["cagents", "daemon", "latest-update"]));
+    assert!(!routed(&[
+        "cagents",
+        "daemon",
+        "cancel-update",
+        "b6fee368-3b3e-415a-b33b-5c271ed98ba6"
+    ]));
     assert!(!routed(&["cagents", "daemon", "downgrade-store", "22"]));
 }
 
@@ -295,6 +301,38 @@ fn final_recovery_retirement_uses_the_explicit_verifier_and_never_validation_onl
     let mut contradictory = argv.to_vec();
     contradictory.push("--validate-only");
     assert!(super::Cli::try_parse_from(contradictory).is_err());
+}
+
+#[test]
+fn cancelling_a_devices_update_stands_alone() {
+    use clap::Parser;
+    let accepted = |options: &[&str]| {
+        super::Cli::try_parse_from(
+            ["cagents", "device", "update", "build-host"]
+                .iter()
+                .chain(options),
+        )
+        .is_ok()
+    };
+    for options in [
+        &["--cancel"][..],
+        &["--cancel", "--starting"],
+        &["--cancel", "--job", "abc"],
+        &["--under-way"],
+    ] {
+        assert!(accepted(options), "{options:?}");
+    }
+    for options in [
+        &["--cancel", "--yes"][..],
+        &["--cancel", "--check"],
+        &["--cancel", "--wait-for-idle"],
+        &["--cancel", "--under-way"],
+        &["--cancel", "--starting", "--job", "abc"],
+        &["--job", "abc"],
+        &["--starting"],
+    ] {
+        assert!(!accepted(options), "{options:?}");
+    }
 }
 
 #[test]

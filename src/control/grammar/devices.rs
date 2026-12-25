@@ -73,15 +73,28 @@ pub enum DeviceCommand {
         /// Only report what an update would do, changing nothing.
         #[arg(long, conflicts_with_all = ["yes", "interrupt", "wait_for_idle"])]
         check: bool,
+        /// Cancel the update under way there, such as one that waits for its
+        /// chats, while the device can still be asked to.
+        #[arg(long, conflicts_with_all = ["yes", "interrupt", "wait_for_idle", "check"])]
+        cancel: bool,
+        /// Cancel only the update with this ID.
+        #[arg(long, hide = true, value_name = "JOB", requires = "cancel")]
+        job: Option<String>,
+        /// Give an update that was just handed over a moment to begin.
+        #[arg(long, hide = true, requires = "cancel", conflicts_with = "job")]
+        starting: bool,
+        /// Only report the update under way there.
+        #[arg(long, hide = true, conflicts_with_all = ["yes", "interrupt", "wait_for_idle", "check", "cancel"])]
+        under_way: bool,
         /// Start nothing: find out how the update under way there ends.
-        #[arg(long, hide = true, conflicts_with_all = ["yes", "interrupt", "wait_for_idle", "check"])]
+        #[arg(long, hide = true, conflicts_with_all = ["yes", "interrupt", "wait_for_idle", "check", "cancel", "under_way"])]
         follow: bool,
         /// The update already on its record before the one to follow.
         #[arg(long, hide = true, value_name = "JOB", requires = "follow")]
         before: Option<String>,
         /// Take `cancel` on standard input, whose end means the same, and say
         /// on standard output when the update can no longer be cancelled.
-        #[arg(long, hide = true, conflicts_with = "check")]
+        #[arg(long, hide = true, conflicts_with_all = ["check", "cancel", "under_way"])]
         controlled: bool,
     },
 }

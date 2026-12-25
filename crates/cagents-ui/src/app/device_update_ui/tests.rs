@@ -206,6 +206,55 @@ fn a_usable_device_on_an_older_release_is_offered_its_update_once() {
     let _ = app.update_device_update(Action::Dismiss);
     let _ = app.update_device_update(Action::Behind("0.0.1".into(), None));
     assert_eq!(need(&app), None);
+
+    // An update that waits there is shown all the same, whoever started it.
+    let found = |phase, cancels| UnderWay {
+        id: "new".into(),
+        version: "0.2.21".into(),
+        phase,
+        message: "1 chat still finishing: api".into(),
+        cancels,
+    };
+    let read = |app: &mut Cagents, found| {
+        let read = app.device_update_ui.reads;
+        let _ = app.update_device_update(Action::UnderWay(read, found));
+    };
+    let cancelling = |app: &Cagents| app.waiting_update().map(|(_, waits)| waits.cancelling);
+    use crate::update::UpdatePhase::{Installing, WaitingForIdle};
+    read(&mut app, Some(Some(found(WaitingForIdle, false))));
+    assert_eq!(cancelling(&app), Some(false));
+    assert!(app.device_update_banner().is_some());
+    // This device can't be asked to cancel it; the next one can.
+    let _ = app.update_device_update(Action::Cancel);
+    assert_eq!(cancelling(&app), Some(false));
+    read(&mut app, Some(Some(found(WaitingForIdle, true))));
+    let _ = app.update_device_update(Action::Cancel);
+    assert_eq!(cancelling(&app), Some(true));
+    // Read again meanwhile, or not to be read, it is still being cancelled.
+    read(&mut app, Some(Some(found(WaitingForIdle, true))));
+    read(&mut app, None);
+    assert_eq!(cancelling(&app), Some(true));
+    let job = || Some("new".to_owned());
+    let refused = NotCancelled {
+        message: "ssh: no route".into(),
+        too_late: false,
+    };
+    let _ = app.update_device_update(Action::CancelAnswered(job(), Err(refused)));
+    assert_eq!(cancelling(&app), Some(false));
+    assert_eq!(app.status.as_ref().unwrap().message, "ssh: no route");
+    // An answer read before counts no more.
+    let _ = app.update_device_update(Action::UnderWay(0, Some(None)));
+    assert_eq!(cancelling(&app), Some(false));
+    let _ = app.update_device_update(Action::Cancel);
+    let _ = app.update_device_update(Action::CancelAnswered(job(), Ok(())));
+    assert_eq!(cancelling(&app), None);
+    assert_eq!(
+        app.status.as_ref().unwrap().message,
+        cancelled_there("build-host")
+    );
+    // Once it installs, there is nothing to wait for.
+    read(&mut app, Some(Some(found(Installing, true))));
+    assert_eq!(cancelling(&app), None);
 }
 
 /// A window asks about its device's cagents again when what answers changes,
@@ -344,8 +393,9 @@ fn an_update_when_idle_is_the_devices_to_wait_for() {
         if asked {
             cancel.ask();
         }
-        cancel.withdraw();
-        assert_eq!(cancel.stage(), CancelStage::Waiting);
+        // Its cagents can't be asked to cancel it.
+        assert!(!cancel.withdraw(false));
+        assert_eq!(cancel.stage(), CancelStage::Waiting(Later::Never));
     }
 
     // A first install has no chats to wait for.
@@ -470,7 +520,7 @@ fn a_cancel_that_comes_too_late_says_so_and_the_update_goes_on() {
         if asked {
             let _ = app.update_device_update(Action::Cancel);
         }
-        let _ = app.update_device_update(Action::Committed);
+        let _ = app.update_device_update(Action::Committed(false));
         let _ = app.update_device_update(Action::Cancel);
         let run = app.device_update_ui.run.as_ref().unwrap();
         assert_eq!(run.cancel.stage(), stage);
@@ -483,26 +533,154 @@ fn a_cancel_that_comes_too_late_says_so_and_the_update_goes_on() {
 #[test]
 fn the_clis_events_are_told_from_its_result() {
     let read = |lines: &[&str]| {
-        let mut committed = 0;
-        let result = read_result(lines.iter().map(|line| (*line).to_owned()), || {
-            committed += 1;
+        let mut committed = Vec::new();
+        let result = read_result(lines.iter().map(|line| (*line).to_owned()), |on_device| {
+            committed.push(on_device);
         });
         (result, committed)
     };
     let updated = r#"{"ok":true,"data":{"state":"updated"}}"#;
     assert_eq!(
         read(&[r#"{"event":"cancel","available":false}"#, updated]),
-        (updated.to_owned(), 1)
+        (updated.to_owned(), vec![false])
     );
+    let waits = r#"{"event":"cancel","available":false,"on_device":true}"#;
+    assert_eq!(read(&[waits, updated]).1, [true]);
     assert_eq!(cancelled(updated), None);
     // One it doesn't know is no result either.
     let output = r#"{"ok":true,"data":{"state":"cancelled","message":"Update cancelled. Nothing changed on rr."}}"#;
     let (result, committed) = read(&[r#"{"event":"later"}"#, output]);
-    assert_eq!(committed, 0);
+    assert!(committed.is_empty());
     assert_eq!(
         cancelled(&result).as_deref(),
         Some("Update cancelled. Nothing changed on rr.")
     );
+}
+
+fn failure(error: &str) -> Failure {
+    Failure {
+        error: error.into(),
+        report: None,
+        unsettled: None,
+    }
+}
+
+/// The device cancels an update that waits there. The update then fails, before
+/// or after the device's answer arrives, and is shown as cancelled either way.
+#[test]
+fn a_waiting_update_is_cancelled_by_its_device() {
+    let waiting = || {
+        let mut app = app();
+        offer(&mut app, "rr", Need::Update(None));
+        running(&mut app, "rr", Need::Update(None));
+        app.device_update_ui.run.as_mut().unwrap().cancel = Cancel::of(None).when_idle(true);
+        let _ = app.update_device_update(Action::Committed(true));
+        app
+    };
+    let stage = |app: &Cagents| app.device_update_ui.run.as_ref().unwrap().cancel.stage();
+    let ended = || Action::Finished(Err(failure("rr's daemon did not switch.")));
+    let answer = |answer| Action::CancelAnswered(None, answer);
+    let refused = |too_late| {
+        Err(NotCancelled {
+            message: "Not cancelled.".into(),
+            too_late,
+        })
+    };
+
+    for answered_first in [true, false] {
+        let mut app = waiting();
+        assert_eq!(stage(&app), CancelStage::Waiting(Later::Offered));
+        let _ = app.update_device_update(Action::Cancel);
+        assert_eq!(stage(&app), CancelStage::Waiting(Later::Asked));
+        assert!(app.device_update_banner().is_some());
+        let mut events = [answer(Ok(())), ended()];
+        if !answered_first {
+            events.reverse();
+        }
+        let [first, second] = events;
+        let _ = app.update_device_update(first);
+        assert_eq!(app.device_update_running(), Some("rr"));
+        let _ = app.update_device_update(second);
+        assert!(app.device_update_ui.run.is_none());
+        assert!(app.device_update_ui.offer.is_some());
+        assert_eq!(app.status.as_ref().unwrap().message, cancelled_there("rr"));
+    }
+
+    // Too late, it goes on; not reached, it can be asked again.
+    for (too_late, after) in [
+        (true, CancelStage::TooLate),
+        (false, CancelStage::Waiting(Later::Offered)),
+    ] {
+        let mut app = waiting();
+        let _ = app.update_device_update(Action::Cancel);
+        let _ = app.update_device_update(answer(refused(too_late)));
+        assert_eq!(stage(&app), after);
+        assert_eq!(app.status.is_some(), !too_late);
+    }
+    // One that failed by itself meanwhile did fail.
+    let mut app = waiting();
+    let _ = app.update_device_update(Action::Cancel);
+    let _ = app.update_device_update(ended());
+    let _ = app.update_device_update(answer(refused(false)));
+    assert!(matches!(
+        &app.device_update_ui.run,
+        Some(Run {
+            status: RunStatus::Failed { .. },
+            ..
+        })
+    ));
+}
+
+/// Cancel pressed as the device took over is passed on to it, and one that is
+/// only followed can be cancelled for as long as it waits.
+#[test]
+fn cancelling_moves_to_the_device_with_the_update() {
+    let mut cancel = Cancel::of(None).when_idle(true);
+    assert!(!cancel.ask());
+    assert!(cancel.withdraw(true));
+    assert_eq!(cancel.stage(), CancelStage::Waiting(Later::Asked));
+    assert!(!cancel.withdraw(true), "it is asked once");
+
+    let lost = Unsettled {
+        lost: true,
+        before: None,
+    };
+    let mut cancel = Cancel::of(Some(&lost));
+    assert!(!cancel.withdraw(true));
+    assert_eq!(cancel.stage(), CancelStage::Waiting(Later::Offered));
+    assert!(!cancel.withdraw(false));
+    assert_eq!(cancel.stage(), CancelStage::Withdrawn);
+}
+
+#[test]
+fn a_device_says_which_update_it_is_going_through() {
+    let read = |under_way: &str| {
+        read_under_way_output(&format!(
+            r#"{{"ok":true,"data":{{"device":"rr","under_way":{under_way}}}}}"#
+        ))
+    };
+    assert_eq!(read("null"), Some(None));
+    assert_eq!(
+        read(
+            r#"{"id":"new","version":"0.2.21","phase":"WaitingForIdle","message":"1 chat still finishing: api","cancels":true}"#
+        ),
+        Some(Some(UnderWay {
+            id: "new".into(),
+            version: "0.2.21".into(),
+            phase: crate::update::UpdatePhase::WaitingForIdle,
+            message: "1 chat still finishing: api".into(),
+            cancels: true,
+        }))
+    );
+    assert_eq!(read(r#"{"id":"new"}"#), None);
+    assert_eq!(read_under_way_output(r#"{"ok":true,"data":{}}"#), None);
+
+    let refused = not_cancelled(
+        r#"{"ok":false,"error":{"kind":"device_update_too_late","message":"Too late to cancel."}}"#,
+    );
+    assert!(refused.too_late);
+    assert_eq!(refused.message, "Too late to cancel.");
+    assert!(!not_cancelled("").too_late);
 }
 
 /// Pressed before the CLI has started, Cancel still reaches it; and so does

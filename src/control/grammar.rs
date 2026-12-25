@@ -778,6 +778,10 @@ pub enum DaemonCommand {
     /// computer that started it.
     #[command(hide = true)]
     LatestUpdate,
+    /// Cancel the update with this ID while it can still be, for the computer
+    /// that shows it.
+    #[command(hide = true)]
+    CancelUpdate { id: uuid::Uuid },
     /// Print the schema of the shared-model store on disk.
     #[command(
         after_help = "Prints nothing if there is no store. Refuses while a background service runs."

@@ -15,6 +15,29 @@ pub(super) struct State {
     offer: Option<Offer>,
     run: Option<Run>,
     release: Release,
+    /// An update under way on this window's device that this window didn't
+    /// start, or no longer follows.
+    under_way: Option<Waits>,
+    /// Numbers the reads of it; an older one's answer means nothing.
+    reads: u64,
+}
+
+struct Waits {
+    update: UnderWay,
+    /// The device is being asked to cancel it.
+    cancelling: bool,
+}
+
+/// An update under way on a device, as it says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnderWay {
+    id: String,
+    version: String,
+    phase: crate::update::UpdatePhase,
+    /// What it waits for.
+    message: String,
+    /// Whether the device can be asked to cancel it.
+    cancels: bool,
 }
 
 /// Whether this device window's daemon, which it can use, is worth updating.
@@ -135,6 +158,9 @@ pub(super) struct Cancel {
     stage: CancelStage,
     /// The device waits for its chats before it installs the update.
     when_idle: bool,
+    /// How the update failed while the device was being asked to cancel it.
+    /// Whether that is why it failed is known once the device answers.
+    failed: Option<Failure>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -150,7 +176,35 @@ pub(super) enum CancelStage {
     /// It was asked to as the device took over.
     TooLate,
     /// The device has taken over, and waits for its chats first.
-    Waiting,
+    Waiting(Later),
+}
+
+/// Cancelling an update that waits on the device, which is asked to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Later {
+    /// Its cagents can't be asked.
+    Never,
+    Offered,
+    /// Asked, and yet to answer.
+    Asked,
+    /// It said that it does; the update has yet to end.
+    Accepted,
+}
+
+/// How an update that failed ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Ended {
+    /// The device cancelled it, as it was asked to.
+    Cancelled,
+    Failed(Failure),
+}
+
+/// Why a device that was asked to cancel its update didn't.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotCancelled {
+    pub(super) message: String,
+    /// It installs the update already.
+    pub(super) too_late: bool,
 }
 
 impl Cancel {
@@ -164,6 +218,7 @@ impl Cancel {
                 CancelStage::Offered
             },
             when_idle: false,
+            failed: None,
         }
     }
 
@@ -179,21 +234,119 @@ impl Cancel {
         self.stage
     }
 
-    pub(super) fn ask(&mut self) {
-        if self.stage == CancelStage::Offered {
-            self.stage = CancelStage::Asked;
-            self.control.cancel();
+    /// Whether the device waits for its chats before it installs the update.
+    pub(super) fn waits(&self) -> bool {
+        matches!(self.stage, CancelStage::Waiting(_))
+    }
+
+    /// Cancels it, and returns whether the caller is to do that with
+    /// [`cancel_there`].
+    pub(super) fn ask(&mut self) -> bool {
+        match self.stage {
+            CancelStage::Offered => {
+                self.stage = CancelStage::Asked;
+                self.control.cancel();
+                false
+            }
+            CancelStage::Waiting(Later::Offered) => {
+                self.stage = CancelStage::Waiting(Later::Asked);
+                true
+            }
+            _ => false,
         }
     }
 
-    /// The CLI says it can't be cancelled any more.
-    pub(super) fn withdraw(&mut self) {
-        self.stage = match self.stage {
-            CancelStage::Offered | CancelStage::Asked if self.when_idle => CancelStage::Waiting,
-            CancelStage::Offered => CancelStage::Withdrawn,
-            CancelStage::Asked => CancelStage::TooLate,
-            stage => stage,
+    /// The CLI says it can't cancel the update any more, and whether the
+    /// device can. Returns what [`Self::ask`] does, for a cancellation that
+    /// came just too late for the CLI.
+    pub(super) fn withdraw(&mut self, on_device: bool) -> bool {
+        use CancelStage::{Asked, Offered, TooLate, Waiting, Watching, Withdrawn};
+        let asked = self.stage == Asked;
+        self.stage = match (self.stage, on_device) {
+            (Asked, true) => Waiting(Later::Asked),
+            (Offered | Watching | Withdrawn | Waiting(Later::Never), true) => {
+                Waiting(Later::Offered)
+            }
+            (Offered | Asked, false) if self.when_idle => Waiting(Later::Never),
+            (Offered | Waiting(Later::Offered), false) => Withdrawn,
+            (Asked, false) => TooLate,
+            (stage, _) => stage,
         };
+        asked && on_device
+    }
+
+    /// The update failed. Returns how it ended, or nothing until the device
+    /// has answered whether it cancelled it.
+    pub(super) fn failed(&mut self, failure: Failure) -> Option<Ended> {
+        match self.stage {
+            CancelStage::Waiting(Later::Asked) => {
+                self.failed = Some(failure);
+                None
+            }
+            CancelStage::Waiting(Later::Accepted) => Some(Ended::Cancelled),
+            _ => Some(Ended::Failed(failure)),
+        }
+    }
+
+    /// The device answered. Returns how the update ended, if it has.
+    pub(super) fn answered(&mut self, answer: &Result<(), NotCancelled>) -> Option<Ended> {
+        if self.stage != CancelStage::Waiting(Later::Asked) {
+            return None;
+        }
+        let failed = self.failed.take();
+        match answer {
+            Ok(()) => {
+                self.stage = CancelStage::Waiting(Later::Accepted);
+                failed.map(|_| Ended::Cancelled)
+            }
+            Err(refused) => {
+                self.stage = if refused.too_late {
+                    CancelStage::TooLate
+                } else {
+                    CancelStage::Waiting(Later::Offered)
+                };
+                failed.map(Ended::Failed)
+            }
+        }
+    }
+}
+
+/// What to say once `device` has cancelled its update.
+pub(super) fn cancelled_there(device: &str) -> String {
+    format!("Cancelled the update of {device}. Nothing was installed.")
+}
+
+/// Has `device` cancel the update with the ID `job`, or without one the update
+/// this computer handed over to it, which may only be starting there.
+pub(super) async fn cancel_there(device: String, job: Option<String>) -> Result<(), NotCancelled> {
+    let failed = |message| NotCancelled {
+        message,
+        too_late: false,
+    };
+    let (cancelled, output) = tokio::task::spawn_blocking(move || {
+        let mut arguments = vec!["device", "update", device.as_str(), "--cancel"];
+        match &job {
+            Some(job) => arguments.extend(["--job", job.as_str()]),
+            None => arguments.push("--starting"),
+        }
+        device_ui::cli_json(&arguments)
+    })
+    .await
+    .map_err(|error| failed(error.to_string()))?
+    .map_err(|error| failed(error.to_string()))?;
+    if cancelled {
+        Ok(())
+    } else {
+        Err(not_cancelled(&output))
+    }
+}
+
+fn not_cancelled(output: &str) -> NotCancelled {
+    let value: serde_json::Value = serde_json::from_str(output).unwrap_or_default();
+    NotCancelled {
+        message: error_message(output)
+            .unwrap_or_else(|| "The update could not be cancelled.".to_owned()),
+        too_late: value["error"]["kind"] == "device_update_too_late",
     }
 }
 
@@ -300,8 +453,15 @@ pub enum Action {
     StartWhenIdle(String),
     Progress(String),
     Cancel,
-    /// The update can't be cancelled any more.
-    Committed,
+    /// The update can't be cancelled here any more, and whether the device
+    /// can still be asked to.
+    Committed(bool),
+    /// The device answered whether it cancelled the update with this ID, or
+    /// the one this window runs.
+    CancelAnswered(Option<String>, Result<(), NotCancelled>),
+    /// What the read numbered so found under way on this window's device,
+    /// when it could be read.
+    UnderWay(u64, Option<Option<UnderWay>>),
     /// It was cancelled, which this says.
     Cancelled(String),
     Finished(Result<Success, Failure>),
@@ -405,16 +565,22 @@ impl Cagents {
     /// made no longer holds once it answers anew.
     pub(super) fn check_device_release(&mut self) -> Task<Message> {
         let asks = Question::of(&self.daemon_health_ui.health);
-        let release = &mut self.device_update_ui.release;
-        if std::mem::replace(&mut release.asked, asks) == asks || !crate::device::is_remote() {
+        let state = &mut self.device_update_ui;
+        if std::mem::replace(&mut state.release.asked, asks) == asks || !crate::device::is_remote()
+        {
             return Task::none();
         }
+        state.under_way = None;
+        state.reads += 1;
         let Some(asks) = asks else {
             return Task::none();
         };
-        release.older = None;
-        release.blocked = None;
-        cosmic::iced::Task::future(async move {
+        state.release.older = None;
+        state.release.blocked = None;
+        // One that already runs this version waits for no update to it, which
+        // saves connecting to it once more.
+        let under_way = self.read_under_way(Duration::ZERO, asks == Question::Release);
+        let release = cosmic::iced::Task::future(async move {
             match asks {
                 Question::Release => read_release()
                     .await
@@ -428,7 +594,87 @@ impl Cagents {
                 }
             }
         })
-        .and_then(|action| Task::done(cosmic::Action::App(Message::DeviceUpdate(action))))
+        .and_then(|action| Task::done(cosmic::Action::App(Message::DeviceUpdate(action))));
+        Task::batch([under_way, release])
+    }
+
+    /// Reads which update this window's device is going through, `after` a
+    /// while. With `unless_current` it doesn't ask one on this version.
+    fn read_under_way(&mut self, after: Duration, unless_current: bool) -> Task<Message> {
+        self.device_update_ui.reads += 1;
+        let read = self.device_update_ui.reads;
+        cosmic::task::future(async move {
+            tokio::time::sleep(after).await;
+            let found = if unless_current
+                && served_release()
+                    .await
+                    .is_none_or(|version| version == crate::version())
+            {
+                Some(None)
+            } else {
+                under_way().await
+            };
+            Message::DeviceUpdate(Action::UnderWay(read, found))
+        })
+    }
+
+    /// The update to show as waiting on this window's device, beside the
+    /// device's name. One this window runs is shown as that.
+    fn waiting_update(&self) -> Option<(&'static str, &Waits)> {
+        use crate::daemon_health::State;
+        use crate::update::UpdatePhase;
+        let state = &self.device_update_ui;
+        let waits = state
+            .under_way
+            .as_ref()
+            .filter(|waits| waits.update.phase == UpdatePhase::WaitingForIdle)?;
+        let answers = matches!(
+            self.daemon_health_ui.health,
+            State::Responsive | State::Incompatible { .. }
+        );
+        if !answers || state.offer.is_some() || self.device_update_running().is_some() {
+            return None;
+        }
+        Some((crate::device::selected()?.name.as_str(), waits))
+    }
+
+    fn cancel_device_update(&self, device: String, job: Option<String>) -> Task<Message> {
+        cosmic::task::future(async move {
+            let answer = cancel_there(device, job.clone()).await;
+            Message::DeviceUpdate(Action::CancelAnswered(job, answer))
+        })
+    }
+
+    /// Has the device cancel the update this window runs, when `asks` says so.
+    fn cancel_device_run(&mut self, asks: impl FnOnce(&mut Cancel) -> bool) -> Task<Message> {
+        let Some(run) = &mut self.device_update_ui.run else {
+            return Task::none();
+        };
+        if !asks(&mut run.cancel) {
+            return Task::none();
+        }
+        let device = run.device.clone();
+        self.cancel_device_update(device, None)
+    }
+
+    /// Shows how `run` ended, or that it is still being cancelled.
+    fn end_device_update(&mut self, run: Run, ended: Option<Ended>) {
+        self.device_update_ui.run = match ended {
+            None => Some(run),
+            // What was offered still is.
+            Some(Ended::Cancelled) => {
+                self.status = Some(TransientNotice::success(
+                    Raised::Asked,
+                    cancelled_there(&run.device),
+                ));
+                None
+            }
+            Some(Ended::Failed(failure)) => Some(Run {
+                status: failure.into(),
+                cancel: Cancel::default(),
+                ..run
+            }),
+        };
     }
 
     fn device_update_running(&self) -> Option<&str> {
@@ -442,8 +688,10 @@ impl Cagents {
     /// Whether the strip stands in for the daemon health banner: it explains
     /// this window's own daemon, rather than a device it failed to open.
     pub(super) fn device_update_replaces_health(&self) -> bool {
-        self.device_update_subject()
-            .is_some_and(|subject| !subject.offer)
+        self.waiting_update().is_some()
+            || self
+                .device_update_subject()
+                .is_some_and(|subject| !subject.offer)
     }
 
     fn start_device_update(&mut self, device: String, when_idle: bool) -> Task<Message> {
@@ -480,7 +728,7 @@ impl Cagents {
         Task::stream(run_update(device, follow, when_idle, control).map(|event| {
             cosmic::Action::App(Message::DeviceUpdate(match event {
                 Event::Line(line) => Action::Progress(line),
-                Event::Committed => Action::Committed,
+                Event::Committed(on_device) => Action::Committed(on_device),
                 Event::Cancelled(message) => Action::Cancelled(message),
                 Event::Finished(result) => Action::Finished(result),
             }))
@@ -550,16 +798,90 @@ impl Cagents {
                 Task::none()
             }
             Action::Cancel => {
-                if let Some(run) = &mut self.device_update_ui.run {
-                    run.cancel.ask();
+                if let Some((device, _)) = self.waiting_update() {
+                    let Some(waits) = self
+                        .device_update_ui
+                        .under_way
+                        .as_mut()
+                        .filter(|waits| waits.update.cancels && !waits.cancelling)
+                    else {
+                        return Task::none();
+                    };
+                    waits.cancelling = true;
+                    let job = waits.update.id.clone();
+                    return self.cancel_device_update(device.to_owned(), Some(job));
                 }
-                Task::none()
+                self.cancel_device_run(Cancel::ask)
             }
-            Action::Committed => {
-                if let Some(run) = &mut self.device_update_ui.run {
-                    run.cancel.withdraw();
+            Action::Committed(on_device) => {
+                self.cancel_device_run(|cancel| cancel.withdraw(on_device))
+            }
+            Action::CancelAnswered(job, answer) => {
+                // That it is too late, the strip says of one it follows.
+                let refused = answer
+                    .as_ref()
+                    .err()
+                    .filter(|refused| job.is_some() || !refused.too_late)
+                    .map(|refused| refused.message.clone());
+                let reread = if let Some(job) = job {
+                    let state = &mut self.device_update_ui;
+                    // Another update, or none, is under way by now.
+                    let Some(waits) = state
+                        .under_way
+                        .as_mut()
+                        .filter(|waits| waits.cancelling && waits.update.id == job)
+                    else {
+                        return Task::none();
+                    };
+                    if answer.is_ok() {
+                        state.under_way = None;
+                        state.reads += 1;
+                        if let Some(device) = crate::device::selected() {
+                            self.status = Some(TransientNotice::success(
+                                Raised::Asked,
+                                cancelled_there(&device.name),
+                            ));
+                        }
+                        Task::none()
+                    } else {
+                        waits.cancelling = false;
+                        self.read_under_way(Duration::ZERO, false)
+                    }
+                } else {
+                    let Some(mut run) = self.device_update_ui.run.take() else {
+                        return Task::none();
+                    };
+                    let ended = run.cancel.answered(&answer);
+                    self.end_device_update(run, ended);
+                    Task::none()
+                };
+                if let Some(refused) = refused {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, refused));
                 }
-                Task::none()
+                reread
+            }
+            Action::UnderWay(read, found) => {
+                let state = &mut self.device_update_ui;
+                if read != state.reads {
+                    return Task::none();
+                }
+                // One that couldn't be read is taken to go on.
+                if let Some(found) = found {
+                    let cancelling = state
+                        .under_way
+                        .as_ref()
+                        .filter(|waits| waits.cancelling)
+                        .map(|waits| waits.update.id.clone());
+                    state.under_way = found.map(|update| Waits {
+                        cancelling: cancelling.as_deref() == Some(update.id.as_str()),
+                        update,
+                    });
+                }
+                if state.under_way.is_some() {
+                    self.read_under_way(UNDER_WAY_EVERY, false)
+                } else {
+                    Task::none()
+                }
             }
             Action::Cancelled(message) => {
                 // What was offered still is.
@@ -571,7 +893,7 @@ impl Cagents {
             }
             Action::Finished(result) => {
                 let state = &mut self.device_update_ui;
-                let Some(run) = state
+                let Some(mut run) = state
                     .run
                     .take_if(|run| matches!(run.status, RunStatus::Running(_)))
                 else {
@@ -625,11 +947,8 @@ impl Cagents {
                         Task::batch([reread, reopen])
                     }
                     Err(failure) => {
-                        self.device_update_ui.run = Some(Run {
-                            status: failure.into(),
-                            cancel: Cancel::default(),
-                            ..run
-                        });
+                        let ended = run.cancel.failed(failure);
+                        self.end_device_update(run, ended);
                         Task::none()
                     }
                 }
@@ -652,6 +971,13 @@ impl Cagents {
     /// The strip for a device whose cagents this computer cannot use, or
     /// nothing.
     pub(super) fn device_update_banner(&self) -> Option<Element<'_, Message>> {
+        if let Some((device, waits)) = self.waiting_update() {
+            return Some(waiting_strip(
+                device,
+                waits,
+                (!self.modal_is_open()).then_some(Message::DeviceUpdate(Action::Cancel)),
+            ));
+        }
         let subject = self.device_update_subject()?;
         let device = subject.device;
         let run = self
@@ -695,6 +1021,51 @@ pub(super) struct Start<M> {
     /// Whether two buttons go beneath the text, where they would leave too
     /// little room beside it.
     pub beneath: bool,
+}
+
+/// Says that an update waits on `device`, which this window doesn't follow,
+/// and offers to cancel it with `cancel`.
+fn waiting_strip<'a>(
+    device: &str,
+    Waits { update, cancelling }: &Waits,
+    cancel: Option<Message>,
+) -> Element<'a, Message> {
+    let heading = format!("{device} waits to update to cagents {}", update.version);
+    let mut detail = format!(
+        "{}. New messages to its chats are sent after the update.",
+        update.message.trim_end_matches('.')
+    );
+    if !update.cancels {
+        detail.push_str(" It can’t be cancelled from here.");
+    }
+    let text = widget::column::with_children(vec![
+        design::heading(heading).into(),
+        design::caption(detail).into(),
+    ])
+    .spacing(space::XXS)
+    .width(Length::Fill);
+    let button = update.cancels.then(|| {
+        crate::ui_controls::button::secondary("Cancel update")
+            .instead("Cancelling…", *cancelling)
+            .id(widget::Id::new("device-update.cancel-waiting"))
+            .name(if *cancelling {
+                format!("Cancelling the update of {device}")
+            } else {
+                format!("Cancel the update of {device}")
+            })
+            .on_press_maybe(cancel.filter(|_| !cancelling))
+            .into()
+    });
+    widget::container(
+        widget::row::with_children(vec![text.into()])
+            .extend(button)
+            .spacing(space::S)
+            .align_y(Alignment::Center),
+    )
+    .padding(space::M)
+    .width(Length::Fill)
+    .class(cosmic::theme::Container::Dialog(false))
+    .into()
 }
 
 /// Says which side is older, or that `device` has no cagents, and offers to
@@ -811,7 +1182,7 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         (None, None) if when_idle.is_some() => (
             detail.map(|detail| {
                 format!(
-                    "{detail} Updating now interrupts turns in progress, which then resume. Updating when idle waits up to 2 hours for them to finish and holds new messages until then; it can’t be cancelled from here."
+                    "{detail} Updating now interrupts turns in progress, which then resume. Updating when idle waits up to 2 hours for them to finish and holds new messages until then."
                 )
             }),
             None,
@@ -853,9 +1224,14 @@ pub(super) fn strip<'a, M: Clone + 'static>(
             ),
             // What it says meanwhile names the chats, and that it installs. This
             // holds for both.
-            CancelStage::Waiting => text.push(
+            CancelStage::Waiting(later) => text.push(
                 design::caption(format!(
-                    "{device} waits up to 2 hours for its chats, then installs the update, also with this window closed. If they take longer, nothing is installed. If the connection is lost, it may also stop when a change there needs a new answer. It can’t be cancelled from here."
+                    "{device} waits up to 2 hours for its chats, then installs the update, also with this window closed. If they take longer, nothing is installed. If the connection is lost, it may also stop when a change there needs a new answer.{}",
+                    if later == Later::Never {
+                        " It can’t be cancelled from here."
+                    } else {
+                        ""
+                    }
                 ))
                 .into(),
             ),
@@ -906,8 +1282,15 @@ pub(super) fn strip<'a, M: Clone + 'static>(
                 .into(),
         );
     }
-    if running && matches!(cancelling, CancelStage::Offered | CancelStage::Asked) {
-        let asked = cancelling == CancelStage::Asked;
+    let asked = matches!(
+        cancelling,
+        CancelStage::Asked | CancelStage::Waiting(Later::Asked | Later::Accepted)
+    );
+    let offered = matches!(
+        cancelling,
+        CancelStage::Offered | CancelStage::Waiting(Later::Offered)
+    );
+    if running && (asked || offered) {
         buttons.push(
             crate::ui_controls::button::secondary("Cancel")
                 .instead("Cancelling…", asked)
@@ -986,6 +1369,38 @@ async fn check_update() -> Option<Checked> {
     checked(&output)
 }
 
+/// How often an update that waits on this window's device is read again. Each
+/// read connects to it anew.
+const UNDER_WAY_EVERY: Duration = Duration::from_secs(2 * 60);
+
+/// The update this window's device is going through, when that can be read.
+async fn under_way() -> Option<Option<UnderWay>> {
+    let device = crate::device::selected()?.name.as_str();
+    let (read, output) = tokio::task::spawn_blocking(move || {
+        device_ui::cli_json(&["device", "update", device, "--under-way"])
+    })
+    .await
+    .ok()?
+    .ok()?;
+    read.then(|| read_under_way_output(&output)).flatten()
+}
+
+fn read_under_way_output(output: &str) -> Option<Option<UnderWay>> {
+    let value: serde_json::Value = serde_json::from_str(output).ok()?;
+    let update = value["data"].get("under_way")?;
+    if update.is_null() {
+        return Some(None);
+    }
+    let text = |field: &str| update[field].as_str().map(str::to_owned);
+    Some(Some(UnderWay {
+        id: text("id")?,
+        version: text("version")?,
+        phase: serde_json::from_value(update["phase"].clone()).ok()?,
+        message: text("message")?,
+        cancels: update["cancels"] == true,
+    }))
+}
+
 async fn served_release() -> Option<String> {
     for attempt in 0..RELEASE_ATTEMPTS {
         if attempt > 0 {
@@ -1011,8 +1426,9 @@ async fn served_release() -> Option<String> {
 
 pub(super) enum Event {
     Line(String),
-    /// The update can't be cancelled any more.
-    Committed,
+    /// The CLI can't cancel the update any more, and whether the device can
+    /// still be asked to.
+    Committed(bool),
     /// It was cancelled, which this says.
     Cancelled(String),
     Finished(Result<Success, Failure>),
@@ -1099,8 +1515,8 @@ fn update_device(
     // never stall the update.
     let events = sender.clone();
     let result = std::thread::spawn(move || {
-        read_result(stdout.lines().map_while(Result::ok), || {
-            let _ = events.send_blocking(Event::Committed);
+        read_result(stdout.lines().map_while(Result::ok), |on_device| {
+            let _ = events.send_blocking(Event::Committed(on_device));
         })
     });
     let stderr = std::io::BufReader::new(child.stderr.take().expect("piped stderr"));
@@ -1125,8 +1541,9 @@ fn update_device(
 }
 
 /// Splits what the update wrote to stdout into its result, which is returned,
-/// and the event before it that it can't be cancelled any more.
-fn read_result(lines: impl Iterator<Item = String>, mut committed: impl FnMut()) -> String {
+/// and the events before it that it can't be cancelled any more, passed on with
+/// whether the device can still be asked to.
+fn read_result(lines: impl Iterator<Item = String>, mut committed: impl FnMut(bool)) -> String {
     let mut result = String::new();
     for line in lines {
         let event = serde_json::from_str::<serde_json::Value>(&line)
@@ -1134,7 +1551,7 @@ fn read_result(lines: impl Iterator<Item = String>, mut committed: impl FnMut())
             .filter(|value| value["event"].is_string());
         match event {
             Some(event) if event["event"] == "cancel" && event["available"] == false => {
-                committed();
+                committed(event["on_device"] == true);
             }
             Some(_) => {}
             None => result.push_str(&line),

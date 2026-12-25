@@ -554,6 +554,7 @@ where
                 | DaemonCommand::ReopenUpdateWindows { .. }
                 | DaemonCommand::PrepareUpgrade { .. }
                 | DaemonCommand::Upgrade { .. }
+                | DaemonCommand::CancelUpdate { .. }
                 | DaemonCommand::AbandonUpgrade { .. }
                 | DaemonCommand::StopForRebuild { .. }
                 | DaemonCommand::DowngradeStore { .. },
@@ -637,6 +638,7 @@ where
                 command: DaemonCommand::Bridge { .. }
                     | DaemonCommand::Upgrade { .. }
                     | DaemonCommand::LatestUpdate
+                    | DaemonCommand::CancelUpdate { .. }
                     | DaemonCommand::RecoverUpdate { .. }
                     | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
@@ -1199,6 +1201,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                 command: DaemonCommand::ProtocolVersion
                     | DaemonCommand::VerifyUpdateLease
                     | DaemonCommand::LatestUpdate
+                    | DaemonCommand::CancelUpdate { .. }
                     | DaemonCommand::CaptureUpdateCensus { .. }
                     | DaemonCommand::VerifyUpdateCensus { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
@@ -2159,7 +2162,22 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 human: update
                     .as_ref()
                     .map_or_else(|| "Nothing was updated.".into(), ToString::to_string),
-                data: json!({ "update": update }),
+                // Those before `cancel-update` leave `cancels` out.
+                data: json!({ "update": update, "cancels": true }),
+            })
+        }
+        DaemonCommand::CancelUpdate { id } => {
+            let cancelled = cagents::update::cancel(&id.to_string())
+                .map_err(|error| AppError::new("update", error))?;
+            Ok(CommandOutput {
+                command: "daemon.cancel_update",
+                human: if cancelled {
+                    "Cancelled the update."
+                } else {
+                    "It is too late to cancel that update."
+                }
+                .into(),
+                data: json!({ "cancelled": cancelled }),
             })
         }
         DaemonCommand::ProtocolVersion => Ok(CommandOutput {

@@ -372,22 +372,31 @@ unpacks. The device keeps running its old version, and the temporary folder is
 removed, or named when it can't be. A new version that was already unpacked
 stays beside the old one, so the next update needn't send it. Closing the
 window cancels too. Once the device takes over, or a first install starts to
-unpack, the update can't be cancelled, and goes on if you close the window.
+unpack, the update goes on if you close the window. From then on it can be
+cancelled only while the device waits for its chats, as below.
 
 Above the workspace the window offers **Update now** and **Update when idle**,
 as does the screen shown when the window can't reconnect. Where this computer
 can't update the device, both say why instead, with the command to run on a Mac
 that needs the installer first. **Update when idle** is `--wait-for-idle`: the
 device installs the update once its chats finish their turns, and holds new
-messages to them until then. It can't be cancelled from this computer once the
-device has taken over. The device does the waiting, so it goes on when the
-window closes or the connection is lost. A chat still working after 2 hours
-ends the update with nothing interrupted and nothing installed. When something
+messages to them until then. **Cancel** stays there for as long as it waits.
+The device does the waiting, so it goes on when the window closes or the
+connection is lost. A chat still working after 2 hours ends the update with
+nothing interrupted and nothing installed. When something
 there changes that the update has to ask about again, such as a chat that was
 closed, this computer answers as it did before, also with the window closed, and
 the 2 hours start again. If the connection was lost, nobody answers, and the
 update ends after 30 minutes with nothing installed. Work that the update would
 have to stop ends it at once.
+
+A window that opens on a device running another version, or reaches it again,
+while an update waits there for its chats says so, whoever started it, with
+**Cancel update**. It looks again every 2 minutes. In a terminal, `cagents
+device update NAME --cancel` cancels it too. The device's own cagents does the
+cancelling, so it has to be recent enough: a Linux device is asked through the
+build this computer sent it, a Mac through the one it runs. Otherwise, cancel
+the update in cagents on the device.
 
 A Mac runs the update with the cagents it has. Older than 0.2.7, it can't be
 asked to wait. Older than 0.2.20, it can still interrupt a chat that starts a

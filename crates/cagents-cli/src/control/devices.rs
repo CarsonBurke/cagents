@@ -13,6 +13,10 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
         wait_for_idle,
         interrupt: _,
         check,
+        cancel,
+        job,
+        starting,
+        under_way,
         follow,
         before,
         controlled,
@@ -20,6 +24,12 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
     {
         if check {
             return check_update(&name);
+        }
+        if cancel {
+            return cancel_update(&name, job.as_deref(), starting);
+        }
+        if under_way {
+            return update_under_way(&name);
         }
         let run = if follow {
             Run::Follow { before }
@@ -246,6 +256,47 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
     })
 }
 
+/// `cagents device update --cancel`: has the device cancel the update it is
+/// going through.
+fn cancel_update(name: &str, job: Option<&str>, starting: bool) -> Result<CommandOutput, AppError> {
+    use cagents::device::provision::{self, CancelledThere};
+    let device = saved(name)?;
+    cagents::device::select(Some(name)).map_err(|error| AppError::new("device", error))?;
+    match provision::cancel(&device, job, starting)
+        .map_err(|error| AppError::new("device", error))?
+    {
+        CancelledThere::Cancelled => Ok(CommandOutput {
+            command: "device.update.cancel",
+            data: json!({ "device": name, "state": "cancelled" }),
+            human: format!("Cancelled the update of {name}. Nothing was installed."),
+        }),
+        CancelledThere::TooLate => Err(AppError::new(
+            "device_update_too_late",
+            format!("Too late to cancel: {name} is already installing it."),
+        )),
+        CancelledThere::NotUnderWay => Err(AppError::new(
+            "device",
+            format!("{name} isn't being updated, so there is nothing to cancel."),
+        )),
+    }
+}
+
+/// `cagents device update --under-way`, for a window to show.
+fn update_under_way(name: &str) -> Result<CommandOutput, AppError> {
+    let device = saved(name)?;
+    cagents::device::select(Some(name)).map_err(|error| AppError::new("device", error))?;
+    let under_way = cagents::device::provision::under_way(&device)
+        .map_err(|error| AppError::new("device", error))?;
+    Ok(CommandOutput {
+        command: "device.update.under_way",
+        human: under_way.as_ref().map_or_else(
+            || format!("{name} isn't being updated."),
+            |under_way| under_way.update.to_string(),
+        ),
+        data: json!({ "device": name, "under_way": under_way }),
+    })
+}
+
 /// What `cagents device update` does about the device's update.
 enum Run {
     Update(cagents::device::provision::Options),
@@ -301,10 +352,14 @@ fn update(name: &str, run: Run, controlled: bool) -> Result<CommandOutput, AppEr
             Step::Upgrading => {
                 format!("Handing {name}'s background service over to cagents {version}…")
             }
-            Step::Committed => {
+            Step::Committed { cancels } => {
                 if controlled {
                     // The result follows on a line of its own.
-                    print_event(&json!({ "event": "cancel", "available": false }));
+                    print_event(&json!({
+                        "event": "cancel",
+                        "available": false,
+                        "on_device": cancels,
+                    }));
                 }
                 return;
             }

@@ -8,8 +8,8 @@
 
 use super::device_ui::{OpenFailure, cli_json, diagnose};
 use super::device_update_ui::{
-    Blocked, Cancel, CancelStage, Event, Failure, Need, RunStatus, Start, Success, error_message,
-    run_update, strip,
+    Blocked, Cancel, CancelStage, Ended, Event, Failure, Later, Need, NotCancelled, RunStatus,
+    Start, Success, cancel_there, cancelled_there, error_message, run_update, strip,
 };
 use super::*;
 use crate::device::Reachability;
@@ -24,7 +24,7 @@ const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
 /// can't take the window yet.
 const WAKING_TRIES: u8 = 3;
 
-/// Room for both ways to update without scrolling.
+/// Room for both ways to update; the rest scrolls.
 const MIN_SIZE: iced::Size = iced::Size::new(480.0, 380.0);
 
 /// What a look found.
@@ -73,8 +73,11 @@ pub enum ReconnectMessage {
     StartUpdateWhenIdle,
     UpdateProgress(String),
     CancelUpdate,
-    /// The update can't be cancelled any more.
-    UpdateCommitted,
+    /// The update can't be cancelled here any more, and whether the device can
+    /// still be asked to.
+    UpdateCommitted(bool),
+    /// The device answered whether it cancelled the update.
+    CancelAnswered(Result<(), NotCancelled>),
     UpdateCancelled(String),
     UpdateFinished(Result<Success, Failure>),
     OpenHere,
@@ -194,12 +197,37 @@ impl Reconnect {
         let control = self.cancel.control();
         Task::stream(run_update(device, follow, when_idle, control).map(|event| {
             cosmic::Action::App(match event {
-                Event::Committed => ReconnectMessage::UpdateCommitted,
+                Event::Committed(on_device) => ReconnectMessage::UpdateCommitted(on_device),
                 Event::Cancelled(message) => ReconnectMessage::UpdateCancelled(message),
                 Event::Line(line) => ReconnectMessage::UpdateProgress(line),
                 Event::Finished(result) => ReconnectMessage::UpdateFinished(result),
             })
         }))
+    }
+
+    /// Has the device cancel the update that waits there.
+    fn cancel_there(&self) -> Task<ReconnectMessage> {
+        let device = self.request.device.clone();
+        cosmic::task::future(async move {
+            ReconnectMessage::CancelAnswered(cancel_there(device, None).await)
+        })
+    }
+
+    /// Shows how the update ended, if it has.
+    fn end_update(&mut self, ended: Option<Ended>) {
+        let (Some(ended), Phase::Needs { status, .. }) = (ended, &mut self.phase) else {
+            return;
+        };
+        match ended {
+            Ended::Cancelled => {
+                *status = None;
+                self.notice = Some(cancelled_there(&self.request.device));
+            }
+            Ended::Failed(failure) => {
+                *status = Some(failure.into());
+                self.cancel = Cancel::default();
+            }
+        }
     }
 
     /// Looks again in a while, leaving the screen and its buttons as they are.
@@ -302,7 +330,7 @@ impl Reconnect {
                 CancelStage::Watching
                     | CancelStage::Withdrawn
                     | CancelStage::TooLate
-                    | CancelStage::Waiting
+                    | CancelStage::Waiting(_)
             )
     }
 }
@@ -443,12 +471,35 @@ impl cosmic::Application for Reconnect {
                 Task::none()
             }
             ReconnectMessage::CancelUpdate => {
-                self.cancel.ask();
+                if self.cancel.ask() {
+                    self.cancel_there()
+                } else {
+                    Task::none()
+                }
+            }
+            ReconnectMessage::UpdateCommitted(on_device) => {
+                if self.cancel.withdraw(on_device) {
+                    return self.cancel_there();
+                }
+                // One that the device is being asked to cancel may still be.
+                self.closing &= self.cancel.stage() == CancelStage::Waiting(Later::Asked);
                 Task::none()
             }
-            ReconnectMessage::UpdateCommitted => {
-                self.cancel.withdraw();
-                self.closing = false;
+            ReconnectMessage::CancelAnswered(answer) => {
+                if !self.updating() {
+                    return Task::none();
+                }
+                let ended = self.cancel.answered(&answer);
+                match answer {
+                    Ok(()) if self.closing => return iced::exit(),
+                    Ok(()) => {}
+                    // The screen stays to say so.
+                    Err(refused) => {
+                        self.closing = false;
+                        self.notice = (!refused.too_late).then_some(refused.message);
+                    }
+                }
+                self.end_update(ended);
                 Task::none()
             }
             ReconnectMessage::UpdateCancelled(message) => {
@@ -462,22 +513,24 @@ impl cosmic::Application for Reconnect {
                 Task::none()
             }
             ReconnectMessage::UpdateFinished(result) => {
-                // One that ended first leaves nothing to cancel.
-                if std::mem::take(&mut self.closing) && result.is_err() {
-                    return iced::exit();
-                }
-                let Phase::Needs { status, .. } = &mut self.phase else {
+                if !matches!(self.phase, Phase::Needs { .. }) {
                     return Task::none();
-                };
+                }
                 match result {
                     // The device can serve this window now. A note, such as
                     // an executable SSH commands miss, stays in view.
                     Ok(Success { note, .. }) => {
+                        self.closing = false;
                         self.notice = note;
                         self.connect()
                     }
                     Err(failure) => {
-                        *status = Some(failure.into());
+                        let ended = self.cancel.failed(failure);
+                        // One that ended first leaves nothing to cancel.
+                        if self.closing && ended.is_some() {
+                            return iced::exit();
+                        }
+                        self.end_update(ended);
                         Task::none()
                     }
                 }
@@ -627,7 +680,7 @@ impl cosmic::Application for Reconnect {
             );
         }
         // The strip says it of one that waits for the device's chats.
-        if self.handed_over() && self.cancel.stage() != CancelStage::Waiting {
+        if self.handed_over() && !self.cancel.waits() {
             rows.push(design::caption("This goes on if you close this window.").into());
         }
         if matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })
@@ -726,7 +779,7 @@ pub fn run_device_reconnect(request: Request) -> Result<(), Box<dyn std::error::
 
 #[cfg(test)]
 mod tests {
-    use super::super::device_update_ui::Unsettled;
+    use super::super::device_update_ui::{Later, Unsettled};
     use super::*;
 
     fn screen(phase: Phase) -> Reconnect {
@@ -1035,7 +1088,7 @@ mod tests {
         assert_eq!(screen.cancel.stage(), CancelStage::Asked);
         // The device took over first: the screen stays to say that it was too
         // late, and closes when that is pressed again.
-        let _ = screen.update(ReconnectMessage::UpdateCommitted);
+        let _ = screen.update(ReconnectMessage::UpdateCommitted(false));
         assert_eq!(screen.cancel.stage(), CancelStage::TooLate);
         assert!(!screen.closing);
         assert!(screen.updating());
@@ -1071,8 +1124,8 @@ mod tests {
         let _ = waiting.update(ReconnectMessage::StartUpdateWhenIdle);
         assert!(waiting.updating());
         assert!(waiting.cancels_first());
-        let _ = waiting.update(ReconnectMessage::UpdateCommitted);
-        assert_eq!(waiting.cancel.stage(), CancelStage::Waiting);
+        let _ = waiting.update(ReconnectMessage::UpdateCommitted(false));
+        assert_eq!(waiting.cancel.stage(), CancelStage::Waiting(Later::Never));
         assert!(waiting.handed_over());
         assert!(waiting.can_close());
         assert!(!waiting.cancels_first());
@@ -1081,6 +1134,45 @@ mod tests {
             note: None,
         })));
         assert!(matches!(waiting.phase, Phase::Connecting));
+
+        // Its cagents can be asked to cancel it for as long as it waits. How
+        // the update then ends comes before that answer or after it.
+        let failed = || {
+            ReconnectMessage::UpdateFinished(Err(Failure {
+                error: "It did not switch.".into(),
+                report: None,
+                unsettled: None,
+            }))
+        };
+        let cancelled = || ReconnectMessage::CancelAnswered(Ok(()));
+        for (first, second) in [(failed(), cancelled()), (cancelled(), failed())] {
+            let mut waiting = needs(Need::Update(Some(1)));
+            let _ = waiting.update(ReconnectMessage::StartUpdateWhenIdle);
+            let _ = waiting.update(ReconnectMessage::UpdateCommitted(true));
+            assert!(waiting.handed_over());
+            assert!(!waiting.cancels_first(), "closing leaves it to go on");
+            let _ = waiting.update(ReconnectMessage::CancelUpdate);
+            assert_eq!(waiting.cancel.stage(), CancelStage::Waiting(Later::Asked));
+            let _ = waiting.update(first);
+            assert!(waiting.updating());
+            let _ = waiting.update(second);
+            assert!(matches!(waiting.phase, Phase::Needs { status: None, .. }));
+            assert_eq!(waiting.notice, Some(cancelled_there("build-host")));
+        }
+        // Closed just before the device took over, it is asked instead, and
+        // the screen stays when that came too late.
+        let mut waiting = needs(Need::Update(Some(1)));
+        let _ = waiting.update(ReconnectMessage::StartUpdateWhenIdle);
+        let _ = waiting.update(ReconnectMessage::Close);
+        let _ = waiting.update(ReconnectMessage::UpdateCommitted(true));
+        assert!(waiting.closing);
+        let _ = waiting.update(ReconnectMessage::CancelAnswered(Err(NotCancelled {
+            message: "Too late.".into(),
+            too_late: true,
+        })));
+        assert!(!waiting.closing);
+        assert!(waiting.updating());
+        assert_eq!(waiting.cancel.stage(), CancelStage::TooLate);
 
         // A first install finds no chats.
         let mut install = needs(Need::Install);
@@ -1094,7 +1186,7 @@ mod tests {
     fn a_handed_over_update_does_not_hold_the_screen() {
         let mut screen = updating(Cancel::of(None));
         assert!(!screen.handed_over());
-        let _ = screen.update(ReconnectMessage::UpdateCommitted);
+        let _ = screen.update(ReconnectMessage::UpdateCommitted(false));
         assert_eq!(screen.cancel.stage(), CancelStage::Withdrawn);
         assert!(screen.handed_over());
         assert!(screen.can_close());

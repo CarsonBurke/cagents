@@ -1010,7 +1010,9 @@ fn an_update_whose_link_was_lost_is_looked_for_until_it_ends() {
         let stopped = Look::Ended(latest("new", phase, "The disk is full"));
         let (ending, _) = watched(Some("old"), vec![Ok(updating()), Ok(stopped)], LOOK_EVERY);
         assert_eq!(ending, Ending::Stopped("The disk is full".into()));
-        let error = ended("build-host", ending, None).unwrap_err().to_string();
+        let error = ended("build-host", ending, None, None)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("The disk is full"), "{error}");
     }
 }
@@ -1018,7 +1020,7 @@ fn an_update_whose_link_was_lost_is_looked_for_until_it_ends() {
 #[test]
 fn an_update_still_going_on_or_out_of_reach_is_not_called_a_failure() {
     let unsettled = |ending| {
-        let error = ended("build-host", ending, Some("old".into())).unwrap_err();
+        let error = ended("build-host", ending, Some("old".into()), None).unwrap_err();
         assert!(!error.to_string().contains("did not"), "{error}");
         error.downcast::<Unsettled>().unwrap()
     };
@@ -1057,7 +1059,7 @@ fn a_device_that_cannot_say_how_its_update_ended_can_be_updated_again() {
         LOOK_FOR.as_secs() / LOOK_EVERY.as_secs() + 1,
         "it has as long to finish as one out of reach"
     );
-    let error = ended("build-host", ending, Some("old".into())).unwrap_err();
+    let error = ended("build-host", ending, Some("old".into()), None).unwrap_err();
     let said = error.to_string();
     assert!(
         said.contains("can be reached") && !said.contains("Lost"),
@@ -1156,7 +1158,9 @@ fn an_update_that_never_started_is_not_confused_with_the_one_before() {
     let (ending, _) = watched(None, vec![Ok(Look::NoUpdate)], LOOK_EVERY);
     assert_eq!(ending, Ending::NeverStarted);
     assert_eq!(
-        ended("build-host", ending, None).unwrap_err().to_string(),
+        ended("build-host", ending, None, None)
+            .unwrap_err()
+            .to_string(),
         "build-host’s update did not start."
     );
     // With none on record before, whichever is there is the one.
@@ -1263,10 +1267,44 @@ fn a_handover_tells_a_lost_link_from_a_refusal() {
         .unwrap(),
         Handover::Busy
     );
-    let error = hand_over("echo 'cagents: no space left' >&2; exit 1")
-        .unwrap_err()
-        .to_string();
+    assert_eq!(
+        hand_over("echo 'cagents: no space left' >&2; exit 1").unwrap(),
+        Handover::Refused(Some("no space left".into()))
+    );
+    assert_eq!(
+        hand_over("echo Checking >&2; exit 1").unwrap(),
+        Handover::Refused(None)
+    );
+    let error = did_not_switch(&device("cagents"), None).to_string();
     assert!(error.contains("did not switch"), "{error}");
+}
+
+/// When the device can't be asked right after its command failed, its reason
+/// is all there is to explain an update that never showed up.
+#[test]
+fn an_update_that_did_not_start_says_what_the_device_said() {
+    let said = |line: &str| relay(line.as_bytes(), io::sink()).error;
+    let explained = |refusal: Option<String>| {
+        ended("build-host", Ending::NeverStarted, None, refusal.as_deref())
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        explained(said("Checking\ncagents: The \"disk\" is full.\n")),
+        "build-host’s update did not start. It said: “The 'disk' is full”."
+    );
+    assert_eq!(
+        explained(said("Checking\n")),
+        "build-host’s update did not start."
+    );
+    let long = said(&format!("cagents: {}\n", "é".repeat(5000))).unwrap();
+    assert_eq!(long.chars().count(), ERROR_CHARACTERS + 1);
+    // Another update there has its own answer.
+    let busy = relay(
+        format!("cagents: {}\n", UpdateError::Busy).as_bytes(),
+        io::sink(),
+    );
+    assert_eq!((busy.busy, busy.error), (true, None));
 }
 
 /// The window that reads the progress may close at any time, and the device
@@ -1295,7 +1333,10 @@ fn a_reader_that_goes_midway_does_not_stop_the_handover() {
         half: said.len() / 2,
         reader: Some(reader),
     };
-    assert!(relay(&mut output, &writer), "the last line is still read");
+    assert!(
+        relay(&mut output, &writer).busy,
+        "the last line is still read"
+    );
     assert!(output.reader.is_none() && output.left.is_empty());
 
     // The device's own command never meets a closed pipe either.
@@ -1337,6 +1378,57 @@ fn a_device_is_asked_through_its_own_cagents() {
             .look("/opt/cagents")
             .is_err()
     );
+}
+
+/// An update that waits on the device is cancelled by its own cagents, and
+/// only the one that was asked about.
+#[test]
+fn a_waiting_update_is_cancelled_through_the_devices_own_cagents() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = |cancels: Option<bool>, answer: &str, job: Option<&str>| {
+        let mut record = serde_json::json!({ "ok": true, "data": {
+            "update": latest("new", UpdatePhase::WaitingForIdle, "1 chat still finishing: api"),
+        } });
+        if let Some(cancels) = cancels {
+            record["data"]["cancels"] = cancels.into();
+        }
+        session(
+            root.path(),
+            &format!(
+                "read -r asked\n\
+                 case $asked in\n\
+                 *\"daemon latest-update\"*) echo '{record}' ;;\n\
+                 *\"daemon cancel-update 'new'\"*) {answer} ;;\n\
+                 *) exit 9 ;;\n\
+                 esac"
+            ),
+        )
+        .cancel_there("/opt/cagents", job)
+    };
+    let says =
+        |cancelled: bool| format!("echo '{{\"ok\":true,\"data\":{{\"cancelled\":{cancelled}}}}}'");
+    for job in [None, Some("new")] {
+        assert_eq!(
+            cancel(Some(true), &says(true), job).unwrap(),
+            CancelledThere::Cancelled
+        );
+    }
+    assert_eq!(
+        cancel(Some(true), &says(false), None).unwrap(),
+        CancelledThere::TooLate
+    );
+    // The one that was asked about has ended, and this is another.
+    assert_eq!(
+        cancel(Some(true), "exit 9", Some("old")).unwrap(),
+        CancelledThere::NotUnderWay
+    );
+    // An older cagents there isn't asked.
+    let refused = cancel(None, "exit 9", None).unwrap_err().to_string();
+    assert!(refused.contains("Cancel it in cagents on"), "{refused}");
+    let failed = cancel(Some(true), "echo 'no such file' >&2; exit 1", None)
+        .unwrap_err()
+        .to_string();
+    assert!(failed.contains("could not cancel"), "{failed}");
 }
 
 /// Something other than an update can hold the device's lock, so the update
@@ -1649,7 +1741,7 @@ fn a_first_install_is_committed_before_it_is_unpacked() {
     let mut steps = Vec::new();
     session
         .upload_and_stage(&local, "/opt/cagents", true, &mut |step| match step {
-            Step::Committed => steps.push(("committed", control.cancel())),
+            Step::Committed { .. } => steps.push(("committed", control.cancel())),
             Step::Installing => steps.push(("installing", control.cancel())),
             _ => {}
         })

@@ -264,8 +264,11 @@ pub enum Step<'a> {
         total: u64,
     },
     Installing,
-    /// The update can't be cancelled from here on.
-    Committed,
+    /// The update is the device's from here on. `cancels` says whether it can
+    /// still be asked to [`cancel`] it.
+    Committed {
+        cancels: bool,
+    },
     Upgrading,
     /// The link was lost after the handover, and the device is looked for.
     LinkLost,
@@ -337,6 +340,26 @@ impl std::fmt::Display for LatestUpdate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "cagents {}: {}", self.version, self.message)
     }
+}
+
+/// An update that a device is going through.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnderWay {
+    #[serde(flatten)]
+    pub update: LatestUpdate,
+    /// Whether its cagents takes [`cancel`].
+    pub cancels: bool,
+}
+
+/// What asking a device to cancel its update did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelledThere {
+    /// It ends with nothing installed.
+    Cancelled,
+    /// It installs it already.
+    TooLate,
+    /// It isn't being updated, or no longer by the update asked about.
+    NotUnderWay,
 }
 
 /// The device's daemon, as seen through its bridge without starting it.
@@ -650,7 +673,7 @@ pub fn follow(
             device.name
         ))
     })?;
-    let ended = session.settle(device, &cli, &version, before, progress)?;
+    let ended = session.settle(device, &cli, &version, before, None, progress)?;
     if ended != version {
         return Err(io::Error::other(format!(
             "{} finished updating to cagents {ended}, not this computer’s {version}.",
@@ -668,6 +691,49 @@ pub fn follow(
         sent: None,
         version,
     })
+}
+
+/// The update `device` is going through now, whoever started it. Like
+/// [`update`], it must be the selected device.
+pub fn under_way(device: &Device) -> io::Result<Option<UnderWay>> {
+    let (session, cli) = asked(device)?;
+    let Reply { look, cancels } = session.ask(&cli)?;
+    Ok(match look {
+        Look::Updating(update) => Some(UnderWay { update, cancels }),
+        Look::NoUpdate | Look::Ended(_) | Look::Silent => None,
+    })
+}
+
+/// Has `device`, which must be the selected one, cancel the update it is going
+/// through, or only `job` when one is given. It does until it installs it.
+/// One that is `starting` may take a moment to show on the device's record.
+pub fn cancel(device: &Device, job: Option<&str>, starting: bool) -> io::Result<CancelledThere> {
+    let (session, cli) = asked(device)?;
+    let started = Instant::now();
+    loop {
+        let cancelled = session.cancel_there(&cli, job)?;
+        if cancelled != CancelledThere::NotUnderWay
+            || !starting
+            || started.elapsed() >= STARTS_WITHIN
+        {
+            return Ok(cancelled);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// A session with `device`, and the CLI there that knows its update.
+fn asked(device: &Device) -> io::Result<(Session, String)> {
+    let local = Local::current()?;
+    let session = Session::open(device, Arc::default())?;
+    let remote = Remote::probe(&session, device, &local.version)?;
+    let (cli, _) = followed(&local.version, &remote).ok_or_else(|| {
+        io::Error::other(format!(
+            "{} has no cagents that says how its update is going.",
+            device.name
+        ))
+    })?;
+    Ok((session, cli))
 }
 
 /// The CLI on the device that can say how its update ended, and the version
@@ -732,6 +798,28 @@ impl Look {
             Err(_) => Self::Silent,
         }
     }
+}
+
+/// A device's answer to `daemon latest-update`.
+struct Reply {
+    look: Look,
+    /// Whether it has `daemon cancel-update` too.
+    cancels: bool,
+}
+
+impl Reply {
+    fn parse(output: &[u8]) -> Self {
+        Self {
+            look: Look::parse(output),
+            cancels: data(output).is_some_and(|data| data["cancels"] == true),
+        }
+    }
+}
+
+/// The `data` of what the device's CLI printed as JSON.
+fn data(output: &[u8]) -> Option<serde_json::Value> {
+    let mut reply: serde_json::Value = serde_json::from_slice(output).ok()?;
+    Some(reply["data"].take())
 }
 
 /// How an update that is only watched from here ended.
@@ -1568,10 +1656,12 @@ struct Session {
     fake_ssh: Option<PathBuf>,
 }
 
-/// How handing the device's daemon over went, short of the device refusing it.
+/// How handing the device's daemon over went.
 #[derive(Debug, PartialEq, Eq)]
 enum Handover {
     Finished,
+    /// The device's command failed, and the last it said of why.
+    Refused(Option<String>),
     /// The device was already being updated.
     Busy,
     /// The link was lost. The device drives the update itself by then.
@@ -1841,7 +1931,7 @@ impl Session {
         })?;
         if selects {
             self.update.commit()?;
-            progress(Step::Committed);
+            progress(Step::Committed { cancels: false });
         } else {
             self.update.start_unpacking()?;
         }
@@ -1903,6 +1993,10 @@ impl Session {
 
     /// Asks `cli`, on the device, about its latest update.
     fn look(&self, cli: &str) -> io::Result<Look> {
+        self.ask(cli).map(|reply| reply.look)
+    }
+
+    fn ask(&self, cli: &str) -> io::Result<Reply> {
         let output = self.script(&format!(
             "exec {} --json daemon latest-update </dev/null\n",
             quote(cli)
@@ -1910,10 +2004,51 @@ impl Session {
         if link_lost(output.status) {
             Err(self.failure("reach", &output))
         } else if output.status.success() {
-            Ok(Look::parse(&output.stdout))
+            Ok(Reply::parse(&output.stdout))
         } else {
-            Ok(Look::Silent)
+            Ok(Reply {
+                look: Look::Silent,
+                cancels: false,
+            })
         }
+    }
+
+    /// See [`cancel`].
+    fn cancel_there(&self, cli: &str, job: Option<&str>) -> io::Result<CancelledThere> {
+        let Reply { look, cancels } = self.ask(cli)?;
+        let latest = match look {
+            Look::Updating(latest) if job.is_none_or(|job| job == latest.id) => latest,
+            Look::Silent => return Err(self.cannot_cancel()),
+            Look::Updating(_) | Look::NoUpdate | Look::Ended(_) => {
+                return Ok(CancelledThere::NotUnderWay);
+            }
+        };
+        if !cancels {
+            return Err(self.cannot_cancel());
+        }
+        let output = self.script(&format!(
+            "exec {} --json daemon cancel-update {} </dev/null\n",
+            quote(cli),
+            quote(&latest.id)
+        ))?;
+        let cancelled = output
+            .status
+            .success()
+            .then(|| data(&output.stdout)?["cancelled"].as_bool())
+            .flatten()
+            .ok_or_else(|| self.failure("cancel the update of", &output))?;
+        Ok(if cancelled {
+            CancelledThere::Cancelled
+        } else {
+            CancelledThere::TooLate
+        })
+    }
+
+    fn cannot_cancel(&self) -> io::Error {
+        io::Error::other(format!(
+            "{name}'s cagents can't be asked to cancel an update. Cancel it in cagents on {name}.",
+            name = self.name
+        ))
     }
 
     /// Watches the device's own update to its end and returns the version it
@@ -1924,13 +2059,17 @@ impl Session {
         cli: &str,
         version: &str,
         before: Option<String>,
+        refusal: Option<String>,
         progress: &mut dyn FnMut(Step),
     ) -> io::Result<String> {
         let started = Instant::now();
+        let cancels = std::cell::Cell::new(false);
         let ending = watch(
             before.as_deref(),
             || {
-                let look = self.look(cli)?;
+                let reply = self.ask(cli)?;
+                cancels.set(reply.cancels);
+                let look = reply.look;
                 // A cagents too old to be asked is replaced by one that
                 // serves `version` once the update is through.
                 if look == Look::Silent
@@ -1955,9 +2094,19 @@ impl Session {
                     Err(_) => Duration::MAX,
                 }
             },
-            progress,
+            &mut |step| {
+                // It can be cancelled for as long as it waits.
+                match step {
+                    Step::Waiting(_) => progress(Step::Committed {
+                        cancels: cancels.get(),
+                    }),
+                    Step::Following => progress(Step::Committed { cancels: false }),
+                    _ => {}
+                }
+                progress(step);
+            },
         );
-        ended(&device.name, ending, before)
+        ended(&device.name, ending, before, refusal.as_deref())
     }
 
     /// Has the device update itself to `version` with `cli`, and waits until
@@ -1971,14 +2120,18 @@ impl Session {
         options: Options,
         progress: &mut dyn FnMut(Step),
     ) -> io::Result<()> {
-        let before = match self.look(cli)? {
+        let Reply { look, cancels } = self.ask(cli)?;
+        let before = match look {
             Look::Updating(_) => return Err(already_updating(device, None).into()),
             Look::Ended(latest) => Some(latest.id),
             Look::NoUpdate | Look::Silent => None,
         };
         self.update.commit()?;
-        progress(Step::Committed);
+        progress(Step::Committed {
+            cancels: cancels && options.wait_for_idle,
+        });
         progress(Step::Upgrading);
+        let mut refusal = None;
         match self.upgrade(device, cli, release, options) {
             Ok(Handover::Finished) => return Ok(()),
             // What holds its lock need not be an update, so the one on record
@@ -1987,15 +2140,24 @@ impl Session {
             Ok(Handover::LinkLost) => progress(Step::LinkLost),
             // The command there gives up on a long wait before the update
             // does. At a terminal it may be the person who ended it.
-            Err(error) if !options.yes => return Err(error),
-            Err(error) => match self.look(cli) {
-                Ok(Look::Updating(_)) => {}
-                Ok(_) => return Err(error),
-                // Without an answer, it may be going on.
-                Err(_) => progress(Step::LinkLost),
-            },
+            Ok(Handover::Refused(said)) => {
+                let refused = || Err(did_not_switch(device, release));
+                if !options.yes {
+                    return refused();
+                }
+                match self.look(cli) {
+                    Ok(Look::Updating(_)) => {}
+                    Ok(_) => return refused(),
+                    // Without an answer, it may be going on.
+                    Err(_) => {
+                        progress(Step::LinkLost);
+                        refusal = said;
+                    }
+                }
+            }
+            Err(error) => return Err(error),
         }
-        self.settle(device, cli, version, before, progress)
+        self.settle(device, cli, version, before, refusal, progress)
             .map(drop)
     }
 
@@ -2047,14 +2209,16 @@ impl Session {
         command.args(["--", &self.host, &remote]);
         let mut child = command.spawn()?;
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        let busy = std::thread::scope(|scope| {
+        let said = std::thread::scope(|scope| {
             if let Some(stdout) = stdout {
                 scope.spawn(|| relay(stdout, io::stderr()));
             }
-            stderr.is_some_and(|stderr| relay(stderr, io::stderr()))
+            stderr
+                .map(|stderr| relay(stderr, io::stderr()))
+                .unwrap_or_default()
         });
         let status = child.wait()?;
-        if busy && !status.success() {
+        if said.busy && !status.success() {
             return Ok(Handover::Busy);
         }
         // A device that refused says so and exits with a status of its own.
@@ -2062,48 +2226,88 @@ impl Session {
             return Ok(Handover::LinkLost);
         }
         if !status.success() {
-            let staged = if release.is_some() {
-                ""
-            } else {
-                " The build stays staged there, so retrying sends nothing."
-            };
-            return Err(io::Error::other(format!(
-                "{name}'s daemon did not switch to cagents {version}. The device reported the reason above.{staged}",
-                name = device.name,
-                version = release
-                    .map(|(version, _)| version)
-                    .unwrap_or(crate::version())
-            )));
+            return Ok(Handover::Refused(said.error));
         }
         Ok(Handover::Finished)
     }
 }
 
-/// Passes on to `to` what the device's update says, to its end, and returns whether it refused
-/// because another one is running there, which is left for the caller to say.
-fn relay(output: impl Read, mut to: impl Write) -> bool {
+/// Says that the device's own update failed, once what it said was passed on.
+fn did_not_switch(device: &Device, release: Option<(&str, &str)>) -> io::Error {
+    let staged = if release.is_some() {
+        ""
+    } else {
+        " The build stays staged there, so retrying sends nothing."
+    };
+    io::Error::other(format!(
+        "{name}'s daemon did not switch to cagents {version}. The device reported the reason above.{staged}",
+        name = device.name,
+        version = release
+            .map(|(version, _)| version)
+            .unwrap_or(crate::version())
+    ))
+}
+
+/// What the device's update said, past what was passed on.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Said {
+    /// It refused because another one is running there, which is left for the
+    /// caller to say.
+    busy: bool,
+    /// The last error it gave, as it can be quoted.
+    error: Option<String>,
+}
+
+/// How much of a device's error is repeated.
+const ERROR_CHARACTERS: usize = 300;
+
+/// Passes on to `to` what the device's update says, to its end.
+fn relay(output: impl Read, mut to: impl Write) -> Said {
     let refusal = format!("cagents: {}", UpdateError::Busy);
     let mut output = io::BufReader::new(output);
-    let mut busy = false;
+    let mut said = Said::default();
     let mut line = Vec::new();
     while output
         .read_until(b'\n', &mut line)
         .is_ok_and(|read| read > 0)
     {
         if line.trim_ascii() == refusal.as_bytes() {
-            busy = true;
+            said.busy = true;
         } else {
+            if let Some(error) = line.trim_ascii().strip_prefix(b"cagents: ") {
+                said.error = quoted_error(error);
+            }
             // Nobody may be left to read it, and the update goes on regardless.
             let _ = to.write_all(&line);
         }
         line.clear();
     }
-    busy
+    said
+}
+
+/// A line of a device's error, short and plain enough to stand in quotes.
+fn quoted_error(line: &[u8]) -> Option<String> {
+    let line = crate::process::readable_lines(line).next()?;
+    let line = line.trim_end_matches('.');
+    let mut quoted: String = super::quotable(line)
+        .chars()
+        .take(ERROR_CHARACTERS)
+        .collect();
+    if line.chars().count() > ERROR_CHARACTERS {
+        quoted.push('…');
+    }
+    Some(quoted)
 }
 
 /// What to tell the person about how the update of device `name` ended, or the
-/// version it installed.
-fn ended(name: &str, ending: Ending, before: Option<String>) -> io::Result<String> {
+/// version it installed. `refusal` is the error its command there ended with,
+/// if the device couldn't be asked right after.
+fn ended(
+    name: &str,
+    ending: Ending,
+    before: Option<String>,
+    refusal: Option<&str>,
+) -> io::Result<String> {
     let unsettled = |lost| Unsettled {
         device: name.to_owned(),
         lost,
@@ -2114,7 +2318,14 @@ fn ended(name: &str, ending: Ending, before: Option<String>) -> io::Result<Strin
         Ending::Stopped(reason) => Err(io::Error::other(format!(
             "{name}’s update did not finish: {reason}"
         ))),
-        Ending::NeverStarted => Err(io::Error::other(format!("{name}’s update did not start."))),
+        Ending::NeverStarted => {
+            let said = refusal
+                .map(|refusal| format!(" It said: “{refusal}”."))
+                .unwrap_or_default();
+            Err(io::Error::other(format!(
+                "{name}’s update did not start.{said}"
+            )))
+        }
         Ending::Updating => Err(unsettled(false).into()),
         Ending::Unknown => Err(unsettled(true).into()),
         // Trying again is safe, as the device refuses a second update.
