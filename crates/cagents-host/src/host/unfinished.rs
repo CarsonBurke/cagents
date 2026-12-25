@@ -1009,6 +1009,7 @@ impl Handle {
         };
         if changed {
             host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
         }
         going_on
     }
@@ -1137,8 +1138,9 @@ pub(super) fn turn_started(host: &HostLock, id: TerminalId, turn: u64) {
         && unfinished.turn_started(id, turn)
     {
         host.watchers().notifications_changed();
-        host.watchers().mobile_sessions_changed();
     }
+    // It also ends a stop asked of the turn before, which the record doesn't say.
+    host.watchers().mobile_sessions_changed();
 }
 
 /// Chat `id` was closed for good, rather than parked, replaced or ended with

@@ -104,19 +104,21 @@ internal data class SessionHeading(
             val stopped = state.activity == Activity.Idle && !state.exited
             // Only its subagents go on.
             val limited = limit != null && (stopped || listed == AgentStanding.Limited && state.activity == Activity.Working && !state.exited)
+            // What it last said may be over.
+            val lost = listed == AgentStanding.NotConnected && !state.exited && state.activity != Activity.Waiting
             val said = when {
                 state.exited || state.activity == Activity.Waiting -> null
+                lost -> standingText(listed, null)
                 limited -> limit
                 stopped && failed -> wentWrong(listed)
                 state.busy && listed == AgentStanding.Stopping -> standingText(listed, null)
-                state.activity == Activity.Unknown && listed == AgentStanding.NotConnected -> standingText(listed, null)
                 else -> standingText(state.standing, state.background)
             }
             return SessionHeading(
                 title = state.title ?: view.listedName?.text ?: "Chat",
                 provider = provider,
                 providerName = view.providerLabel ?: provider,
-                activity = state.activity,
+                activity = if (lost) Activity.Unknown else state.activity,
                 exited = state.exited,
                 asksPermission = asksPermission(state.exited, state.requests),
                 status = headingStatus(
@@ -127,9 +129,9 @@ internal data class SessionHeading(
                     view.providerBeside(state.title).takeUnless { hasProviderMark(provider) },
                 ),
                 worktree = worktree,
-                failed = stopped && failed && !limited,
-                limited = limited,
-                background = !state.exited && inBackground(state.activity, state.standing, state.background),
+                failed = stopped && failed && !limited && !lost,
+                limited = limited && !lost,
+                background = !state.exited && !lost && inBackground(state.activity, state.standing, state.background),
             )
         }
 

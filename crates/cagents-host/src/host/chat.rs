@@ -936,6 +936,8 @@ fn changed_for_instance(
                 | Update::ConversationNameChanged
                 | Update::FailureChanged
                 | Update::Ready
+                // The agent's own turn is over, though a subagent may work on.
+                | Update::PromptAvailable
         ) {
             host.watchers().mobile_sessions_changed();
         }
@@ -1174,6 +1176,7 @@ fn changed_for_instance(
         )
     {
         state.watchers_state.notifications_changed();
+        state.watchers_state.mobile_sessions_changed();
     }
     // The completion flag is published after the final Activity event.
     // An overview read triggered only by Activity can still see the old row.

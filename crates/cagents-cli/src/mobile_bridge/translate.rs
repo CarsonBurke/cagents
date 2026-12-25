@@ -129,11 +129,7 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
             .filter(|_| entry.state.waits_on_user() && !member.exited)
             .map(request_summary),
         exited: member.exited,
-        // One the person settled, or that a lifted limit left behind, is over.
-        failure: member
-            .failure
-            .clone()
-            .filter(|_| !matches!(member.standing, Some(Standing::Idle | Standing::Background))),
+        failure: member.failure.clone().filter(|_| !failure_over(member)),
         limit: member.limit.as_ref().map(|limit| api::SessionLimit {
             resets_at: limit
                 .resets_at
@@ -157,6 +153,22 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
         }),
         watchable: entry.surface == directory::Surface::Chat && !member.exited,
         terminal_watchable: terminal_provider(member).is_some(),
+    }
+}
+
+/// Whether what went wrong is behind it: the person settled it, or a lifted
+/// limit left it there. A lost connection is no failure of the agent's. The
+/// daemon keeps no record of an automation's failures, so they stay said.
+fn failure_over(member: &directory::Member) -> bool {
+    let automation = member
+        .session
+        .delegation
+        .as_ref()
+        .is_some_and(|agent| matches!(agent.owner, directory::Owner::Automation(_)));
+    match member.standing {
+        Some(Standing::NotConnected) => true,
+        Some(Standing::Idle | Standing::Background) => !automation,
+        _ => false,
     }
 }
 

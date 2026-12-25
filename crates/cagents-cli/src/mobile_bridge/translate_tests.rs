@@ -1801,6 +1801,29 @@ fn a_phone_is_told_what_an_agent_is_really_doing() {
     // The person settled this failure on the computer.
     let settled = member(Does::Idle, Some(Standing::Idle), Some("Exited with 1"));
     assert_eq!(told(&settled), (api::Activity::Idle, None, None));
+    // Nobody could have settled an automation's.
+    let mut automated = settled;
+    automated.session.delegation = Some(directory::Delegation {
+        agent: AgentId::new(),
+        owner: directory::Owner::Automation(uuid::Uuid::new_v4()),
+        run: None,
+        run_state: None,
+    });
+    assert_eq!(told(&automated).2, Some("Exited with 1".into()));
+    // Why the daemon lost its connection says nothing of the agent.
+    let lost = member(
+        Does::Unknown,
+        Some(Standing::NotConnected),
+        Some("Broken pipe"),
+    );
+    assert_eq!(
+        told(&lost),
+        (
+            api::Activity::Unknown,
+            Some(api::Standing::NotConnected),
+            None
+        )
+    );
 }
 
 #[test]

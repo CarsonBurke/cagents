@@ -81,14 +81,11 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.cagents.mobile.client.MergeQuestion
 import dev.cagents.mobile.client.RequestFailed
-import dev.cagents.mobile.client.RowMark
-import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.WorkFile
 import dev.cagents.mobile.client.WorkReading
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.WorkSteps
 import dev.cagents.mobile.client.allowToMerge
-import dev.cagents.mobile.client.atWork
 import dev.cagents.mobile.client.committedCount
 import dev.cagents.mobile.client.everyFile
 import dev.cagents.mobile.client.pairAgainToPublish
@@ -96,6 +93,7 @@ import dev.cagents.mobile.client.readWork
 import dev.cagents.mobile.client.steps
 import dev.cagents.mobile.client.takeStep
 import dev.cagents.mobile.client.uncommittedCount
+import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.Check
@@ -290,7 +288,7 @@ fun WorkItemScreen(
     if (publishes) {
         StepSheet(
             id, model, steps,
-            working = remember(sessions) { sessions.any { RowMark.stateOf(it, agents?.dismissed.orEmpty()).let { state -> state == RowState.Working || state == RowState.Background && it.atWork } } },
+            working = remember(sessions) { sessions.any { !it.exited && it.activity == Activity.Working } },
             live = link.live,
         )
     }

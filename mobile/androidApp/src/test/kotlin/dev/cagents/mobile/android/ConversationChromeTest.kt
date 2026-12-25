@@ -112,6 +112,19 @@ class ConversationChromeTest {
     }
 
     @Test
+    fun aConversationTheComputerLostIsNeitherAtWorkNorFailed() {
+        val view = ConversationView.of(RemoteState(sessions = listOf(Session("s", provider = "claude"))), "desk", "s")
+        for (activity in listOf(Activity.Idle, Activity.Working)) {
+            val heading = SessionHeading.of(view, ConversationState(activity = activity), worktree = null, failed = true, listed = AgentStanding.NotConnected)
+            assertEquals("Not connected", heading.status)
+            assertEquals(Activity.Unknown, heading.activity)
+            assertFalse(heading.failed)
+        }
+        val asks = SessionHeading.of(view, ConversationState(activity = Activity.Waiting), worktree = null, listed = AgentStanding.NotConnected)
+        assertEquals(Activity.Waiting, asks.activity)
+    }
+
+    @Test
     fun aConversationSaysThatItStartsStopsOrLeftSomethingRunning() {
         val view = ConversationView.of(RemoteState(sessions = listOf(Session("s", provider = "claude"))), "desk", "s")
         fun status(state: ConversationState) = SessionHeading.of(view, state, worktree = null)
