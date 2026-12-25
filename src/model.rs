@@ -2266,9 +2266,16 @@ pub struct UnsentMerge {
     /// GitHub has changed since is shown as GitHub has it.
     pub suggested: cagents_repository::github::merging::MergeMessage,
     pub message: cagents_repository::github::merging::MergeMessage,
-    /// An edit from before that one, which was still offered.
+    /// Other edits of it, still offered, the next one last.
     #[serde(default)]
-    pub earlier: Option<cagents_repository::github::merging::MergeMessage>,
+    pub earlier: Vec<MergeEdit>,
+}
+
+/// A merge's message as a person edited it from one GitHub suggested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeEdit {
+    pub suggested: cagents_repository::github::merging::MergeMessage,
+    pub message: cagents_repository::github::merging::MergeMessage,
 }
 
 /// A pull request a person wrote and has not created.

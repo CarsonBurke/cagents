@@ -1,11 +1,16 @@
 //! Keeping how a person edited a merge's message until the pull request has
 //! merged, however its question or the window went.
 use super::*;
-use crate::model::UnsentMerge;
+use crate::model::{MergeEdit, UnsentMerge};
 
 /// Whether two texts say the same, whatever they end in.
 fn same(one: &str, other: &str) -> bool {
     one.trim_end() == other.trim_end()
+}
+
+/// As [`same`], of whole messages.
+pub(super) fn same_message(one: &MergeMessage, other: &MergeMessage) -> bool {
+    same(&one.title, &other.title) && same(&one.body, &other.body)
 }
 
 /// Brings one part of an edited message to what GitHub suggests `now`: what to
@@ -21,13 +26,14 @@ fn part(from: &str, edited: &str, now: &str) -> (String, String) {
     }
 }
 
-/// The message to show where GitHub suggests `now`, and the person's own if
-/// that isn't all in it. The title and the description stand apart: a push
-/// that changes the one leaves an edit of the other in place.
+/// The message to show where GitHub suggests `now`, and the person's edits to
+/// offer: those it was kept with, and it too if it isn't all in what shows.
+/// The title and the description stand apart: a push that changes the one
+/// leaves an edit of the other in place.
 pub(super) fn put_back_into(
     unsent: &UnsentMerge,
     now: &MergeMessage,
-) -> (MergeMessage, Option<MergeMessage>) {
+) -> (MergeMessage, Vec<MergeEdit>) {
     let (from, edited) = (&unsent.suggested, &unsent.message);
     let (shown_title, own_title) = part(&from.title, &edited.title, &now.title);
     let (shown_body, own_body) = part(&from.body, &edited.body, &now.body);
@@ -39,18 +45,19 @@ pub(super) fn put_back_into(
         title: own_title,
         body: own_body,
     };
-    let offered = if own == shown {
-        unsent.earlier.clone()
-    } else {
-        Some(own)
-    };
+    let mut offered = unsent.earlier.clone();
+    if own != shown {
+        offered.push(MergeEdit {
+            suggested: from.clone(),
+            message: own,
+        });
+    }
     (shown, offered)
 }
 
 impl Dialog {
-    /// What to keep of the open question's message, if anything in it is the
-    /// person's.
-    fn unsent(&self) -> Option<UnsentMerge> {
+    /// The message as the person has it, if anything in it is theirs.
+    pub(super) fn own_edit(&self) -> Option<MergeEdit> {
         let body = self.body.text();
         // No commit goes without a title, so a cleared one isn't kept.
         let title = if self.title.trim().is_empty() {
@@ -58,14 +65,24 @@ impl Dialog {
         } else {
             &self.title
         };
-        let edited = !same(title, &self.suggested.title) || !same(&body, &self.suggested.body);
-        (edited || self.earlier.is_some()).then(|| UnsentMerge {
+        let message = MergeMessage {
+            title: title.clone(),
+            body,
+        };
+        (!same_message(&message, &self.suggested)).then(|| MergeEdit {
+            suggested: self.suggested.clone(),
+            message,
+        })
+    }
+
+    /// What to keep of the open question's message, if anything in it or
+    /// offered with it is the person's.
+    fn unsent(&self) -> Option<UnsentMerge> {
+        let own = self.own_edit();
+        (own.is_some() || !self.earlier.is_empty()).then(|| UnsentMerge {
             pull_request: self.key.clone(),
             suggested: self.suggested.clone(),
-            message: MergeMessage {
-                title: title.clone(),
-                body,
-            },
+            message: own.map_or_else(|| self.suggested.clone(), |own| own.message),
             earlier: self.earlier.clone(),
         })
     }
@@ -94,6 +111,16 @@ impl State {
     pub(super) fn forget_message(&mut self, merged: &PullRequestKey) {
         self.unsent
             .retain(|unsent| !is_same(&unsent.pull_request, merged));
+    }
+
+    /// Lets go of what was written for pull requests `seen` to have merged,
+    /// wherever they did. A closed one may be opened again, so its edit stays.
+    pub(in crate::app) fn forget_merged(
+        &mut self,
+        seen: &crate::pull_request_observations::Observations,
+    ) {
+        self.unsent
+            .retain(|unsent| !seen.has_merged(&unsent.pull_request));
     }
 }
 

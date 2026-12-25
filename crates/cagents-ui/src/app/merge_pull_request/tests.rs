@@ -71,6 +71,7 @@ fn answer_with(app: &mut Cagents, question: Question) {
 fn send(app: &mut Cagents, action: Action) {
     if let Some(dialog) = &mut app.merge_pull_request.dialog {
         dialog.offered = None;
+        dialog.put = None;
     }
     drop(app.update_merge_pull_request(action));
 }
@@ -704,7 +705,7 @@ fn an_edited_message_is_back_however_the_question_was_closed() {
             let back = dialog(app);
             assert_eq!(back.title, "Mine (#1)", "way {way}");
             assert_eq!(back.body.text().trim_end(), "Why.\n\nHow.", "way {way}");
-            assert!(back.earlier.is_none());
+            assert!(back.earlier.is_empty());
             assert_eq!(back.left_out.len(), 1, "what was left out stays on offer");
         }
     }
@@ -780,7 +781,7 @@ fn an_edited_message_never_hides_what_github_says_since() {
     let shown = dialog(&mut app);
     assert_eq!(shown.title, "Mine (#1)");
     assert_eq!(shown.body.text().trim_end(), "One.\nTwo.");
-    assert!(shown.earlier.is_none());
+    assert!(shown.earlier.is_empty());
     send(&mut app, Action::Dismiss);
 
     ask_again(&mut app, saying("Hot (#1)", "One."));
@@ -802,4 +803,150 @@ fn an_edited_message_never_hides_what_github_says_since() {
     send(&mut app, Action::UseEarlier);
     assert_eq!(dialog(&mut app).title, "Hot (#1)");
     assert_eq!(dialog(&mut app).body.text().trim_end(), "New.");
+}
+
+/// What the open question says of its message to a screen reader as it comes
+/// or changes.
+fn announced(app: &Cagents) -> Vec<String> {
+    let mut view = app.merge_pull_request_dialog().unwrap();
+    crate::app::tests::accessible_nodes(
+        &mut view,
+        &crate::app::tests::headless_renderer(),
+        iced::Size::new(1600.0, 1200.0),
+    )
+    .iter()
+    .map(|node| node.node())
+    .filter(|node| node.live() == Some(iced_accessibility::accesskit::Live::Polite))
+    .filter_map(|node| node.value().or(node.label()).map(str::to_owned))
+    .collect()
+}
+
+fn shows(app: &mut Cagents) -> (String, String) {
+    let dialog = dialog(app);
+    let body = dialog.body.text().trim_end().to_owned();
+    (dialog.title.clone(), body)
+}
+
+fn message(title: &str, body: &str) -> (String, String) {
+    (title.into(), body.into())
+}
+
+/// An edit that is put back is said to be, with the keyboard on the way out,
+/// and GitHub's text and the edit can each be had again.
+#[test]
+fn an_edit_put_back_is_said_and_can_be_left_for_what_github_suggests() {
+    use keyboard::key::Named;
+    let mut app = asked(saying("Warm (#1)", "One."));
+    send(&mut app, Action::Title("Mine (#1)".into()));
+    assert!(announced(&app).is_empty(), "typing it is no news");
+    send(&mut app, Action::Dismiss);
+    ask_again(&mut app, saying("Warm (#1)", "One."));
+    assert_eq!(announced(&app), ["Your earlier edit is back."]);
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+
+    let mut window = crate::app::tests::Keyboard::new(&mut app);
+    window.focus(&use_suggested_focus_id());
+    window.press(Named::Enter);
+    assert_eq!(window.focused(), Some(title_focus_id()));
+    assert_eq!(shows(window.app), message("Warm (#1)", "One."));
+    assert_eq!(announced(window.app), ["Your edit is kept."]);
+
+    dialog(window.app).put = None;
+    window.focus(&use_edit_focus_id());
+    window.press(Named::Enter);
+    assert_eq!(window.focused(), Some(title_focus_id()));
+    assert_eq!(shows(window.app), message("Mine (#1)", "One."));
+    assert_eq!(announced(window.app), ["Your earlier edit is back."]);
+
+    // GitHub's text, once chosen, is what comes back, with the edit beside it.
+    send(&mut app, Action::UseSuggested);
+    send(&mut app, Action::Dismiss);
+    ask_again(&mut app, saying("Warm (#1)", "One."));
+    assert_eq!(shows(&mut app), message("Warm (#1)", "One."));
+    assert_eq!(announced(&app), ["Your edit is kept."]);
+}
+
+/// A second Enter or click on a button that put something into the message
+/// does nothing with the one that came to its place.
+#[test]
+fn a_second_press_puts_nothing_else_into_the_message() {
+    use keyboard::key::Named;
+    let mut app = asked(saying("Warm (#1)", "One."));
+    send(&mut app, Action::Title("Mine (#1)".into()));
+    send(&mut app, Action::Dismiss);
+    ask_again(&mut app, saying("Hot (#1)", "One."));
+    let mut window = crate::app::tests::Keyboard::new(&mut app);
+    window.focus(&use_edit_focus_id());
+    for _ in 0..2 {
+        window.press(Named::Enter);
+        assert_eq!(window.focused(), Some(title_focus_id()));
+        assert_eq!(shows(window.app), message("Mine (#1)", "One."));
+    }
+    for other in [put_back_focus_id(), use_suggested_focus_id()] {
+        // However long the frames before it took.
+        let put = &mut dialog(window.app).put;
+        assert!(put.is_some());
+        *put = Some(Instant::now() + SEEN);
+        window.click(&other);
+        assert_eq!(shows(window.app), message("Mine (#1)", "One."));
+    }
+    assert_eq!(dialog(window.app).left_out.len(), 1);
+
+    // Pressed for itself, it does what it says.
+    dialog(window.app).put = None;
+    window.click(&put_back_focus_id());
+    assert!(dialog(window.app).left_out.is_empty());
+    assert_eq!(window.focused(), Some(title_focus_id()));
+}
+
+/// Every edit stays to be had, and what is offered is said to be what it is.
+#[test]
+fn a_second_edit_does_not_take_the_first_one_away() {
+    const CHANGED: &str = "GitHub now suggests another message than the one you edited.";
+    let mut app = asked(saying("Warm (#1)", "One."));
+    send(&mut app, Action::Title("First (#1)".into()));
+    send(&mut app, Action::Dismiss);
+    ask_again(&mut app, saying("Hot (#1)", "One."));
+    assert_eq!(announced(&app), [CHANGED]);
+    send(&mut app, Action::Title("Second (#1)".into()));
+    send(&mut app, Action::UseEarlier);
+    assert_eq!(dialog(&mut app).title, "First (#1)");
+    assert_eq!(announced(&app), ["Another edit of yours is kept."]);
+    send(&mut app, Action::UseEarlier);
+    assert_eq!(dialog(&mut app).title, "Second (#1)");
+    send(&mut app, Action::Dismiss);
+
+    // GitHub changes the same part once more.
+    ask_again(&mut app, saying("Cold (#1)", "One."));
+    assert_eq!(dialog(&mut app).title, "Cold (#1)");
+    assert_eq!(announced(&app), [CHANGED]);
+    for title in ["Second (#1)", "First (#1)", "Second (#1)"] {
+        send(&mut app, Action::UseEarlier);
+        assert_eq!(dialog(&mut app).title, title);
+    }
+}
+
+/// An edit goes once any reader sees its pull request merged. A closed one
+/// may be opened again, and keeps it.
+#[test]
+fn an_edited_message_goes_when_its_pull_request_is_seen_merged_elsewhere() {
+    let mut app = asked(question(Vec::new(), None));
+    send(&mut app, Action::Title("Mine (#1)".into()));
+    send(&mut app, Action::Dismiss);
+    for (at, number, state, kept) in [
+        (1, 1, "OPEN", true),
+        (2, 1, "CLOSED", true),
+        (3, 2, "MERGED", true),
+        (4, 1, "MERGED", false),
+    ] {
+        let mut found = test_support::pull_request(number);
+        found.state = RemoteValue(state.into());
+        let read = Some(crate::work::Read::new("me", at));
+        app.observe_pull_requests(|seen| seen.take_listed([(&found, read)]));
+        assert_eq!(
+            !app.unsent_text().merges.is_empty(),
+            kept,
+            "{number} {state}"
+        );
+    }
 }

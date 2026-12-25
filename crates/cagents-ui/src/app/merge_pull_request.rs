@@ -48,7 +48,8 @@ impl State {
 /// How long after a question opened the key that opened it may arrive.
 const OPENING_KEY: Duration = Duration::from_millis(150);
 /// How long the merge shows as what Enter does before it does it: less than
-/// it takes to see that and press a key.
+/// it takes to see that and press a key. The second press of a double click
+/// on a message's button comes within it too.
 const SEEN: Duration = Duration::from_millis(400);
 
 struct Dialog {
@@ -72,9 +73,13 @@ struct Dialog {
     edited: bool,
     /// What GitHub would have the commit say, which the message started as.
     suggested: MergeMessage,
-    /// The person's edit from before GitHub changed what it would have the
-    /// commit say, for them to use or leave.
-    earlier: Option<MergeMessage>,
+    /// Edits of the person's that don't show, for them to use or leave. The
+    /// last is offered.
+    earlier: Vec<crate::model::MergeEdit>,
+    /// What shows is, or began as, an edit the person made earlier.
+    back: bool,
+    /// When a button last put something into the message.
+    put: Option<Instant>,
     /// The lines crediting an AI that `body` goes without.
     left_out: Vec<String>,
     /// Merge despite what stands against it.
@@ -120,8 +125,10 @@ pub enum Action {
     Title(String),
     Body(text_editor::Action),
     PutBack,
-    /// Use the edit made before GitHub changed the message.
+    /// Use the edit offered in place of the message that shows.
     UseEarlier,
+    /// Use what GitHub suggests in place of the person's edit.
+    UseSuggested,
     Anyway(bool),
     AskAgain,
     Confirm,
@@ -153,7 +160,9 @@ impl Dialog {
             body: text_editor::Content::new(),
             edited: false,
             suggested: MergeMessage::default(),
-            earlier: None,
+            earlier: Vec::new(),
+            back: false,
+            put: None,
             left_out: Vec::new(),
             anyway: false,
             failure: None,
@@ -181,10 +190,11 @@ impl Dialog {
             let (shown, earlier) = (kept.iter())
                 .find(|kept| unsent::is_same(&kept.pull_request, &self.key))
                 .map_or_else(
-                    || (message.clone(), None),
+                    || (message.clone(), Vec::new()),
                     |kept| unsent::put_back_into(kept, message),
                 );
             self.edited = shown != *message;
+            self.back = self.edited;
             self.suggested.clone_from(message);
             self.earlier = earlier;
             self.show(shown, &question.left_out);
@@ -207,6 +217,13 @@ impl Dialog {
             .collect();
         self.body = text_editor::Content::with_text(&message.body);
         self.title = message.title;
+    }
+
+    /// The lines crediting an AI that GitHub's message goes without.
+    fn all_left_out(&self) -> Vec<String> {
+        (self.question.as_ref())
+            .map(|question| question.left_out.clone())
+            .unwrap_or_default()
     }
 
     fn held(&self) -> Option<&Held> {
@@ -236,7 +253,8 @@ impl Dialog {
     /// person should look at first.
     fn ready(&self) -> bool {
         !self.second_look
-            && self.earlier.is_none()
+            && self.earlier.is_empty()
+            && !self.back
             && self.confirmed().is_some()
             && (self.question.as_ref()).is_some_and(|question| question.standing.against.is_empty())
     }
@@ -290,6 +308,18 @@ fn title_focus_id() -> widget::Id {
 
 fn body_focus_id() -> widget::Id {
     widget::Id::new("dialog.merge-pull-request.body")
+}
+
+fn use_edit_focus_id() -> widget::Id {
+    widget::Id::new("dialog.merge-pull-request.use-edit")
+}
+
+fn use_suggested_focus_id() -> widget::Id {
+    widget::Id::new("dialog.merge-pull-request.use-suggested")
+}
+
+fn put_back_focus_id() -> widget::Id {
+    widget::Id::new("dialog.merge-pull-request.put-back")
 }
 
 fn anyway_focus_id() -> widget::Id {
@@ -439,6 +469,7 @@ impl Cagents {
             | Action::Body(_)
             | Action::PutBack
             | Action::UseEarlier
+            | Action::UseSuggested
             | Action::Anyway(_) => {
                 let state = &mut self.merge_pull_request;
                 // What a merge under way was confirmed with stays as it is.
@@ -447,11 +478,26 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
+                let puts = matches!(
+                    action,
+                    Action::PutBack | Action::UseEarlier | Action::UseSuggested
+                );
+                // Another button may have come to where the last one was.
+                if puts && dialog.put.is_some_and(|put| put.elapsed() < SEEN) {
+                    return Task::none();
+                }
                 if !dialog.edit(action) {
                     return Task::none();
                 }
+                // The button may have gone with the keyboard on it.
+                let focus = if puts {
+                    dialog.put = Some(Instant::now());
+                    iced::widget::operation::focus(title_focus_id()).map(cosmic::Action::App)
+                } else {
+                    Task::none()
+                };
                 state.keep_message();
-                self.save_unsent_text_soon()
+                Task::batch([self.save_unsent_text_soon(), focus])
             }
         }
     }
@@ -717,19 +763,27 @@ impl Dialog {
                 true
             }
             Action::UseEarlier => {
-                let Some(earlier) = self.earlier.take() else {
+                let Some(earlier) = self.earlier.pop() else {
                     return false;
                 };
                 // What was typed instead isn't lost to it either.
-                self.earlier = self.edited.then(|| MergeMessage {
-                    title: self.title.clone(),
-                    body: self.body.text(),
-                });
-                let left_out = (self.question.as_ref())
-                    .map(|question| question.left_out.clone())
-                    .unwrap_or_default();
-                self.show(earlier, &left_out);
+                if let Some(own) = self.own_edit() {
+                    self.earlier.insert(0, own);
+                }
+                self.back = true;
+                self.show(earlier.message, &self.all_left_out());
                 true
+            }
+            Action::UseSuggested => {
+                let own = self.own_edit();
+                self.earlier.extend(own);
+                if let Some(now) = (self.question.as_ref()).and_then(|now| now.message.clone()) {
+                    self.suggested = now;
+                }
+                self.back = false;
+                self.edited = false;
+                self.show(self.suggested.clone(), &self.all_left_out());
+                return true;
             }
             Action::Anyway(anyway) => {
                 self.anyway = anyway;
@@ -815,21 +869,15 @@ impl Dialog {
                 .on_action(|action| Message::MergePullRequest(Action::Body(action)))
                 .into(),
         ];
-        if self.earlier.is_some() {
-            rows.push(offer(
-                "GitHub now suggests another message than the one you edited.",
-                "Use your edit",
-                "Replaces this title and description".to_owned(),
-                Action::UseEarlier,
-            ));
-        }
+        rows.extend(self.other_message());
         if !self.left_out.is_empty() {
             let lines = match self.left_out.len() {
                 1 => "Left out a line crediting an AI.".to_owned(),
                 count => format!("Left out {count} lines crediting an AI."),
             };
             rows.push(offer(
-                lines,
+                notice_detail(lines),
+                put_back_focus_id(),
                 "Put back",
                 self.left_out.join("\n"),
                 Action::PutBack,
@@ -838,6 +886,42 @@ impl Dialog {
         widget::column::with_children(rows)
             .spacing(space::XS)
             .into()
+    }
+
+    /// The message the commit could have instead of the one that shows: an
+    /// edit of the person's, or GitHub's own where an edit was put back.
+    fn other_message(&self) -> Option<Element<'_, Message>> {
+        let (about, id, label, action) = if let Some(edit) = self.earlier.last() {
+            let about = if !unsent::same_message(&edit.suggested, &self.suggested) {
+                "GitHub now suggests another message than the one you edited."
+            } else if self.edited {
+                "Another edit of yours is kept."
+            } else {
+                "Your edit is kept."
+            };
+            (
+                about,
+                use_edit_focus_id(),
+                "Use your edit",
+                Action::UseEarlier,
+            )
+        } else if self.back {
+            (
+                "Your earlier edit is back.",
+                use_suggested_focus_id(),
+                "Use GitHub's text",
+                Action::UseSuggested,
+            )
+        } else {
+            return None;
+        };
+        Some(offer(
+            design::announced(design::caption(about)).into(),
+            id,
+            label,
+            "Replaces this title and description".to_owned(),
+            action,
+        ))
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -918,19 +1002,22 @@ impl Dialog {
     }
 }
 
-/// Something the commit message goes without, and the button that puts it in.
+/// What the commit message could have and doesn't, and the button that puts it
+/// in.
 fn offer<'a>(
-    about: impl Into<String>,
+    about: Element<'a, Message>,
+    id: widget::Id,
     label: &'static str,
     text: String,
     action: Action,
 ) -> Element<'a, Message> {
     widget::row::with_children(vec![
-        widget::container(notice_detail(about.into()))
+        widget::container(about)
             .width(Length::Fill)
             .class(cosmic::theme::Container::custom(|_| Default::default()))
             .into(),
         crate::ui_controls::button::quiet(label)
+            .id(id)
             .compact()
             .description(text)
             .on_press(Message::MergePullRequest(action))

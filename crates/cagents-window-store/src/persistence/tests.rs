@@ -2218,7 +2218,13 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
                 title: "Answer before the window opens (#7)".into(),
                 body: "The daemon answers first.".into(),
             },
-            earlier: None,
+            earlier: vec![crate::model::MergeEdit {
+                suggested: crate::github::merging::MergeMessage::default(),
+                message: crate::github::merging::MergeMessage {
+                    title: "Start faster (#7)".into(),
+                    body: String::new(),
+                },
+            }],
         }],
         answers: vec![crate::model::UnsentAnswer {
             chat: TerminalId::new(),
