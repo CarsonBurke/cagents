@@ -11490,6 +11490,7 @@ fn a_chat_started_in_full_access_has_it_again_after_an_account_that_refuses_it()
     assert_eq!(chat.mode(last).as_deref(), Some("yolo"));
 }
 
+#[cfg(target_os = "linux")]
 impl Limited {
     /// How often the chat says that it lost its permission mode.
     fn says_mode_lost(&self, chat: TerminalId) -> usize {
