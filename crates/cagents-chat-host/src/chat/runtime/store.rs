@@ -2049,7 +2049,9 @@ impl Store {
                     Event::TurnStarted
                     | Event::Status { .. }
                     | Event::Capabilities(_)
-                    | Event::PromptSuggestionCleared => {
+                    | Event::PromptSuggestionCleared
+                    | Event::Composer { .. }
+                    | Event::ComposerCleared => {
                         projected.push(event);
                     }
                     _ => return Err("Unexpected event while projecting a queued turn".into()),
