@@ -183,6 +183,11 @@ pub fn description(provider: Provider, mode: &str) -> &str {
         return description;
     }
     match (provider, mode) {
+        // The name people may know it by from Claude Code. The phone shows
+        // this line too, so it stays short.
+        (Provider::Claude, "dontAsk") => {
+            "Block actions that are not already allowed. Claude Code calls it Don't ask"
+        }
         // Antigravity's own descriptions of its modes.
         (Provider::Antigravity, "default") => "Ask before edits and commands",
         (Provider::Antigravity, "acceptEdits") => {

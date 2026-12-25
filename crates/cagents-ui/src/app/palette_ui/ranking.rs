@@ -196,7 +196,16 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
 
 fn command_names(command: Command) -> &'static [&'static str] {
     match command {
-        Command::ChatPermissions => &["permissions", "permission mode", "approvals"],
+        Command::ChatPermissions => &[
+            "permissions",
+            "permission mode",
+            "approvals",
+            // A mode chosen there, and Claude Code's names for it.
+            "allowed actions only",
+            "don't ask",
+            "don’t ask",
+            "dontask",
+        ],
         Command::ChatModel => &["model", "change model", "switch model"],
         Command::ChatAccount => &["account", "change account", "switch account"],
         Command::Dictate => &["voice", "microphone", "speak"],

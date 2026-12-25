@@ -1119,7 +1119,9 @@ vec![settings_group("", "", fields),            settings_group(
                         settings::ComposerStatusBarItem::Branch => "git worktree",
                         settings::ComposerStatusBarItem::Account => "usage ring",
                         settings::ComposerStatusBarItem::Model => "reasoning effort",
-                        settings::ComposerStatusBarItem::Permissions => "approval mode",
+                        settings::ComposerStatusBarItem::Permissions => {
+                            "approval mode allowed actions only don't ask dontask"
+                        }
                         settings::ComposerStatusBarItem::Context => "tokens usage ring",
                         settings::ComposerStatusBarItem::Cost => "dollars spend price",
                         settings::ComposerStatusBarItem::Schedule => "loop cron recurring",
@@ -2482,11 +2484,14 @@ pub fn record_shortcut_button(field: SettingsField) -> widget::Id {
     widget::Id::new(format!("settings.shortcut.record.{field:?}"))
 }
 
-/// Words a shortcut's row was known by, which still find it.
+/// Other words that find a shortcut's row: what it was known by, and names of
+/// what it leads to.
 fn former_shortcut_words(field: SettingsField) -> &'static str {
     match field {
         SettingsField::ShortcutNewThread => "thread conversation",
-        SettingsField::ShortcutChatPermissions => "permission mode conversation",
+        SettingsField::ShortcutChatPermissions => {
+            "permission mode conversation allowed actions only don't ask dontask"
+        }
         SettingsField::ShortcutToggleCheckouts => "checkouts",
         SettingsField::ShortcutOpenProject => "new project add project",
         SettingsField::ShortcutPreviousWorkspace => "previous workspace",

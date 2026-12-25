@@ -134,7 +134,28 @@ pub(super) fn sigils(snapshot: &Snapshot) -> Vec<char> {
 }
 
 pub(super) fn candidates<'a>(snapshot: &'a Snapshot, token: &Token) -> Vec<Candidate<'a>> {
-    completion::candidates(&snapshot.skills, token, || commands(snapshot))
+    completion::candidates(
+        &snapshot.skills,
+        token,
+        |name| other_names(snapshot, name),
+        || commands(snapshot),
+    )
+}
+
+/// What else a command is found by: `/permissions`, which chooses a chat's
+/// mode, by the name of the mode Claude Code calls Don't ask, and by that.
+fn other_names(snapshot: &Snapshot, name: &str) -> &'static [&'static str] {
+    let chooses_it = name == PERMISSIONS_COMMAND
+        && snapshot
+            .capabilities
+            .permission_modes
+            .iter()
+            .any(|mode| mode == "dontAsk");
+    if chooses_it {
+        &["Allowed actions only", "Don't ask"]
+    } else {
+        &[]
+    }
 }
 
 fn commands(snapshot: &Snapshot) -> impl Iterator<Item = (&str, &str)> {
