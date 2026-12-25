@@ -292,6 +292,8 @@ fn is_release(version: &str) -> bool {
 }
 
 #[cfg(test)]
+mod plan_tests;
+#[cfg(test)]
 mod talk_tests;
 #[cfg(test)]
 mod tests;
