@@ -19,10 +19,10 @@ pub struct SessionsArgs {
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
     /// Show each beneath the one that started it, as a tree.
-    #[arg(long, conflicts_with_all = ["rollup", "fields"])]
+    #[arg(long, conflicts_with_all = ["rollup", "fields", "channel", "limit"])]
     pub tree: bool,
     /// Show the count and context usage of each project and worktree.
-    #[arg(long, conflicts_with_all = ["tree", "fields", "limit"])]
+    #[arg(long, conflicts_with_all = ["tree", "fields", "channel", "limit"])]
     pub rollup: bool,
     /// Show only this provider (e.g., claude, codex, agy, muse, omp).
     #[arg(long, value_parser = super::agents::parse_provider)]
