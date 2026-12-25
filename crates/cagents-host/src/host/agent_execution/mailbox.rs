@@ -864,10 +864,14 @@ fn given_before(
         return Ok(false);
     }
     tracing::info!(message = %message.id, session = %session.id, "an agent already had a message");
-    registry
+    let noted = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .deliver_message(message.id, session.id, super::now())?;
+    if noted {
+        // Something may have waited behind it.
+        wake(host);
+    }
     Ok(true)
 }
 
