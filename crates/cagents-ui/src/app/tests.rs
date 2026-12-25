@@ -6606,7 +6606,7 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     let open = app.update(Message::ChromeUi(chrome_ui::Action::ToggleNewTab));
     frames.settle(&mut app, open);
     let rows: Vec<_> = chrome_ui::new_tab_choices()
-        .map(|(_, _, _, id)| widget::Id::new(id))
+        .map(|(_, _, id)| widget::Id::new(id))
         .collect();
     assert_eq!(frames.focused.as_ref(), Some(&rows[0]));
     frames.press(&mut app, Named::ArrowDown);
@@ -6632,7 +6632,7 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
     assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
     assert!(
-        app.notices.is_empty(),
+        app.status.is_none() && app.notices.is_empty(),
         "pressing Enter on unavailable Editor must not flash a warning notice"
     );
     assert!(app.workspace.cards().is_empty());
@@ -6687,6 +6687,10 @@ fn new_tab_editor_opens_where_a_new_terminal_would() {
 
     launch_editor(&mut app, &mut frames);
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![opener]);
+    assert!(
+        app.status.is_none(),
+        "update drains the unavailable-editor status warning into notices"
+    );
     assert!(
         app.notices
             .entries

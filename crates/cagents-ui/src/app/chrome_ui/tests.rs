@@ -3393,6 +3393,144 @@ fn new_tab_menu_names_rows_and_disables_unavailable_editor() {
     );
 }
 
+/// Hovering the Editor row in the new-tab menu opens its tooltip with its
+/// shortcut even while disabled, naming why it waits underneath until a
+/// project checkout is available.
+#[test]
+fn new_tab_menu_editor_tooltip_keeps_shortcut_and_unavailable_reason() {
+    use crate::interaction::{RichTip, TipBody, tip_host};
+    use crate::model::{ProjectId, WorktreeId};
+    use crate::sidebar::{SidebarProject, SidebarWorktree};
+    use cosmic::iced::advanced::{
+        Layout, Shell, clipboard, layout,
+        widget::{Operation, Tree, operation::Focusable},
+    };
+    use cosmic::iced::{Event, Rectangle, Size, mouse, window};
+
+    fn editor_tooltip(app: &Cagents) -> Option<TipBody<'static>> {
+        struct EditorBounds(Option<Rectangle>);
+        impl Operation for EditorBounds {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                bounds: Rectangle,
+                _: &mut dyn Focusable,
+            ) {
+                if id == Some(&widget::Id::new("chrome.new-tab.editor")) {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
+
+        let renderer = super::super::tests::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(design::COMMAND_POPOVER_WIDTH, 400.0));
+        let mut element = tip_host(app.new_tab_menu().map(|_| None), true, Some);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut bounds = EditorBounds(None);
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
+        let pointer = bounds.0.expect("Editor row in new-tab menu").center();
+        let mut shown = None;
+        let mut step = |event| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(pointer),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            for tip in messages.into_iter().flatten() {
+                shown = tip.map(|surface| surface.body);
+            }
+        };
+        step(Event::Mouse(mouse::Event::CursorMoved {
+            position: pointer,
+        }));
+        step(Event::Window(window::Event::RedrawRequested(
+            Instant::now() + Duration::from_secs(2),
+        )));
+        shown
+    }
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    assert_eq!(
+        editor_tooltip(&app),
+        Some(TipBody::from(
+            RichTip::new("New editor").note("Open a project to browse its files")
+        ))
+    );
+
+    app.settings.keyboard_shortcuts.new_editor = vec!["Ctrl+Shift+E".into()];
+    assert_eq!(
+        editor_tooltip(&app),
+        Some(TipBody::from(
+            RichTip::new("New editor")
+                .shortcut("Ctrl+Shift+E")
+                .note("Open a project to browse its files")
+        ))
+    );
+
+    let main = PathBuf::from("/repo");
+    let feature = PathBuf::from("/repo/.worktrees/feature");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "repo".into(),
+        main.clone(),
+        vec![
+            SidebarWorktree::from_durable(WorktreeId::new(), main, Some("main".into())),
+            SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                feature.clone(),
+                Some("feature".into()),
+            ),
+        ],
+        Vec::new(),
+    ));
+    app.active_workspace = Some(feature);
+    assert_eq!(
+        editor_tooltip(&app),
+        Some(TipBody::from(
+            RichTip::new("New editor").shortcut("Ctrl+Shift+E")
+        ))
+    );
+
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "other".into(),
+        PathBuf::from("/other"),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            PathBuf::from("/other"),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    app.active_workspace = None;
+    assert_eq!(
+        editor_tooltip(&app),
+        Some(TipBody::from(
+            RichTip::new("New editor")
+                .shortcut("Ctrl+Shift+E")
+                .note("Open a channel in the project you want to browse")
+        ))
+    );
+}
+
 /// The Terminal row's description reflects where a new shell will open:
 /// the Git worktree or checkout, the non-Git project folder, or the home or
 /// starting folder when no project is open.
