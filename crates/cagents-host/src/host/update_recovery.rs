@@ -2,6 +2,7 @@
 use super::{
     HostError, agent_execution, chat, model,
     state::{self, SharedHost},
+    steps,
 };
 use crate::instance::state_claim::{BootComputer, StateClaim};
 use crate::upgrade::{
@@ -258,6 +259,7 @@ fn restore_ordinary_with(
     chat::retained_actor::reconcile_previous_boot_history(host)?;
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: capture Ready", None);
+    steps::done("earlier boots");
     let ready_capture = ready::capture()?;
     let captured_digest = ready_capture
         .as_ref()
@@ -281,6 +283,7 @@ fn restore_ordinary_with(
     }
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: restore terminal holders", None);
+    steps::done("checkpoint");
     state::restore_orphaned_holders(host)?;
     if let Some(detail) = host
         .lock()
@@ -291,6 +294,7 @@ fn restore_ordinary_with(
     }
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: restore native holders", None);
+    steps::done("terminals");
     chat::restore_orphaned_native(host, &restored.unattached)?;
     if let Some(detail) = host
         .lock()
@@ -299,6 +303,7 @@ fn restore_ordinary_with(
     {
         return Err(detail.to_owned());
     }
+    steps::done("chats");
     // What it didn't reach is no session that ended, so nothing may be made of
     // its absence.
     let complete = !host.lifecycle().taking_up().is_interrupted();
@@ -315,6 +320,7 @@ fn restore_ordinary_with(
     }
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: complete", None);
+    steps::done("runs");
     Ok(restored)
 }
 

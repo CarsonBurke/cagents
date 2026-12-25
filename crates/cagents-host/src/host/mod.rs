@@ -62,6 +62,7 @@ mod service;
 #[cfg(all(test, target_os = "linux"))]
 mod shutdown_tests;
 mod state;
+mod steps;
 mod taking_up;
 pub(crate) mod torture_fault;
 #[doc(hidden)]
@@ -1489,6 +1490,7 @@ fn open_workspace(
     let mut registry = opened.map_err(|error| {
         io::Error::other(format!("Cannot reopen the shared workspace model: {error}"))
     })?;
+    steps::done("registry");
     match crate::agent_execution::concurrency::Setting::configured() {
         Ok(setting) => registry.use_concurrency(setting),
         Err(error) => tracing::warn!(
@@ -1531,11 +1533,14 @@ fn prepare_workspace(
             false
         }
     };
+    steps::done("worktree views");
     // Best effort: a title left behind goes at the next start or page load.
     if let Err(error) = registry.forget_page_titles() {
         tracing::warn!(%error, "saved page titles were not cleared");
     }
+    steps::done("page titles");
     let workspace = state::WorkspaceConnections::open(registry);
+    steps::done("writers");
     let durable = repaired && workspace.durable();
     if (require_durable_workspace && !durable)
         || (managed_candidate && !workspace.writers_available())
@@ -1651,9 +1656,11 @@ fn initialize_serving_host(
             let _ = runtime.block_on(crate::account::probe::search_path());
         }
     }
+    steps::done("bundled CLI");
     let codex_listeners = chat::CodexListenerRoots::in_runtime_directory(&paths.directory);
     let native_chat_capacity = crate::native_chat_capacity::load_or_default() as usize;
     let (chat_deliveries, durable_deliveries) = open_chat_deliveries(require_durable_workspace)?;
+    steps::done("message ledger");
     let prompt_cache = Arc::new(agent_execution::prompt_cache::Calibration::installation());
     host.services().set_chat_deliveries(chat_deliveries);
     host.services().set_prompt_cache(prompt_cache);
@@ -1670,6 +1677,7 @@ fn initialize_serving_host(
     // and donating its state over and over.
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("opening workspace model", None);
+    steps::done("settings");
     let durable_model = match open_workspace(require_durable_workspace, managed_candidate) {
         Ok((workspace, durable)) => {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -1690,6 +1698,7 @@ fn initialize_serving_host(
     workspace::terminal_metadata::install(host);
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("workspace model opened", None);
+    steps::done("titles");
     let notification_broker = match notifications::Broker::start(host, notification_application) {
         Ok(broker) => Some(broker),
         Err(error) => {
@@ -1701,6 +1710,7 @@ fn initialize_serving_host(
         host.services().set_mobile_relay(broker.mobile_relay());
         host.services().set_notifications(Some(broker.handle()));
     }
+    steps::done("notifications");
     // Before any chat is restored, which it learns from.
     let chat_record = match unfinished::Handle::open() {
         Ok((handle, writer)) => {
@@ -1712,10 +1722,12 @@ fn initialize_serving_host(
             None
         }
     };
+    steps::done("unfinished chats");
     if let Err(error) = crate::terminal::sweep_stale_report_sockets(&paths.directory) {
         tracing::warn!(%error, "stale terminal report sockets could not be swept");
     }
     look_for_damage();
+    steps::done("caches");
     // Git may take long over it on a slow disk.
     let creations = host.services().worktree_creations();
     let recovering = std::thread::Builder::new()
@@ -1732,6 +1744,7 @@ fn initialize_serving_host(
     let agent_activity = activity::Monitor::start(host)?;
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("activity monitor started", None);
+    steps::done("activity monitor");
     Ok((
         notification_broker,
         agent_activity,
@@ -1743,6 +1756,7 @@ fn initialize_serving_host(
 pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("host run entered", None);
+    steps::begin();
     let executable = crate::process::current_executable()?;
     let editor_requested =
         std::env::args_os().any(|arg| arg == crate::instance::CEDITOR_NOTIFICATION_ARGUMENT);
@@ -1806,10 +1820,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 .workspace_candidate
                 .as_ref()
                 .is_some_and(|path| path.canonicalize().is_ok_and(|path| path == executable)));
+    steps::done("process");
     let lease = match supervision.successor() {
         Some(place) => place.acquire(&paths, &proof)?,
         None => acquire_runtime(admission.lease.take())?,
     };
+    steps::done("lease");
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved
     // data, which a daemon in another runtime directory may already serve.
@@ -1846,6 +1862,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         },
     };
+    steps::done("claim");
     // Before anything is adopted or written. Without its projects and agents
     // cagents would look emptied, where the release that saved them has them.
     match model::Registry::newer_schema() {
@@ -1863,6 +1880,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         .then(|| RecoveredArchiveCollection(Arc::new(Mutex::new(true))));
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("daemon lease acquired", None);
+    steps::done("schema");
     #[cfg(target_os = "linux")]
     let accepted_ready = if inherited_update {
         match crate::update::accept_linux_update_handoff(&proof) {
@@ -2017,6 +2035,54 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         .is_some_and(|standby| standby.ended().is_some());
     #[cfg(not(target_os = "linux"))]
     let require_workspace = false;
+    steps::done("own records");
+    let next_client_id = Arc::new(AtomicU64::new(1));
+    let client_capacity = Arc::new(ClientCapacity::new(MAX_ACTIVE_CLIENTS));
+    // Who started this daemon to take over from another waits until it has
+    // everything, and until then takes any answer for one that it does.
+    let serves_first = standby.is_none() && !managed_candidate;
+    #[cfg(target_os = "macos")]
+    let serves_first = serves_first
+        && ready_admission.is_none()
+        && parked_installed.is_none()
+        && cutover_checkpoint
+            .as_ref()
+            .is_none_or(|entry| entry.saved_digest().is_none());
+    let let_in = |listener: &UnixListener| {
+        host.lifecycle().taking_up().begin();
+        let reception = Reception::open(
+            &host,
+            listener,
+            &next_client_id,
+            &client_capacity,
+            #[cfg(all(test, target_os = "linux"))]
+            fixture_user.clone(),
+        )
+        .inspect_err(|error| {
+            tracing::warn!(%error, "clients are let in once the start has finished");
+        })
+        .ok();
+        if reception.is_some() {
+            steps::answering();
+        }
+        reception
+    };
+    // Who serves and how far the start has come needs nothing from the saved
+    // workspace. An update's checkpoint says first which way its sessions come
+    // back, and not each of them has clients let in before the end.
+    let mut reception = None;
+    let reserved_listener =
+        if serves_first && !crate::upgrade::handoff::Store::may_hold_checkpoint() {
+            let listener = match reserved_listener {
+                Some(listener) => listener,
+                None => reserve_serving_listener(&paths)?,
+            };
+            reception = let_in(&listener);
+            steps::done("listener");
+            Some(listener)
+        } else {
+            reserved_listener
+        };
     let initialized = initialize_serving_host(
         &host,
         &paths,
@@ -2056,11 +2122,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     if let Err(error) = crate::chat::native_holder::maintain_close_receipts(&receipt_proof) {
         tracing::warn!(%error, "could not compact native close receipts");
     }
+    steps::done("close receipts");
     if saved_state_claim.is_some()
         && let Err(error) = model::floor::restore_rollback_history(&host)
     {
         tracing::warn!(%error, "Cannot restore protected chat history after downgrade");
     }
+    steps::done("downgraded history");
     // Read while the update's own record is there, before a conversation it
     // interrupted opens again and shows who stopped it.
     if saved_state_claim.is_some()
@@ -2074,12 +2142,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     {
         tracing::warn!(%error, "agents the update cut off do not go on by themselves");
     }
-    let next_client_id = Arc::new(AtomicU64::new(1));
-    let client_capacity = Arc::new(ClientCapacity::new(MAX_ACTIVE_CLIENTS));
-    // Who started this daemon to take over from another waits until it has
-    // everything, and until then takes any answer for one that it does.
-    let serves_first = standby.is_none() && !managed_candidate;
-    let mut reception = None;
+    steps::done("stopped turns");
     let mut recovered_prepared = false;
     #[cfg(target_os = "macos")]
     let mut installed_restoration = None;
@@ -2118,25 +2181,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
             #[cfg(all(test, target_os = "linux"))]
             observe_fixture_startup("restore ordinary", None);
-            #[cfg(target_os = "macos")]
-            let serves_first = serves_first
-                && cutover_checkpoint
-                    .as_ref()
-                    .is_none_or(|entry| entry.saved_digest().is_none());
-            if serves_first {
-                host.lifecycle().taking_up().begin();
-                reception = Reception::open(
-                    &host,
-                    listener,
-                    &next_client_id,
-                    &client_capacity,
-                    #[cfg(all(test, target_os = "linux"))]
-                    fixture_user.clone(),
-                )
-                .inspect_err(|error| {
-                    tracing::warn!(%error, "clients are let in once the start has finished");
-                })
-                .ok();
+            if serves_first && reception.is_none() {
+                reception = let_in(listener);
             }
             #[cfg(target_os = "macos")]
             let ordinary = cutover_checkpoint
@@ -2205,6 +2251,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
     })?;
     host.lifecycle().taking_up().all_settled();
+    steps::done("panes");
     let interrupted = host.lifecycle().taking_up().is_interrupted();
     let mut clients = Vec::new();
     #[cfg(target_os = "macos")]
@@ -2355,6 +2402,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting automation broker", None);
+    steps::done("maintenance");
     let _provider_update_scheduler = if !provider_scheduler_enabled || recovery_only {
         None
     } else {
@@ -2423,6 +2471,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .ok()
             .flatten()
     };
+    steps::done("automations");
     let mut schedule_service = if recovery_only || workspace_reopening(&host) {
         None
     } else {
@@ -2432,6 +2481,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting Work board", None);
+    steps::done("schedules");
     let mut work_board = if recovery_only {
         None
     } else {
@@ -2448,6 +2498,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting mailbox courier", None);
+    steps::done("Work board");
     let mut courier = if recovery_only || workspace_reopening(&host) {
         None
     } else {
@@ -2461,6 +2512,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
     };
 
+    steps::done("mail");
     let mut account_refresh = None;
     let mut next_version = None;
     if !recovery_only {
@@ -2536,9 +2588,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut accept_warned = false;
     let mut sealed_deliveries = None;
     let mut lifecycle = lifecycle::Lifecycle::new();
+    steps::done("other services");
+    let start = steps::finish();
     tracing::info!(
         instance = crate::instance::NAME,
         socket = %paths.socket.display(),
+        answering_ms = start.as_ref().map(|start| start.answering.as_millis() as u64),
+        ready_ms = start.as_ref().map(|start| start.ready.as_millis() as u64),
+        parts_ms = start.as_ref().map(|start| start.parts.as_str()),
         "cagents daemon is ready"
     );
 
