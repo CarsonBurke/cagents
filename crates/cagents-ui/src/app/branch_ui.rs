@@ -44,6 +44,12 @@ fn comparison_state(
     runtime: &RepositoryRuntime,
     source: Option<&SourceControlModel>,
 ) -> Option<(&'static str, &'static str)> {
+    if runtime.search_failed() {
+        return Some((
+            "Not checked",
+            "Git couldn’t say where this change went, so it may be out of date",
+        ));
+    }
     let shown = runtime.selected_diff_basis();
     if runtime.reviewed_basis() != shown {
         return Some(match shown {
@@ -69,6 +75,15 @@ fn comparison_state(
                 "This isn’t the latest comparison of the branch",
             ))
         }
+        (
+            DiffBasis::MergeBaseToHead { base_ref, .. },
+            Some(BranchChanges::Error {
+                base_ref: failed, ..
+            }),
+        ) if failed == base_ref && !runtime.resolves_comparison() => Some((
+            "Not checked",
+            "The branch couldn’t be compared again, so this may be out of date",
+        )),
         _ => None,
     }
 }
@@ -94,7 +109,8 @@ struct Pending {
 pub(super) struct State {
     generation: u64,
     pending: Option<Pending>,
-    cached: Option<(Identity, Arc<BranchChangesModel>)>,
+    /// The comparison last read of each worktree whose changes are loaded.
+    cached: HashMap<ActiveWorktreeKey, (Identity, Arc<BranchChangesModel>)>,
     /// The branch last read in each worktree and its comparison, which the
     /// panes showing it go on from once the branch has moved. A rebase
     /// detaches `HEAD` meanwhile.
@@ -102,6 +118,11 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Whether the branch checked out in `key` is being compared.
+    pub(super) fn is_comparing(&self, key: &ActiveWorktreeKey) -> bool {
+        (self.pending.as_ref()).is_some_and(|pending| pending.identity.key == *key)
+    }
+
     /// Which comparison is under way, for the projection check: rebinding
     /// the source control cancels it.
     #[cfg(any(test, feature = "development"))]
@@ -119,6 +140,17 @@ impl State {
         if let Some(pending) = self.pending.take() {
             pending.cancellation.cancel();
         }
+    }
+
+    /// Drops the comparisons of worktrees whose changes are let go.
+    pub(super) fn retain(&mut self, loaded: impl Fn(&ActiveWorktreeKey) -> bool) {
+        self.cached.retain(|key, _| loaded(key));
+    }
+
+    /// Drops what is kept of a deleted worktree.
+    pub(super) fn forget_worktree(&mut self, worktree: crate::model::WorktreeId) {
+        self.cached.retain(|key, _| key.worktree_id != worktree);
+        self.named.retain(|key, _| key.worktree_id != worktree);
     }
 }
 
@@ -267,7 +299,7 @@ impl Cagents {
     }
 
     /// Local files/status are already published before this independent task
-    /// starts. The single-entry cache retains immutable presentation rows across
+    /// starts. The cache retains immutable presentation rows across
     /// ordinary status refreshes without cloning the file list.
     pub(super) fn refresh_branch_changes(
         &mut self,
@@ -304,7 +336,7 @@ impl Cagents {
             }
         };
         if identity.base_oid.is_some()
-            && let Some((cached, model)) = self.branch_ui.cached.as_ref()
+            && let Some((cached, model)) = self.branch_ui.cached.get(&identity.key)
             && cached == &identity
         {
             let model = Arc::clone(model);
@@ -400,7 +432,9 @@ impl Cagents {
                 let model = Arc::new(BranchChangesModel::new(comparison));
                 source.branch_changes = BranchChanges::Ready(Arc::clone(&model));
                 let follow = self.follow_branch(&identity, &model);
-                self.branch_ui.cached = Some((identity, model));
+                self.branch_ui
+                    .cached
+                    .insert(identity.key.clone(), (identity, model));
                 self.leave_empty_branch();
                 follow
             }
@@ -643,19 +677,18 @@ impl Cagents {
         Some((source.key.clone(), scope, position))
     }
 
-    /// The branch's changes, or while they are read again after a commit,
-    /// those last read.
+    /// The branch's changes, or those last read while they are read again
+    /// after a commit or can't be.
     fn listed_branch<'a>(
         &'a self,
         source: &'a SourceControlModel,
     ) -> Option<&'a BranchChangesModel> {
         match &source.branch_changes {
             BranchChanges::Ready(branch) => Some(branch),
-            BranchChanges::Loading(_) => self
+            BranchChanges::Loading(_) | BranchChanges::Error { .. } => self
                 .branch_ui
                 .cached
-                .as_ref()
-                .filter(|(identity, _)| identity.key == source.key)
+                .get(&source.key)
                 .map(|(_, branch)| branch.as_ref()),
             _ => None,
         }
