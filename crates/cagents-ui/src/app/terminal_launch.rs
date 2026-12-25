@@ -139,6 +139,13 @@ pub(super) struct TerminalWakeup {
     pub(super) generation: u64,
 }
 
+/// Whether `launch` runs an install or a clone of cagents' own, which nobody
+/// wants a second of and which must not run again unasked.
+pub(super) fn runs_errand(launch: &LaunchRecipe) -> bool {
+    crate::account::install::installs(launch).is_some()
+        || crate::clone_recipe::folder(launch).is_some()
+}
+
 /// A terminal that has never run, under a new identity, waiting to launch `launch`.
 pub(crate) fn fresh_terminal_session(launch: LaunchRecipe) -> TerminalSession {
     terminal_session_with_id(launch, TerminalId::new())

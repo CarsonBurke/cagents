@@ -1055,12 +1055,12 @@ impl Cagents {
 
     pub(super) fn duplicate_pane(&mut self, source: CardState) -> Task<Message> {
         if let CardKind::Terminal(session) = &source.kind
-            && crate::account::install::installs(&session.launch).is_some()
+            && runs_errand(&session.launch)
         {
-            // It would download and run the installer's script once more.
+            // It would run the installer once more, or clone over the first.
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "An install can't be duplicated. Try again from its own tab.",
+                "An install or a clone can't be duplicated. Try again from its own tab.",
             ));
             return Task::none();
         }

@@ -37,6 +37,8 @@ pub mod candidates;
 pub mod chat;
 #[cfg(any(feature = "ui", feature = "host", not(test)))]
 pub mod chat_pictures;
+#[cfg(feature = "ui")]
+pub mod clone_recipe;
 pub mod close_proof;
 pub mod commands;
 pub use cagents_os::companion;

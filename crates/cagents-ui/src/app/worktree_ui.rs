@@ -2249,8 +2249,8 @@ impl Cagents {
     /// holds, such as one whose project has since closed, is named by its
     /// path once the project showing the pane has listed its own rows, so a
     /// list still loading never marks a pane that works at home. `None` for a
-    /// pane working in the project it is shown in, and for a sign-in or an
-    /// install, which work on an account or a provider wherever they run.
+    /// pane working in the project it is shown in, and for a sign-in, an
+    /// install or a clone, whose work is not in the folder they run in.
     pub(super) fn pane_works_elsewhere(
         &self,
         card: &CardState,
@@ -2259,7 +2259,7 @@ impl Cagents {
         let directory = match &card.kind {
             CardKind::Terminal(session)
                 if !crate::account::login::is_sign_in(&session.launch)
-                    && crate::account::install::installs(&session.launch).is_none() =>
+                    && !runs_errand(&session.launch) =>
             {
                 &session.launch.working_directory
             }

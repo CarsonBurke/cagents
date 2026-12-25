@@ -1700,11 +1700,10 @@ impl Cagents {
             (!replacing || kept)
                 && !self.terminal_close_state.proven_gone_cards.remove(&id)
                 && !self.reopen_superseded(id)
-                // Reopened, an install would download and run its script again.
+                // Reopened, an install or a clone would run again, unasked.
                 && !matches!(
                     &card.kind,
-                    CardKind::Terminal(session)
-                        if crate::account::install::installs(&session.launch).is_some()
+                    CardKind::Terminal(session) if runs_errand(&session.launch)
                 )
                 && self.conversation_open_elsewhere(card).is_none()
         }) {

@@ -91,8 +91,9 @@ uninstalling.
 
 1. Open **cagents** from your application menu, or **Cagents** from Applications on
    a Mac.
-2. Choose **Open folder…** and pick your project. The same page shows which of your
-   agents are ready, and how to sign in to or install the others.
+2. Choose **Open folder…** and pick your project, or **Clone a repository…** if you
+   have its address and no copy yet. The same page shows which of your agents are
+   ready, and how to sign in to or install the others.
 3. The folder opens on a new chat. Say what you want done.
 
 [Getting started](https://cagents.carsonburke.com/docs/getting-started/) goes from
