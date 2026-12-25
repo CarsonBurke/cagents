@@ -651,6 +651,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     private fun change(block: suspend () -> Unit) = act(explain = ::explainChange, block = block)
 
     fun loadEarlier(session: String) = act { controller.loadEarlier(session) }
+    fun showLatest(session: String) = act { controller.showLatest(session) }
 
     /**
      * Answers a request; [done] says whether the computer took it. Once it

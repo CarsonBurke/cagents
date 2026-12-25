@@ -18,6 +18,7 @@ import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.FileChange
 import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.NEWER_ITEMS
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.PlanStep
 import dev.cagents.mobile.protocol.Role
@@ -273,6 +274,15 @@ class TimelineTest {
         val rows = conversationTimeline(rows(user("Go")), ConversationState(error = "Your message wasn't sent.", finished = TurnEnd(TurnOutcome.Finished, 1)))
         assertEquals(TimelineRow.Failure("Your message wasn't sent."), rows[rows.size - 2])
         assertEquals(TimelineRow.Ended(TurnOutcome.Finished, 1), rows.last())
+    }
+
+    @Test
+    fun newerMessagesLeftOutAreARowThatLeadsToThem() {
+        val left = Item(NEWER_ITEMS, Role.System, ItemBody.Text("Newer messages aren't shown here."))
+        val shown = conversationTimeline(rows(user("Go"), said("So"), left), ConversationState(busy = true, hasLater = true))
+        assertEquals(listOf("Prompt", "Prose", "Newer", "Working"), shown.map { it::class.simpleName })
+        val newest = conversationTimeline(rows(user("Go"), said("So")), ConversationState(busy = true))
+        assertTrue(newest.none { it is TimelineRow.Newer })
     }
 
     @Test

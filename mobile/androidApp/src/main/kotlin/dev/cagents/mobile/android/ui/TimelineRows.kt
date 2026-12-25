@@ -98,12 +98,14 @@ import kotlinx.coroutines.delay
 /**
  * What a timeline row can open and how it reads: [onDetail] opens saved
  * output, a patch or an image, where the computer serves them; [updateOn]
- * names a computer too old to; [streaming] is the item still arriving.
+ * names a computer too old to; [streaming] is the item still arriving;
+ * [onNewest] goes to the newest messages where they are left out.
  */
 internal class TimelineContext(
     val onDetail: ((TranscriptDetail) -> Unit)?,
     val updateOn: String?,
     val streaming: String?,
+    val onNewest: () -> Unit,
     /** Shows pictures where they are; null where the computer doesn't tell this phone of them. */
     val pictures: ChatPictures? = null,
     /** What the person can do about that, said beneath an answer that names some. */
@@ -122,6 +124,7 @@ internal fun TimelineRowView(row: TimelineRow, context: TimelineContext) {
         is TimelineRow.Steps -> StepsStrip(row, context)
         is TimelineRow.Edits -> EditCards(row, context)
         is TimelineRow.Settled -> SettledRequestRow(row.request)
+        is TimelineRow.Newer -> NewerRow(context.onNewest)
         is TimelineRow.Working -> WorkingRow(row.label)
         is TimelineRow.Failure -> FailureRow(row.message)
         is TimelineRow.Ended -> EndedRow(row)
@@ -535,6 +538,14 @@ internal fun PatchLine(line: String, added: Color, removed: Color) {
             softWrap = false,
             maxLines = 1,
         )
+    }
+}
+
+/** Where newer messages are left out: the way to them. */
+@Composable
+private fun NewerRow(onNewest: () -> Unit) {
+    Box(Modifier.fillMaxWidth().padding(12.dp), Alignment.Center) {
+        TextButton(onClick = onNewest) { Text("Go to the newest messages") }
     }
 }
 

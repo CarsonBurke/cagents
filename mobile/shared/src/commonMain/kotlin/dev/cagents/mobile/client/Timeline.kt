@@ -8,6 +8,7 @@ import dev.cagents.mobile.protocol.CommandAction
 import dev.cagents.mobile.protocol.FileChange
 import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.NEWER_ITEMS
 import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.StepTally
 import dev.cagents.mobile.protocol.ToolStatus
@@ -69,6 +70,11 @@ sealed interface TimelineRow {
         override val key: String get() = "settled/${request.request}/${request.after}/${request.at}"
     }
 
+    /** Stands for the newer messages the computer left out, and leads to them. */
+    data object Newer : TimelineRow {
+        override val key: String get() = "newer"
+    }
+
     /** What the running turn is doing, where no row above says it already. */
     data class Working(val label: String) : TimelineRow {
         override val key: String get() = "working"
@@ -86,12 +92,17 @@ sealed interface TimelineRow {
 }
 
 /**
- * [rows] grouped by [timeline], closed as the desktop closes a conversation:
+ * [rows] grouped by [timeline], with [TimelineRow.Newer] where newer ones are
+ * left out, closed as the desktop closes a conversation:
  * while it works, what it is doing, unless a working row already says so;
  * an error that stands; and once at rest, how and when its turn ended.
  */
 fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): List<TimelineRow> {
     val out = timeline(rows, planShown = state.plan.isNotEmpty()).toMutableList()
+    if (state.hasLater) {
+        val left = out.indexOfLast { it is TimelineRow.Prose && it.item.id == NEWER_ITEMS }
+        if (left >= 0) out[left] = TimelineRow.Newer
+    }
     if (state.busy && state.requests.isEmpty()) {
         val label = when {
             state.standing == AgentStanding.Stopping -> "Stopping"

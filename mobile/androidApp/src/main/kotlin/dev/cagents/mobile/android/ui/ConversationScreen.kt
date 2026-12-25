@@ -54,6 +54,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -409,9 +410,20 @@ private fun Transcript(
     }
     // In the same frame as the computer's own copy of each, which takes its place.
     val sending = vm.outgoing.unshown(session, conversation).filterNot { it.draft.isEmpty }
-    val rowContext = remember(details, updateOn, conversation.streamingTextId, pictures, noPictures) {
+    // The end of what is shown isn't the newest message where the computer
+    // left newer ones out, so it is asked for those too.
+    val hasLater by rememberUpdatedState(conversation.state.hasLater)
+    val currentOnFollow by rememberUpdatedState(onFollow)
+    val toNewest: () -> Unit = remember(vm, session, listState, scope) {
+        {
+            currentOnFollow(true)
+            if (hasLater) vm.showLatest(session)
+            scope.launch { listState.animateScrollToItem(0) }
+        }
+    }
+    val rowContext = remember(details, updateOn, conversation.streamingTextId, toNewest, pictures, noPictures) {
         TimelineContext(
-            if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId,
+            if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId, toNewest,
             pictures.takeIf { noPictures == null }, noPictures,
         )
     }
@@ -490,12 +502,7 @@ private fun Transcript(
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
         ) {
-            SmallFloatingActionButton(
-                onClick = {
-                    onFollow(true)
-                    scope.launch { listState.animateScrollToItem(0) }
-                },
-            ) {
+            SmallFloatingActionButton(onClick = toNewest) {
                 Icon(Icons.Outlined.KeyboardArrowDown, "Jump to latest")
             }
         }
