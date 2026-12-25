@@ -1049,6 +1049,15 @@ impl PendingRestart {
         &self,
         store: &Store,
     ) -> Result<Vec<crate::upgrade::handoff::Chat>, UpdateError> {
+        // Someone chose to start without reopening this update's chats. Setting
+        // its checkpoint aside also releases the reservation that lets a start
+        // get here, but that can fail or be cut short after the archive.
+        if store
+            .has_archived_claim(&self.intent.job)
+            .map_err(invalid)?
+        {
+            return Ok(Vec::new());
+        }
         let recovered = store.recovered_chats().map_err(invalid)?;
         Ok(recovered.reconnectable_codex(&self.original.chats, &self.intent.successor))
     }

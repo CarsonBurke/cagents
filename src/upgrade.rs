@@ -3222,7 +3222,7 @@ pub mod handoff {
 
         /// Keep the exact failed job separate from any earlier abandonment.
         /// A retry can finish releasing its reservation after the archive moved.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", test))]
         pub(crate) fn archive_claimed_update(
             &self,
             job: &str,
@@ -3251,6 +3251,22 @@ pub mod handoff {
                     Ok(self.path.with_file_name(name))
                 }
                 None => Err("The update's exact checkpoint could not be found".into()),
+            }
+        }
+
+        /// Whether [`Self::archive_claimed_update`] set aside the checkpoint of
+        /// update `job`. The archive's name says so by itself, also when
+        /// releasing the update's reservation failed afterwards.
+        #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn has_archived_claim(&self, job: &str) -> Result<bool, String> {
+            if !canonical_id(job) {
+                return Err("Invalid abandoned update job".into());
+            }
+            let name = format!("{ABANDONED_PREFIX}{job}.json");
+            match fs_safety::metadata_beneath(&self.root, Path::new(&name)) {
+                Ok(_) => Ok(true),
+                Err(error) if error.is_not_found() => Ok(false),
+                Err(error) => Err(error.to_string()),
             }
         }
 

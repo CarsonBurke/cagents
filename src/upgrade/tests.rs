@@ -149,7 +149,6 @@ fn abandoning_names_conversations_only_the_checkpoint_identifies() {
     );
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn claimed_update_abandonment_keeps_prior_archives_and_retries_only_its_job() {
     let directory = tempfile::tempdir().unwrap();
@@ -176,7 +175,14 @@ fn claimed_update_abandonment_keeps_prior_archives_and_retries_only_its_job() {
     store.save(&current).unwrap();
     let current_bytes = fs::read(&store.path).unwrap();
     let job = uuid::Uuid::new_v4().to_string();
+    assert!(!store.has_archived_claim(&job).unwrap());
     let archive = store.archive_claimed_update(&job, &current.proof).unwrap();
+    assert!(store.has_archived_claim(&job).unwrap());
+    assert!(
+        !store
+            .has_archived_claim(&uuid::Uuid::new_v4().to_string())
+            .unwrap()
+    );
     assert_ne!(archive, prior_path);
     assert_eq!(fs::read(&archive).unwrap(), current_bytes);
     assert_eq!(fs::read(&prior_path).unwrap(), prior_bytes);
