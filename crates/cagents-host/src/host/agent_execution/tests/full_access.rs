@@ -258,9 +258,8 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
         terminal_id: worker.id,
         bytes: b"y\n".to_vec(),
     };
-    // Nor answers for the person, changes what a conversation may do without
-    // asking, speaks in the person's name, uses their accounts, links a
-    // computer or says where the person is looking.
+    // Nor answers for the person, speaks in the person's name, uses their
+    // accounts, links a computer or says where the person is looking.
     let chat = |command| ClientRequest::ChatCommand {
         chat_id: worker.id,
         command,
@@ -300,8 +299,10 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
             action: "allow".into(),
             answers: vec![],
         }),
-        chat(crate::chat::Command::SetPermissionMode {
-            mode: "bypassPermissions".into(),
+        chat(crate::chat::Command::RevisePlan {
+            request_id: "request-1".into(),
+            text: "Start over".into(),
+            attachments: vec![],
         }),
         chat(crate::chat::Command::Slash {
             command: "/permissions".into(),
@@ -353,6 +354,32 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
             )));
         }
         super::terminals::admit_person_only(&host, USER, guardrail).unwrap();
+    }
+    // What a conversation may do without asking is a Full agent's to change
+    // too. A limited one changes no session's, and so never widens its own.
+    for chat_id in [worker.id, lead.id, limited.id] {
+        for command in [
+            crate::chat::Command::SetPermissionMode {
+                mode: "bypassPermissions".into(),
+            },
+            crate::chat::Command::UpdatePermissionSettings {
+                update: crate::chat::PermissionSettingsUpdate::AddEnvironment {
+                    text: "A disposable checkout.".into(),
+                },
+            },
+            crate::chat::Command::DismissPermissionDenial {
+                tool_use_id: "tool-1".into(),
+            },
+        ] {
+            let request = ClientRequest::ChatCommand { chat_id, command };
+            admit(FULL, &request).unwrap();
+            admit(USER, &request).unwrap();
+            let message = refusal(admit(LIMITED, &request));
+            assert!(
+                message.contains("because its approvals are limited"),
+                "{message}"
+            );
+        }
     }
     // Reading the person's notifications is open to it; acknowledging one,
     // which hides it from them, is not.

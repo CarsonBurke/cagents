@@ -74,8 +74,8 @@ enum Access<'a> {
 /// well-behaved one from taking the person's decision, or voice, by accident.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::host) enum Guardrail {
-    /// Answering permission requests, and changing what a conversation may
-    /// do without asking: its permission mode, settings and reviewer.
+    /// Answering a conversation's request in its pane, which hands the
+    /// provider the answer, and any words with it, as the person's.
     Permissions,
     /// Signing in, choosing, changing or recovering with provider accounts.
     Accounts,
@@ -117,8 +117,8 @@ impl Guardrail {
     pub(in crate::host) fn refusal(self) -> String {
         let (what, instead) = match self {
             Self::Permissions => (
-                "Only the person answers permission requests and changes what a conversation may do without asking",
-                "Ask the person to answer it in cagents.",
+                "Only the person answers a request in its conversation, which records the answer as theirs",
+                "Answer an agent's with `cagents agent answer`, which records this agent.",
             ),
             Self::Accounts => (
                 "Only the person signs in to, chooses or changes provider accounts",
@@ -229,7 +229,9 @@ fn access(request: &ClientRequest) -> Access<'_> {
         }
         | R::PeerChallenge
         | R::PeerAuthenticate { .. }
-        // Admitted only so its handler can explain that it was removed.
+        // Admitted only so their handler can explain that they were removed:
+        // the automations that answer prompts are managed as automations.
+        | R::RetiredPermissionReviewer
         | R::RetiredChannelWork => Access::Open,
         R::Candidates { authority, request } => {
             use crate::candidates::Request::*;
@@ -288,9 +290,6 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatCommitExitedQueue { .. } => Access::Person(G::WindowSessions),
         R::ChatRecoverAccount { .. } => Access::Person(G::Accounts),
         R::DeviceTrust { .. } => Access::Person(G::DeviceLinks),
-        // Retired: the automations that answer prompts are managed as
-        // automations.
-        R::RetiredPermissionReviewer => Access::Person(G::Permissions),
         R::WatchNotifications { .. }
         | R::SendTestNotification
         | R::SendTestMobileNotification
@@ -475,16 +474,12 @@ fn device_operation(operation: &crate::device_service::Operation) -> Access<'_> 
 }
 
 /// A command to a conversation the window attached to. What answers for the
-/// person, changes what the conversation may do or speaks in their name
-/// stays theirs; arranging or stopping its work does not.
+/// person or speaks in their name stays theirs; arranging or stopping its
+/// work, or choosing what it may do without asking, does not.
 fn chat_command(command: &crate::chat::Command) -> Access<'static> {
     use crate::chat::Command as C;
     match command {
-        C::Answer { .. }
-        | C::RevisePlan { .. }
-        | C::SetPermissionMode { .. }
-        | C::UpdatePermissionSettings { .. }
-        | C::DismissPermissionDenial { .. } => Access::Person(Guardrail::Permissions),
+        C::Answer { .. } | C::RevisePlan { .. } => Access::Person(Guardrail::Permissions),
         // A provider's slash commands include its own permission and login
         // commands, so a slash command is the person's as a whole.
         // Sending the person's queued message, or choosing when it goes, is
@@ -506,6 +501,11 @@ fn chat_command(command: &crate::chat::Command) -> Access<'static> {
         | C::RunMissed(_)
         | C::SetModel { .. }
         | C::SetFastMode { .. }
+        // Nothing records who chose these. An agent whose approvals are
+        // limited changes no conversation's, not even its own.
+        | C::SetPermissionMode { .. }
+        | C::UpdatePermissionSettings { .. }
+        | C::DismissPermissionDenial { .. }
         | C::RefreshPermissions
         | C::Compact
         | C::Refresh
