@@ -4608,8 +4608,9 @@ fn offered<'a>(request: &'a chat::Request, action: &str) -> Result<&'a chat::Cho
 }
 
 /// Whether answering `request` with `choice` lasts past that request, which
-/// only a person decides. A plan's modes aren't counted: an agent approves one
-/// only into a mode it could start its child in.
+/// an agent that is asked itself doesn't decide. A plan's modes aren't
+/// counted: an agent approves one only into a mode it could start its child
+/// in.
 fn answer_lasts(request: &chat::Request, choice: &chat::Choice) -> bool {
     request.kind != chat::RequestKind::Plan
         && !crate::automations::prompts::may_choose(request, choice)
@@ -4726,8 +4727,8 @@ fn noting_withdrawn(error: String, withdrawn: usize) -> String {
 /// refusal authorizes no work, but approving it needs an active run.
 ///
 /// The person answers any agent's request, whoever started it and whether or
-/// not they took it over, as they do in its pane: a console refuses what only
-/// a person may answer and sends them here. The daemon proves who they are,
+/// not they took it over, as they do in its pane: a console refuses what is
+/// kept for later chats and sends them here. The daemon proves who they are,
 /// since a process it hosts can't connect without its session's authority
 /// unless the person typed it in a shell of theirs.
 ///
@@ -4996,26 +4997,32 @@ fn control(
                 .ok_or(chat::PROMPT_GONE)?;
             let choice = offered(request, &action)?;
             let caller = caller_ceiling(host, authority)?;
-            let by_agent = !by_person || caller.is_some();
-            // The conversation refuses both as well; here the agent is told
-            // what to do instead, and a helper from before that check is
-            // never sent them.
-            if by_agent && request.only_a_person_answers() {
-                return Err(format!(
-                    "{}, even to refuse it. Ask the person to answer it in the child's pane in cagents; the child stays yours.",
-                    chat::PERSON_ONLY
-                ));
-            }
-            let lasting = if answer_lasts(request, choice) {
-                Some(choice)
-            } else {
-                crate::automations::prompts::lasting_choice(request, &answers)
+            // An agent that runs with nothing asking gives any answer the
+            // request offers: it may do what each of them allows by itself.
+            // What the child's provider marks for a person, no agent allows.
+            let limited = match &caller {
+                Some(ceiling) => !ceiling.may_approve(),
+                None => !by_person,
             };
-            if by_agent && let Some(lasting) = lasting {
-                return Err(format!(
-                    "Only a person can give the answer {}, which lasts past this request. Choose one that answers only this request, or ask the person to answer it in cagents; the child stays yours.",
-                    lasting.id
-                ));
+            // The conversation checks most of this as well; here the agent is
+            // told what to do instead, and a helper from before that check is
+            // sent nothing but a refusal.
+            let withheld = (caller.is_some() || limited)
+                .then(|| {
+                    withheld_from_agent(request, choice, &answers, agent.spec.provider, limited)
+                })
+                .flatten();
+            // One that is kept for later chats here, even if it refuses, isn't
+            // for a session of another computer either.
+            if caller.is_some()
+                && crate::automations::prompts::outlasts_chat(choice)
+                && !terminals::full_agent(host, authority)?
+            {
+                return Err(withheld.unwrap_or_else(|| {
+                    format!(
+                        "A session of another computer can't give the answer {action}, which is kept for later chats here. Choose one that ends with this chat, or ask the person to answer it in cagents; the child stays yours."
+                    )
+                }));
             }
             // Only an agent that runs with nothing asking may grant what its
             // child asked for. Any agent may refuse it, as the provider's
@@ -5067,14 +5074,16 @@ fn control(
                 answers,
             };
             let synchronization = super::chat::retained_actor::AnswerSync::capture(host, handle)?;
-            if (run.state.is_terminal() && !by_person) || ceiling.is_some() {
-                handle
-                    .decline_answer(command)
-                    .map_err(|error| match &ceiling {
-                        Some(ceiling) if error == chat::runtime::NOT_A_DECLINE => refusal(ceiling),
-                        _ => error,
-                    })?;
-            } else if by_agent {
+            if (run.state.is_terminal() && !by_person) || ceiling.is_some() || withheld.is_some() {
+                handle.decline_answer(command).map_err(|error| {
+                    if error != chat::runtime::NOT_A_DECLINE {
+                        return error;
+                    }
+                    withheld
+                        .or_else(|| ceiling.as_ref().map(refusal))
+                        .unwrap_or(error)
+                })?;
+            } else if limited {
                 handle.answer_by_agent(command)?;
             } else {
                 handle.command(command)?;
@@ -5149,6 +5158,61 @@ pub(in crate::host) fn losses(
         }
     }
     Ok(losses)
+}
+
+/// Why an agent may only refuse `request` rather than give it `choice`, and
+/// what to do instead: its provider marks it for a person, or the agent is
+/// `limited` to its own mode, in which it is asked itself.
+fn withheld_from_agent(
+    request: &chat::Request,
+    choice: &chat::Choice,
+    answers: &[chat::Answer],
+    provider: crate::agent::Provider,
+    limited: bool,
+) -> Option<String> {
+    const INSTEAD: &str = "Refuse it, or ask the person to answer it in the child's pane in cagents; the child stays yours.";
+    if request.is_marked_for_a_person() {
+        return Some(format!(
+            "{} other than to refuse it, as {} marks it for a person. {INSTEAD}",
+            chat::PERSON_ONLY,
+            provider.label()
+        ));
+    }
+    if !limited {
+        return None;
+    }
+    if request.only_a_person_answers() {
+        return Some(format!(
+            "{} other than to refuse it, as this agent doesn't run with full access. {INSTEAD}",
+            chat::PERSON_ONLY
+        ));
+    }
+    let lasting = if answer_lasts(request, choice) {
+        choice
+    } else {
+        crate::automations::prompts::lasting_choice(request, answers)?
+    };
+    Some(format!(
+        "The answer {} lasts past this request, which this agent can't give as it doesn't run with full access. Choose one that answers only this request, or ask the person to answer it in cagents; the child stays yours.",
+        lasting.id
+    ))
+}
+
+/// Why a console, where an agent may be the one that types, doesn't take
+/// `choice`. The sentence goes on with the command that does.
+fn withheld_from_console(request: &chat::Request, choice: &chat::Choice) -> Option<String> {
+    if crate::automations::prompts::outlasts_chat(choice) {
+        return Some(format!(
+            "The answer {} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run",
+            choice.id
+        ));
+    }
+    (request.is_marked_for_a_person() && request.declined_by(choice) != Some(true)).then(|| {
+        format!(
+            "{} other than to refuse it, and this console can't tell a person from an agent. Answer it in the agent's pane in cagents, or run",
+            chat::PERSON_ONLY
+        )
+    })
 }
 
 enum ConsoleError {
@@ -5433,43 +5497,17 @@ fn console(
             // An agent with full access may type into its child's console, and
             // nothing here tells that from a person typing.
             if let Command::Answer {
-                request_id,
-                action,
-                answers,
+                request_id, action, ..
             } = &command
             {
                 refresh_retained_requests(&handle);
                 let requests = handle.requests();
-                // One not known here can't be told to end with its request.
+                // One not known here can't be told to end with the chat.
                 let request = requests
                     .iter()
                     .find(|request| request.id == *request_id)
                     .ok_or(chat::PROMPT_GONE)?;
-                let choice = offered(request, action)?;
-                use crate::automations::prompts::{lasting_choice, may_choose};
-                let refusal = if request.only_a_person_answers() {
-                    Some(format!(
-                        "{}, and this console can't tell a person from an agent. Answer it in the agent's pane in cagents, or run",
-                        chat::PERSON_ONLY
-                    ))
-                } else if let Some(lasting) = (!may_choose(request, choice))
-                    .then_some(choice)
-                    .or_else(|| lasting_choice(request, answers))
-                {
-                    // Nothing here says which mode whoever types may choose,
-                    // so a plan is approved only into the one that asks.
-                    let why = if lasting.description == chat::subject::UNKNOWN_ANSWER {
-                        "isn't one cagents knows"
-                    } else {
-                        "lasts past this request"
-                    };
-                    Some(format!(
-                        "The answer {} {why}, so it can't be given in this console. Choose one that answers only this request, or run",
-                        lasting.id
-                    ))
-                } else {
-                    None
-                };
+                let refusal = withheld_from_console(request, offered(request, action)?);
                 if let Some(refusal) = refusal {
                     use crate::process::shell_quote;
                     return Err(format!(
@@ -5506,12 +5544,7 @@ fn console(
                     return Err(error.into());
                 }
             }
-            let sent = if matches!(command, Command::Answer { .. }) {
-                handle.answer_by_agent(command)
-            } else {
-                handle.try_command(command)
-            };
-            if let Err(error) = sent {
+            if let Err(error) = handle.try_command(command) {
                 if let (Rejection::Refused(_), Some(choosing)) = (&error, choosing) {
                     choosing.refused(host);
                 }

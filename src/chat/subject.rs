@@ -127,10 +127,15 @@ fn has_changed_line(diff: &str) -> bool {
     })
 }
 
+/// How [`sent_unknown`] ends, after the agent's name.
+const SENT_UNKNOWN: &str = " also sent something this version of cagents doesn\u{2019}t know.";
+/// The detail that holds what [`sent_unknown`] speaks of.
+const ALSO_SENT: &str = "Also sent";
+
 /// Says that `agent` sent something with a request that this version doesn't
 /// know, on the card and in the text of those without one.
 pub fn sent_unknown(agent: &str) -> String {
-    format!("{agent} also sent something this version of cagents doesn\u{2019}t know.")
+    format!("{agent}{SENT_UNKNOWN}")
 }
 
 impl Subject {
@@ -140,10 +145,35 @@ impl Subject {
         self.unshown.is_empty() && self.changes.iter().all(|change| change.undrawn().is_none())
     }
 
+    /// Whether `description` says all the request asks for: nothing is left
+    /// out but fields this version doesn't know, and those are in it as they
+    /// were sent.
+    pub fn is_whole_in(&self, description: &str) -> bool {
+        let unshown = match self.unshown.strip_suffix(SENT_UNKNOWN) {
+            // Any other sentence comes before the agent's name.
+            Some(before) => before.contains(". "),
+            None => !self.unshown.is_empty(),
+        };
+        !unshown
+            && self.changes.iter().all(|change| change.undrawn().is_none())
+            && self
+                .details
+                .iter()
+                .filter(|detail| detail.label == ALSO_SENT)
+                .flat_map(|detail| detail.value.lines())
+                .all(|line| description.contains(line.trim()))
+    }
+
+    /// Whether the agent itself marks the request as one a person has to
+    /// decide, as Codex does.
+    pub fn is_marked_for_a_person(&self) -> bool {
+        self.notes.iter().any(|note| note == PERSON_DECIDES)
+    }
+
     /// Whether the request says that a person has to answer it: Codex marks it
     /// so, or this version doesn't know what kind of thing Codex asks for.
     pub fn is_for_a_person(&self) -> bool {
-        self.notes.iter().any(|note| note == PERSON_DECIDES)
+        self.is_marked_for_a_person()
             || [UNKNOWN_KIND, UNKNOWN_CHANGE]
                 .iter()
                 .any(|said| self.unshown.contains(said))
@@ -178,7 +208,7 @@ impl Subject {
         if unknown.trim().is_empty() {
             return;
         }
-        self.detail("Also sent", unknown);
+        self.detail(ALSO_SENT, unknown);
         if !self.unshown.is_empty() {
             self.unshown.push(' ');
         }
@@ -231,21 +261,23 @@ impl Request {
         }
     }
 
-    /// Whether the whole request is the person's to answer, so neither an
-    /// automation nor another agent may, not even to refuse it: one that
-    /// [says so](Subject::is_for_a_person), and an approval with no way to
-    /// allow it that lasts for that request alone. Read from what the request
-    /// says, since a chat's helper can be older than this daemon; the
-    /// conversation also checks its provider's own reading.
+    /// Whether the whole request is the person's to answer, so no automation
+    /// may, and another agent only to refuse it: one that
+    /// [says so](Subject::is_for_a_person). Read from what the request says,
+    /// since a chat's helper can be older than this daemon; the conversation
+    /// also checks its provider's own reading.
     pub fn only_a_person_answers(&self) -> bool {
-        let subject = self.subject.as_ref();
-        if subject.is_some_and(|subject| subject.is_for_a_person()) {
-            return true;
-        }
-        self.kind == RequestKind::Approval
-            && !self.actions.iter().any(|choice| {
-                self.answers_alone(&choice.id) && self.declined_by(choice) == Some(false)
-            })
+        self.subject
+            .as_ref()
+            .is_some_and(|subject| subject.is_for_a_person())
+    }
+
+    /// Whether the agent marks this request as one a person has to decide, so
+    /// that no other agent allows it. See [`Subject::is_marked_for_a_person`].
+    pub fn is_marked_for_a_person(&self) -> bool {
+        self.subject
+            .as_ref()
+            .is_some_and(|subject| subject.is_marked_for_a_person())
     }
 
     /// Whether `choice`, one of this request's actions, turns it down, as its
@@ -286,7 +318,7 @@ impl Request {
         if super::declines(id) {
             return Some(true);
         }
-        matches!(id, "allow" | "accept").then_some(false)
+        matches!(id, "allow" | "accept" | "grant-turn").then_some(false)
     }
 
     /// Whether the description, which is all that some read, is only part of

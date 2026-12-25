@@ -1375,6 +1375,17 @@ fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String>
     Ok(super::caller_ceiling(host, authority)?.is_some_and(|ceiling| ceiling.may_approve()))
 }
 
+/// Whether `authority` is a session on this computer with Full approvals, as
+/// they are now. It may do through cagents what the person may, recorded as
+/// its own doing. A linked computer's session never is one, whatever its
+/// approvals, nor is the person.
+pub(in crate::host) fn full_agent(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<bool, String> {
+    Ok(!super::super::device_trust::is_peer_capability(authority) && full_access(host, authority)?)
+}
+
 /// Admits typing into a terminal the caller's lineage controls. One it
 /// started is its own work. Its own session, and a delegated agent's, may
 /// show their permission prompts, which only an agent with Full approvals

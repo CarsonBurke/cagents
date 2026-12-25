@@ -1219,18 +1219,15 @@ pub trait Adapter: Send {
         None
     }
     /// Whether this pending request is the person's alone to answer, whichever
-    /// way: an approval with no way to allow it that lasts for that request
-    /// alone, as this provider reads its answers. Providers that mark requests
-    /// for a person add those. `None` for a request this provider doesn't know
+    /// way, as a provider that marks requests for a person says. `None` for a
+    /// request this provider doesn't know
     /// as it is shown, which is never taken for one anybody may answer. See
     /// [`crate::chat::Request::only_a_person_answers`].
     fn only_a_person_answers(&self, request: &crate::chat::Request) -> Option<bool> {
-        let mut allows_once = false;
         for choice in &request.actions {
-            let lasts = self.answer_lasts(&request.id, &choice.id)?;
-            allows_once |= !lasts && !self.answer_declines(&request.id, &choice.id);
+            self.answer_lasts(&request.id, &choice.id)?;
         }
-        Some(request.kind == crate::chat::RequestKind::Approval && !allows_once)
+        Some(false)
     }
     /// How this provider reads one action of a pending request when it is
     /// offered as a one-tap answer: a plain allow, a plain refusal, or

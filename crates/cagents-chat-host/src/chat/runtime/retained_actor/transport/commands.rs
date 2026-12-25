@@ -243,7 +243,7 @@ impl RemoteActor {
     }
     /// Preserve the actor's refusal-only check across the process boundary.
     pub fn decline_answer(&self, command: Command) -> Result<(), String> {
-        let payload = self.input(None, command, true, true)?;
+        let payload = self.input(None, command, true, false)?;
         self.enqueue_payload(payload)?
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
             .map_err(|_| UNACKNOWLEDGED_ANSWER.to_owned())?

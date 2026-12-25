@@ -3234,7 +3234,9 @@ impl Actor {
         .flatten();
         let generation = state.generation;
         let waiting_fingerprint = if activity.waits_on_user() {
-            super::super::notification::waiting_fingerprint(&state.requests)
+            super::super::notification::waiting_fingerprint(&state.requests, |shown| {
+                self.request_ids.raw(shown)
+            })
         } else {
             None
         };

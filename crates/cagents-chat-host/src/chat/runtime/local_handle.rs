@@ -1091,9 +1091,9 @@ impl LocalHandle {
     }
 
     /// Resolve only a current refusal an agent gives, checked by the provider
-    /// actor itself.
+    /// actor itself. Any agent may refuse, also what only a person may allow.
     pub(crate) fn decline_answer(&self, command: Command) -> Result<(), String> {
-        self.submit_command(None, command, true, true)
+        self.submit_command(None, command, true, false)
             .map_err(String::from)
     }
 

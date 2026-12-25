@@ -1771,11 +1771,11 @@ fn terminal_console_answers_requests_and_submits_durable_followups() {
     assert_eq!(closed["agent"]["closed"], true);
 }
 
-/// An agent could have typed what a console sends, so an answer that lasts
-/// past its request is refused there and the request waits.
+/// An agent could have typed what a console sends, so an answer that also
+/// holds for the person's later chats is refused there and the request waits.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_console_refuses_an_answer_that_lasts() {
+fn a_console_refuses_an_answer_kept_for_later_chats() {
     if retained_fixture::run_isolated() {
         return;
     }
@@ -1824,7 +1824,7 @@ fn a_console_refuses_an_answer_that_lasts() {
         "wait",
         terminal,
         "--text",
-        "lasts past this request",
+        "is kept for later chats",
         "--timeout",
         "10",
     ]);

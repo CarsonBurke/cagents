@@ -13809,7 +13809,16 @@ fn notification_old_interrupt_ack_preserves_the_new_question_and_topic() {
         assert_eq!(callbacks[0].1.conversation, "Review B migration");
         assert!(callbacks[0].1.preview.contains("Which B migration"));
         assert_eq!(state.requests.len(), 1);
-        assert_eq!(state.requests[0].id, "question-b");
+        assert!(
+            state.requests[0]
+                .fields
+                .iter()
+                .any(|field| [&field.label, &field.description]
+                    .iter()
+                    .any(|text| text.contains("Which B migration"))),
+            "{:?}",
+            state.requests[0]
+        );
         assert!(state.error.is_none());
         assert_eq!(state.activity(), crate::agent::ActivityState::Question);
     }
