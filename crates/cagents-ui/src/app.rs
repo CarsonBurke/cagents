@@ -84,6 +84,7 @@ mod card_chrome;
 mod card_helpers;
 mod card_runtime;
 mod card_views;
+mod carried_state;
 mod chat_activity;
 mod file_navigation;
 mod file_search;
@@ -612,6 +613,8 @@ pub struct Cagents {
     /// What each conversation's pull requests were last listed as, which
     /// labels its chats until an inspector lists it again.
     pull_request_memory: pull_request_ui::PullRequestMemory,
+    /// What this window's next process puts back first.
+    carried: carried_state::State,
     sidebar_state: SidebarState,
     active_workspace: Option<PathBuf>,
     read_only_history_workspace: Option<PathBuf>,
@@ -1045,6 +1048,7 @@ impl Cagents {
                 bootstrap: Self::fixture_bootstrap(),
                 window_view: None,
                 pull_request_memory: Default::default(),
+                carried: Default::default(),
             });
         }
         let strict = first_frame_probe || instance::ui_launch_handshake_requested();
@@ -1082,6 +1086,12 @@ impl Cagents {
                 None
             }
         };
+        let mut carried = carried_state::State::default();
+        if let Some(session) = &bootstrap.session {
+            let workspace = &mut bootstrap.workspace;
+            carried = carried_state::State::open(&session.operation_store(), workspace.id);
+            carried.put_back_typed(workspace);
+        }
         if keeps_stopping {
             tracing::warn!("this window kept stopping as it opened, so it opens on Home");
             show_home(&mut bootstrap.workspace, window_view.as_mut());
@@ -1098,6 +1108,7 @@ impl Cagents {
             bootstrap,
             window_view,
             pull_request_memory,
+            carried,
         })
     }
 
@@ -1109,19 +1120,6 @@ impl Cagents {
     /// scope. The record outlives the worktree's sidebar row, so a removed
     /// worktree can still fall back to its own project.
     fn restore_window_view(
-        &mut self,
-        view: Option<WindowView>,
-        scope_project: Option<ProjectId>,
-    ) -> Task<Message> {
-        let restored = self.restore_window_view_and_scope(view, scope_project);
-        // The scope was shown first, so a removed one falls back as it
-        // would anywhere; then the workspace, if the window showed it.
-        self.slots_ui.ready = true;
-        let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
-        Task::batch([restored, workspace])
-    }
-
-    fn restore_window_view_and_scope(
         &mut self,
         view: Option<WindowView>,
         scope_project: Option<ProjectId>,
@@ -1141,9 +1139,20 @@ impl Cagents {
             self.durable.active_worktree.clone(),
             self.durable.active_channel,
         );
+        // The window's saved slots are loaded now, so restoring the saved
+        // scope installs the workspace strip directly when it was shown. That
+        // preserves `durable.focused` and binds source control to the
+        // restored focused slot before the sidebar view is applied.
+        self.slots_ui.ready = true;
         let scope = self.restore_workspace_scope(view.is_some(), scope_project);
+        let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
+        let entered_from = if self.slots_shown() {
+            self.ensure_slots_entered_from()
+        } else {
+            Task::none()
+        };
         let Some(view) = view else {
-            return scope;
+            return Task::batch([scope, workspace, entered_from]);
         };
         // Binding the restored scope cleared the panel's worktree-local
         // state, which the view now puts back, but only when the window
@@ -1159,12 +1168,16 @@ impl Cagents {
         let kept_binding = view.sidebar_binding.as_ref().is_none_or(|binding| {
             binding.worktree.as_ref() == self.sidebar_state.active_worktree()
         });
-        self.sidebar_state
-            .restore_view(if kept_scope && kept_binding {
-                view.sidebar
-            } else {
-                view.sidebar.without_worktree_panel()
-            });
+        let keep_worktree_panel = if self.slots_shown() && view.sidebar_binding.is_some() {
+            kept_binding
+        } else {
+            kept_scope && kept_binding
+        };
+        self.sidebar_state.restore_view(if keep_worktree_panel {
+            view.sidebar
+        } else {
+            view.sidebar.without_worktree_panel()
+        });
         // A page this build no longer has, such as Experimental once its
         // last experiment retires, leaves the current one.
         if let Some(category) = view.settings_category.filter(|category| category.shown()) {
@@ -1186,7 +1199,7 @@ impl Cagents {
             }
             _ => Task::none(),
         };
-        Task::batch([scope, reload])
+        Task::batch([scope, workspace, entered_from, reload])
     }
 
     fn rebuild_workspace(state: &WorkspaceState) -> Workspace {
@@ -1825,6 +1838,7 @@ impl Application for Cagents {
                 ),
             pull_request_inspector: pull_request_ui::State::default(),
             pull_request_memory: startup.pull_request_memory,
+            carried: startup.carried,
             active_workspace: None,
             read_only_history_workspace: None,
             worktree_focus: HashMap::new(),
@@ -2465,6 +2479,7 @@ impl Application for Cagents {
         let bar = self
             .status_bar()
             .unwrap_or_else(|| iced::widget::Space::new().height(Length::Shrink).into());
+        let (switch, switch_advice) = self.device_switch_said();
         let surface: Element<'_, Message> = widget::column::with_children(vec![
             surface,
             self.operation_recovery_banner(),
@@ -2473,6 +2488,12 @@ impl Application for Cagents {
             self.update_resume_banner(),
             self.dictation_banner(),
             bar,
+            crate::interaction::said(widget::Id::new("device.switch.said"), switch),
+            // Chats that start and panes that save hold it for a moment each.
+            crate::interaction::said_on_change(
+                widget::Id::new("device.switch.advice.said"),
+                switch_advice,
+            ),
         ])
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2530,11 +2551,18 @@ impl Application for Cagents {
             })
             .unwrap_or_else(|| iced::widget::Space::new().into());
         // The keyboard stays with the palette, a rename or the box, wherever it
-        // is drawn: a press beneath it gives no control there the focus.
-        let surface = crate::interaction::focus_holding_layer(
+        // is drawn: a press beneath it gives no control there the focus. Once
+        // the box holds the keyboard with nothing above it, traversal and input
+        // stay inside the box and its own popovers instead of reaching controls
+        // behind it.
+        let quick_chat_exclusive = self.quick_chat.holds_keyboard()
+            && !self.window_overlay_open()
+            && !self.inputs_blocked_over_quick_chat();
+        let surface = crate::interaction::focus_holding_covering_layer(
             surface,
             switcher,
             self.window_overlay_open() || self.quick_chat.is_shown(),
+            quick_chat_exclusive,
         );
         drop(bars_part);
         let surface = crate::interaction::drive_animation(
@@ -2738,6 +2766,9 @@ impl Application for Cagents {
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
         self.note_shell();
+        if self.dispatching == 0 {
+            self.carry_changes();
+        }
         key_filter::publish(self.key_interest());
         if key_arrived {
             // After the publish, so the filter reads this key's effect.

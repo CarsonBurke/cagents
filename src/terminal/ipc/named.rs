@@ -607,6 +607,25 @@ impl Operation for ChatRunningCommands {
     type Reply = ChatRunningCommandsReply;
 }
 
+/// Reads what others gave the agent of a chat that still waits, or drops one
+/// of it as the person; see [`crate::chat::waiting_work`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatWaitingWork(
+    #[serde(with = "automation_reply_json")] pub crate::chat::waiting_work::Request,
+);
+
+/// In the order it goes; empty for a chat that is no agent's. As JSON, so an
+/// entry can gain fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatWaitingWorkReply(
+    #[serde(with = "automation_reply_json")] pub Vec<crate::chat::waiting_work::Entry>,
+);
+
+impl Operation for ChatWaitingWork {
+    const CAPABILITY: Capability = Capability::ChatWaitingWork;
+    type Reply = ChatWaitingWorkReply;
+}
+
 /// Asks what became of a message whose answer was lost; see
 /// [`crate::chat::sent`]. As JSON, so either side can gain fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -634,6 +653,17 @@ pub struct ChatFindReply(
 impl Operation for ChatFind {
     const CAPABILITY: Capability = Capability::ChatFind;
     type Reply = ChatFindReply;
+}
+
+/// Reads a conversation the client has attached and shown from a place of its
+/// own; see [`crate::chat::own_window`]. The question is JSON, so it can gain
+/// fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatOwnWindow(#[serde(with = "automation_reply_json")] pub crate::chat::own_window::Ask);
+
+impl Operation for ChatOwnWindow {
+    const CAPABILITY: Capability = Capability::ChatOwnWindow;
+    type Reply = crate::chat::own_window::Reply;
 }
 
 /// Stops a conversation the client has attached, as
@@ -976,9 +1006,9 @@ impl Operation for WorkSentBack {
     type Reply = WorkSentBackReply;
 }
 
-/// Asks about merging a pull request, or merges it, for the person; see
-/// [`crate::github::merging`]. No agent may, whatever its approvals. JSON, so
-/// a reason added later is refused by name rather than misread.
+/// Asks about merging a pull request, or merges it, for the person or an agent
+/// with Full approvals; see [`crate::github::merging`]. JSON, so a reason added
+/// later is refused by name rather than misread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergePullRequest(
     #[serde(with = "automation_reply_json")] pub cagents_repository::github::merging::Request,
@@ -1823,9 +1853,8 @@ fn exact<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     }
 }
 
-pub(crate) fn read_response(
-    reader: &mut impl Read,
-) -> Result<Option<Frame<ServerEnvelope>>, FrameError> {
+/// Reads what the daemon sends a connection that asks named requests.
+pub fn read_response(reader: &mut impl Read) -> Result<Option<Frame<ServerEnvelope>>, FrameError> {
     read_frame_decoding(reader, MAX_FRAME_BYTES, Frame::decode)
 }
 
@@ -2068,6 +2097,7 @@ mod tests {
             }],
             unchecked: Vec::new(),
             settled: Vec::new(),
+            waiting: Vec::new(),
         });
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), ChatUnfinished::CAPABILITY.name().into());
@@ -2224,7 +2254,7 @@ mod tests {
         };
         let question = ChatSent(Question {
             key: uuid::Uuid::from_u128(1),
-            service: proof.clone(),
+            service: proof.clone().into(),
         });
         let reply = ChatSentReply(Became::NotSent);
         let request =
@@ -2248,6 +2278,39 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_own_window_frames_match_the_recording() {
+        use crate::chat::{
+            find::Earlier,
+            own_window::{Ask, Held, Reply, Scope},
+        };
+        exchange_matches_its_recording(
+            330,
+            &ChatOwnWindow(Ask {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                rows: 256,
+                from: Some("first".into()),
+                before: Some("middle".into()),
+                after: Some(7),
+                more: true,
+                held: Some(Held {
+                    last: "last".into(),
+                    rows: 5,
+                }),
+            }),
+            &Reply {
+                scope: Scope::Own {
+                    full: true,
+                    earlier: Earlier::Loading,
+                    rows: 5,
+                },
+                // Whatever the protocol's own encoding of a transcript is, it
+                // is passed on as it came.
+                response: vec![1, 2, 3],
+            },
+        );
     }
 
     #[test]
@@ -3495,6 +3558,7 @@ mod tests {
                     revision: 0,
                     place: Some(place),
                     head: Some(head.into()),
+                    by: None,
                     pull_request: Some("https://github.com/owner/repo/pull/7".into()),
                     given: None,
                 },
@@ -3512,6 +3576,7 @@ mod tests {
                         }),
                     }),
                     head: None,
+                    by: None,
                     pull_request: Some("https://github.com/owner/repo/pull/6".into()),
                     given: Some(Given {
                         revision: 0,
@@ -3554,6 +3619,7 @@ mod tests {
                     mode: Mode::Merge,
                     state: State::NeedsMe,
                     queued_at_unix_ms: 1_000,
+                    queued_by: None,
                     finished_at_unix_ms: Some(2_000),
                     automation: Some(Taker {
                         id: uuid::Uuid::from_u128(2),
@@ -3569,6 +3635,7 @@ mod tests {
                     mode: Mode::Soft,
                     state: State::Queued,
                     queued_at_unix_ms: 3_000,
+                    queued_by: None,
                     finished_at_unix_ms: None,
                     automation: None,
                     firing: None,
@@ -4332,6 +4399,51 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_waiting_work_frames_match_the_recording() {
+        use crate::chat::waiting_work::{Entry, For, Request, Sender};
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ChatWaitingWork::CAPABILITY;
+        let request = ChatWaitingWork(Request::Read(TerminalId::from_uuid(uuid::Uuid::from_u128(
+            1,
+        ))));
+        let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<ChatWaitingWork>().unwrap(), request);
+        let entry = |id, from: Option<Sender>, text: &str, files, waits| Entry {
+            id: uuid::Uuid::from_u128(id),
+            after_person: from == Some(Sender::Cagents),
+            from,
+            text: text.into(),
+            files,
+            waits,
+        };
+        let reply = ChatWaitingWorkReply(vec![
+            entry(2, Some(Sender::Person), "Go on", 0, For::Turn),
+            entry(3, Some(Sender::Cagents), "Merged", 0, For::Slot),
+            entry(
+                4,
+                Some(Sender::Chat {
+                    title: Some("Lead".into()),
+                }),
+                "",
+                2,
+                For::Usage,
+            ),
+            entry(5, None, "Check", 0, For::Turn),
+            entry(6, None, "Test", 0, For::Access),
+        ]);
+        let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<ChatWaitingWorkReply>().unwrap(),
+            reply
+        );
+        check_recorded_frames(feature, &framed, &response);
     }
 
     #[test]

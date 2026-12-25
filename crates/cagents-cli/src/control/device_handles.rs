@@ -23,12 +23,11 @@ pub(super) fn handles(command: &mut TopCommand) -> &mut [String] {
         TopCommand::Resume(arguments) => &mut arguments.sessions,
         TopCommand::Agent { command } => match command {
             AgentCommand::Send { agent, .. }
-            | AgentCommand::Status { agent, .. }
-            | AgentCommand::Requests { agent }
             | AgentCommand::Answer { agent, .. }
             | AgentCommand::Interrupt { agent, .. }
             | AgentCommand::Set { agent, .. } => from_mut(agent),
-            AgentCommand::Close { agent, .. } => agent.as_mut_slice(),
+            AgentCommand::Requests { agent, .. } => agent.as_mut_slice(),
+            AgentCommand::Status { agents, .. } | AgentCommand::Close { agents, .. } => agents,
             AgentCommand::Wait { handles, .. } => handles,
             _ => &mut [],
         },
@@ -151,18 +150,22 @@ impl Missing {
     /// the command could take it on another computer.
     pub(super) fn from(message: &str, handles: &[String]) -> Option<Self> {
         const NOT_HERE: &[(&str, Takes)] = &[
-            (
-                "No open agent or run of yours is named or starts with ",
-                Takes::OwnAgent,
-            ),
+            ("No open agent or run of yours goes by ", Takes::OwnAgent),
             ("No recipient matches ", Takes::Recipient),
-            // `compact` and `resume`, then `transcript`.
+            (
+                cagents::agent_execution::transcript::NO_SESSION,
+                Takes::Recipient,
+            ),
+            // `compact` takes only IDs; `resume` also takes agent names.
             ("No session or agent matches ", Takes::Id),
-            (cagents::agent_execution::transcript::NO_SESSION, Takes::Id),
         ];
-        let (takes, rest) = NOT_HERE
+        const RESUME_SUFFIX: &str = "; `cagents resume` lists the stopped sessions you can resume";
+        let (mut takes, rest) = NOT_HERE
             .iter()
             .find_map(|(start, takes)| Some((*takes, message.strip_prefix(start)?)))?;
+        if takes == Takes::Id && rest.ends_with(RESUME_SUFFIX) {
+            takes = Takes::Recipient;
+        }
         let plain = |handle: &String| handle.trim().to_ascii_lowercase();
         let handle = match handles {
             [only] => plain(only),
@@ -406,7 +409,8 @@ mod tests {
     }
 
     const NO_RECIPIENT: &str = "No recipient matches \"tests\". Use an agent name";
-    const NO_AGENT: &str = "No open agent or run of yours is named or starts with tests; `cagents agent list` lists them";
+    const NO_AGENT: &str =
+        "No open agent or run of yours goes by tests; `cagents agent list` lists them";
 
     #[test]
     fn a_handle_missing_here_is_named_on_each_device_that_lists_it() {
@@ -444,26 +448,49 @@ mod tests {
         assert!(!hinted(NO_RECIPIENT, "tests", &["studio"], &both).contains("`lab:"));
     }
 
-    /// `transcript`, `compact` and `resume` would refuse a name there too.
+    /// `compact` takes only IDs, so a name is not sent elsewhere; `transcript`
+    /// and `resume` accept agent names, so a missing name can be hinted on
+    /// another computer.
     #[test]
     fn a_command_that_takes_only_ids_is_not_sent_elsewhere_by_a_name() {
+        let compact = |handle: &str| {
+            format!("No session or agent matches {handle}; list them with `cagents sessions --all`")
+        };
+        assert!(Missing::from(&compact("tests"), &["tests".to_owned()]).is_none());
+        // A compact handle containing the resume command text cannot spoof resume.
+        assert!(
+            Missing::from(
+                &compact("`cagents resume`"),
+                &["`cagents resume`".to_owned()]
+            )
+            .is_none()
+        );
+        // A name that could be an ID is still not taken for one.
+        let lab = [device("lab", vec![row(0x7c0f_ba49, Some("cafe"), true)])];
+        let saved = ["studio", "lab"];
+        let named = hinted(&compact("cafe"), "cafe", &saved, &lab);
+        assert!(!named.contains("lab:"), "{named}");
+        assert_eq!(
+            hinted(&compact("7c0fba49"), "7c0fba49", &saved, &lab),
+            ". It is on another computer: write `lab:7c0fba49` instead"
+        );
+
         let transcript = |handle: &str| {
             format!(
                 "{} {handle}; list them with `cagents ls --all`",
                 cagents::agent_execution::transcript::NO_SESSION
             )
         };
-        let other = |handle: &str| format!("No session or agent matches {handle}; list them");
-        for refusal in [&transcript as &dyn Fn(&str) -> String, &other] {
-            assert!(Missing::from(&refusal("tests"), &["tests".to_owned()]).is_none());
-            // A name that could be an ID is still not taken for one.
-            let lab = [device("lab", vec![row(0x7c0f_ba49, Some("cafe"), true)])];
-            let saved = ["studio", "lab"];
-            let named = hinted(&refusal("cafe"), "cafe", &saved, &lab);
-            assert!(!named.contains("lab:"), "{named}");
+        let resume = |handle: &str| {
+            format!(
+                "No session or agent matches {handle}; `cagents resume` lists the stopped sessions you can resume"
+            )
+        };
+        let tests_lab = [device("lab", vec![row(0x7c0f_ba49, Some("tests"), false)])];
+        for refusal in [&transcript as &dyn Fn(&str) -> String, &resume] {
             assert_eq!(
-                hinted(&refusal("7c0fba49"), "7c0fba49", &saved, &lab),
-                ". It is on another computer: write `lab:7c0fba49` instead"
+                hinted(&refusal("tests"), "tests", &saved, &tests_lab),
+                ". It is on another computer: write `lab:tests` instead"
             );
         }
     }

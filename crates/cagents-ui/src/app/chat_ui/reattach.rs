@@ -821,6 +821,7 @@ impl Cagents {
                 "its start was refused",
             ),
             (runtime.capacity_refused(), "the background service is full"),
+            (runtime.missing_cli_failed(), "its agent isn't installed"),
             (
                 runtime.auth_error().is_some(),
                 "its account needs signing in",
@@ -2261,6 +2262,125 @@ mod tests {
         );
     }
 
+    /// In a narrow pane, a quiet notice with Reconnect and Details stacks its
+    /// buttons below the guidance instead of squeezing the guidance down to
+    /// zero width; on a wider pane, they stay on one compact row.
+    #[test]
+    fn narrow_quiet_notice_stacks_buttons_instead_of_crushing_guidance() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{layout, widget::Tree};
+
+        let mut app = test_app();
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("thread"));
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).expect("chat runtime");
+        runtime.connection = Connection::Connecting;
+        runtime.disconnected = true;
+        runtime.set_rejoin(Rejoin::Left);
+
+        let runtime = chat_runtime(&app, card);
+        let stopped = runtime.stopped(false, false);
+        assert_eq!(
+            stopped.guidance,
+            "Claude Code isn't connected. Send a message to continue."
+        );
+        assert_eq!(
+            stopped.primary,
+            Some(("Reconnect", stopped::Press::Reconnect, true))
+        );
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let lay_out = |width: f32, details: Option<Element<'static, Message>>| {
+            let mut element = runtime.quiet_notice(stopped.clone(), details);
+            let mut tree = Tree::new(&element);
+            element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 2000.0)),
+            )
+        };
+
+        // 260px pane minus 2 * space::M horizontal padding = 236px content width.
+        let narrow = lay_out(236.0, Some(failure::diagnostics_room()));
+        let narrow_children: Vec<_> = narrow.children().iter().map(layout::Node::bounds).collect();
+        let [caption, reconnect, details] = narrow_children[..] else {
+            panic!("expected caption, reconnect, details: {narrow_children:?}");
+        };
+        assert!(
+            caption.width >= 180.0 && caption.height > 0.0,
+            "guidance must stay legible at 236px: {caption:?}"
+        );
+        assert!(
+            reconnect.y >= caption.y + caption.height,
+            "reconnect stacks beneath guidance: {narrow_children:?}"
+        );
+        assert!(
+            details.y >= caption.y + caption.height,
+            "details stacks beneath guidance: {narrow_children:?}"
+        );
+        assert_eq!(reconnect.x, -space::M);
+        assert!(
+            reconnect.x + reconnect.width <= 236.0 + 0.5,
+            "reconnect stays within pane: {narrow_children:?}"
+        );
+        assert!(
+            details.x >= -space::M && details.x + details.width <= 236.0 + 0.5,
+            "details stays within pane: {narrow_children:?}"
+        );
+        assert!(
+            details.y >= reconnect.y + reconnect.height
+                || details.x >= reconnect.x + reconnect.width,
+            "buttons must not overlap: {narrow_children:?}"
+        );
+
+        // Wide pane: stays on one compact horizontal row.
+        let wide = lay_out(500.0, Some(failure::diagnostics_room()));
+        let wide_children: Vec<_> = wide.children().iter().map(layout::Node::bounds).collect();
+        let [caption, reconnect, details] = wide_children[..] else {
+            panic!("expected caption, reconnect, details: {wide_children:?}");
+        };
+        assert!(
+            caption.width >= 160.0 && caption.height > 0.0,
+            "{wide_children:?}"
+        );
+        assert!(
+            reconnect.x >= caption.x + caption.width,
+            "reconnect sits beside guidance: {wide_children:?}"
+        );
+        assert!(
+            details.x >= reconnect.x + reconnect.width,
+            "details sits beside reconnect: {wide_children:?}"
+        );
+        assert!(
+            details.x + details.width <= 500.0 + 0.5,
+            "{wide_children:?}"
+        );
+        assert!(
+            (caption.center_y() - reconnect.center_y()).abs() < 0.5
+                && (reconnect.center_y() - details.center_y()).abs() < 0.5,
+            "wide notice stays vertically centered on one row: {wide_children:?}"
+        );
+        assert!(
+            wide.size().height < narrow.size().height,
+            "wide single-row notice ({}) is shorter than narrow stacked ({})",
+            wide.size().height,
+            narrow.size().height
+        );
+
+        // Adding Details never shrinks the notice, so reserving room for it
+        // keeps every state at the same height across narrow and wide panes.
+        for width in (200..=700).step_by(10).map(|width| width as f32) {
+            let without = lay_out(width, None).size().height;
+            let with = lay_out(width, Some(failure::diagnostics_room()))
+                .size()
+                .height;
+            assert!(
+                without <= with,
+                "at {width}: without details ({without}) > with details ({with})"
+            );
+        }
+    }
+
     /// The wake that reports a lost connection is what starts all this.
     #[test]
     fn a_disconnect_wake_schedules_the_first_attempt() {
@@ -2299,7 +2419,7 @@ mod tests {
         let card = live_chat(&mut app, Some("thread"));
         lose(&mut app, card, Instant::now() - DELAYS[0]);
         let out = app.chat_ui.reattach.wake.expect("a timer is out");
-        assert!(Action::ReattachDue(out).allowed_while_modal());
+        assert!(!Action::ReattachDue(out).is_from_reader());
         let replaced = out - Duration::from_millis(1);
         drop(app.update(Message::ChatUi(Action::ReattachDue(replaced))));
         assert!(attempt(&app, card).is_none());

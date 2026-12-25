@@ -12,7 +12,7 @@ use std::borrow::Cow;
 
 /// What a card notes on a request Codex marks as one a person has to decide.
 pub const PERSON_DECIDES: &str = "Managed checkpoint: a person has to decide each time.";
-/// What a card says of a Codex request of a kind this version doesn't know.
+/// What a card says of a request of a kind this version doesn't know.
 pub const UNKNOWN_KIND: &str = "This version of cagents doesn\u{2019}t know this kind of request.";
 /// What an answer says of itself when this version doesn't know what it does.
 pub const UNKNOWN_ANSWER: &str = "This version of cagents doesn\u{2019}t know this answer.";
@@ -139,6 +139,17 @@ pub fn sent_unknown(agent: &str) -> String {
 }
 
 impl Subject {
+    /// Stands for a subject in words this version doesn't know: the request's
+    /// own text, as less than all it asks for.
+    pub fn unread(title: &str, description: &str) -> Self {
+        Self {
+            heading: title.into(),
+            literal: description.into(),
+            unshown: UNKNOWN_KIND.into(),
+            ..Self::default()
+        }
+    }
+
     /// Whether the parts show the whole request. Only then may a card make
     /// allowing it the main answer.
     pub fn is_whole(&self) -> bool {
@@ -252,6 +263,13 @@ pub fn bound(changes: &mut [FileChange]) -> bool {
 }
 
 impl Request {
+    /// Takes out a subject that only says that the real one couldn't be read,
+    /// so that whoever asked this request knows it for theirs.
+    pub fn forget_unread_subject(&mut self) {
+        self.subject
+            .take_if(|subject| **subject == Subject::unread(&self.title, &self.description));
+    }
+
     /// Whether everything this request asks for is in what its card shows.
     /// An approval whose adapter doesn't say is taken as not known.
     pub fn shows_whole(&self) -> bool {

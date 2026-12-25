@@ -1988,6 +1988,49 @@ fn an_automation_starts_a_new_chat_when_its_last_one_cannot_be_opened_again() {
     agent_execution::reconcile_agent_run(&fixture.host, &third, true).unwrap();
 }
 
+/// A window opened on that last chat's saved history after a daemon restart
+/// doesn't hold the automation up, and keeps its page.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_automation_starts_a_new_chat_while_a_window_shows_its_last_ones_history() {
+    use crate::{agent_execution::HostedSession, host::provider_shutdown_tests::HistoryPage};
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_starts_a_new_chat_while_a_window_shows_its_last_ones_history",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let first = fixture.succeed(200);
+    assert_eq!(fixture.release(first.id).reuse_agent, Some(first.agent));
+    fixture.end_provider(first.agent);
+    let second = fixture.start(400);
+    soon("the run coming back unsent", || {
+        fixture.firing(second.run.id).retry_cause().is_some()
+    });
+    let (source, unsent) = {
+        let registry = fixture.registry.lock().unwrap();
+        let Some(HostedSession::Chat(source)) = registry.agent(first.agent).unwrap().session else {
+            unreachable!()
+        };
+        (source, registry.agent_run(second.run.id).unwrap())
+    };
+    agent_execution::give_up_unsent(&fixture.host, &unsent, "Gave up".into()).unwrap();
+    // The daemon that ran it stopped; a window of the next one reads it.
+    agent_execution::stopped(&fixture.host, &source).unwrap();
+    let unhosted = fixture.host.lock().unwrap().chats.remove(&source.id);
+    assert!(unhosted.is_some());
+    let page = HistoryPage::open(&fixture.host, &source);
+
+    assert_eq!(fixture.release(second.run.id).reuse_agent, None);
+    assert!(page.is_open(&fixture.host));
+
+    let third = fixture.succeed(600);
+    assert_ne!(third.agent, first.agent);
+    agent_execution::reconcile_agent_run(&fixture.host, &third, true).unwrap();
+}
+
 /// Why a chat can't be let go of is for the log: the person is told what to do.
 #[test]
 fn an_automation_whose_chat_cannot_be_closed_says_what_to_do() {
@@ -2049,8 +2092,9 @@ fn an_automation_keeps_a_chat_whose_provider_is_only_stopped_for_now() {
     let chat = fixture.host.lock().unwrap().chats[&id].handle();
 
     soon("the idle provider stopping", || {
+        // It can be busy for a moment more.
         chat.try_retire_idle_provider(chat.resident_generation(), DetachedWork::Spare)
-            .unwrap()
+            .unwrap_or(false)
     });
     soon("the provider being parked", || chat.provider_parked());
     let released = fixture.release(run.id);

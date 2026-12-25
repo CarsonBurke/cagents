@@ -150,10 +150,10 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
                 summary: String::new(),
                 waits: wait.wait,
             }),
-            AgentCommand::Status { agent, .. } => Kind::Act(Act::Status { agent }),
+            AgentCommand::Status { agents, .. } => Kind::Act(Act::Status { agents }),
             AgentCommand::List { .. } => Kind::Act(Act::Agents),
             AgentCommand::Wait { handles, .. } => Kind::Act(Act::Wait { agents: handles }),
-            AgentCommand::Requests { agent } => Kind::Act(Act::Requests { agent }),
+            AgentCommand::Requests { agent, .. } => Kind::Act(Act::Requests { agent }),
             AgentCommand::Answer {
                 agent,
                 request,
@@ -165,14 +165,10 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
                 action,
             }),
             AgentCommand::Interrupt { agent, .. } => Kind::Act(Act::Interrupt { agent }),
-            AgentCommand::Close {
-                agent: Some(agent), ..
-            } => Kind::Act(Act::Close {
-                agents: vec![agent],
-            }),
-            AgentCommand::Close { agent: None, .. } => {
+            AgentCommand::Close { agents, .. } if agents.is_empty() => {
                 Kind::Act(Act::Cli("agent close --interrupted".to_owned()))
             }
+            AgentCommand::Close { agents, .. } => Kind::Act(Act::Close { agents }),
             AgentCommand::Set { .. } => Kind::Act(Act::Cli(subcommand_path(argv))),
             AgentCommand::Console { .. } => return None,
         },
@@ -554,6 +550,16 @@ mod tests {
             Some(Kind::Act(Act::Wait {
                 agents: vec!["a".into(), "b".into()]
             }))
+        );
+        assert_eq!(
+            parse("cagents agent status a b", None),
+            Some(Kind::Act(Act::Status {
+                agents: vec!["a".into(), "b".into()]
+            }))
+        );
+        assert_eq!(
+            parse("cagents agent requests", None),
+            Some(Kind::Act(Act::Requests { agent: None }))
         );
         assert_eq!(
             parse("cagents agent close --interrupted", None),

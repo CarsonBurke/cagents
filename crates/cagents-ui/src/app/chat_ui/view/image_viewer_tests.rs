@@ -138,9 +138,9 @@ fn an_open_image_blocks_nothing_outside_its_own_transcript() {
     assert!(!app.pane_content_inputs_blocked(card));
     assert!(app.dialog().is_none(), "nothing covers the window");
     // Its controls are the pane's, so a dialog over the pane holds them too.
-    assert!(!Action::ImageNext(host, true).allowed_while_modal());
-    assert!(!Action::CloseImage(host).allowed_while_modal());
-    assert!(Action::CloseImage(ViewerHost::Dialog).allowed_while_modal());
+    assert!(Action::ImageNext(host, true).is_from_reader());
+    assert!(Action::CloseImage(host).is_from_reader());
+    assert!(!Action::CloseImage(ViewerHost::Dialog).is_from_reader());
 
     // Another pane takes the keyboard as usual, and its keys are its own.
     drop(app.workspace.focus(other));

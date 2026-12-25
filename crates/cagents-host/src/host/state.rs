@@ -43,7 +43,7 @@ mod retention;
 pub(super) mod services;
 pub(super) use retention::{Retirement, TerminalRetirements};
 mod setup_restore;
-mod side_by_side;
+pub(in crate::host) mod side_by_side;
 mod subscriptions;
 mod transcript;
 pub(in crate::host) mod watchers;
@@ -71,7 +71,8 @@ use crate::terminal_ipc::MobileBridgeEndpoints;
 use crate::workspace_model::WorkspaceModel;
 use crate::{
     model::{
-        CardId, HostSessionProof, TerminalContinuity, TerminalExit, TerminalId, TerminalSession,
+        CardId, DaemonRun, DaemonTurn, HostSessionProof, TerminalContinuity, TerminalExit,
+        TerminalId, TerminalSession,
     },
     terminal::{RenderSnapshot, TerminalConfig, TerminalEvent, TerminalHandle, TerminalSendError},
     terminal_ipc::{
@@ -1105,6 +1106,7 @@ pub(crate) struct HostLock {
     claude_settings: Arc<super::chat::settings_watch::Watcher>,
     lifecycle: SharedLifecycle,
     device_id: SharedDeviceId,
+    turn: Option<DaemonTurn>,
 }
 
 impl HostLock {
@@ -1148,6 +1150,7 @@ impl HostLock {
         let claude_settings = Arc::clone(&state.claude_settings);
         let lifecycle = state.lifecycle.clone();
         let device_id = state.device_id.clone();
+        let turn = state.turn;
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             leaf_watch,
@@ -1190,6 +1193,7 @@ impl HostLock {
             claude_settings,
             lifecycle,
             device_id,
+            turn,
         }
     }
 
@@ -1266,6 +1270,17 @@ impl HostLock {
 
     pub(in crate::host) fn device_id(&self) -> Option<crate::device::DeviceId> {
         self.device_id.get()
+    }
+
+    pub(in crate::host) fn turn(&self) -> Option<DaemonTurn> {
+        self.turn
+    }
+
+    pub(in crate::host) fn run(&self) -> DaemonRun {
+        DaemonRun {
+            proof: self.proof.as_ref().clone(),
+            turn: self.turn,
+        }
     }
 
     #[cfg(test)]
@@ -1644,6 +1659,8 @@ pub(in crate::host) enum TerminalAgent {
     /// None was seen at the last look, but the one that was here may still
     /// be: it was stopped, the look failed, or the daemon just started.
     Unknown,
+    /// The paired conversation's metadata is momentarily busy; retry.
+    Busy,
     Unnamed,
     Named(String, crate::model::ChannelTitleSource),
 }
@@ -1652,8 +1669,10 @@ impl HostState {
     pub(in crate::host) fn terminal_agent(&self, session: &TerminalSession) -> TerminalAgent {
         let expected = super::model::may_hold_agent(session);
         let Some(record) = self.terminals.get(&session.id) else {
+            let retired_here = self.retired_terminals.contains(&session.id)
+                || session.continuity.live_proof().as_ref() == Some(self.proof());
             // Not started again since the daemon was.
-            return if expected {
+            return if expected && !retired_here {
                 TerminalAgent::Unknown
             } else {
                 TerminalAgent::Absent
@@ -1661,6 +1680,9 @@ impl HostState {
         };
         if !record.running {
             return TerminalAgent::Absent;
+        }
+        if crate::agent_execution::console_agent(&session.launch).is_some() {
+            return self.console_terminal_agent(session);
         }
         if record.agent_provider.is_none() {
             let here = record
@@ -1677,6 +1699,25 @@ impl HostState {
             .map_or(TerminalAgent::Unnamed, |(title, source)| {
                 TerminalAgent::Named(title, source)
             })
+    }
+
+    fn console_terminal_agent(&self, session: &TerminalSession) -> TerminalAgent {
+        let Some(chat) = self
+            .chats
+            .get(&session.id)
+            .filter(|chat| chat.accepts_execution_console(session))
+        else {
+            return TerminalAgent::Absent;
+        };
+        match chat.handle().conversation_naming() {
+            Ok(naming) => naming
+                .title()
+                .map_or(TerminalAgent::Unnamed, |(title, source)| {
+                    TerminalAgent::Named(title, source)
+                }),
+            Err(crate::chat::runtime::TitleUnavailable::Busy) => TerminalAgent::Busy,
+            Err(crate::chat::runtime::TitleUnavailable::Poisoned) => TerminalAgent::Unnamed,
+        }
     }
 }
 
@@ -1980,6 +2021,7 @@ pub(crate) struct HostState {
     /// subscriber's queue, and cloning three `String`s per subscriber per frame
     /// made per-frame allocation scale with the number of attached views.
     proof: Arc<HostSessionProof>,
+    turn: Option<DaemonTurn>,
     pub(super) leaf_watch: Arc<super::lock::LeafWatchSet>,
     pub(super) device_id: SharedDeviceId,
     /// Where this daemon allocates each Codex conversation's own listener.
@@ -2103,6 +2145,7 @@ pub(crate) struct HostState {
 
     pub(super) tally_updates: Arc<tokio::sync::Notify>,
     published_terminal_workers: removal::PublishedWorkers,
+    retired_terminals: BTreeSet<TerminalId>,
     shutdown_capabilities: VecDeque<(ShutdownCapability, Instant)>,
     pub(super) native_chat_capacity: usize,
     /// Accounts chosen for launches whose conversations have yet to start.
@@ -2120,7 +2163,8 @@ pub(crate) struct HostState {
     pub(super) chat_handoffs: BTreeMap<TerminalId, super::chat::TerminalHandoff>,
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
-    pub(super) chat_spawning: BTreeMap<TerminalId, crate::chat::Session>,
+    /// Chats being started, closed, moved, released or opened to read.
+    pub(super) chat_spawning: super::chat::capacity::Reservations,
     /// The session taking over each conversation that is changing accounts.
     /// The original stays in `chat_spawning` until the successor has taken
     /// its place, though the move leaves the control gate in between.
@@ -2230,6 +2274,15 @@ impl HostState {
         })
     }
 
+    /// Whether this daemon has a record of the conversation's own process, not
+    /// only a page of its saved history, which a window can open once the
+    /// process is gone.
+    pub(super) fn hosts_chat(&self, id: TerminalId) -> bool {
+        self.chats
+            .get(&id)
+            .is_some_and(|record| !record.handle().is_read_only_history())
+    }
+
     /// Keep the Claude settings watcher aligned with whether `id` is a live
     /// attached Claude conversation.
     pub(super) fn sync_claude_settings_watch(&self, id: TerminalId) {
@@ -2324,7 +2377,8 @@ impl HostState {
     pub(super) fn enable_holder_recovery(&mut self) {
         self.recover_holders = true;
     }
-    pub(crate) fn new(proof: HostSessionProof) -> Self {
+    pub(crate) fn new(run: impl Into<DaemonRun>) -> Self {
+        let DaemonRun { proof, turn } = run.into();
         let leaf_watch = super::lock::LeafWatchSet::new();
         let proof = Arc::new(proof);
         let mail_posted = Arc::<super::model::MailPosted>::default();
@@ -2354,6 +2408,7 @@ impl HostState {
             worktree_removals: Default::default(),
             worktree_restores: Default::default(),
             proof,
+            turn,
             device_id: SharedDeviceId::new(Arc::clone(&leaf_watch)),
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
                 super::chat::CodexListenerRoots::at(std::env::temp_dir()),
@@ -2419,6 +2474,7 @@ impl HostState {
             terminal_list_cursors: BTreeMap::new(),
             tally_updates: Arc::new(tokio::sync::Notify::new()),
             published_terminal_workers: Default::default(),
+            retired_terminals: BTreeSet::new(),
             shutdown_capabilities: VecDeque::new(),
             native_chat_capacity: crate::native_chat_capacity::DEFAULT_LIMIT as usize,
             account_reservations: Default::default(),
@@ -2429,7 +2485,7 @@ impl HostState {
             held_followups: SharedHeldFollowups::new(Arc::clone(&leaf_watch)),
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
-            chat_spawning: BTreeMap::new(),
+            chat_spawning: Default::default(),
             account_moves: BTreeMap::new(),
             transcript_handoffs: 0,
             chat_releases: BTreeSet::new(),
@@ -2723,6 +2779,11 @@ impl HostState {
         // Its lineage may have no live conversation left for its messages.
         if let Some(courier) = self.services.mailbox() {
             courier.wake();
+        }
+        if record.owns_execution_console()
+            && let Some(titles) = self.services.channel_titles()
+        {
+            titles.offer(super::workspace::titles::Target::Terminal(id));
         }
         Some(record)
     }
@@ -3185,7 +3246,7 @@ impl HostState {
         resident.extend(self.terminal_retirements.keys().copied());
         resident.extend(self.publication_pending.keys().copied());
         resident.extend(self.chats.keys().copied());
-        resident.extend(self.chat_spawning.keys().copied());
+        resident.extend(self.chat_spawning.all().map(|session| session.id));
         resident.extend(self.chat_handoffs.keys().copied());
         resident.extend(self.chat_close_reservations.keys().copied());
         resident.extend(self.historical_chat_retirements.keys().copied());
@@ -3209,11 +3270,7 @@ impl HostState {
                 .values()
                 .filter_map(|record| conversation_transcript(&record.session())),
         );
-        transcripts.extend(
-            self.chat_spawning
-                .values()
-                .filter_map(conversation_transcript),
-        );
+        transcripts.extend(self.chat_spawning.all().filter_map(conversation_transcript));
         transcripts.extend(
             self.chat_close_reservations
                 .values()
@@ -3443,6 +3500,7 @@ impl HostState {
         // Retain this actual departing worker before absence becomes visible.
         self.published_terminal_workers
             .observe(terminal_id, record.handle.execution_instance());
+        self.retired_terminals.insert(terminal_id);
         // Retire the presentation worker before retiring notifications so
         // lock-free activity observers see worker absence ahead of the FIFO
         // notification-retire message.
@@ -3452,6 +3510,9 @@ impl HostState {
         }
         if let Some(courier) = self.services.mailbox() {
             courier.wake();
+        }
+        if let Some(titles) = self.services.channel_titles() {
+            titles.offer(super::workspace::titles::Target::Terminal(terminal_id));
         }
         Some(record)
     }
@@ -3543,16 +3604,17 @@ impl HostState {
         // second writer of it, and a Close of that pane proves none can start
         // while it reads (see `settle_lost_execution`). A pane's own claim
         // covers its terminal view, its paired console and the terminal it
-        // is returning to. Adopting a holder launches nothing.
+        // is returning to. Adopting a holder launches nothing, and a reader's
+        // claim writes nothing.
         let handoff = self.handoff_terminals.get(&terminal_id);
         if let Some(spawned) = spawned.filter(|_| !adopting)
             && self
                 .chat_spawning
-                .iter()
-                .chain(local_startups.map(|source| (&source.id, source)))
-                .any(|(id, claim)| {
-                    *id != terminal_id
-                        && Some(id) != handoff
+                .owners()
+                .chain(local_startups)
+                .any(|claim| {
+                    claim.id != terminal_id
+                        && Some(&claim.id) != handoff
                         && claim
                             .terminal
                             .as_ref()
@@ -3827,6 +3889,7 @@ impl HostState {
         session.resume_hint =
             crate::model::agent_recovery::observed_hint_from_launch(&session.launch);
         self.inventory_changed();
+        self.retired_terminals.remove(&terminal_id);
         self.terminal_completions.watch(terminal_id, &handle);
         self.terminals.insert(
             terminal_id,
@@ -4007,6 +4070,11 @@ impl HostState {
         Ok(replay)
     }
 
+    /// Whether a chat or terminal is on its way that no listing shows yet.
+    pub(super) fn is_starting_sessions(&self) -> bool {
+        !self.spawning.is_empty() || !self.chat_spawning.is_empty()
+    }
+
     fn inventory_count(&mut self) -> u64 {
         self.settle_returning_chats();
         let mut count = (self.spawning.len() + self.chat_spawning.len()) as u64;
@@ -4148,7 +4216,7 @@ impl HostState {
         {
             return Err(INVENTORY_CHANGED.into());
         }
-        if !self.spawning.is_empty() || !self.chat_spawning.is_empty() {
+        if self.is_starting_sessions() {
             return Err(
                 "Sessions are still starting; wait for reservations to settle and retry".into(),
             );
@@ -4404,14 +4472,21 @@ impl HostState {
     }
 
     pub(super) fn startup_recovery(&self) -> Option<&str> {
+        self.failed_recovery().or_else(|| {
+            (self.startup_custody.awaiting() != 0)
+                .then_some("Original terminal ownership is awaiting its startup outcome")
+        })
+    }
+
+    /// Why this daemon's recovery failed as a whole. Unlike
+    /// [`Self::startup_recovery`], this leaves out originals that are only
+    /// being adopted, since each one's outcome is its own.
+    pub(super) fn failed_recovery(&self) -> Option<&str> {
         #[cfg(debug_assertions)]
         if let Some(held) = super::fixture_startup_recovery::held() {
             return Some(held.detail());
         }
-        self.startup_recovery.as_deref().or_else(|| {
-            (self.startup_custody.awaiting() != 0)
-                .then_some("Original terminal ownership is awaiting its startup outcome")
-        })
+        self.startup_recovery.as_deref()
     }
 
     /// Whether a terminal this daemon was asked to start runs, or may yet.

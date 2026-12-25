@@ -223,6 +223,82 @@ fn pull_requests_answer_for_themselves_and_open_ones_are_listed_with_their_issue
 }
 
 #[test]
+fn null_linked_pull_requests_keep_the_issue_answer_and_mark_links_incomplete() {
+    let found = answers(
+        "issue-status-null-linked",
+        &[
+            issue(
+                1,
+                json!([]),
+                json!([
+                    Value::Null,
+                    change("owner/repo", 21, "OPEN"),
+                    change("owner/repo", 20, "MERGED"),
+                    Value::Null,
+                ]),
+            ),
+            issue(
+                2,
+                closed_by(change("owner/repo", 30, "MERGED")),
+                json!([Value::Null]),
+            ),
+            issue(
+                3,
+                closed_by(Value::Null),
+                json!([Value::Null, change("other/fork", 22, "MERGED")]),
+            ),
+        ],
+        json!([]),
+    )
+    .unwrap()
+    .into_iter()
+    .map(Result::unwrap)
+    .collect::<Vec<_>>();
+
+    assert_eq!(found[0].status, Status::Open);
+    assert_eq!(found[0].kind, Some(Kind::Issue));
+    assert_eq!(
+        found[0]
+            .open_pull_requests
+            .iter()
+            .map(|change| (change.repository.as_str(), change.number))
+            .collect::<Vec<_>>(),
+        [("owner/repo", 21)]
+    );
+    assert_eq!(
+        found[0]
+            .linked_merged_pull_requests
+            .iter()
+            .map(|change| (change.repository.as_str(), change.number))
+            .collect::<Vec<_>>(),
+        [("owner/repo", 20)]
+    );
+    assert!(!found[0].open_pull_requests_complete);
+
+    assert_eq!(found[1].status, finished_by("owner/repo", 30));
+    assert!(found[1].open_pull_requests.is_empty());
+    assert!(found[1].linked_merged_pull_requests.is_empty());
+    assert!(!found[1].open_pull_requests_complete);
+
+    assert_eq!(
+        found[2].status,
+        Status::Closed {
+            closed_as: Some(IssueState::Completed)
+        }
+    );
+    assert!(found[2].open_pull_requests.is_empty());
+    assert_eq!(
+        found[2]
+            .linked_merged_pull_requests
+            .iter()
+            .map(|change| (change.repository.as_str(), change.number))
+            .collect::<Vec<_>>(),
+        [("other/fork", 22)]
+    );
+    assert!(!found[2].open_pull_requests_complete);
+}
+
+#[test]
 fn a_merged_pull_request_says_which_branch_it_reached() {
     let mut release = change("owner/repo", 1, "MERGED");
     release["title"] = "Change".into();
@@ -290,12 +366,18 @@ fn an_answer_missing_any_part_it_needs_is_unknown() {
         *node.pointer_mut(path).unwrap() = value;
         node
     };
+    let mut null_without_page_info = spoiled(
+        "/closedByPullRequestsReferences/nodes",
+        json!([Value::Null]),
+    );
+    null_without_page_info["closedByPullRequestsReferences"]["pageInfo"] = Value::Null;
     for node in [
         spoiled("/number", json!(2)),
         spoiled("/repository/nameWithOwner", json!("owner/elsewhere")),
         spoiled("/state", json!("ARCHIVED")),
         spoiled("/timelineItems", Value::Null),
         spoiled("/timelineItems/nodes", json!([])),
+        spoiled("/timelineItems/nodes", json!([Value::Null])),
         // Closed, by GitHub's own account of it reopened last.
         spoiled(
             "/timelineItems/nodes",
@@ -312,8 +394,13 @@ fn an_answer_missing_any_part_it_needs_is_unknown() {
         spoiled("/timelineItems/nodes/0/closer/state", json!("SOMETHING")),
         spoiled("/timelineItems/nodes/0/closer/baseRefName", Value::Null),
         spoiled("/closedByPullRequestsReferences", Value::Null),
-        spoiled("/closedByPullRequestsReferences/nodes", json!([null])),
+        spoiled("/closedByPullRequestsReferences/nodes", Value::Null),
+        spoiled(
+            "/closedByPullRequestsReferences/nodes",
+            json!([{"state": "OPEN"}]),
+        ),
         spoiled("/closedByPullRequestsReferences/pageInfo", Value::Null),
+        null_without_page_info,
     ] {
         let found = answers(
             "issue-status-spoiled",
@@ -621,5 +708,29 @@ fn a_list_that_cannot_be_asked_about_is_refused() {
         (1..=MAX_NUMBERS as u64 + 1).collect(),
     ] {
         assert!(distinct(&numbers).is_err());
+    }
+}
+
+#[test]
+fn non_plain_repository_components_are_rejected_before_asking_github() {
+    let shared = Shared::new("issue-status-invalid-repo");
+    for (owner, name) in [
+        ("owner", "repo?foo=bar"),
+        ("owner", "repo#frag"),
+        ("owner", "repo%2f.."),
+        ("owner", "repo name"),
+    ] {
+        let repo = GitHubRepoKey::new("github.com", None, owner, name).unwrap();
+        let read = read_with(
+            shared.root.path(),
+            shared.scope,
+            &repo,
+            &[1],
+            &CancellationToken::new(),
+            || NOW,
+            |_, _| panic!("must not query GitHub for {owner}/{name}"),
+            || Ok(()),
+        );
+        assert!(read.is_err(), "{owner}/{name}");
     }
 }

@@ -678,6 +678,11 @@ fn a_saved_key_is_checked_stored_used_and_removed() {
         assert!(!refused.success);
         let refused = serde_json::from_slice::<Value>(&refused.stderr).unwrap();
         assert_eq!(refused["error"]["kind"], "permission_denied");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("`cagents linear key {change}`")),
+            "{message}"
+        );
     }
 
     let nothing = run(&["linear", "key", "set"], "\n");

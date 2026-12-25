@@ -21,7 +21,7 @@ use std::path::PathBuf;
 /// A hosted session as observed by the directory and mailbox.
 pub(in crate::host) struct Live {
     pub(in crate::host) id: TerminalId,
-    pub(in crate::host::agent_execution) surface: Surface,
+    pub(in crate::host) surface: Surface,
     pub(in crate::host) provider: Option<Provider>,
     /// What its conversation is called, by its provider or its first request.
     pub(in crate::host) title: Option<String>,
@@ -38,6 +38,9 @@ pub(in crate::host) struct Live {
     /// A chat whose provider exited; only channel listings include one.
     pub(in crate::host) exited: bool,
     pub(in crate::host) failure: Option<String>,
+    /// Last observed terminal output time in Unix milliseconds, for terminals
+    /// running an agent. Chats read their activity timestamps from `chat`.
+    pub(in crate::host::agent_execution) active_at: Option<u64>,
     /// A chat's runtime, for what a listing reads after releasing the host.
     pub(in crate::host) chat: Option<crate::chat::runtime::Handle>,
 }
@@ -91,11 +94,25 @@ enum Worker {
     },
 }
 
+/// Which terminals to capture beside the chats.
+#[derive(Clone, Copy)]
+enum Terminals {
+    /// Those that are sessions of their own.
+    Listed,
+    /// Also one that shows a chat captured too, or is an agent's console.
+    Every,
+}
+
 impl Hosted {
-    fn capture(host: &SharedHost) -> Vec<Self> {
+    fn capture(host: &SharedHost, terminals: Terminals) -> Vec<Self> {
         let chats = host.chat_presentation().hosted_entries();
-        let chat_ids: HashSet<TerminalId> = chats.iter().map(|(id, ..)| *id).collect();
-        let terminals = host.presentation().hosted_terminals(&chat_ids);
+        let terminals = match terminals {
+            Terminals::Listed => {
+                let chat_ids: HashSet<TerminalId> = chats.iter().map(|(id, ..)| *id).collect();
+                host.presentation().hosted_terminals(&chat_ids)
+            }
+            Terminals::Every => host.presentation().every_terminal(),
+        };
         let hooks = host.terminal_hooks();
         let mut sessions = Vec::with_capacity(chats.len() + terminals.len());
         for (id, provider, directory, handle, retiring) in chats {
@@ -162,6 +179,7 @@ impl Hosted {
                     directory: self.directory,
                     exited,
                     failure: handle.failure(),
+                    active_at: None,
                     chat: Some(handle),
                 })
             }
@@ -194,6 +212,11 @@ impl Hosted {
                         .terminal_title(&title, &self.directory)
                         .map(str::to_owned)
                 });
+                let active_at = activity.and_then(|_| {
+                    handle
+                        .activity()
+                        .and_then(|output| u64::try_from(output.last_output_at_unix_ms).ok())
+                });
                 Some(Live {
                     id: self.id,
                     surface: Surface::Terminal,
@@ -208,6 +231,7 @@ impl Hosted {
                     directory: self.directory,
                     exited: false,
                     failure: None,
+                    active_at,
                     chat: None,
                 })
             }
@@ -219,6 +243,13 @@ impl Hosted {
 /// shells matter.
 pub(in crate::host) fn live_sessions(host: &SharedHost) -> Vec<Live> {
     hosted_sessions(host, false)
+}
+
+/// Everything that runs here and ends with the service: [`live_sessions`] and
+/// the terminals they leave out. One that shows a chat has the chat's ID, and
+/// comes after it.
+pub(in crate::host) fn everything_live(host: &SharedHost) -> Vec<Live> {
+    projected(host, Hosted::capture(host, Terminals::Every), false)
 }
 
 /// How many hosted agents are working, and how many are waiting on the
@@ -269,19 +300,27 @@ pub(in crate::host) fn live_session(host: &SharedHost, id: TerminalId) -> Option
 }
 
 pub(super) fn hosted_sessions(host: &SharedHost, include_stopped: bool) -> Vec<Live> {
+    projected(
+        host,
+        Hosted::capture(host, Terminals::Listed),
+        include_stopped,
+    )
+}
+
+fn projected(host: &SharedHost, sessions: Vec<Hosted>, include_stopped: bool) -> Vec<Live> {
     let now = super::super::now();
     let approvals = host.services().sandbox_approvals();
-    Hosted::capture(host)
+    sessions
         .into_iter()
         .filter_map(|session| session.project(&approvals, include_stopped, now))
         .collect()
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn add_chat(host: &SharedHost, id: TerminalId, handle: Handle) {
+    pub(in crate::host) fn add_chat(host: &SharedHost, id: TerminalId, handle: Handle) {
         host.lock().unwrap().chats.insert(id, {
             let __exec_instance = uuid::Uuid::new_v4();
             let __session = crate::chat::Session {
@@ -336,7 +375,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![active]
         );
-        let captured = Hosted::capture(&host);
+        let captured = Hosted::capture(&host, Terminals::Listed);
         // The worker can be removed while another client projects its
         // snapshot. A membership change must not strip the old actor's
         // failure or cause a second inventory lookup.
@@ -442,6 +481,12 @@ mod tests {
         add_chat(&host, id, Handle::fixture_ended_remote());
 
         assert!(live_sessions(&host).is_empty());
+        // It still runs, and ends with the service.
+        let running = everything_live(&host);
+        assert!(matches!(
+            running.as_slice(),
+            [live] if live.id == id && live.surface == Surface::Terminal
+        ));
         let captured = hosted_sessions(&host, true);
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].id, id);

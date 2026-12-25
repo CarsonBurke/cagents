@@ -166,7 +166,7 @@ impl Cagents {
     }
 
     /// `card`, if it is a chat open in this window that can take a message.
-    fn find_open_chat(&self, card: CardId) -> Option<(CardId, chat::Session)> {
+    pub(super) fn find_open_chat(&self, card: CardId) -> Option<(CardId, chat::Session)> {
         self.open_chats()
             .find(|(chat, _)| *chat == card)
             .map(|(chat, session)| (chat, session.clone()))
@@ -333,6 +333,11 @@ impl Cagents {
         let pasted =
             self.handle_chat_ui(Action::Composer(target, text_editor::Action::Edit(pasted)));
         self.persist();
+        // The words are read off the UI thread, so a dialog may have opened
+        // since they were asked for, and it keeps the keyboard.
+        if !self.card_holds_keyboard(target.card) {
+            return pasted;
+        }
         Task::batch([
             pasted,
             iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))

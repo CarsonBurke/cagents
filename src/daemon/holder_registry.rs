@@ -389,6 +389,18 @@ impl Record {
         }
     }
 
+    /// Whether `other` names the same holder, whatever else the versions that
+    /// wrote and read the two records say of it.
+    #[cfg(feature = "host")]
+    pub fn same_holder(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.application == other.application
+            && self.boot == other.boot
+            && self.terminal == other.terminal
+            && self.holder == other.holder
+            && self.root == other.root
+    }
+
     pub fn is_outdated(&self) -> bool {
         self.build.as_ref().is_none_or(|build| {
             build.version != crate::version()
@@ -1263,7 +1275,12 @@ mod tests {
     #[test]
     fn absent_torn_and_same_boot_leases_preserve_strict_discovery() {
         let proof = crate::daemon::new_host_session_proof().unwrap();
-        let same_boot = crate::daemon::lock_owner_bytes(std::process::id(), &proof).unwrap();
+        let same_boot = crate::daemon::lock_owner_bytes(
+            std::process::id(),
+            &proof,
+            crate::model::DaemonTurn::FIRST,
+        )
+        .unwrap();
         for lease in [None, Some(b"{".as_slice()), Some(&same_boot)] {
             let root = crate::test_fixture::tempdir_with_prefix("holder-reboot-").unwrap();
             let paths = fixture_runtime(root.path());
