@@ -566,8 +566,8 @@ fn restore_reserved(
 /// The chat as its agent holds it from an earlier daemon, where `source` is that
 /// chat and has no other kind of owner that can be reattached. An explicit start
 /// may name it with the current daemon's proof, as ordinary saved-conversation
-/// restore does. Its window may have saved what its provider called the
-/// conversation where the agent's record has no name for it.
+/// restore does. Where the agent's record has no name for the conversation, its
+/// pane may have it.
 pub(super) fn lost_daemon_chat(
     host: &SharedHost,
     source: &Session,
@@ -605,7 +605,8 @@ pub(super) fn lost_daemon_chat(
         expected.proof = source.proof.clone();
     }
     if expected.launch.session_id.is_none() {
-        expected.launch.session_id = source.launch.session_id.clone();
+        let pane = registry.chat_pane_descriptor(source.id).ok()??;
+        expected.launch.session_id = pane.launch.session_id;
     }
     (agent.console.is_none()
         && expected == *source

@@ -1854,6 +1854,21 @@ fn a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn a_helper_takes_over_the_agents_of_a_daemon_that_ran_them_itself() {
+    take_over_from_a_daemon_that_ran_them_itself(false);
+}
+
+/// A provider that can't open the conversation then costs the agent nothing but
+/// that prompt.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn agents_stay_open_where_a_helper_cannot_open_their_conversations() {
+    take_over_from_a_daemon_that_ran_them_itself(true);
+}
+
+fn take_over_from_a_daemon_that_ran_them_itself(refused_first: bool) {
     const HELPERS: &str = "CAGENTS_RETAINED_ACTOR_FIXTURE";
     if isolated_retained() {
         return;
@@ -1905,26 +1920,46 @@ fn a_helper_takes_over_the_agents_of_a_daemon_that_ran_them_itself() {
     let (next, _, _) = fixture_after_a_restart();
     let _lease = lost_helper::leased(&next);
     let _notifications = lost_helper::notified(&next);
+    let ask = |agent, prompt: &str| {
+        let submitted = submit(
+            &next,
+            &person,
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: prompt.into(),
+                idempotency_key: format!("{agent}: {prompt}"),
+            },
+        )
+        .unwrap();
+        settled(&next, submitted.run.id)
+    };
     for (agent, held, state) in &agents {
+        if refused_first {
+            let signed_out = state.join("signed-out");
+            std::fs::write(&signed_out, "").unwrap();
+            let refused = ask(*agent, "While signed out");
+            assert_eq!(refused.state, State::Failed, "{refused:?}");
+            std::fs::remove_file(signed_out).unwrap();
+            let kept = registry(&next)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .agent(*agent)
+                .unwrap();
+            assert!(!kept.closed, "{refused:?}");
+            assert!(
+                super::resume::panes(&next).contains(&super::resume::session_of(&next, *agent))
+            );
+        }
         for prompt in ["Carry on", "And once more"] {
-            let submitted = submit(
-                &next,
-                &person,
-                Submit {
-                    name: None,
-                    destination: Destination::Existing(*agent),
-                    prompt: prompt.into(),
-                    idempotency_key: format!("{agent}: {prompt}"),
-                },
-            )
-            .unwrap();
-            let answered = settled(&next, submitted.run.id);
+            let answered = ask(*agent, prompt);
             assert_eq!(answered.state, State::Succeeded, "{answered:?}");
             assert_eq!(prompts_with(state, prompt), 1);
         }
         // The same conversation goes on in the same pane, under this daemon.
         let taken = super::resume::session_of(&next, *agent);
-        assert_eq!(taken.id, held.id);
+        assert!(refused_first || taken.id == held.id);
         assert_eq!(taken.launch.session_id, held.launch.session_id);
         assert_eq!(taken.proof.as_ref(), Some(next.lock().unwrap().proof()));
         assert!(taken.native_continuity.is_retained_actor(), "{taken:?}");

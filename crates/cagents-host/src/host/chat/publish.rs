@@ -2184,6 +2184,12 @@ fn start_publishing_inner(
             record.carry_subscribers(previous, installed_handle.observe_next_update());
         }
         let retired = state.chats.insert(id, record);
+        // The agent holds it already, before the provider has opened the
+        // conversation. If that fails, the agent stays, to be resumed.
+        if remote && held_from_lost_daemon.is_some() {
+            let work = state.chat_work(id, execution_instance);
+            state.idle_adoptions.insert(id, work);
+        }
         if let Some(previous) = &retired {
             host.exited_queue_archive()
                 .forget_resident(previous.execution_instance());
