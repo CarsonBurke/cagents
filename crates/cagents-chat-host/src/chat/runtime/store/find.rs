@@ -1167,6 +1167,37 @@ mod tests {
         }
     }
 
+    /// A long Claude chat opened on its end is read whole before its first
+    /// earlier page comes. The rest are at hand from then on.
+    #[test]
+    fn one_page_that_took_a_while_does_not_slow_the_others() {
+        let page = |name: &str| Event::History {
+            items: (0..super::super::WINDOW_ITEMS)
+                .map(|index| text(&format!("{name}-{index}"), "word"))
+                .collect(),
+            has_earlier: true,
+            unfetched: None,
+        };
+        let mut store = store(vec![text("newest", "word")], true);
+        store.window().unwrap();
+        store.read_on(LEASE);
+        assert!(store.fill());
+        store.apply(Event::HistoryLoading(true)).unwrap();
+        store.apply(page("third")).unwrap();
+        store.apply(Event::HistoryLoading(false)).unwrap();
+        assert!(!store.wants_fill(), "shown before the next is asked for");
+        store.window().unwrap();
+        assert!(store.fill());
+        store.apply(page("second")).unwrap();
+        assert!(store.wants_fill(), "it was at hand");
+        // One that has to be waited for is shown first again.
+        assert!(store.fill());
+        store.apply(Event::HistoryLoading(true)).unwrap();
+        store.apply(page("first")).unwrap();
+        store.apply(Event::HistoryLoading(false)).unwrap();
+        assert!(!store.wants_fill());
+    }
+
     /// An index says where an item is until an earlier page arrives, so none
     /// does between a reader's move and the window that answers it.
     #[test]
@@ -1184,6 +1215,12 @@ mod tests {
         // The search asks again before the window is shown.
         assert_eq!(store.earlier_for_find(true, false), Earlier::Loading);
         assert!(!store.wants_fill());
+        // A phone that reads its own place shows this reader nothing.
+        store
+            .newest_into(&mut crate::chat::Snapshot::default())
+            .unwrap();
+        assert!(!store.wants_fill());
+        assert!(store.settles_until.is_none());
         let shown = store.window().unwrap();
         assert_eq!(shown.items[0].id, "item-0");
         assert_eq!(shown.history.before, 0);

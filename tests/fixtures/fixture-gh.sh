@@ -1143,6 +1143,40 @@ api() {
                 printf '%s\n' "$answer"
                 case $answer in *'"errors":'*) exit 1 ;; esac
                 ;;
+            'query CagentsPrStatus('*)
+                # On-demand pull request status for `cagents gh pr-status`:
+                # a seeded pull request with its head commit's check rollup, or
+                # GitHub's NOT_FOUND error when no seed matches.
+                check_seed
+                case ${number:-} in
+                    '' | *[!0-9]*) review_not_found ;;
+                esac
+                found=$(seeded "$owner/$name" | jq -c --argjson number "$number" \
+                    'first(.[] | select(.number == $number)) // empty')
+                [ -n "$found" ] || review_not_found
+                ! "$include" || headers '200 OK' graphql
+                printf '%s\n' "$found" | jq -c "$checks_jq"'
+                    (.headRefOid // "0000000000000000000000000000000000000000") as $oid
+                    | {data: {rateLimit: {cost: 1}, repository: {pullRequest: {
+                        number,
+                        title,
+                        url,
+                        state,
+                        isDraft: (.isDraft // false),
+                        headRefName,
+                        headRefOid: $oid,
+                        baseRefName,
+                        mergeable: (.mergeable // (if .state == "OPEN" then "MERGEABLE" else "UNKNOWN" end)),
+                        mergeStateStatus: (if .state == "OPEN" then merge_state else (.mergeStateStatus // "UNKNOWN") end),
+                        reviewDecision: (.reviewDecision // null),
+                        updatedAt,
+                        commits: {nodes: [{commit: {
+                            oid: $oid,
+                            statusCheckRollup: (if (.statusCheckRollup // [] | length) == 0 then null
+                                else .statusCheckRollup | {state: aggregate, contexts: (contexts(0) | del(.totalCount))} end)
+                        }}]}
+                    }}}}'
+                ;;
             'query CagentsPullRequestsByNumber('*)
                 # As releases before CagentsNumbered ask: pull requests a
                 # conversation named, each seed under its alias; a number no

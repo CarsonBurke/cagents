@@ -1,12 +1,15 @@
 //! Authenticated retained Claude helper and bounded attachment transport.
 use super::super::{
-    IDLE_CLOSE_CHANGED, IDLE_CLOSE_UNREADY, IdleClose, IdleCloseOutcome, LocalHandle, QueueRefusal,
-    Rejection, RetainedObserver, Update,
+    ALREADY_TAKEN, IDLE_CLOSE_CHANGED, IDLE_CLOSE_UNREADY, IdleClose, IdleCloseOutcome,
+    LocalHandle, QueueRefusal, Rejection, RetainedObserver, Update,
 };
 pub use super::final_snapshot::{RetirementInspection, VerifiedRetirement};
 use super::journal::Journal;
 use super::journal::{ContinuityLoss, InputIdentity, InputReceipt, InputState, OutboxEntry};
-use super::{MAX_FRAME, deadline_io, final_snapshot, journal};
+use super::{
+    MAX_FRAME, deadline_io, final_snapshot, journal,
+    reading::{self, Reading},
+};
 use crate::{
     agent::{ActivityState, background::Background},
     agent_execution::mailbox::{Recognizer, RetainedRecognition, Seal},
@@ -227,6 +230,15 @@ enum InputPayload {
     /// predates it refuses it as unsupported, which leaves the request
     /// for them to answer in the conversation.
     Pending(Box<chat::PendingAnswer>),
+    /// `input`, unless the helper already took one under any of these names.
+    /// A daemon can stop once the helper has an input and before it noted
+    /// that; the next one then gives it again under the same names, and it
+    /// still runs once. Only a helper that publishes
+    /// [`Resident::takes_once`] is sent it.
+    Once {
+        names: Vec<String>,
+        input: Box<InputPayload>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +425,11 @@ pub struct Resident {
     /// and is never asked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stops_one_turn: bool,
+    /// Whether the helper remembers inputs by name and takes each one only
+    /// once ([`InputPayload::Once`]). One that predates it reports false, and
+    /// is given them without their names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_once: bool,
     /// The last confirmed turn known to have ended. A helper that predates
     /// it reports none, so no Stop is held back from its conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -567,6 +584,7 @@ pub struct ActorInspection {
     pub previous_sources: Vec<chat::Session>,
     pub execution_console: Option<crate::model::LaunchRecipe>,
     pub paired_holder: Option<crate::terminal::holder::Record>,
+    #[serde(deserialize_with = "reading::told")]
     pub state: Resident,
     pub launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     pub execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
@@ -574,7 +592,17 @@ pub struct ActorInspection {
 }
 #[derive(Serialize, Deserialize)]
 struct ClosePublication {
+    #[serde(deserialize_with = "reading::told")]
     snapshot: Snapshot,
+    /// The newest messages, where the window in `snapshot` ends before them.
+    /// Absent from an older helper.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "reading::newest"
+    )]
+    newest: Option<final_snapshot::Newest>,
+    #[serde(deserialize_with = "reading::told")]
     resident: Resident,
     #[cfg(target_os = "macos")]
     #[serde(default)]
@@ -652,11 +680,12 @@ struct Invocation {
     args: Value,
 }
 #[derive(Serialize, Deserialize)]
-struct Attached {
+pub(super) struct Attached {
     protocol: u32,
     close_only: bool,
     identity: ActorIdentity,
     epoch: uuid::Uuid,
+    #[serde(deserialize_with = "reading::told")]
     resident: Resident,
     source: chat::Session,
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
@@ -721,15 +750,26 @@ struct Remote {
     state: Mutex<Arc<Resident>>,
     publication: Mutex<()>,
     final_snapshot: Mutex<Option<Arc<Snapshot>>>,
+    /// The newest messages, where the final snapshot's window ends before
+    /// them and they were published. Set before the snapshot is.
+    final_newest: Mutex<Option<Arc<final_snapshot::Newest>>>,
+    /// The final snapshot as it was published, where there are newest messages
+    /// beside it: readers move the one above between the two.
+    final_left: Mutex<Option<Arc<Snapshot>>>,
     environment: Mutex<crate::terminal_ipc::ChatExecutionEnvironment>,
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     recovery_environment: BTreeMap<String, String>,
     desired_visible: Mutex<Option<bool>>,
     wake: Arc<push::Wake>,
     binary_codec: std::sync::OnceLock<bool>,
+    /// Whether the helper gives a reader a window of its own in the daemon's
+    /// encoding, or `None` when it predates that read.
+    own_window_codec: std::sync::OnceLock<Option<bool>>,
     /// Open inline frames for a helper built before their current format.
     frames: std::sync::OnceLock<Arc<crate::agent_execution::mailbox::Recognizer>>,
     receipt_presentation: Mutex<Arc<binary::ReceiptPresentation>>,
+    /// The same for the windows of readers' own.
+    receipt_own_window: Mutex<Arc<binary::ReceiptPresentation>>,
     /// The newest generation a snapshot read from the helper carried, which
     /// can be ahead of the last published state.
     presented_generation: std::sync::atomic::AtomicU64,
@@ -1063,6 +1103,7 @@ impl RemoteActor {
             turn_outcome: None,
             parent_turn: Some(false),
             stops_one_turn: true,
+            takes_once: true,
             ended_turn: None,
             work_hold: None,
             account_reports: Vec::new(),
@@ -1112,6 +1153,8 @@ impl RemoteActor {
             state: Mutex::new(Arc::new(resident)),
             publication: Mutex::new(()),
             final_snapshot: Mutex::new(None),
+            final_newest: Mutex::new(None),
+            final_left: Mutex::new(None),
             environment: Mutex::new(crate::terminal_ipc::ChatExecutionEnvironment(
                 Default::default(),
             )),
@@ -1119,6 +1162,7 @@ impl RemoteActor {
             recovery_environment: Default::default(),
             desired_visible: Mutex::new(None),
             binary_codec: std::sync::OnceLock::new(),
+            own_window_codec: std::sync::OnceLock::new(),
             frames: std::sync::OnceLock::new(),
             wake: Arc::new(push::Wake::new().unwrap()),
             desired_observe: AtomicBool::new(false),
@@ -1140,6 +1184,7 @@ impl RemoteActor {
             startup: Mutex::new(None),
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
+            receipt_own_window: Mutex::default(),
             presented_generation: Default::default(),
         }))
     }
@@ -1248,6 +1293,18 @@ impl RemoteActor {
             state.outbox_latest = 1;
         }
         actor
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ended_showing_fixture(last: Snapshot, newest: Option<Snapshot>) -> Self {
+        let actor = Self::fixture();
+        actor.publish_closed_inner(last, newest.map(final_snapshot::Newest::of), None);
+        actor
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn chat_fixture(&self) -> crate::model::TerminalId {
+        self.0.source.id
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1542,9 +1599,7 @@ impl RemoteActor {
         } else {
             before.waiting_state_cursor()
         };
-        if let Some(mut resident) =
-            self.call_until::<Option<Resident>>("state", json!([after]), deadline)?
-        {
+        if let Some(mut resident) = self.read_state_until(after, deadline)? {
             if self.0.stop.load(Ordering::Acquire) {
                 if !closed || !resident.close.completed {
                     return Err(
@@ -1594,7 +1649,7 @@ impl RemoteActor {
     /// new as every outcome in it. The daemon requires that identity to be
     /// durable before it settles a run from the page.
     pub fn uncommitted_outcomes(&self) -> Result<Vec<OutboxEntry>, String> {
-        let page = self.call("outbox_unacked", Value::Null)?;
+        let Reading(page) = self.call("outbox_unacked", Value::Null)?;
         self.refresh_state()?;
         Ok(page)
     }
@@ -1603,7 +1658,7 @@ impl RemoteActor {
         &self,
         deadline: Instant,
     ) -> Result<Vec<OutboxEntry>, String> {
-        let page = self.call_until("outbox_unacked", Value::Null, deadline)?;
+        let Reading(page) = self.call_until("outbox_unacked", Value::Null, deadline)?;
         self.refresh_state_until(deadline)?;
         Ok(page)
     }
@@ -1615,7 +1670,7 @@ impl RemoteActor {
         // authenticated response itself: a concurrent observer can supersede
         // the cached UI projection, but cannot replace this causal watermark.
         let state = self
-            .call_until::<Option<Resident>>("state", json!([0]), deadline)?
+            .read_state_until(0, deadline)?
             .ok_or("The retained helper omitted its Answer semantic watermark")?;
         if state.continuity_loss.is_some() || state.outbox_ack > state.outbox_latest {
             return Err(
@@ -2074,6 +2129,7 @@ impl RemoteActor {
             socket,
             desired_visible: Mutex::new(None),
             binary_codec: std::sync::OnceLock::new(),
+            own_window_codec: std::sync::OnceLock::new(),
             frames: std::sync::OnceLock::new(),
             wake: Arc::new(push::Wake::new()?),
             desired_observe: AtomicBool::new(false),
@@ -2084,6 +2140,8 @@ impl RemoteActor {
             state: Mutex::new(Arc::new(attached.resident)),
             publication: Mutex::new(()),
             final_snapshot: Mutex::new(None),
+            final_newest: Mutex::new(None),
+            final_left: Mutex::new(None),
             environment: Mutex::new(attached.execution_environment),
             launch_account_scope: attached.launch_account_scope,
             recovery_environment: attached.recovery_environment,
@@ -2101,6 +2159,7 @@ impl RemoteActor {
             startup: Mutex::new(startup),
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
+            receipt_own_window: Mutex::default(),
             presented_generation: Default::default(),
         }));
         let watch = remote.watch()?;
@@ -2152,8 +2211,7 @@ impl RemoteActor {
                     let held = super::fixture_refusal::hold_read(Instant::now() + TIMEOUT);
                     #[cfg(not(debug_assertions))]
                     let held = Ok(());
-                    let response =
-                        held.and_then(|()| actor.call::<Option<Resident>>("state", json!([after])));
+                    let response = held.and_then(|()| actor.read_state(after));
                     let mut retry_housekeeping = response.is_err();
                     // What the reader shows was published before the helper
                     // went quiet, and may no longer be so: a turn shown
@@ -2496,9 +2554,14 @@ impl RemoteActor {
     }
     #[cfg(test)]
     fn publish_closed(&self, snapshot: Snapshot) {
-        self.publish_closed_inner(snapshot, None);
+        self.publish_closed_inner(snapshot, None, None);
     }
-    fn publish_closed_inner(&self, mut snapshot: Snapshot, mut resident: Option<Resident>) {
+    fn publish_closed_inner(
+        &self,
+        mut snapshot: Snapshot,
+        newest: Option<final_snapshot::Newest>,
+        mut resident: Option<Resident>,
+    ) {
         let actor = self.0.identity.instance;
         match &mut resident {
             Some(resident) => {
@@ -2509,11 +2572,19 @@ impl RemoteActor {
         }
         let snapshot_parked = snapshot.provider_parked;
         let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = Arc::new(snapshot);
+        *self.0.final_left.lock().unwrap_or_else(|p| p.into_inner()) =
+            newest.is_some().then(|| snapshot.clone());
+        *self
+            .0
+            .final_newest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = newest.map(Arc::new);
         *self
             .0
             .final_snapshot
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(snapshot));
+            .unwrap_or_else(|p| p.into_inner()) = Some(snapshot);
         self.0.stop.store(true, Ordering::Release);
         self.0.wake.notify();
         self.abandon_replies();

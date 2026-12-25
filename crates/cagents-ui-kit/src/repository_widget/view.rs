@@ -4121,7 +4121,8 @@ pub(super) fn diff_model_view<'a>(
                         Some(DiffViewportReport {
                             card,
                             pending_anchor: runtime.pending_diff_anchor.is_some()
-                                || runtime.pending_diff_source.is_some(),
+                                || runtime.pending_diff_source.is_some()
+                                || runtime.pending_reviewed_line.is_some(),
                             current_change: runtime.diff_change,
                             change_offsets,
                         }),

@@ -13,7 +13,9 @@
         command's version of the workflow. A lane that already ran at that head,
         or is going to, is named and not started again. Requests for the
         branch's older heads that have not started are cancelled if this one
-        has all their lanes.
+        has all their lanes. Branches take turns on 12 of the account's 20
+        machines, so that main finds one; a lane that has to wait for that is
+        named with the number of jobs before it.
         Nothing that lands a pull request looks at a run, so read its verdict
   scripts/rust-ci hide-scripts LANE
         take the files under scripts/ that LANE is not known to use out of this
@@ -82,6 +84,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import random
 import re
 import resource
 import signal
@@ -115,6 +118,10 @@ COMPILER = "scripts/cargo-incremental-retry.py"
 REPOSITORY = "CarsonBurke/cagents"
 # How GitHub calls a run or job that no runner has taken up.
 WAITING = ("queued", "pending", "requested", "waiting")
+# Branches' jobs run in this many concurrency groups, one at a time in each. GitHub
+# runs 20 jobs of the account at once and gives a free machine to any that waits, so
+# without them the lanes of main, up to eight at once, would wait among all of those.
+PLACES = tuple(f"place-{number}" for number in range(1, 13))
 # The step that decides whether a lane has to run, and refuses a bad request.
 PLAN_STEP = "Decide whether the lane has to run"
 # The longest, in seconds, that GitHub gets to answer, and to list a run it has started.
@@ -257,10 +264,23 @@ class Requests:
     def unstarted(self, branch, sha, lanes):
         """BRANCH's requests for a commit other than SHA that no runner has
         taken up, where LANES has all they ask for."""
-        return [run for run in self.runs(event="workflow_dispatch", status="queued", branch=branch)
-                if run["head_branch"] == branch and run["head_sha"] != sha
+        return [run for run in self.runs(event="workflow_dispatch", branch=branch)
+                if run["status"] in WAITING and run["head_branch"] == branch and run["head_sha"] != sha
                 and (jobs := self.jobs(run)) and set(jobs) <= set(lanes)
                 and all(job["status"] in WAITING for job in jobs.values())]
+
+    def places(self, leaving):
+        """How many jobs run or wait in each place, but for those of the runs LEAVING."""
+        ahead = dict.fromkeys(PLACES, 0)
+        for run in self.runs(event="workflow_dispatch"):
+            taken = re.findall(r'"(\w+)": "([\w-]+)"', run["display_title"])
+            if not taken or run["status"] == "completed" or any(run["id"] == old["id"] for old in leaving):
+                continue
+            jobs = {} if run["status"] in WAITING else self.jobs(run)
+            for lane, place in taken:
+                if place in ahead and (lane not in jobs or jobs[lane]["status"] != "completed"):
+                    ahead[place] += 1
+        return ahead
 
 
 def request(root, target, names):
@@ -295,10 +315,28 @@ def request(root, target, names):
     if not wanted:
         return
     chosen = ",".join(wanted)
-    shown = ask.github("workflow", "run", "rust.yml", "-R", REPOSITORY, "--ref", branch, "-f", f"lanes={chosen}", "-f", f"sha={sha}")
+    try:
+        ahead = ask.places(older)
+    except Unread as error:
+        print(f"taking any place, as GitHub does not say which are free: {error}", file=sys.stderr)
+        ahead = dict.fromkeys(PLACES, 0)
+    # Among equals any, so that two requests made at once seldom take the same.
+    places = dict(zip(wanted, sorted(random.sample(PLACES, len(PLACES)), key=ahead.get)))
+    start = ("workflow", "run", "rust.yml", "-R", REPOSITORY, "--ref", branch, "-f", f"lanes={chosen}", "-f", f"sha={sha}")
+    try:
+        shown = ask.github(*start, "-f", f"places={json.dumps(places)}")
+    except Unread as error:
+        if "Unexpected inputs" not in str(error):
+            raise
+        print(f"{branch} has the workflow from before branches took turns; merge main into it", file=sys.stderr)
+        shown, places = ask.github(*start), {}
     # gh may follow the address with advice.
     run = next((line for line in shown.splitlines() if line.startswith("https://")), None)
     print(f"{chosen} at {sha} ({branch}): {run or f'started; see gh run list -R {REPOSITORY} --commit {sha}'}", flush=True)
+    for lane, place in places.items():
+        if ahead[place]:
+            print(f"{lane} starts after {ahead[place]} other job{'s' if ahead[place] > 1 else ''}: "
+                  f"branches take turns on {len(PLACES)} machines, so that main finds one")
     for old in older:
         what = f"{old['html_url']}, this branch's request at {old['head_sha'][:12]}"
         try:

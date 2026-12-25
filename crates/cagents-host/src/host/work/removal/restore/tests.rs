@@ -96,10 +96,11 @@ impl Fixture {
     }
 
     fn make_whole(&self, fill: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
-        let make = |lock: &str| {
+        let make = |lock: &str, _: &Hold| {
             self.add(lock);
             Ok(())
         };
+        let fill = |folder: &Path, _: &Hold| fill(folder);
         crate::worktree_cleanup::make_whole(&self.repository, &self.worktree, make, fill)
     }
 
@@ -389,18 +390,18 @@ fn a_restore_that_was_cut_short_can_be_done_again_from_the_same_snapshot() {
             crate::worktree_cleanup::make_whole(
                 &fixture.repository,
                 path,
-                |lock| {
+                |lock, _| {
                     die_if(killed == Killed::BeforeGit);
                     fixture.add(lock);
                     die_if(killed == Killed::AfterGit);
                     Ok(())
                 },
-                |folder| {
+                |folder, hold| {
                     if killed == Killed::BetweenFiles {
                         std::fs::write(folder.join("kept"), "tw").unwrap();
                         die_if(true);
                     }
-                    populate(folder, &from, &snapshot, &cancellation).unwrap();
+                    populate(folder, hold, &from, &snapshot, &cancellation).unwrap();
                     die_if(true);
                     Ok(())
                 },
