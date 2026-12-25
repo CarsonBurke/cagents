@@ -1745,7 +1745,7 @@ fn selected_group_survives_small_metadata_publication_and_next_advances() {
     app.chat_runtime_mut(target).unwrap().refresh();
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(runtime.find_matches[runtime.find_index], last);
-    drop(app.handle_chat_ui(Action::FindNext(target, true)));
+    drop(step_for_test(&mut app, target, true));
     assert_eq!(app.chat_runtime_mut(target).unwrap().find_index, 0);
 }
 #[test]
@@ -2054,4 +2054,1046 @@ fn stepping_from_a_match_in_a_quote_folds_it() {
         landed.push(there);
     }
     assert!(landed.contains(&true) && landed.contains(&false));
+}
+
+/// Opening a subagent and coming back each search what is shown then, though
+/// nothing else happens in the chat.
+#[test]
+fn find_counts_the_matches_of_the_subagent_opened_and_of_the_chat_come_back_to() {
+    preparation::retirement_barrier();
+    let (mut app, target, handle) = runtime("unrelated");
+    // More than is searched in place.
+    let messages = |count: usize| -> Vec<_> {
+        let snapshot = handle.snapshot();
+        (0..count)
+            .map(|index| {
+                let mut item = (*snapshot.items[0]).clone();
+                item.id = format!("item-{index}");
+                if let ItemContent::Text { text, .. } = &mut item.content {
+                    *text = format!("needle {index}");
+                }
+                Arc::new(item)
+            })
+            .collect()
+    };
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items = messages(20);
+    snapshot.subagents = vec![chat::Subagent {
+        id: "child".into(),
+        kind: "reviewer".into(),
+        description: "Scoped child".into(),
+        status: chat::ToolStatus::Succeeded,
+        model: None,
+        waiting: false,
+        detail: String::new(),
+        background: true,
+        items: messages(30),
+    }];
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.find_count(), "message 1 of 20");
+
+    for (selected, found) in [(Some("child"), "30 messages"), (None, "20 messages")] {
+        // The search before this one gives up its slot as it is dropped.
+        preparation::retirement_barrier();
+        let shown = app.handle_chat_ui(Action::SelectSubagent(target, selected.map(str::to_owned)));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.find_count(), "Searching…");
+        // Only what choosing the row asked for goes on.
+        let reply = raw_reply(shown);
+        drop(app.handle_chat_ui(reply));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.find_count(), found, "{selected:?}");
+    }
+}
+
+/// `answer`, and a question that holds the text once above it.
+fn asked_and_answered(answer: &str) -> (Cagents, Target, Arc<ClientHandle>) {
+    asked_before(&["Where is the needle?"], answer)
+}
+/// `answer`, and the `questions` above it. They are numbered upwards from it,
+/// as Next goes through them, so that the last one is `question-0`.
+fn asked_before(questions: &[&str], answer: &str) -> (Cagents, Target, Arc<ClientHandle>) {
+    let (mut app, target, handle) = runtime(answer);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    for (index, asked) in questions.iter().rev().enumerate() {
+        let mut question = (*snapshot.items[0]).clone();
+        question.id = format!("question-{index}");
+        question.role = chat::Role::User;
+        if let ItemContent::Text { text, .. } = &mut question.content {
+            *text = (*asked).into();
+        }
+        snapshot.items.insert(0, Arc::new(question));
+    }
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    (app, target, handle)
+}
+/// Adds `more` to the answer, as an agent does that is `busy` with it still
+/// or has just ended it, and has the row they are at searched where it is due.
+fn write_on(app: &mut Cagents, target: Target, handle: &ClientHandle, more: &str, busy: bool) {
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.busy = busy;
+    if !more.is_empty() {
+        let answer = snapshot.items.last_mut().unwrap();
+        let mut longer = (**answer).clone();
+        if let ItemContent::Text { text, .. } = &mut longer.content {
+            text.push_str(more);
+        }
+        *answer = Arc::new(longer);
+    }
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    preparation::retirement_barrier();
+    let task = settle_current_find_for_test(app, target);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    if runtime.find_navigation.pending() {
+        let reply = finish_indexing_for_test(app, task);
+        drop(app.handle_chat_ui(reply));
+    }
+}
+/// Presses Next, or Previous where `back`, as often as it says and before any
+/// row is searched.
+fn press(app: &mut Cagents, target: Target, presses: &[bool]) {
+    for back in presses {
+        drop(app.handle_chat_ui(Action::FindNext(target, *back)));
+    }
+}
+/// The match the reader comes to: its item, its byte in the paragraph it is
+/// in, and which it is of how many there. Presses that wait take them through
+/// more than one row.
+fn come_to(app: &mut Cagents, target: Target) -> (String, usize, Option<String>) {
+    for _ in 0..8 {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        if let Some((item, _, byte)) = runtime.find_navigation.current_hit() {
+            let here = runtime.find_here();
+            let here = here.map(|(at, of)| format!("{at} of {of}"));
+            return (item.to_owned(), byte, here);
+        }
+        preparation::drain_fixture(runtime);
+        preparation::retirement_barrier();
+        let task = app.resume_current_find(target, false);
+        let reply = finish_indexing_for_test(app, task);
+        drop(app.handle_chat_ui(reply));
+    }
+    panic!("the reader comes to a match");
+}
+fn place(item: &str, byte: usize, here: Option<&str>) -> (String, usize, Option<String>) {
+    (item.to_owned(), byte, here.map(str::to_owned))
+}
+
+/// Next goes down through the matches of one message and on to the next, and
+/// Previous back the same way, around both ends.
+#[test]
+fn find_goes_through_each_match_of_a_message_and_on_to_the_next() {
+    let (mut app, target, _handle) = asked_and_answered("The needle.\n\nA needle and a needle.");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let first = place("source", 4, Some("1 of 3"));
+    let second = place("source", 2, Some("2 of 3"));
+    let third = place("source", 15, Some("3 of 3"));
+    let question = place("question-0", 13, None);
+    assert_eq!(come_to(&mut app, target), first);
+    for (back, wanted, count) in [
+        (false, &second, "2 of 3 in message 1 of 2"),
+        (false, &third, "3 of 3 in message 1 of 2"),
+        (false, &question, "message 2 of 2"),
+        (false, &first, "1 of 3 in message 1 of 2"),
+        (true, &question, "message 2 of 2"),
+        (true, &third, "3 of 3 in message 1 of 2"),
+        (true, &second, "2 of 3 in message 1 of 2"),
+        (true, &first, "1 of 3 in message 1 of 2"),
+    ] {
+        press(&mut app, target, &[back]);
+        assert_eq!(&come_to(&mut app, target), wanted);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.find_count(), count);
+        let said = runtime.find_said().unwrap();
+        assert!(said.starts_with(count), "{said}");
+        let hit = runtime.find_navigation.pending.as_ref().unwrap();
+        let hit = hit.hit.clone().unwrap();
+        let found = [2..8, 15..21];
+        let strong = quoted(target, (hit.identity, 0), &found);
+        if wanted == &second {
+            assert_eq!(strong, 0..1, "only the one they are at stands out");
+        } else if wanted == &third {
+            assert_eq!(strong, 1..2);
+        }
+    }
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.find_counted(false), "1/3 · 1/2");
+    assert_eq!(
+        runtime.find_count_tip(),
+        "Match 1 of 3 in this message. 2 messages contain this text, newest first."
+    );
+}
+
+/// However quickly Next and Previous are pressed, each goes one match on, and
+/// one undoes the other.
+#[test]
+fn quick_presses_go_one_match_on_each() {
+    let questions = ["Any needle?", "Is a needle this needle?"];
+    let (mut app, target, _handle) = asked_before(&questions, "A needle and a needle.");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let first = place("source", 2, Some("1 of 2"));
+    let last = place("source", 15, Some("2 of 2"));
+    let next_first = place("question-0", 5, Some("1 of 2"));
+    let next_last = place("question-0", 17, Some("2 of 2"));
+    let oldest = place("question-1", 4, None);
+    let (next, back) = (false, true);
+    let cases: [(&[bool], _); 10] = [
+        (&[next], &last),
+        (&[next, next], &next_last),
+        (&[back, back], &last),
+        // On through a message that is not searched yet.
+        (&[next, next, next], &oldest),
+        (&[back, back, back], &last),
+        (&[next, next, next, next], &first),
+        (&[next, next, back], &last),
+        (&[next, back], &last),
+        (&[next, next, back], &next_first),
+        (&[back, next, next, back], &next_first),
+    ];
+    for (presses, wanted) in cases {
+        press(&mut app, target, presses);
+        assert_eq!(&come_to(&mut app, target), wanted, "{presses:?}");
+    }
+}
+
+/// While earlier messages are read for the next match, Previous takes back the
+/// Next that waits for them, and does no more.
+#[test]
+fn a_press_back_takes_back_the_one_that_waits_for_earlier_messages() {
+    use crate::chat::find::{Earlier, Found, Place, Start};
+    let (mut app, target, _handle) = asked_and_answered("A needle and a needle.");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    come_to(&mut app, target);
+    press(&mut app, target, &[false, false]);
+    let question = place("question-0", 13, None);
+    assert_eq!(come_to(&mut app, target), question);
+    let navigation = &mut app.chat_runtime_mut(target).unwrap().find_navigation;
+    let ask = whole::Ask {
+        from: Start::Newest,
+        retry: false,
+        after: Duration::ZERO,
+    };
+    let found = Found {
+        matches: Vec::new(),
+        start: 2,
+        end: 0,
+        next: Place::default(),
+        known: None,
+        newest: None,
+        since: None,
+        done: true,
+        earlier: Earlier::Loading,
+        words: true,
+    };
+    let answer = Some(Ok(Some(found)));
+    navigation.whole.answer(1, 1, ask, answer, Instant::now());
+
+    assert_eq!(navigation.press(false), 1, "the row holds no other");
+    navigation.entry = Some(Within::First);
+    navigation.whole.step(false);
+    assert_eq!(navigation.whole.go(), None);
+    assert!(navigation.whole.held().is_some());
+    assert_eq!(navigation.press(true), 0);
+    assert!(!navigation.whole.awaits(), "nothing is waited for");
+    assert!(navigation.entry.is_none());
+    assert_eq!(navigation.steps, 0, "they stay at their match");
+    assert_eq!(navigation.whole.current().unwrap().item, "question-0");
+}
+
+/// The next match can be far down a message, in text that is not drawn yet.
+#[test]
+fn find_goes_to_a_match_far_below_the_first_in_a_message() {
+    let between = "And so on, at some length.\n\n".repeat(400);
+    let end = "Here is the needle at the end.";
+    let (mut app, target, _handle) = asked_and_answered(&format!("The needle.\n\n{between}{end}"));
+    drop(find_for_test(&mut app, target, "needle".into()));
+    assert_eq!(
+        come_to(&mut app, target),
+        place("source", 4, Some("1 of 2"))
+    );
+    press(&mut app, target, &[false]);
+    assert_eq!(
+        come_to(&mut app, target),
+        place("source", 12, Some("2 of 2"))
+    );
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let (_, identity, _) = runtime.find_navigation.current_hit().unwrap();
+    let (catalog, _) = runtime.selection_document();
+    assert_eq!(catalog.text(identity).as_deref(), Some(end));
+}
+
+/// What an agent adds to the message the reader is in leaves them at their
+/// match, and is counted once it has all been written.
+#[test]
+fn text_added_to_a_message_leaves_the_reader_at_their_match() {
+    let (mut app, target, handle) = asked_and_answered("A needle and a needle");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    assert_eq!(
+        come_to(&mut app, target),
+        place("source", 2, Some("1 of 2"))
+    );
+    press(&mut app, target, &[false]);
+    let second = place("source", 15, Some("2 of 2"));
+    assert_eq!(come_to(&mut app, target), second);
+
+    // While they are still on the way to it.
+    write_on(&mut app, target, &handle, " and a needle", false);
+    let second = place("source", 15, Some("2 of 3"));
+    assert_eq!(come_to(&mut app, target), second);
+
+    // Once they are there, nothing moves them.
+    let navigation = &mut app.chat_runtime_mut(target).unwrap().find_navigation;
+    navigation.land_for_test();
+    let count = |app: &Cagents| app.chat_runtime(target).unwrap().find_count();
+    write_on(&mut app, target, &handle, " and a needle", true);
+    assert!(!app.chat_runtime(target).unwrap().find_navigation.pending());
+    assert_eq!(count(&app), "2 of 3+ in message 1 of 2");
+    let was = app.chat_runtime(target).unwrap().find_navigation.moves();
+
+    // The answer has ended, and nobody pressed anything.
+    write_on(&mut app, target, &handle, "", false);
+    let navigation = &app.chat_runtime(target).unwrap().find_navigation;
+    assert!(!navigation.pending(), "it brings them nowhere");
+    assert_eq!(navigation.moves(), was);
+    assert_eq!(count(&app), "2 of 4 in message 1 of 2");
+    for (byte, here) in [(28, "3 of 4"), (41, "4 of 4")] {
+        press(&mut app, target, &[false]);
+        assert_eq!(come_to(&mut app, target), place("source", byte, Some(here)));
+    }
+
+    // Text that holds no other sends them on to the next message.
+    write_on(&mut app, target, &handle, " and no more", false);
+    press(&mut app, target, &[false]);
+    assert_eq!(come_to(&mut app, target), place("question-0", 13, None));
+}
+
+/// Text that arrives before a press is carried out has it carried out in what
+/// the message holds then.
+#[test]
+fn presses_while_text_arrives_are_all_carried_out() {
+    let (mut app, target, handle) = asked_and_answered("A needle and a needle");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    come_to(&mut app, target);
+    press(&mut app, target, &[false]);
+    write_on(&mut app, target, &handle, " and a needle", false);
+    press(&mut app, target, &[false]);
+    let third = place("source", 28, Some("3 of 3"));
+    assert_eq!(come_to(&mut app, target), third);
+
+    // In a message they have only just come to as well.
+    press(&mut app, target, &[false, false, false]);
+    write_on(&mut app, target, &handle, " and a needle", false);
+    press(&mut app, target, &[false]);
+    let third = place("source", 28, Some("3 of 4"));
+    assert_eq!(come_to(&mut app, target), third);
+}
+
+/// A message come to by stepping is gone through from its first match, or
+/// back from its last. One taken from the list opens at what its row quotes.
+#[test]
+fn several_words_are_stepped_through_from_the_first_match() {
+    let between = "And so on, at some length.\n\n".repeat(60);
+    let answer = format!("A linker is new.\n\n{between}The linker ran out of memory.");
+    let (mut app, target, _handle) = asked_before(&["Is it memory or the linker?"], &answer);
+    drop(find_for_test(&mut app, target, "memory linker".into()));
+    let first = place("source", 2, Some("1 of 3"));
+    let said = place("source", 4, Some("2 of 3"));
+    let last = place("source", 22, Some("3 of 3"));
+    let question = place("question-0", 6, Some("1 of 2"));
+    let question_last = place("question-0", 20, Some("2 of 2"));
+    assert_eq!(come_to(&mut app, target), said, "the first landing");
+    let step = |back| Action::FindNext(target, back);
+    for (action, wanted) in [
+        (step(false), &last),
+        (step(false), &question),
+        (step(true), &last),
+        (step(false), &question),
+        (step(false), &question_last),
+        (step(false), &first),
+        (step(true), &question_last),
+        (Action::FindChoose(target, "source".into()), &said),
+    ] {
+        drop(app.handle_chat_ui(action));
+        assert_eq!(&come_to(&mut app, target), wanted);
+    }
+}
+
+/// What Find opened for a match stays as it is while the reader steps to
+/// another in the same message, with nothing folded and opened again.
+#[test]
+fn stepping_within_a_message_leaves_what_find_opened_open() {
+    let (mut app, target, handle) = runtime("Counted once.");
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    let mut sent = (*snapshot.items[0]).clone();
+    sent.id = "sent".into();
+    sent.role = chat::Role::User;
+    if let ItemContent::Text { text, .. } = &mut sent.content {
+        *text = "About src/a.rs:3, in the staged changes:\n\n\
+                 ```rs\nlet apple = apple;\n```\n\nWhy one?"
+            .into();
+    }
+    snapshot.items.insert(0, Arc::new(sent));
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    drop(find_for_test(&mut app, target, "apple".into()));
+    assert_eq!(come_to(&mut app, target).2.as_deref(), Some("1 of 2"));
+    let opened = |app: &Cagents| {
+        let runtime = app.chat_runtime(target).unwrap();
+        assert_eq!(runtime.open_quote(&asked(runtime)), Some(0));
+        (
+            runtime.expanded.stamp(),
+            runtime.unfolded.stamp(),
+            runtime.opened.stamp(),
+        )
+    };
+    let was = opened(&app);
+    press(&mut app, target, &[false]);
+    assert_eq!(opened(&app), was);
+    assert_eq!(come_to(&mut app, target).2.as_deref(), Some("2 of 2"));
+    assert_eq!(opened(&app), was);
+}
+
+/// A row of the list leads to the first match of its message, and the next
+/// one is that message's second. The arrow keys pass the others by.
+#[test]
+fn find_goes_on_from_the_row_taken_from_the_list() {
+    let (mut app, target, _handle) = asked_and_answered("A needle and a needle.");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let first = place("source", 2, Some("1 of 2"));
+    let second = place("source", 15, Some("2 of 2"));
+    let question = place("question-0", 13, None);
+    assert_eq!(come_to(&mut app, target), first);
+    let next = || Action::FindNext(target, false);
+    let choose = |item: &str| Action::FindChoose(target, item.to_owned());
+    for (press, wanted) in [
+        (next(), &second),
+        (choose("source"), &first),
+        (next(), &second),
+        (choose("question-0"), &question),
+        (next(), &first),
+        (Action::FindArrow(target, false), &question),
+        (Action::FindArrow(target, true), &first),
+    ] {
+        drop(app.handle_chat_ui(press));
+        assert_eq!(&come_to(&mut app, target), wanted);
+    }
+}
+
+/// Rapid keystrokes echo immediately in the Find bar without running a search
+/// or rebuilding transcript highlights until the debounce fires, while stale
+/// debounce epochs are ignored, clearing commits at once, and Enter flushes
+/// directly to the first match (#1149).
+#[test]
+fn find_input_debounces_keystrokes_and_flushes_on_clear_or_enter() {
+    let (mut app, target, _handle) = asked_and_answered("A needle and a needle.");
+    drop(app.open_find(target));
+
+    let initial_revision = render_revision(target);
+    let first_wait = app.handle_chat_ui(Action::FindInput(target, "n".into()));
+    assert!(iced::runtime::task::into_stream(first_wait).is_some());
+    let first_epoch = app
+        .chat_runtime(target)
+        .unwrap()
+        .find_navigation
+        .typing_epoch;
+
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(runtime.find_input_text(), Some("n"));
+    assert_eq!(runtime.find.as_deref(), Some(""));
+    assert_eq!(runtime.find_count(), "Searching…");
+    assert_eq!(render_revision(target), initial_revision);
+
+    // A second keystroke advances the epoch; an older epoch completion is a no-op.
+    let _second_wait = app.handle_chat_ui(Action::FindInput(target, "needle".into()));
+    let second_epoch = app
+        .chat_runtime(target)
+        .unwrap()
+        .find_navigation
+        .typing_epoch;
+    assert_ne!(second_epoch, first_epoch);
+    drop(app.handle_chat_ui(Action::FindDebounced(target, first_epoch)));
+    assert_eq!(
+        app.chat_runtime(target).unwrap().find.as_deref(),
+        Some(""),
+        "stale debounce epoch must not commit an earlier prefix"
+    );
+
+    // The latest epoch commits the drafted query and runs the search.
+    let committed = app.handle_chat_ui(Action::FindDebounced(target, second_epoch));
+    drop(finish_raw_find_for_test(&mut app, target, committed));
+    assert_eq!(
+        app.chat_runtime(target).unwrap().find.as_deref(),
+        Some("needle")
+    );
+    assert_eq!(
+        come_to(&mut app, target),
+        place("source", 2, Some("1 of 2"))
+    );
+    let active_revision = render_revision(target);
+    assert_ne!(active_revision, initial_revision);
+
+    // Typing a new draft leaves highlight revision untouched until debounce.
+    let _draft_wait = app.handle_chat_ui(Action::FindInput(target, "needle!".into()));
+    assert_eq!(render_revision(target), active_revision);
+    assert_eq!(app.chat_runtime(target).unwrap().find_count(), "Searching…");
+    assert_eq!(
+        app.chat_runtime(target).unwrap().find_count_tip(),
+        "Messages that contain this text"
+    );
+
+    // Clearing to empty commits immediately without waiting for debounce.
+    drop(app.handle_chat_ui(Action::FindInput(target, String::new())));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(runtime.find.as_deref(), Some(""));
+    assert_eq!(runtime.find_input_text(), Some(""));
+    assert!(runtime.find_navigation.draft.is_none());
+
+    // Pressing Enter while a draft is pending flushes immediately to match 1
+    // (closing an open list) instead of skipping ahead to match 2.
+    app.chat_runtime_mut(target).unwrap().find_navigation.list = List::Open;
+    let _third_wait = app.handle_chat_ui(Action::FindInput(target, "needle".into()));
+    assert_eq!(app.chat_runtime(target).unwrap().find.as_deref(), Some(""));
+    let entered = app.handle_chat_ui(Action::FindEnter(target));
+    drop(finish_raw_find_for_test(&mut app, target, entered));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(runtime.find.as_deref(), Some("needle"));
+    assert_eq!(runtime.find_navigation.list, List::Taken);
+    assert_eq!(
+        come_to(&mut app, target),
+        place("source", 2, Some("1 of 2"))
+    );
+
+    // Closing Find while a new draft is pending remembers the drafted text.
+    let _fourth_wait = app.handle_chat_ui(Action::FindInput(target, "remembered".into()));
+    app.chat_runtime_mut(target).unwrap().close_find();
+    assert_eq!(
+        app.chat_runtime(target).unwrap().find_navigation.last,
+        "remembered"
+    );
+}
+
+/// So many messages that hold "needle", more than 16 of which are searched off
+/// the UI thread.
+fn needles(handle: &ClientHandle, count: usize) -> Vec<Arc<chat::Item>> {
+    let snapshot = handle.snapshot();
+    (0..count)
+        .map(|index| {
+            let mut item = (*snapshot.items[0]).clone();
+            item.id = format!("item-{index}");
+            if let ItemContent::Text { text, .. } = &mut item.content {
+                *text = format!("needle {index}");
+            }
+            Arc::new(item)
+        })
+        .collect()
+}
+
+/// A chat with 20 matches for "needle", the newest in "item-19".
+fn searchable() -> (Cagents, Target, Arc<ClientHandle>) {
+    preparation::retirement_barrier();
+    let (mut app, target, handle) = runtime("unrelated");
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items = needles(&handle, 20);
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    (app, target, handle)
+}
+
+/// A wheel over the transcript, which only its widget hears.
+fn wheel_away(app: &mut Cagents, target: Target) {
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.find_navigation.guard().cancel();
+}
+
+/// Someone who scrolls before the search is done reads on where they are, and
+/// what they ask for next starts from there.
+#[test]
+fn a_search_moves_nobody_who_scrolled_since_they_asked() {
+    let (mut app, target, _handle) = searchable();
+    let typed = app.handle_chat_ui(Action::Find(target, "needle".into()));
+    wheel_away(&mut app, target);
+    drop(finish_raw_find_for_test(&mut app, target, typed));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.find_count(), "20 messages");
+    assert!(!runtime.find_navigation.pending());
+
+    drop(step_for_test(&mut app, target, false));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.find_count(), "message 1 of 20");
+    assert!(lands_on_for_test(runtime, "item-19"));
+
+    // Arrow keys also take back navigation after scrolling away.
+    wheel_away(&mut app, target);
+    drop(app.handle_chat_ui(Action::FindArrow(target, false)));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(lands_on_for_test(runtime, "item-18"));
+
+    // The next search starts from where they are, not from that match.
+    wheel_away(&mut app, target);
+    let typed = app.handle_chat_ui(Action::Find(target, "needle 1".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.find_navigation.whole.needs_origin());
+    drop(finish_raw_find_for_test(&mut app, target, typed));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(lands_on_for_test(runtime, "item-19"));
+
+    // Neither does scrolling before Find is opened again hold it back.
+    wheel_away(&mut app, target);
+    drop(app.handle_chat_ui(Action::CloseFind(target)));
+    drop(open_for_test(&mut app, target));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(!runtime.find_navigation.pending());
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(lands_on_for_test(runtime, "item-19"));
+}
+
+/// A chat hidden before the reader comes to their match brings them there once
+/// it is shown again, unless they had gone elsewhere.
+#[test]
+fn a_chat_shown_again_goes_on_to_the_match_it_was_going_to() {
+    for (resized, scrolled) in [(false, false), (true, false), (false, true)] {
+        let (mut app, target, _handle) = searchable();
+        drop(find_for_test(&mut app, target, "needle".into()));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(lands_on_for_test(runtime, "item-19"));
+        if resized {
+            runtime.find_navigation.guard().outdate();
+        }
+        if scrolled {
+            wheel_away(&mut app, target);
+        }
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.set_visible(false).unwrap();
+        assert!(!runtime.find_navigation.pending());
+        runtime.set_visible(true).unwrap();
+        preparation::drain_fixture(runtime);
+        drop(settle_current_find_for_test(&mut app, target));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.find_count(), "message 1 of 20");
+        assert_eq!(lands_on_for_test(runtime, "item-19"), !scrolled);
+    }
+}
+
+/// If the match a scrolled reader left disappears and gives way to its
+/// neighbour, resuming Find still steps cleanly through the neighbour's
+/// matches instead of staying on the vanished row.
+#[test]
+fn a_vanished_match_while_scrolled_keeps_stepping_through_its_neighbour() {
+    let (mut app, target, handle) =
+        asked_before(&["Is a needle this needle?"], "A needle and a needle.");
+    drop(app.open_find(target));
+    drop(find_for_test(&mut app, target, "needle".into()));
+    assert_eq!(
+        come_to(&mut app, target),
+        place("source", 2, Some("1 of 2"))
+    );
+
+    wheel_away(&mut app, target);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    for item in &mut snapshot.items {
+        if item.id == "source" {
+            let mut updated = (**item).clone();
+            if let ItemContent::Text { text, .. } = &mut updated.content {
+                *text = "No match here.".into();
+            }
+            *item = Arc::new(updated);
+        }
+    }
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    drop(settle_current_find_for_test(&mut app, target));
+    assert!(!app.chat_runtime(target).unwrap().find_navigation.pending());
+
+    drop(app.handle_chat_ui(Action::FindEnter(target)));
+    assert_eq!(
+        come_to(&mut app, target),
+        place("question-0", 5, Some("1 of 2"))
+    );
+    press(&mut app, target, &[false]);
+    assert_eq!(
+        come_to(&mut app, target),
+        place("question-0", 17, Some("2 of 2"))
+    );
+}
+
+fn find_capable_handle(
+    session: chat::Session,
+    snapshot: Snapshot,
+    on_find: impl Fn(chat::find::Request) -> Option<chat::find::Found> + Send + 'static,
+) -> (Arc<ClientHandle>, std::thread::JoinHandle<()>) {
+    use crate::terminal_ipc::{
+        ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+        ServerEnvelope, ServerMessage, ServerResponse,
+        capabilities::{Capabilities, Capability},
+        named::{ChatFind, ChatFindReply, Frame, NamedEnvelope, Operation as _},
+    };
+    use std::os::unix::net::UnixStream;
+
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let proof = session.proof.clone().expect("fixture proof");
+    let attached_session = session.clone();
+    let thread = std::thread::spawn(move || {
+        let timeout = Some(Duration::from_secs(5));
+        server.set_read_timeout(timeout).unwrap();
+        server.set_write_timeout(timeout).unwrap();
+        let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+        let connect: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        assert!(matches!(connect.request, ClientRequest::Connect { .. }));
+        codec
+            .write(
+                &mut server,
+                &Capabilities::only(Capability::ChatFind).with_frame(ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(connect.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: proof.clone(),
+                            resumed: Vec::new(),
+                        },
+                    },
+                }),
+            )
+            .unwrap();
+        let start: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        assert!(matches!(start.request, ClientRequest::ChatStart { .. }));
+        codec
+            .write(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(start.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::ChatAttached {
+                            session: attached_session,
+                            snapshot,
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        loop {
+            match codec.read_decoding::<Frame<ClientEnvelope>>(&mut server, Frame::decode) {
+                Ok(Some(Frame::Baseline(ClientEnvelope {
+                    request_id,
+                    request: ClientRequest::ChatRead { chat_id, .. },
+                    ..
+                }))) => {
+                    if codec
+                        .write(
+                            &mut server,
+                            &ServerEnvelope {
+                                version: PROTOCOL_VERSION,
+                                request_id: Some(request_id),
+                                proof: proof.clone(),
+                                message: ServerMessage::Response {
+                                    response: ServerResponse::ChatSnapshot {
+                                        chat_id,
+                                        snapshot: None,
+                                    },
+                                },
+                            },
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Some(Frame::Baseline(ClientEnvelope { request_id, .. }))) => {
+                    if codec
+                        .write(
+                            &mut server,
+                            &ServerEnvelope {
+                                version: PROTOCOL_VERSION,
+                                request_id: Some(request_id),
+                                proof: proof.clone(),
+                                message: ServerMessage::Response {
+                                    response: ServerResponse::Accepted,
+                                },
+                            },
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Some(Frame::Named(envelope))) => {
+                    let ChatFind(request) = envelope.decode_payload::<ChatFind>().unwrap();
+                    let found = on_find(request);
+                    let reply = NamedEnvelope::new(
+                        PROTOCOL_VERSION,
+                        envelope.request_id,
+                        proof.clone(),
+                        ChatFind::CAPABILITY,
+                        ChatFindReply(found),
+                    )
+                    .unwrap();
+                    if codec.write(&mut server, &reply.wire()).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    });
+    let handle = Arc::new(ClientHandle::fixture_start_on(client, session, |_| {}).unwrap());
+    assert!(handle.finds(), "fixture handle negotiated ChatFind");
+    (handle, thread)
+}
+
+fn take_find_whole(task: Task<Message>) -> Action {
+    use iced::futures::StreamExt;
+
+    let mut stream = iced::runtime::task::into_stream(task).expect("whole-chat find task");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(effect) = stream.next().await {
+                    if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                        action @ Action::FindWhole(..),
+                    ))) = effect
+                    {
+                        return action;
+                    }
+                }
+                panic!("whole-chat find task returned no Action::FindWhole")
+            })
+            .await
+            .expect("whole-chat find task timed out")
+        })
+}
+
+fn earlier_match(item: &str) -> chat::find::Found {
+    chat::find::Found {
+        matches: vec![chat::find::Match {
+            item: item.into(),
+            index: 0,
+            ..chat::find::Match::default()
+        }],
+        start: 2,
+        end: 0,
+        next: chat::find::Place::default(),
+        known: None,
+        newest: None,
+        since: None,
+        done: true,
+        earlier: chat::find::Earlier::None,
+        words: false,
+    }
+}
+
+/// Resuming a saved Claude chat while whole-conversation Find is in flight
+/// retires the old target's Find request, restarts Find on the live handle,
+/// ignores the stale reply, and keeps subsequent queries working.
+#[test]
+fn resuming_saved_chat_while_find_whole_is_in_flight_restarts_find_cleanly() {
+    use crate::app::chat_ui::tests::{chat_runtime, live_app_for, presentation_text};
+
+    let setup_saved = || {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some("saved-claude-find"));
+        app.workspace.resize_viewport(1_600.0);
+        assert_eq!(
+            app.workspace.visibility(card),
+            Some(VisibilityClass::Visible)
+        );
+        let mut source = chat_runtime(&app, card).session.clone();
+        source.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        source.terminal = None;
+        app.replace_chat_conversation(card, source.clone());
+        let saved_snapshot = Snapshot {
+            session_id: source.launch.session_id.clone(),
+            exited: true,
+            has_earlier: true,
+            history_loading: true,
+            history: chat::HistoryExtent {
+                before: 1,
+                ..Default::default()
+            },
+            read_only_reason: Some(chat::ReadOnlyReason::NOT_STARTED.into()),
+            items: vec![presentation_text("window-0", "recent message")],
+            ..Default::default()
+        };
+        let (old_handle, old_server) =
+            find_capable_handle(source.clone(), saved_snapshot.clone(), |_| {
+                Some(earlier_match("stale-needle"))
+            });
+        let t1 = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(t1).unwrap();
+        runtime.session = source.clone();
+        runtime.connection = Connection::Live(old_handle);
+        runtime.snapshot = Arc::new(saved_snapshot);
+        runtime.show(true);
+        preparation::drain_fixture(runtime);
+        (app, card, t1, source, old_server)
+    };
+    let live_reply = |request: chat::find::Request| match request.query.as_str() {
+        "needle" => Some(earlier_match("earlier-needle")),
+        "second" => Some(earlier_match("earlier-second")),
+        _ => None,
+    };
+
+    // Case 1: Action::FindWhole(t1, ...) is in flight (waits == false) when Resume succeeds.
+    let (mut app, card, t1, source, old_server) = setup_saved();
+    drop(app.open_find(t1));
+    let old_find_task = app.find_typed(t1, "needle".into());
+    assert!(chat_runtime(&app, card).find_navigation.whole.has_asked());
+
+    drop(app.handle_chat_ui(Action::ResumeSaved(t1)));
+    let attempt = app
+        .chat_ui
+        .attempt(card)
+        .expect("resume starts while Find searches saved history");
+    assert_eq!(attempt.intent, chat::Intent::Start);
+    let t2 = attempt.target;
+    assert_ne!(t2, t1);
+
+    let live_snapshot = Snapshot {
+        ready: true,
+        session_id: source.launch.session_id.clone(),
+        has_earlier: true,
+        history: chat::HistoryExtent {
+            before: 1,
+            ..Default::default()
+        },
+        items: vec![presentation_text("window-0", "recent message")],
+        ..Default::default()
+    };
+    let (live_handle, live_server) = find_capable_handle(source, live_snapshot, live_reply);
+    let ready_task = app.handle_chat_ui(Action::Ready(
+        t2,
+        super::super::Ready(Arc::new(Mutex::new(Some(Ok(live_handle))))),
+    ));
+    assert_eq!(chat_runtime(&app, card).target, t2);
+    assert!(
+        chat_runtime(&app, card).find_navigation.whole.has_asked(),
+        "handle_chat_ready restarts whole-chat Find on the new handle"
+    );
+
+    // Deliver the stale Action::FindWhole(t1, ...) after retarget; it must be ignored.
+    let stale_find = take_find_whole(old_find_task);
+    assert!(matches!(stale_find, Action::FindWhole(target, ..) if target == t1));
+    drop(app.handle_chat_ui(stale_find));
+    assert!(chat_runtime(&app, card).find_navigation.whole.has_asked());
+
+    // The restarted Find on t2 settles with matches and clears `asked`.
+    let resumed_find = take_find_whole(ready_task);
+    assert!(matches!(resumed_find, Action::FindWhole(target, ..) if target == t2));
+    drop(app.handle_chat_ui(resumed_find));
+    drop(app.handle_chat_ui(Action::FindFrom(t2, None)));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.find_navigation.whole.has_asked());
+    assert!(runtime.find_navigation.whole.settled());
+    assert_eq!(runtime.find_navigation.whole.len(), 1);
+    assert_eq!(
+        runtime
+            .find_navigation
+            .whole
+            .current()
+            .map(|hit| hit.item.as_str()),
+        Some("earlier-needle")
+    );
+
+    // A subsequent Find query on t2 must also run cleanly.
+    let next_task = app.find_typed(t2, "second".into());
+    assert!(chat_runtime(&app, card).find_navigation.whole.has_asked());
+    let next_find = take_find_whole(next_task);
+    assert!(matches!(next_find, Action::FindWhole(target, ..) if target == t2));
+    drop(app.handle_chat_ui(next_find));
+    drop(app.handle_chat_ui(Action::FindFrom(t2, None)));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.find_navigation.whole.has_asked());
+    assert!(runtime.find_navigation.whole.settled());
+    assert_eq!(runtime.find_navigation.whole.len(), 1);
+    assert_eq!(
+        runtime
+            .find_navigation
+            .whole
+            .current()
+            .map(|hit| hit.item.as_str()),
+        Some("earlier-second")
+    );
+    drop(app);
+    old_server.join().unwrap();
+    live_server.join().unwrap();
+
+    // Case 2: A debounced Find draft waiting when Resume finishes flushes onto t2.
+    let (mut app, card, t1, source, old_server) = setup_saved();
+    drop(app.open_find(t1));
+    let _wait = app.handle_chat_ui(Action::FindInput(t1, "needle".into()));
+    assert_eq!(
+        chat_runtime(&app, card).find_navigation.draft.as_deref(),
+        Some("needle")
+    );
+    assert!(chat_runtime(&app, card).find_navigation.typing.is_some());
+
+    drop(app.handle_chat_ui(Action::ResumeSaved(t1)));
+    let t2 = app.chat_ui.attempt(card).unwrap().target;
+    let live_snapshot = Snapshot {
+        ready: true,
+        session_id: source.launch.session_id.clone(),
+        has_earlier: true,
+        history: chat::HistoryExtent {
+            before: 1,
+            ..Default::default()
+        },
+        items: vec![presentation_text("window-0", "recent message")],
+        ..Default::default()
+    };
+    let (live_handle, live_server) = find_capable_handle(source, live_snapshot, live_reply);
+    let ready_task = app.handle_chat_ui(Action::Ready(
+        t2,
+        super::super::Ready(Arc::new(Mutex::new(Some(Ok(live_handle))))),
+    ));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.find_navigation.draft, None);
+    assert_eq!(runtime.find.as_deref(), Some("needle"));
+    assert!(runtime.find_navigation.whole.has_asked());
+
+    let resumed_find = take_find_whole(ready_task);
+    assert!(matches!(resumed_find, Action::FindWhole(target, ..) if target == t2));
+    drop(app.handle_chat_ui(resumed_find));
+    drop(app.handle_chat_ui(Action::FindFrom(t2, None)));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.find_navigation.whole.has_asked());
+    assert!(runtime.find_navigation.whole.settled());
+    assert_eq!(runtime.find_navigation.whole.len(), 1);
+    assert_eq!(
+        runtime
+            .find_navigation
+            .whole
+            .current()
+            .map(|hit| hit.item.as_str()),
+        Some("earlier-needle")
+    );
+    drop(app);
+    old_server.join().unwrap();
+    live_server.join().unwrap();
 }

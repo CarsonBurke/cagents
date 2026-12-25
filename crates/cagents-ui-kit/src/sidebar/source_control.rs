@@ -333,6 +333,12 @@ impl SourceControlModel {
         self.files_built
     }
 
+    /// True when the snapshot that built this model skipped listing untracked
+    /// files (because `Untracked` was collapsed or overflowed).
+    pub fn untracked_omitted(&self) -> bool {
+        self.totals.untracked_omitted
+    }
+
     /// The expanded ignored folders whose listing failed, with the reason.
     pub fn ignored_directory_errors(&self) -> &BTreeMap<RepoPath, String> {
         &self.ignored_directory_errors
@@ -957,14 +963,21 @@ impl SourceControlModel {
                 .and_then(|group| group.rows().iter().find(|row| row.entry.path == *path))
         };
         find(area)?;
+        let conflict = find(ChangeArea::Conflict);
         let staged = find(ChangeArea::Staged);
         let unstaged = find(ChangeArea::Unstaged)
             .or_else(|| find(ChangeArea::Untracked))
-            .or_else(|| find(ChangeArea::Conflict));
+            .or(conflict);
+        let status = conflict.map(|row| {
+            let [x, y] = row.entry.conflict.map_or([b'U', b'U'], ConflictKind::code);
+            [x, y].map(char::from).into_iter().collect()
+        });
         let file = crate::repository_widget::RepositoryFile {
             path: path.as_path().to_owned(),
-            staged: staged.is_some(),
+            staged: staged.is_some() || conflict.is_some(),
             unstaged: unstaged.is_some(),
+            status,
+            conflicted: conflict.is_some(),
             staged_old_path: staged
                 .and_then(|row| crate::repository_widget::OldPath::from_changed_path(&row.entry)),
             unstaged_old_path: unstaged
@@ -996,7 +1009,9 @@ pub enum MutationOperation {
     MarkResolved,
     Unstage,
     Discard,
+    /// Undoing a discard, or the choice of a conflict's side.
     RestoreDiscarded,
+    ResolveConflict,
     Commit,
     Push,
     Fetch,
@@ -1017,6 +1032,7 @@ impl MutationOperation {
             Self::Unstage => "Unstaging",
             Self::Discard => "Discard",
             Self::RestoreDiscarded => "Undo",
+            Self::ResolveConflict => "Resolving the conflict",
             Self::Commit => "Commit",
             Self::Push => "Push",
             Self::Fetch => "Fetch",
@@ -1391,7 +1407,10 @@ impl MutationReport {
                     MutationOperation::Unstage => format!("Couldn't unstage changes{in_loc}."),
                     MutationOperation::Discard => format!("Couldn't discard changes{in_loc}."),
                     MutationOperation::RestoreDiscarded => {
-                        format!("Couldn't restore the discarded files{in_loc}.")
+                        format!("Couldn't put the files back{in_loc}.")
+                    }
+                    MutationOperation::ResolveConflict => {
+                        format!("Couldn't resolve the conflict{in_loc}.")
                     }
                     MutationOperation::Commit => format!("Couldn't commit{in_loc}."),
                     MutationOperation::Push => format!("Couldn't push{in_loc}."),
@@ -1444,7 +1463,9 @@ impl MutationReport {
                 applied,
                 failed_paths,
             } => {
-                if *applied > 0 {
+                if self.operation == MutationOperation::ResolveConflict {
+                    format!("Resolving the conflict{in_loc} didn't finish cleanly.")
+                } else if *applied > 0 {
                     if let Some(failed) = failed_paths {
                         let total = applied.saturating_add(*failed);
                         match self.operation {
@@ -1540,7 +1561,8 @@ impl MutationReport {
                 | MutationOperation::Pull
                 | MutationOperation::Stash
                 | MutationOperation::RestoreStash
-                | MutationOperation::DropStash => format!(
+                | MutationOperation::DropStash
+                | MutationOperation::ResolveConflict => format!(
                     "{}{in_loc} may or may not have finished. Checking what Git holds now.",
                     self.operation.noun()
                 ),
@@ -1557,7 +1579,7 @@ impl MutationReport {
                     "Discarding changes{in_loc} may or may not have finished. Checking what Git holds now."
                 ),
                 MutationOperation::RestoreDiscarded => format!(
-                    "Restoring the discarded files{in_loc} may or may not have finished. Checking what Git holds now."
+                    "Putting the files back{in_loc} may or may not have finished. Checking what Git holds now."
                 ),
                 MutationOperation::Abort(kind) => format!(
                     "Aborting the {}{in_loc} may or may not have finished. Checking what Git holds now.",
@@ -2225,5 +2247,70 @@ mod report_tests {
         );
         assert!(model.has_change_path(path.as_path(), ChangeArea::Staged));
         assert!(!model.has_change_path(path.as_path(), ChangeArea::Conflict));
+    }
+
+    #[test]
+    fn working_diff_target_preserves_conflict_status_and_flag() {
+        let worktree_id = WorktreeId::new();
+        let key = ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id,
+            canonical_path: PathBuf::from("/tmp/repo"),
+        };
+        let both_modified = RepoPath::parse("src/cfg.toml").unwrap();
+        let deleted_by_them = RepoPath::parse("src/gone.toml").unwrap();
+        let mut model = SourceControlModel::loading(key);
+        model.groups = vec![ChangeGroup::new(
+            worktree_id,
+            ChangeArea::Conflict,
+            vec![
+                ChangeRow::new(
+                    worktree_id,
+                    &ChangedPath {
+                        path: both_modified.clone(),
+                        old_path: None,
+                        area: ChangeArea::Conflict,
+                        kind: ChangeKind::Unmerged,
+                        conflict: Some(ConflictKind::BothModified),
+                        submodule: false,
+                        added_lines: None,
+                        removed_lines: None,
+                        index_oid: None,
+                        link: Some(false),
+                    },
+                ),
+                ChangeRow::new(
+                    worktree_id,
+                    &ChangedPath {
+                        path: deleted_by_them.clone(),
+                        old_path: None,
+                        area: ChangeArea::Conflict,
+                        kind: ChangeKind::Unmerged,
+                        conflict: Some(ConflictKind::DeletedByThem),
+                        submodule: false,
+                        added_lines: None,
+                        removed_lines: None,
+                        index_oid: None,
+                        link: Some(false),
+                    },
+                ),
+            ],
+        )];
+
+        let (file, basis) = model
+            .working_diff_target(&both_modified, ChangeArea::Conflict)
+            .expect("conflicted entry present");
+        assert_eq!(basis, DiffBasis::IndexToWorktree);
+        assert!(file.conflicted);
+        assert!(file.staged);
+        assert!(file.unstaged);
+        assert_eq!(file.status.as_deref(), Some("UU"));
+
+        let (ud_file, ud_basis) = model
+            .working_diff_target(&deleted_by_them, ChangeArea::Conflict)
+            .expect("UD entry present");
+        assert_eq!(ud_basis, DiffBasis::IndexToWorktree);
+        assert!(ud_file.conflicted);
+        assert_eq!(ud_file.status.as_deref(), Some("UD"));
     }
 }

@@ -151,6 +151,11 @@ impl Downloads {
         Some(self.0.remove(index))
     }
 
+    /// Whether a file would be lost with this program.
+    pub(super) fn hold_a_file(&self) -> bool {
+        self.0.iter().any(|download| !download.stage.forgettable())
+    }
+
     /// Drops every download row (cancelling any in-flight reservation via RAII
     /// and releasing reserved cache directories).
     pub(super) fn clear(&mut self) {
@@ -830,6 +835,8 @@ mod tests {
                 address: BrowserAddress::location(&page),
                 typing: None,
                 address_error: false,
+                unverified: false,
+                cut_off: false,
                 cursor: None,
                 load_state: None,
                 title: None,

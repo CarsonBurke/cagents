@@ -77,7 +77,7 @@ impl Device {
         ));
     }
 
-    fn read(&mut self, result: Result<GitHubRead, String>) {
+    fn read(&mut self, result: Result<GitHubRead, ReaderError>) {
         drop(self.app.device_github_read(self.project_id, result));
     }
 
@@ -99,7 +99,7 @@ impl Device {
     }
 }
 
-fn ready(pull_requests: Vec<crate::github::PullRequest>) -> Result<GitHubRead, String> {
+fn ready(pull_requests: Vec<crate::github::PullRequest>) -> Result<GitHubRead, ReaderError> {
     let linked = PathBuf::from("/srv/device-only/demo/.worktrees/reporting");
     Ok(GitHubRead {
         availability: GitHubAvailability::Ready {
@@ -175,10 +175,10 @@ fn an_older_device_says_to_update_it() {
     let mut device = Device::new();
     device.read(ready(vec![pull_request(7, "feat/reporting")]));
     drop(device.app.read_device_github(device.project_id, false));
-    device.read(Err(format!(
+    device.read(Err(ReaderError::Other(format!(
         "{}: unknown variant `GitHub`",
         cagents_source_control::UNREADABLE_REQUEST
-    )));
+    ))));
     let status = device.project().github_status.clone();
     assert!(
         status.contains("older cagents") && status.contains("Update"),
@@ -227,9 +227,9 @@ fn an_older_device_says_to_update_it() {
 #[test]
 fn a_device_read_failure_is_shown_as_github_unavailable() {
     let mut device = Device::new();
-    device.read(Err(
+    device.read(Err(ReaderError::Other(
         "gh: dial tcp 192.0.2.1:443: connect: connection refused".into(),
-    ));
+    )));
     let reason = "Could not connect to GitHub. Check your connection and try again.";
     assert_eq!(
         device.project().github_offer(),
@@ -299,7 +299,7 @@ impl Device {
 fn a_device_reload_asks_only_what_changed_whatever_github_said() {
     let mut device = Device::new();
     assert!(device.revalidated(), "not yet read");
-    device.read(Err("gh: connection refused".into()));
+    device.read(Err(ReaderError::Other("gh: connection refused".into())));
     device.load(2);
     assert!(device.revalidated(), "after a failure");
     device.read(Ok(GitHubRead {
@@ -389,10 +389,10 @@ fn a_device_read_of_a_closed_project_is_dropped() {
 #[test]
 fn an_older_device_is_asked_again_later_or_once_updated() {
     let older = || {
-        Err(format!(
+        Err(ReaderError::Other(format!(
             "{}: unknown variant `GitHub`",
             cagents_source_control::UNREADABLE_REQUEST
-        ))
+        )))
     };
     let mut device = Device::new();
     device.read(older());
@@ -708,6 +708,7 @@ fn a_device_window_creates_its_pull_request_on_the_device() {
 
     drop(device.app.update(Message::PullRequestCreated {
         dialog: Box::new(submitted),
+        submission: uuid::Uuid::new_v4(),
         generation,
         result: device_creation(Err("the connection closed".into()), Some("lab")),
     }));
@@ -949,10 +950,10 @@ fn device_github_rate_limit_preserves_pending_number_and_outdated_sets_unavailab
         outdated_card,
         CardRuntime::PullRequests(Box::new(outdated_pane)),
     );
-    outdated_device.read(Err(format!(
+    outdated_device.read(Err(ReaderError::Other(format!(
         "{}: unknown variant `GitHub`",
         cagents_source_control::UNREADABLE_REQUEST
-    )));
+    ))));
     assert!(
         outdated_device
             .app
@@ -1137,5 +1138,325 @@ fn device_reconnect_and_computer_wake_catch_up_pull_request_panes_respecting_rat
     assert!(
         !vis.review.browser_is_refreshing(),
         "visible PR pane must not refresh during an active rate limit"
+    );
+}
+
+fn pull_request_on_host(host: &str, number: u64, branch: &str) -> crate::github::PullRequest {
+    let mut pr = pull_request(number, branch);
+    pr.url = Url::parse(&format!("https://{host}/o/r/pull/{number}")).unwrap();
+    pr
+}
+
+fn ready_on_host(
+    host: &str,
+    pull_requests: Vec<crate::github::PullRequest>,
+) -> Result<GitHubRead, ReaderError> {
+    let repo_key = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+    let linked = PathBuf::from("/srv/device-only/demo/.worktrees/reporting");
+    Ok(GitHubRead {
+        availability: GitHubAvailability::Ready {
+            repository_key: repo_key.clone(),
+            pull_requests: pull_requests
+                .into_iter()
+                .map(|pr| {
+                    let checks = pr.check_summaries();
+                    (pr, checks)
+                })
+                .collect(),
+            read: None,
+        },
+        head_repositories: vec![
+            ("/srv/device-only/demo".into(), repo_key.clone()),
+            (linked, repo_key),
+        ],
+    })
+}
+
+#[test]
+fn device_transport_loss_does_not_blame_gh_auth_preserves_badges_and_self_heals_on_reconnect() {
+    use crate::{
+        control::ControlError,
+        terminal_ipc::{FrameError, ProtocolErrorCode},
+    };
+
+    let expected_loss =
+        "Lost the connection while reading GitHub. Check your connection and try again.";
+    let host = "device-transport-loss-self-heal-test.invalid";
+
+    // 1. Initial read interrupted by a typed IPC/SSH disconnect reports a
+    // connection loss without blaming `gh auth status` or leaking raw IPC
+    // framing jargon, and self-heals when the remote daemon returns.
+    let mut device = Device::new();
+    assert!(device.reading());
+    drop(device.app.update(Message::DeviceGitHubRead {
+        project_id: device.project_id,
+        result: Err(ReaderError::from_control(ControlError::Frame(
+            FrameError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "Connection reset by peer",
+            )),
+        ))),
+    }));
+    assert!(!device.reading());
+    assert_eq!(device.project().github_status, expected_loss);
+    assert_eq!(
+        device.project().github_offer(),
+        GitHubOffer::Refused(expected_loss)
+    );
+    assert!(!device.project().github_status.contains("gh auth status"));
+    assert!(!device.project().github_status.contains("IPC frame"));
+
+    drop(device.app.open_device_github(device.project_id));
+    let shown = device
+        .app
+        .status
+        .as_ref()
+        .map(|notice| notice.message.clone())
+        .unwrap_or_default();
+    assert_eq!(shown, expected_loss);
+    assert!(!shown.contains("gh auth status"), "{shown}");
+    assert!(!shown.contains("IPC frame"), "{shown}");
+
+    drop(device.app.device_daemon_returned_pull_requests());
+    assert!(
+        device.reading(),
+        "daemon reconnect must re-trigger read_device_github for failed projects"
+    );
+    assert!(device.revalidated());
+
+    drop(device.app.update(Message::DeviceGitHubRead {
+        project_id: device.project_id,
+        result: ready_on_host(host, vec![pull_request_on_host(host, 7, "feat/reporting")]),
+    }));
+    assert!(!device.reading());
+    assert!(device.project().github_ready);
+    assert!(device.project().lists_pull_requests());
+    assert_eq!(device.badge(&device.linked.clone()), Some(7));
+
+    // A healthy project with no interrupted read does not re-read on reconnect.
+    drop(device.app.device_daemon_returned_pull_requests());
+    assert!(!device.reading());
+
+    // 2. A brief disconnect during a refresh of an already-Ready project keeps
+    // existing PR badges and ready state instead of wiping them or blaming
+    // `gh auth status` — even when the daemon error wording is completely
+    // reworded — and still re-reads once the remote daemon returns.
+    drop(device.app.read_device_github(device.project_id, true));
+    assert!(device.reading());
+    drop(device.app.update(Message::DeviceGitHubRead {
+        project_id: device.project_id,
+        result: Err(ReaderError::from_control(ControlError::Remote {
+            code: ProtocolErrorCode::DaemonShutdownCommitted,
+            message: "completely reworded daemon restart wording".into(),
+            retryable: true,
+        })),
+    }));
+    assert!(!device.reading());
+    assert!(device.project().github_ready);
+    assert!(device.project().lists_pull_requests());
+    assert_eq!(device.project().display_pull_requests().len(), 1);
+    assert_eq!(device.badge(&device.linked.clone()), Some(7));
+    assert!(!device.project().github_status.contains("gh auth status"));
+    assert!(!device.project().github_status.contains("IPC frame"));
+
+    drop(device.app.device_daemon_returned_pull_requests());
+    assert!(
+        device.reading(),
+        "daemon reconnect must re-read projects whose refresh lost the device connection"
+    );
+    assert!(device.revalidated());
+
+    drop(device.app.update(Message::DeviceGitHubRead {
+        project_id: device.project_id,
+        result: ready_on_host(host, vec![pull_request_on_host(host, 8, "feat/reporting")]),
+    }));
+    assert!(!device.reading());
+    assert_eq!(device.badge(&device.linked.clone()), Some(8));
+    drop(device.app.device_daemon_returned_pull_requests());
+    assert!(!device.reading());
+
+    // 3. A non-connection GitHub CLI or remote error (even if its text happens
+    // to contain phrasing like "lost the connection to ") surfaces as an error
+    // and is not retried when the remote daemon reconnects.
+    for message in [
+        "gh: Bad credentials (HTTP 401)",
+        "lost the connection to upstream",
+    ] {
+        let mut failed = Device::new();
+        drop(failed.app.update(Message::DeviceGitHubRead {
+            project_id: failed.project_id,
+            result: Err(ReaderError::from_control(ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message: message.into(),
+                retryable: false,
+            })),
+        }));
+        assert!(!failed.reading(), "{message}");
+        assert!(
+            failed.project().github_status.contains("gh auth status"),
+            "{message}"
+        );
+        drop(failed.app.device_daemon_returned_pull_requests());
+        assert!(
+            !failed.reading(),
+            "non-connection error must not be retried on daemon reconnect: {message}"
+        );
+    }
+
+    // 4. Reconnect re-read still respects an active GitHub rate limit on the
+    // device scope.
+    let rate_host = "device-disconnect-rate-limit-test.invalid";
+    let scope = Cagents::device_polling_scope();
+    let mut limited = Device::new();
+    limited.read(ready_on_host(rate_host, Vec::new()));
+    drop(limited.app.read_device_github(limited.project_id, true));
+    drop(limited.app.update(Message::DeviceGitHubRead {
+        project_id: limited.project_id,
+        result: Err(ReaderError::from_control(ControlError::ReplyTimeout {
+            timeout: Duration::from_secs(30),
+            error: FrameError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            )),
+        })),
+    }));
+    let reset = crate::github::polling::now() + 600;
+    crate::github::polling::with_scope(&scope, || {
+        crate::github::polling::pause(
+            rate_host,
+            crate::github::polling::RateLimit::primary("graphql", reset),
+        );
+    });
+    drop(limited.app.device_daemon_returned_pull_requests());
+    assert!(
+        !limited.reading(),
+        "reconnect re-read must not bypass an active GitHub rate limit"
+    );
+}
+
+#[test]
+fn device_reconnect_while_read_is_in_flight_defers_one_conditional_reread() {
+    use crate::{
+        control::ControlError,
+        terminal_ipc::{FrameError, ProtocolErrorCode},
+    };
+
+    // 1. Already-Ready project with a pre-reconnect refresh still hanging on a
+    // dead stream when the remote daemon returns: once the stale transport
+    // error lands, it keeps existing badges and immediately triggers one
+    // conditional reconnect re-read (without looping on a second failure).
+    let host = "device-inflight-reconnect-test.invalid";
+    let mut device = Device::new();
+    device.read(ready_on_host(
+        host,
+        vec![pull_request_on_host(host, 7, "feat/reporting")],
+    ));
+    drop(device.app.read_device_github(device.project_id, true));
+    assert!(device.reading());
+
+    drop(device.app.device_daemon_returned_pull_requests());
+    drop(device.app.update(Message::DeviceGitHubRead {
+        project_id: device.project_id,
+        result: Err(ReaderError::from_control(ControlError::ReplyTimeout {
+            timeout: Duration::from_secs(30),
+            error: FrameError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            )),
+        })),
+    }));
+    assert!(device.project().github_ready);
+    assert_eq!(device.badge(&device.linked.clone()), Some(7));
+    assert!(
+        device.reading(),
+        "deferred reconnect re-read must start once the hanging read settles"
+    );
+    assert!(device.revalidated());
+
+    // Bounded to one deferred retry: a second failure without another reconnect
+    // does not spin.
+    drop(device.app.update(Message::DeviceGitHubRead {
+        project_id: device.project_id,
+        result: Err(ReaderError::from_control(ControlError::Connect(
+            std::io::Error::other("device connection is closed"),
+        ))),
+    }));
+    assert!(!device.reading());
+
+    // A subsequent reconnect recovers cleanly.
+    drop(device.app.device_daemon_returned_pull_requests());
+    assert!(device.reading());
+    assert!(device.revalidated());
+    drop(device.app.update(Message::DeviceGitHubRead {
+        project_id: device.project_id,
+        result: ready_on_host(host, vec![pull_request_on_host(host, 8, "feat/reporting")]),
+    }));
+    assert!(!device.reading());
+    assert_eq!(device.badge(&device.linked.clone()), Some(8));
+
+    // 2. Initial read still in flight when daemon returns triggers one
+    // conditional re-read once its transport failure lands, while an explicit
+    // uncached refresh (`again`) still takes precedence over conditional catch-up.
+    let initial_host = "device-inflight-initial-reconnect-test.invalid";
+    let mut initial = Device::new();
+    assert!(initial.reading());
+    drop(initial.app.device_daemon_returned_pull_requests());
+    drop(initial.app.update(Message::DeviceGitHubRead {
+        project_id: initial.project_id,
+        result: Err(ReaderError::from_control(ControlError::Remote {
+            code: ProtocolErrorCode::StartupRecoveryHeld,
+            message: "completely reworded startup recovery wording".into(),
+            retryable: false,
+        })),
+    }));
+    assert!(!initial.project().github_status.contains("gh auth status"));
+    assert!(initial.reading());
+    assert!(initial.revalidated());
+
+    drop(initial.app.read_device_github(initial.project_id, false));
+    drop(initial.app.device_daemon_returned_pull_requests());
+    drop(initial.app.update(Message::DeviceGitHubRead {
+        project_id: initial.project_id,
+        result: ready_on_host(
+            initial_host,
+            vec![pull_request_on_host(initial_host, 9, "feat/reporting")],
+        ),
+    }));
+    assert!(initial.reading());
+    assert!(
+        !initial.revalidated(),
+        "explicit uncached refresh must take precedence over conditional reconnect re-read"
+    );
+    drop(initial.app.update(Message::DeviceGitHubRead {
+        project_id: initial.project_id,
+        result: ready_on_host(
+            initial_host,
+            vec![pull_request_on_host(initial_host, 9, "feat/reporting")],
+        ),
+    }));
+    assert!(!initial.reading());
+    assert_eq!(initial.badge(&initial.linked.clone()), Some(9));
+
+    // 3. Deferred in-flight reconnect re-read still respects an active rate limit.
+    let rate_host = "device-inflight-rate-limit-test.invalid";
+    let scope = Cagents::device_polling_scope();
+    let mut limited = Device::new();
+    limited.read(ready_on_host(rate_host, Vec::new()));
+    drop(limited.app.read_device_github(limited.project_id, true));
+    drop(limited.app.device_daemon_returned_pull_requests());
+    let reset = crate::github::polling::now() + 600;
+    crate::github::polling::with_scope(&scope, || {
+        crate::github::polling::pause(
+            rate_host,
+            crate::github::polling::RateLimit::primary("graphql", reset),
+        );
+    });
+    drop(limited.app.update(Message::DeviceGitHubRead {
+        project_id: limited.project_id,
+        result: Err(ReaderError::from_control(ControlError::ConnectionClosed)),
+    }));
+    assert!(
+        !limited.reading(),
+        "deferred reconnect re-read must respect an active GitHub rate limit"
     );
 }

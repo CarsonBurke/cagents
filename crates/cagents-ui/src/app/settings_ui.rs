@@ -16,11 +16,16 @@ pub(super) struct State {
     pub(super) pending: HashMap<SettingsField, (u64, String)>,
     pub(super) generation: u64,
     pub(super) invalid: HashMap<SettingsField, String>,
+    pub(super) font_picker: cagents_ui_settings::FontPicker,
     pub(super) save_error: Option<String>,
     /// Resetting settings discards every customization at once, so it
     /// confirms first like every other destructive action in the shell.
     pub(super) reset_confirm: bool,
     pub(super) reset_keyboard_nav: Option<bool>,
+    /// The trusted projects of the device this window works with. `None` when
+    /// it works with this computer, whose settings hold them.
+    pub(super) device_trust: Option<device_project_trust::State>,
+    pub(super) project_trust: chat_ui::TrustAnswers,
 }
 
 impl State {
@@ -35,9 +40,12 @@ impl State {
             pending: HashMap::new(),
             generation: 0,
             invalid: HashMap::new(),
+            font_picker: cagents_ui_settings::FontPicker::default(),
             save_error: None,
             reset_confirm: false,
             reset_keyboard_nav: None,
+            device_trust: None,
+            project_trust: Default::default(),
         }
     }
 
@@ -752,6 +760,7 @@ impl Cagents {
             cagents_ui_settings::SettingsContext {
                 feedback: self.settings_ui.feedback.as_ref(),
                 invalid: &self.settings_ui.invalid,
+                font_picker: &self.settings_ui.font_picker,
                 pressed_key: self.palette.pressed_key_filter(),
                 active_layout: self.keyboard_layout.as_deref(),
                 conflict_layout: self.settings_ui.shortcut_conflict_layout,
@@ -762,7 +771,8 @@ impl Cagents {
                     .into_iter()
                     .map(|provider| (provider, self.account_ui.provider_settings_status(provider)))
                     .collect(),
-                project_trust: self.project_trust_answers(),
+                project_trust: self.project_trust(),
+                trust_unreadable: self.trust_unreadable(),
                 updates: self.update_summary(),
                 browser_frames,
                 testing_notification: self.notification_ui.testing,
@@ -783,9 +793,11 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::SelectConflictLayout(layout) => Message::SelectConflictLayout(layout),
         Action::SettingsChanged { field, value } => Message::SettingsChanged { field, value },
         Action::TrustProject { project, trusted } => Message::TrustProject { project, trusted },
+        Action::ReadDeviceTrust => Message::DeviceProjectTrust(device_project_trust::Action::Retry),
         Action::SettingsDraftChanged { field, value } => {
             Message::SettingsDraftChanged { field, value }
         }
+        Action::FontPicker(action) => Message::SettingsFontPicker(action),
         Action::ResetSettings => Message::ResetSettings,
         Action::SetDefaultAccount(id) => Message::AccountUi(account_ui::Action::SetDefault(id)),
         Action::SetAutomaticAccount(provider) => {
@@ -799,6 +811,8 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::CopyInstallerCommand => Message::UpdateUi(update_ui::Action::CopyInstallerCommand),
         Action::ReviewUpdate => Message::UpdateUi(update_ui::Action::Apply),
         Action::CheckForUpdates => Message::UpdateUi(update_ui::Action::CheckNow),
+        Action::UpdateTo(version) => Message::UpdateUi(update_ui::Action::UpdateTo(version)),
+        Action::GoBack(version) => Message::UpdateUi(update_ui::Action::GoBack(version)),
         Action::OpenUpdateLog => Message::UpdateUi(update_ui::Action::OpenUpdateLog),
         #[cfg(target_os = "linux")]
         Action::ImportBrowserLogins => Message::BrowserImport(browser_import_ui::Action::Open),

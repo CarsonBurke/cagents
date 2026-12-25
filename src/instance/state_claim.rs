@@ -413,6 +413,27 @@ pub fn claim_store_maintenance(lock: &Path) -> io::Result<StateClaim> {
     claim_daemon_state_in(&claims_directory()?, lock, None, Claimant::Maintenance)
 }
 
+/// Keep every daemon off this instance's state, wherever it runs, while an
+/// interrupted update's checkpoint is set aside. The caller holds the runtime
+/// lease `lock`. Refused while a daemon serves the state, while an updater or
+/// maintenance holds the lease the claim records, and when the claim can't be
+/// read. One that a crash or a reboot left behind is free.
+///
+/// The claim keeps its record, which tells whose boot saved the checkpoint and,
+/// on Darwin, names the only daemon an update's successor may replace.
+pub(crate) fn hold_daemon_state(lock: &Path) -> io::Result<OwnedLock> {
+    let claims = claims_directory()?;
+    prepare_claim_directory(&claims, Claimant::Maintenance)?;
+    acquire_with(
+        &claims.join(DAEMON_CLAIM),
+        &daemon_record(lock, None)?,
+        Claimant::Maintenance,
+        DAEMON_PATIENCE,
+        true,
+        |_, _, _| Ok(()),
+    )
+}
+
 pub(crate) fn claim_daemon_state_in(
     claims: &Path,
     lock: &Path,

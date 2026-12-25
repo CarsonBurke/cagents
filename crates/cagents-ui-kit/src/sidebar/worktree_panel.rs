@@ -2,7 +2,9 @@ use super::{
     context_menus::{ChangeEntry, ChangeKey, change_context_controls, file_commands},
     *,
 };
-use crate::interaction::{Passing, RowKind, RowMark, focus_row, passing_control};
+use crate::interaction::{
+    Passing, RowKind, RowMark, focus_row, mark_hash, marked_control, passing_control,
+};
 
 /// The selected worktree's Git surface, independent of the focused card kind.
 ///
@@ -221,8 +223,9 @@ impl WorktreePanel {
         }
     }
 
-    pub(super) fn description(self) -> &'static str {
+    pub(super) fn description(self, folder: bool) -> &'static str {
         match self {
+            Self::Files if folder => "Files in this folder",
             Self::Files => "Files in this worktree",
             Self::Changes => "Uncommitted changes in this worktree",
             Self::PullRequests => "Pull requests for this repository",
@@ -386,13 +389,13 @@ fn unbound_placeholder<'a>(
             design::heading(match (loading, folder) {
                 (true, true) => "Loading folder",
                 (true, false) => "Loading worktree",
-                (false, _) => "No worktree selected",
+                (false, _) => "No project selected",
             })
             .into(),
             design::caption(match (loading, folder) {
                 (true, true) => "Reading its files.",
                 (true, false) => "Reading files, working-tree changes, and branch history.",
-                (false, _) => "Choose a worktree in Projects, or open a repository.",
+                (false, _) => "Choose a folder or worktree in Projects, or open a folder.",
             })
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
@@ -457,6 +460,20 @@ pub(super) fn source_control_header_parts<'a>(
         view,
         dense,
         PanelScope::Standalone,
+    )
+}
+
+/// Glyph and label for the files-list filter toggle. Uses [`Icon::Filter`]
+/// so it stays distinct from the full-text search tab's [`Icon::Search`] on
+/// the same toolbar row.
+pub(super) const fn files_filter_toggle_look(open: bool) -> (Icon, &'static str) {
+    (
+        Icon::Filter,
+        if open {
+            "Hide file filter"
+        } else {
+            "Filter files"
+        },
     )
 }
 
@@ -532,26 +549,20 @@ fn source_control_header_parts_scoped<'a>(
         });
     match view {
         PanelView::Files => {
+            let (icon, label) = files_filter_toggle_look(state.files_filter_open);
             controls.push(
-                scale(crate::ui_controls::icon_button(
-                    Icon::Search,
-                    if state.files_filter_open {
-                        "Hide file filter"
-                    } else {
-                        "Filter files"
-                    },
-                ))
-                .selected(state.files_filter_open)
-                .on_press_maybe(gated(
-                    SidebarAction::ToggleFilesFilter { key: key.clone() },
-                    modal_open,
-                ))
-                .id(scope.id(
-                    &chrome.files_filter_id,
-                    "panel.files.filter",
-                    key.worktree_id,
-                ))
-                .into(),
+                scale(crate::ui_controls::icon_button(icon, label))
+                    .selected(state.files_filter_open)
+                    .on_press_maybe(gated(
+                        SidebarAction::ToggleFilesFilter { key: key.clone() },
+                        modal_open,
+                    ))
+                    .id(scope.id(
+                        &chrome.files_filter_id,
+                        "panel.files.filter",
+                        key.worktree_id,
+                    ))
+                    .into(),
             );
         }
         // File browsing is always a tree, so only a list of changed files
@@ -763,16 +774,22 @@ fn discard_undo_offer<'a>(
     scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let key = &source.key;
+    let (done, undoes) = if undo.conflict {
+        ("Resolved", "Undo resolving the conflict")
+    } else {
+        ("Discarded", "Undo discard")
+    };
     let said = match undo.paths.as_slice() {
+        [] if undo.conflict => "A file in conflict was replaced.".to_owned(),
         [] => "Some files were discarded.".to_owned(),
         [path] => format!(
-            "Discarded {}.",
+            "{done} {}.",
             path.as_path()
                 .file_name()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy()
         ),
-        paths => format!("Discarded {} files.", paths.len()),
+        paths => format!("{done} {} files.", paths.len()),
     };
     // Each offer has controls of its own, though they share their IDs, so the
     // keyboard doesn't go on to the offer behind this one.
@@ -785,7 +802,7 @@ fn discard_undo_offer<'a>(
         passing_control(
             crate::ui_controls::button::secondary("Undo")
                 .compact()
-                .name("Undo discard")
+                .name(undoes)
                 .id(discard_undo_id(scope, key))
                 .focus_stop(!modal_open)
                 .on_press_maybe(
@@ -880,14 +897,7 @@ fn running_mutation<'a>(
                         SidebarAction::CancelMutation { key: key.clone() },
                         modal_open || cancelling,
                     ));
-                passing_control(
-                    cancel,
-                    Passing {
-                        about: mark_hash(key),
-                        scope: mark_hash(key),
-                        wanted: Vec::new(),
-                    },
-                )
+                passing_to_rows(key, cancel)
             }))
             .into(),
     )
@@ -917,6 +927,8 @@ fn mutation_problem<'a>(
     if !problem.cause.is_empty() {
         column = column.push(
             widget::selectable_text(&*problem.cause)
+                // With more output than this, Copy takes all of it.
+                .focus_stop(problem.output.is_none())
                 .size(design::TEXT_CAPTION)
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(Length::Fill),
@@ -1559,7 +1571,7 @@ fn panel_navigation<'a>(
                 .into_iter()
                 .map(|panel| crate::ui_controls::ViewTab {
                     label: Cow::Borrowed(panel.label(narrow)),
-                    description: Cow::Borrowed(panel.description()),
+                    description: Cow::Borrowed(panel.description(source.folder)),
                     count: match panel {
                         WorktreePanel::Changes => {
                             source.change_count_label.as_deref().map(|count| {
@@ -1655,8 +1667,8 @@ struct SectionHeader {
     title: &'static str,
     /// Drawn as a badge after the title.
     count: Option<RowCount>,
-    /// The accessible name and the tooltip. Both name the action rather than
-    /// the section, because the row is a control.
+    /// The tooltip, which names what a press does. The accessible name is the
+    /// title: the row says whether the section is open itself.
     action_name: String,
     /// `None` while a dialog is on screen; see [`gated`].
     toggle: Option<SidebarAction>,
@@ -1731,13 +1743,18 @@ fn panel_section<'a>(
     )
     .class(sidebar_button_style(false))
     .id(id)
-    .name(parts.action_name.clone())
+    .name(parts.title)
     .padding([0.0, space::XS])
     .height(Length::Fixed(PANEL_ROW_HEIGHT))
     .width(Length::Fill)
     .on_press_maybe(parts.toggle);
     let header = RowInteraction::listed(
-        crate::interaction::keyboard_list_row(crate::interaction::tooltip(row, parts.action_name)),
+        // Its name and whether it is open say what the tip does.
+        crate::interaction::keyboard_list_row(crate::interaction::tooltip_described(
+            crate::interaction::expanded(row, expanded),
+            parts.action_name,
+            "",
+        )),
         change_row_mark(key, section, RowKind::Heading, ()),
         None,
     );
@@ -1792,15 +1809,15 @@ fn files_section_parts<'a>(
             key: filter_key.clone(),
             query,
         });
-        if !state.files_query().is_empty() {
-            filter = filter.trailing_icon(crate::ui_controls::field::clear(
-                SidebarAction::FilesQueryChanged {
-                    key: key.clone(),
-                    query: String::new(),
-                },
-            ));
-        }
     }
+    let filter = crate::ui_controls::field::clearable(
+        filter,
+        state.files_query(),
+        (!modal_open).then(|| SidebarAction::FilesQueryChanged {
+            key: key.clone(),
+            query: String::new(),
+        }),
+    );
     let folded = fold(state.files_query().trim());
     // File browsing is always a tree: the flat list exists only for
     // diff/change review. A text filter still flattens to matching files.
@@ -1930,7 +1947,13 @@ fn files_section_parts<'a>(
             Some(action),
             selected,
             modal_open,
+            None,
         );
+        let row_button = if row.directory {
+            crate::interaction::expanded(row_button, expanded)
+        } else {
+            row_button
+        };
         let identity = if menus.file_management {
             file_row_target(key.worktree_id, row.path.clone(), row_button)
         } else {
@@ -1970,7 +1993,7 @@ fn files_section_parts<'a>(
         })),
     ]);
     FilesParts {
-        filter: state.files_filter_open.then(|| filter.into()),
+        filter: state.files_filter_open.then_some(filter),
         notice: notice.map(|notice| {
             design::caption(notice)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
@@ -2493,6 +2516,7 @@ fn operation_banner<'a>(
     source: &'a SourceControlModel,
     operation: &'a InProgressOperation,
     modal_open: bool,
+    scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let key = &source.key;
     // A rebase of a detached HEAD has no branch to name.
@@ -2501,13 +2525,10 @@ fn operation_banner<'a>(
         .as_deref()
         .filter(|subject| *subject != "detached HEAD");
     let mut title = match (operation.kind, subject) {
-        (OperationKind::Merge, _) => "Merge in progress".to_owned(),
         (OperationKind::Rebase, Some(subject)) => format!("Rebasing {subject}"),
-        (OperationKind::Rebase, None) => "Rebase in progress".to_owned(),
         (OperationKind::CherryPick, Some(subject)) => format!("Cherry-picking “{subject}”"),
-        (OperationKind::CherryPick, None) => "Cherry-pick in progress".to_owned(),
         (OperationKind::Revert, Some(subject)) => format!("Reverting “{subject}”"),
-        (OperationKind::Revert, None) => "Revert in progress".to_owned(),
+        (kind, _) => kind.in_progress().to_owned(),
     };
     if let Some((step, steps)) = operation.progress {
         title.push_str(&format!(" · step {step} of {steps}"));
@@ -2540,8 +2561,10 @@ fn operation_banner<'a>(
         format!("Continue to apply the rest of the {noun}.")
     };
     let gate = modal_open || source.busy();
+    let id = |kind| scope.entity(kind, key.worktree_id);
     let abort = crate::ui_controls::button::secondary("Abort")
         .name(format!("Abort the {noun}"))
+        .id(id("panel.operation.abort"))
         .on_press_maybe(gated(
             SidebarAction::RequestAbortOperation {
                 key: key.clone(),
@@ -2553,10 +2576,11 @@ fn operation_banner<'a>(
         .spacing(space::S)
         .align_y(Alignment::Center)
         .push(widget::Space::new().width(Length::Fill))
-        .push(abort);
+        .push(passing_step(key, "abort", abort));
     if skips {
         let skip = crate::ui_controls::button::secondary("Skip")
             .name(format!("Skip this {noun} step"))
+            .id(id("panel.operation.skip"))
             .on_press_maybe(gated(
                 SidebarAction::SkipOperation {
                     key: key.clone(),
@@ -2564,20 +2588,20 @@ fn operation_banner<'a>(
                 },
                 gate,
             ));
-        actions = actions.push(skip);
+        actions = actions.push(passing_step(key, "skip", skip));
     }
     if continues {
-        actions = actions.push(
-            crate::ui_controls::button::primary("Continue")
-                .name(format!("Continue the {noun}"))
-                .on_press_maybe(gated(
-                    SidebarAction::ContinueOperation {
-                        key: key.clone(),
-                        kind: operation.kind,
-                    },
-                    gate || conflicts > 0,
-                )),
-        );
+        let proceed = crate::ui_controls::button::primary("Continue")
+            .name(format!("Continue the {noun}"))
+            .id(id("panel.operation.continue"))
+            .on_press_maybe(gated(
+                SidebarAction::ContinueOperation {
+                    key: key.clone(),
+                    kind: operation.kind,
+                },
+                gate || conflicts > 0,
+            ));
+        actions = actions.push(passing_step(key, "continue", proceed));
     }
     widget::container(
         widget::column::with_children(vec![
@@ -2627,7 +2651,7 @@ fn changes_section<'a>(
         .spacing(space::XS)
         // A slot, so the banner coming and going moves no row's state.
         .push(slot(source.operation.as_ref().map(|operation| {
-            operation_banner(source, operation, modal_open)
+            operation_banner(source, operation, modal_open, scope)
         })));
     if source.groups().iter().all(ChangeGroup::is_empty) {
         column = column.push(design::caption(
@@ -2763,10 +2787,17 @@ fn stashes_view<'a>(
     let (ours, others): (Vec<_>, Vec<_>) = stashes
         .iter()
         .partition(|stash| here.is_some() && stash.branch.as_deref() == here);
-    let rows = ours
+    let listed: Vec<_> = ours.into_iter().chain(others).collect();
+    let marks: Vec<_> = listed
+        .iter()
+        .map(|stash| stash_mark(&source.key, stash))
+        .collect();
+    let rows = listed
         .into_iter()
-        .chain(others)
-        .map(|stash| -> Element<'a, SidebarAction> {
+        .enumerate()
+        .map(|(at, stash)| -> Element<'a, SidebarAction> {
+            let command =
+                |control, button| passing_to_stashes(&source.key, &marks, at, control, button);
             let when = jiff::Timestamp::from_second(stash.unix_seconds)
                 .map(|at| calendar.recent(at).text)
                 .unwrap_or_default();
@@ -2786,29 +2817,35 @@ fn stashes_view<'a>(
                 ])
                 .width(Length::Fill)
                 .into(),
-                panel_icon_action(
-                    Icon::Undo,
-                    format!("Restore {}", stash.message),
-                    gated(
-                        SidebarAction::RestoreStash {
-                            key: source.key.clone(),
-                            stash: stash.oid.clone(),
-                        },
-                        modal_open || !source.can_stash(),
+                command(
+                    STASH_RESTORE,
+                    panel_icon_action(
+                        Icon::Undo,
+                        format!("Restore {}", stash.message),
+                        gated(
+                            SidebarAction::RestoreStash {
+                                key: source.key.clone(),
+                                stash: stash.oid.clone(),
+                            },
+                            modal_open || !source.can_stash(),
+                        ),
+                        scope.entity("panel.stash.restore", &suffix),
                     ),
-                    scope.entity("panel.stash.restore", &suffix),
                 ),
-                panel_icon_action(
-                    Icon::Delete,
-                    format!("Delete {}…", stash.message),
-                    gated(
-                        SidebarAction::RequestDropStash {
-                            key: source.key.clone(),
-                            stash: stash.clone(),
-                        },
-                        modal_open || source.busy(),
+                command(
+                    STASH_DELETE,
+                    panel_icon_action(
+                        Icon::Delete,
+                        format!("Delete {}…", stash.message),
+                        gated(
+                            SidebarAction::RequestDropStash {
+                                key: source.key.clone(),
+                                stash: stash.clone(),
+                            },
+                            modal_open || source.busy(),
+                        ),
+                        scope.entity("panel.stash.delete", &suffix),
                     ),
-                    scope.entity("panel.stash.delete", &suffix),
                 ),
             ])
             .spacing(space::XS)
@@ -2894,11 +2931,7 @@ fn branch_changes_section<'a>(
                 directory: true,
                 element: RowInteraction::listed(
                     panel_folder_row(
-                        format!(
-                            "{} folder {}",
-                            if folded { "Expand" } else { "Collapse" },
-                            file.innermost.display()
-                        ),
+                        format!("Folder {}", file.innermost.display()),
                         file.depth,
                         widget::row::with_children(vec![
                             crate::file_icon::folder(!folded).into(),
@@ -2914,7 +2947,9 @@ fn branch_changes_section<'a>(
                             path: file.path.clone(),
                             innermost: file.innermost.clone(),
                         },
+                        !folded,
                         modal_open,
+                        file.innermost.display(),
                     ),
                     review_row_mark(
                         &source.key,
@@ -2975,6 +3010,7 @@ fn branch_changes_section<'a>(
                     && head == &branch.head && merge_base == &branch.merge_base
             ),
             modal_open,
+            Some(Cow::Borrowed(&*row.label)),
         );
         rows.push(crate::sticky_tree::Row {
             depth: file.depth,
@@ -3027,11 +3063,7 @@ fn change_group_view<'a>(
                 directory: true,
                 element: RowInteraction::listed(
                     panel_folder_row(
-                        format!(
-                            "{} folder {}",
-                            if folded { "Expand" } else { "Collapse" },
-                            file.innermost.display()
-                        ),
+                        format!("Folder {}", file.innermost.display()),
                         file.depth,
                         widget::row::with_children(vec![
                             crate::file_icon::folder(!folded).into(),
@@ -3047,7 +3079,9 @@ fn change_group_view<'a>(
                             path: file.path.clone(),
                             innermost: file.innermost.clone(),
                         },
+                        !folded,
                         modal_open,
+                        file.innermost.display(),
                     ),
                     change_row_mark(
                         &source.key,
@@ -3194,6 +3228,7 @@ fn change_row_view<'a>(
         }),
         selected,
         modal_open,
+        Some(Cow::Borrowed(&*chrome.label)),
     );
     let identity = if modal_open {
         identity
@@ -3447,9 +3482,90 @@ fn restored_rows(key: &ActiveWorktreeKey, path: &RepoPath) -> Vec<RowMark> {
     rows
 }
 
-fn mark_hash(value: impl std::hash::Hash) -> u64 {
-    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
+/// Marks one of the panel's controls that goes away once it has been used,
+/// such as the commit box after the last commit, so that the keyboard goes on
+/// to the rows, or to what stands in for them.
+fn passing_to_rows<'a>(
+    key: &ActiveWorktreeKey,
+    control: impl Into<Element<'a, SidebarAction>>,
+) -> Element<'a, SidebarAction> {
+    passing_control(
+        control,
+        Passing {
+            about: mark_hash(key),
+            scope: mark_hash(key),
+            wanted: Vec::new(),
+        },
+    )
+}
+
+/// [`passing_to_rows`] for a button of the operation's banner. The next step
+/// may offer another in its place, which the same key pressed again must not
+/// press.
+fn passing_step<'a>(
+    key: &ActiveWorktreeKey,
+    step: &str,
+    control: impl Into<Element<'a, SidebarAction>>,
+) -> Element<'a, SidebarAction> {
+    passing_control(
+        control,
+        Passing {
+            about: mark_hash((key, step)),
+            scope: mark_hash(key),
+            wanted: Vec::new(),
+        },
+    )
+}
+
+/// The controls of a stash's row.
+const STASH_RESTORE: u8 = 0;
+const STASH_DELETE: u8 = 1;
+
+/// Names a stash's Restore, the first control of its row. The scope is the
+/// stashes' own, so that no file's row hands the keyboard to one.
+fn stash_mark(key: &ActiveWorktreeKey, stash: &Stash) -> RowMark {
+    let list = PanelSection::Stashes as u8;
+    RowMark {
+        scope: mark_hash((key, list)),
+        list,
+        group: list,
+        kind: RowKind::Item,
+        key: mark_hash(stash.oid.as_str()),
+        control: STASH_RESTORE,
+    }
+}
+
+/// Marks `button`, control `control` of the stash `at` in `stashes`, so that
+/// the keyboard stays with that stash as others come and go. Once it has gone,
+/// Delete hands on to the next one's, or to that of the one before it, and from
+/// the last to the files. Restore goes to the files it brought back at once,
+/// where the same key pressed again restores no other stash over them.
+fn passing_to_stashes<'a>(
+    key: &ActiveWorktreeKey,
+    stashes: &[RowMark],
+    at: usize,
+    control: u8,
+    button: Element<'a, SidebarAction>,
+) -> Element<'a, SidebarAction> {
+    let own = stashes[at].control(control);
+    let mut wanted = vec![own];
+    if control == STASH_DELETE {
+        let next = stashes.get(at + 1);
+        let before = at.checked_sub(1).map(|before| &stashes[before]);
+        wanted.extend(
+            next.into_iter()
+                .chain(before)
+                .map(|mark| mark.control(control)),
+        );
+    }
+    passing_control(
+        marked_control(button, own),
+        Passing {
+            about: mark_hash((own.key, control)),
+            scope: mark_hash(key),
+            wanted,
+        },
+    )
 }
 
 /// [`change_row_mark`] for a row of any list a diff steps through.
@@ -4068,15 +4184,17 @@ fn upload_control_scoped<'a>(
                 }),
             )
             .id(push_id);
+            // Pushing leaves nothing to push.
+            let push = passing_to_rows(key, push);
             if let Some(counts) = counts {
                 Some(
-                    widget::row::with_children(vec![push.into(), design::caption(counts).into()])
+                    widget::row::with_children(vec![push, design::caption(counts).into()])
                         .spacing(space::XXS)
                         .align_y(cosmic::iced::Alignment::Center)
                         .into(),
                 )
             } else {
-                Some(push.into())
+                Some(push)
             }
         }
         // A repository with no remote has nowhere to publish to.
@@ -4244,15 +4362,21 @@ fn pull_choice<'a>(
     let choices = widget::row::with_capacity(4)
         .spacing(space::XS)
         .align_y(Alignment::Center)
-        .push(choice(
-            "Rebase",
-            format!("Rebase this branch’s commits onto {destination}"),
-            PullHow::Rebase,
+        .push(passing_to_rows(
+            key,
+            choice(
+                "Rebase",
+                format!("Rebase this branch’s commits onto {destination}"),
+                PullHow::Rebase,
+            ),
         ))
-        .push(choice(
-            "Merge",
-            format!("Merge {destination} into this branch"),
-            PullHow::Merge,
+        .push(passing_to_rows(
+            key,
+            choice(
+                "Merge",
+                format!("Merge {destination} into this branch"),
+                PullHow::Merge,
+            ),
         ))
         .push_maybe((!refused).then(|| widget::Space::new().width(Length::Fill)))
         .push_maybe((!refused).then(|| {
@@ -4554,7 +4678,7 @@ fn changes_footer<'a>(
     }
     let mut column = widget::column::with_capacity(5)
         .spacing(space::S)
-        .push(subject_input);
+        .push(passing_to_rows(key, subject_input));
     let has_subject = !draft.subject.trim().is_empty();
 
     let mut commit_input =
@@ -4667,25 +4791,31 @@ fn changes_footer<'a>(
         "{}+Enter",
         cagents::settings::ModifierNames::CURRENT.primary
     ));
-    let commit = crate::interaction::tooltip(
-        // Ticking Amend relabels Commit in place, as a rebase does.
-        crate::ui_controls::button::primary(if continuing {
-            "Continue rebase"
-        } else {
-            "Commit"
-        })
-        .instead("Amend commit", amending)
-        .instead(commit_all_label, commits_all)
-        .icon(Icon::Commit)
-        .name(commit_label.clone())
-        .description(format!("Shortcut: {commit_chord}"))
-        .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
-        .on_press_maybe(can_commit.then_some(commit_action)),
-        crate::interaction::RichTip::new(commit_hint).shortcut(commit_chord),
-    );
+    // Ticking Amend relabels Commit in place, as a rebase does.
+    let commit = crate::ui_controls::button::primary(if continuing {
+        "Continue rebase"
+    } else {
+        "Commit"
+    })
+    .instead("Amend commit", amending)
+    .instead(commit_all_label, commits_all)
+    .icon(Icon::Commit)
+    .name(commit_label.clone())
+    .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
+    .on_press_maybe(can_commit.then_some(commit_action));
+    // Greyed out, it says what it waits for, except beneath a dialog, which
+    // greys out everything.
+    let commit = if can_commit || modal_open {
+        crate::interaction::tooltip(
+            commit,
+            crate::interaction::RichTip::new(commit_hint).shortcut(commit_chord),
+        )
+    } else {
+        crate::interaction::disabled_tooltip(commit, commit_hint)
+    };
 
     if has_subject {
-        column = column.push(commit_input);
+        column = column.push(passing_to_rows(key, commit_input));
     }
     let warning = if amends_another {
         Some(
@@ -4710,6 +4840,7 @@ fn changes_footer<'a>(
         crate::ui_controls::field::checkbox(draft.amend)
             .label("Amend")
             .caption()
+            .id(scope.entity("panel.commit.amend", key.worktree_id))
             .on_toggle_maybe((!modal_open && !source.busy()).then(|| {
                 let key = key.clone();
                 move |amend| SidebarAction::AmendChanged {
@@ -4721,12 +4852,13 @@ fn changes_footer<'a>(
     let buttons = widget::row::with_capacity(3)
         .spacing(space::S)
         .align_y(cosmic::iced::Alignment::Center)
-        .push(commit);
+        .push(passing_to_rows(key, commit));
     let mut buttons = buttons.push(widget::Space::new().width(Length::Fill));
     if let Some(amend) = amend {
-        buttons = buttons.push(crate::interaction::tooltip(
-            amend,
-            "Replace the last commit instead of adding one",
+        // With nothing to commit, unticking it takes the commit box away.
+        buttons = buttons.push(passing_to_rows(
+            key,
+            crate::interaction::tooltip(amend, "Replace the last commit instead of adding one"),
         ));
     }
     column = column.push(buttons);
@@ -4764,12 +4896,13 @@ fn publish_picker<'a>(
             .publish_remote_names
             .get(index)
             .map_or(remote.as_str(), |name| name);
-        remotes = remotes.push(
+        let chosen = publish.remote == *remote;
+        remotes = remotes.push(crate::interaction::radio(
             button::custom(design::caption(remote.as_str()))
-                .class(sidebar_button_style(publish.remote == *remote))
+                .class(sidebar_button_style(chosen))
                 .id(id)
                 .name(name)
-                .selected(publish.remote == *remote)
+                .selected(chosen)
                 .on_press_maybe(gated(
                     SidebarAction::PublishRemoteChanged {
                         key: key.clone(),
@@ -4777,7 +4910,8 @@ fn publish_picker<'a>(
                     },
                     modal_open,
                 )),
-        );
+            chosen,
+        ));
     }
     let branch_key = key.clone();
     let mut branch_input = crate::ui_controls::field::text("Remote branch", &publish.remote_branch)
@@ -4805,7 +4939,7 @@ fn publish_picker<'a>(
     widget::column::with_children(vec![
         design::caption("Publish to").into(),
         remotes.into(),
-        branch_input.into(),
+        passing_to_rows(key, branch_input),
         // A permanent slot: the reason comes and goes as the picker is filled
         // in, and the named controls below it must not move when it does.
         slot(blocked.map(|reason| {
@@ -4820,9 +4954,12 @@ fn publish_picker<'a>(
                     "panel.publish.cancel",
                     key.worktree_id,
                 ))
-                .on_press_maybe(gated(SidebarAction::CancelPublish, modal_open))
+                .on_press_maybe(gated(
+                    SidebarAction::CancelPublish { key: key.clone() },
+                    modal_open,
+                ))
                 .into(),
-            confirm.into(),
+            passing_to_rows(key, confirm),
         ])
         .spacing(space::S)
         .into(),
@@ -4895,7 +5032,7 @@ fn commit_changes_section<'a>(
                     0,
                     widget::row::with_children(vec![
                         crate::file_icon::icon(entry.path.as_path()).into(),
-                        crate::ui_controls::file_label(label)
+                        crate::ui_controls::file_label(label.clone())
                             .width(Length::Fill)
                             .into(),
                         semantic_caption(change_kind_label(entry.kind), tone),
@@ -4914,6 +5051,7 @@ fn commit_changes_section<'a>(
                     }),
                     matches!(&state.panel_selection, Some(PanelSelection { path, basis: Some(DiffBasis::CommitToParent { oid, .. }) }) if oid == &commit.oid && path == &entry.path),
                     modal_open,
+                    Some(Cow::Owned(label)),
                 );
                 column = column.push(RowInteraction::listed(
                     button,
@@ -5080,6 +5218,7 @@ fn panel_row<'a>(
     action: Option<SidebarAction>,
     selected: bool,
     modal_open: bool,
+    tooltip: Option<Cow<'a, str>>,
 ) -> Element<'a, SidebarAction> {
     styled_panel_row(
         name,
@@ -5089,19 +5228,22 @@ fn panel_row<'a>(
         sidebar_button_style(selected),
         selected,
         modal_open,
+        tooltip,
     )
 }
 
 /// A folder's [`panel_row`] in a tree that pins the folders it is scrolled
-/// into to its top.
+/// into to its top, saying whether it is `open`.
 fn panel_folder_row<'a>(
     name: impl Into<Cow<'a, str>>,
     depth: usize,
     content: impl Into<Element<'a, SidebarAction>>,
     action: SidebarAction,
+    open: bool,
     modal_open: bool,
+    tooltip: impl Into<Cow<'a, str>>,
 ) -> Element<'a, SidebarAction> {
-    styled_panel_row(
+    let row = styled_panel_row(
         name,
         depth,
         content,
@@ -5109,7 +5251,9 @@ fn panel_folder_row<'a>(
         pinning_row_style(false),
         false,
         modal_open,
-    )
+        Some(tooltip.into()),
+    );
+    crate::interaction::expanded(row, open)
 }
 
 fn styled_panel_row<'a>(
@@ -5121,27 +5265,35 @@ fn styled_panel_row<'a>(
     style: theme::Button,
     selected: bool,
     modal_open: bool,
+    tooltip: Option<Cow<'a, str>>,
 ) -> Element<'a, SidebarAction> {
     let indent = u16::try_from(depth).unwrap_or(u16::MAX).saturating_mul(12);
-    crate::interaction::keyboard_list_row(
-        button::custom(
-            widget::row::with_children(vec![
-                cosmic::iced::widget::Space::new()
-                    .width(Length::Fixed(f32::from(indent)))
-                    .into(),
-                content.into(),
-            ])
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-        )
-        .class(style)
-        .name(name)
-        .selected(selected)
-        .padding([0.0, space::XS])
-        .height(Length::Fixed(PANEL_ROW_HEIGHT))
-        .width(Length::Fill)
-        .on_press_maybe(action.and_then(|action| gated(action, modal_open))),
+    let row: Element<'a, SidebarAction> = button::custom(
+        widget::row::with_children(vec![
+            cosmic::iced::widget::Space::new()
+                .width(Length::Fixed(f32::from(indent)))
+                .into(),
+            content.into(),
+        ])
+        .align_y(Alignment::Center)
+        .height(Length::Fill),
     )
+    .class(style)
+    .name(name)
+    .selected(selected)
+    .current(selected)
+    .padding([0.0, space::XS])
+    .height(Length::Fixed(PANEL_ROW_HEIGHT))
+    .width(Length::Fill)
+    .on_press_maybe(action.and_then(|action| gated(action, modal_open)))
+    .into();
+    // Each row's accessible name already states the path, so the tooltip's
+    // spoken description stays empty instead of reading it twice.
+    let row = match tooltip {
+        Some(tip) => crate::interaction::tooltip_described(row, tip, ""),
+        None => row,
+    };
+    crate::interaction::keyboard_list_row(row)
 }
 
 /// Names the first few of `paths` and counts the rest.
@@ -5272,8 +5424,8 @@ pub fn git_confirmation_dialog<'a>(
             (
                 format!("Abort the {noun} in {worktree}?"),
                 format!(
-                    "{worktree} returns to where it was before the {noun} began. \
-                     Conflicts you resolved and changes you staged for it are lost."
+                    "The {noun} ends unfinished. Conflicts you resolved and changes \
+                     you staged for it can be lost."
                 ),
                 "There is no undo for this.",
                 "Abort",

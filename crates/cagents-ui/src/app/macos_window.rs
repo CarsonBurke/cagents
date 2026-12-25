@@ -10,20 +10,24 @@
 //! Quit closes the window, as its close button does. One window holds the
 //! whole interface, and the daemon keeps every agent and terminal running
 //! without it, so closing it ends the process. That close first asks about
-//! unsaved editors and drafts and stops language servers, so Quit raises the
-//! window and asks it to close. AppKit's own terminate would skip all of it.
+//! unsaved editors and drafts and stops language servers, so Quit asks it to
+//! close, raising the window whenever a question has to be answered. AppKit's
+//! own terminate would skip all of it.
 //!
-//! AppKit's `TerminateLater` would let the close answer the request, but
-//! AppKit then waits in its modal-panel run loop mode. winit's wake-ups
-//! still run there, while no keyboard or mouse event reaches the window, so
-//! nobody could answer the close's question about unsaved work. Each Quit is
-//! cancelled instead and the window's close ends the process itself. Logging
-//! out, restarting and shutting down are cancelled the same way, so macOS
-//! reports that cagents interrupted them; trying again after the window has
-//! closed proceeds. A Quit while the process is already ending, stopping its
-//! language servers, is cancelled too, so it cannot cut that short. A Quit
-//! in the moment before the window first opens finds no delegate yet and
-//! ends the process at once.
+//! AppKit's `TerminateLater` lets the close save, clean up and answer the
+//! request with `replyToApplicationShouldTerminate(true)` so logging out,
+//! restarting and shutting down proceed on the first try. While an answer is
+//! pending, AppKit runs in its modal-panel run loop mode: winit's wake-ups and
+//! timers still run there, while no keyboard or mouse event reaches the window.
+//! Where a question has to be asked about unsaved work (or an update is being
+//! prepared), the request is therefore answered with `TerminateCancel` and the
+//! window is raised so the person can answer. If a save failure or blocker is
+//! discovered only after `TerminateLater` was returned, the pending request is
+//! cancelled with `replyToApplicationShouldTerminate(false)` and the window is
+//! raised so input resumes. A Quit while the window is already saving or
+//! stopping its language servers also waits with `TerminateLater` so it neither
+//! cuts cleanup short nor cancels logout. A Quit before the window first opens
+//! finds no delegate yet and ends the process at once.
 //!
 //! The traffic lights keep AppKit's position at the top of the titlebar
 //! rather than centering in the taller header: AppKit offers no supported
@@ -34,9 +38,12 @@
 //! AppKit list the window there. A Control-click is a secondary click, as
 //! everywhere on the Mac, so context menus open from a one-button trackpad.
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use cosmic::iced::{self, runtime::window::raw_window_handle::RawWindowHandle, window};
@@ -52,17 +59,76 @@ use objc2_app_kit::{
     NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventType};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSRect, NSString};
+use objc2_foundation::{
+    NSArray, NSObject, NSObjectProtocol, NSRect, NSRunLoop, NSRunLoopCommonModes, NSString,
+};
 
+use super::macos_termination::{
+    AtomicTermination, ExitAction, PostUpdateAction, QuitReadiness, TerminateDecision,
+};
 use crate::sidebar::{WindowControls, WindowControlsEdge};
 
-/// Set once the process has begun to exit, and never cleared.
-static EXITING: AtomicBool = AtomicBool::new(false);
+static TERMINATION: AtomicTermination = AtomicTermination::new();
+
+static QUIT_REQUESTS: OnceLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+    OnceLock::new();
+static QUIT_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static MAIN_WINDOW: RefCell<Option<Weak<NSWindow>>> = const { RefCell::new(None) };
+}
+
+fn quit_channel() -> &'static (async_channel::Sender<()>, async_channel::Receiver<()>) {
+    QUIT_REQUESTS.get_or_init(async_channel::unbounded)
+}
+
+fn send_quit_request() -> bool {
+    QUIT_SUBSCRIBED.load(Ordering::Acquire) && quit_channel().0.try_send(()).is_ok()
+}
+
+/// Stream of macOS `applicationShouldTerminate:` requests routed through the
+/// main window's close flow.
+pub(super) fn quit_requests() -> async_channel::Receiver<()> {
+    let receiver = quit_channel().1.clone();
+    QUIT_SUBSCRIBED.store(true, Ordering::Release);
+    receiver
+}
+
+/// Notes that the UI has received a queued macOS quit request.
+pub(super) fn quit_dispatched() {
+    TERMINATION.on_quit_dispatched();
+}
 
 /// Records that the application has begun to exit, so a further Quit waits
 /// for it rather than ending the process before its cleanup finishes.
 pub(super) fn exit_began() {
-    EXITING.store(true, Ordering::Relaxed);
+    let _ = TERMINATION.reconcile_after_update(QuitReadiness::ClosingOrExiting);
+}
+
+/// Publishes whether the window can close cleanly and cancels any pending
+/// AppKit `TerminateLater` request if closing stopped to ask a question or
+/// could not proceed.
+pub(super) fn reconcile_after_update(readiness: QuitReadiness) {
+    if TERMINATION.reconcile_after_update(readiness) == PostUpdateAction::CancelAndPresent {
+        schedule_terminate_reply(false, true);
+    }
+}
+
+/// Finalizes application exit after cleanup and the flush grace period.
+///
+/// Returns `true` when AppKit's pending `TerminateLater` request has been
+/// answered (or exit was already finalized), so the caller must not also call
+/// `iced::exit()`. Returns `false` for a normal window-driven close, which
+/// exits through `iced::exit()`.
+pub(super) fn finish_exit() -> bool {
+    match TERMINATION.on_exit_ready() {
+        ExitAction::ReplyAllow => {
+            schedule_terminate_reply(true, false);
+            true
+        }
+        ExitAction::ExitNormally => false,
+        ExitAction::AlreadyFinished => true,
+    }
 }
 
 /// Routes Quit through `window`, adds the Window menu and secondary clicks,
@@ -76,33 +142,30 @@ pub(super) fn adopt(window: window::Id) -> iced::Task<Option<WindowControls>> {
     })
 }
 
-/// How long AppKit's full screen transition takes, with margin. Leaving full
-/// screen reports its last size while the window still counts as full
-/// screen, and nothing follows the transition's end.
+/// How long AppKit's full screen transition takes, with margin.
 const FULL_SCREEN_TRANSITION: std::time::Duration = std::time::Duration::from_millis(900);
 
-/// Resizes seen, so only the last of a burst measures again once settled.
+/// Resizes seen, so only the last of a burst is waited for.
 static RESIZES: AtomicU64 = AtomicU64::new(0);
 
-/// Measures the traffic lights again after the window changed size, at once
-/// and once more when a full screen transition would have ended.
-pub(super) fn measure_after_resize(window: window::Id) -> iced::Task<Option<WindowControls>> {
+/// Runs `task` once a full screen transition that ends with the size just
+/// reported would be over, unless the window has changed size again by then.
+pub(super) fn after_transition<T: Send + 'static>(task: iced::Task<T>) -> iced::Task<T> {
     let resize = RESIZES.fetch_add(1, Ordering::Relaxed) + 1;
-    let settled = iced::Task::future(async move {
+    let mut task = Some(task);
+    iced::Task::future(async move {
         tokio::time::sleep(FULL_SCREEN_TRANSITION).await;
         RESIZES.load(Ordering::Relaxed) == resize
     })
     .then(move |latest| {
-        if latest {
-            measure(window)
-        } else {
-            iced::Task::none()
-        }
-    });
-    iced::Task::batch([measure(window), settled])
+        task.take()
+            .filter(|_| latest)
+            .unwrap_or_else(iced::Task::none)
+    })
 }
 
-fn measure(window: window::Id) -> iced::Task<Option<WindowControls>> {
+/// Measures the traffic lights.
+pub(super) fn measure(window: window::Id) -> iced::Task<Option<WindowControls>> {
     with_window(window, |window, view, _| controls(window, view))
 }
 
@@ -144,37 +207,92 @@ define_class!(
     unsafe impl NSApplicationDelegate for Delegate {
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, application: &NSApplication) -> NSApplicationTerminateReply {
-            if EXITING.load(Ordering::Relaxed) {
-                return NSApplicationTerminateReply::TerminateCancel;
+            let window = self.ivars().window.load();
+            match TERMINATION.on_terminate_request(window.is_some()) {
+                TerminateDecision::Now => NSApplicationTerminateReply::TerminateNow,
+                TerminateDecision::LaterAndWait => NSApplicationTerminateReply::TerminateLater,
+                TerminateDecision::LaterAndClose => {
+                    if send_quit_request() {
+                        NSApplicationTerminateReply::TerminateLater
+                    } else {
+                        TERMINATION.on_close_dispatch_failed();
+                        if let Some(window) = window {
+                            present_window(application, &window);
+                            window.performClose(None);
+                        }
+                        NSApplicationTerminateReply::TerminateCancel
+                    }
+                }
+                TerminateDecision::CancelAndPresent => {
+                    if let Some(window) = window {
+                        present_window(application, &window);
+                        if !send_quit_request() {
+                            window.performClose(None);
+                        }
+                    }
+                    NSApplicationTerminateReply::TerminateCancel
+                }
+                TerminateDecision::CancelOnly => NSApplicationTerminateReply::TerminateCancel,
             }
-            let Some(window) = self.ivars().window.load() else {
-                return NSApplicationTerminateReply::TerminateNow;
-            };
-            // Whatever the close asks about unsaved work has to be seen.
-            application.unhide(None);
-            if window.isMiniaturized() {
-                window.deminiaturize(None);
-            }
-            window.makeKeyAndOrderFront(None);
-            if available!(macos = 14.0) {
-                application.activate();
-            } else {
-                #[allow(deprecated)]
-                application.activateIgnoringOtherApps(true);
-            }
-            // winit answers the close button's request with a close request
-            // event and leaves the window open; the application's close then
-            // decides whether to exit.
-            window.performClose(None);
-            NSApplicationTerminateReply::TerminateCancel
         }
     }
 );
+
+/// Brings `window` into sight and activates the application so the person can
+/// see and answer a close question or save failure.
+fn present_window(application: &NSApplication, window: &NSWindow) {
+    application.unhide(None);
+    if window.isMiniaturized() {
+        window.deminiaturize(None);
+    }
+    window.makeKeyAndOrderFront(None);
+    if available!(macos = 14.0) {
+        application.activate();
+    } else {
+        #[allow(deprecated)]
+        application.activateIgnoringOtherApps(true);
+    }
+}
+
+fn present_main_window(application: &NSApplication, _main_thread: MainThreadMarker) {
+    let window = MAIN_WINDOW.with(|slot| slot.borrow().as_ref().and_then(Weak::load));
+    if let Some(window) = window {
+        present_window(application, &window);
+    }
+}
+
+/// Schedules `-[NSApplication replyToApplicationShouldTerminate:]` on the next
+/// turn of the main run loop in common modes.
+///
+/// Common modes include AppKit's `NSModalPanelRunLoopMode`, where AppKit waits
+/// while `TerminateLater` is pending. Deferring to the next run-loop turn
+/// ensures the reply runs outside winit's `EventHandler` borrow, so AppKit's
+/// synchronous `NSApplicationWillTerminateNotification` does not re-enter
+/// winit while an event is being handled.
+fn schedule_terminate_reply(should_terminate: bool, present: bool) {
+    // SAFETY: `NSRunLoopCommonModes` is a Foundation constant run-loop mode.
+    let modes = NSArray::from_slice(&[unsafe { NSRunLoopCommonModes }]);
+    let block = block2::RcBlock::new(move || {
+        let Some(main_thread) = MainThreadMarker::new() else {
+            return;
+        };
+        let application = NSApplication::sharedApplication(main_thread);
+        application.replyToApplicationShouldTerminate(should_terminate);
+        if present {
+            present_main_window(&application, main_thread);
+        }
+    });
+    // SAFETY: the block captures only `bool`s (`Send + 'static`) and accesses
+    // AppKit and main-thread window state only after verifying
+    // `MainThreadMarker::new()` on the main run loop.
+    unsafe { NSRunLoop::mainRunLoop().performInModes_block(&modes, &block) };
+}
 
 /// Makes every terminate request, from the app menu, the Dock or another
 /// application, a request to close `window`. winit registers no application
 /// delegate and leaves this one to applications.
 fn quit_through(window: &NSWindow, main_thread: MainThreadMarker) {
+    MAIN_WINDOW.with(|slot| *slot.borrow_mut() = Some(Weak::from(window)));
     let delegate = Delegate::alloc(main_thread).set_ivars(Ivars {
         window: Weak::from(window),
     });

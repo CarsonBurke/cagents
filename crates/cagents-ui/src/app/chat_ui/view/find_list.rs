@@ -82,15 +82,7 @@ impl Runtime {
         let (rows, more) = self.find_list()?;
         let height = height(rows, more.is_some());
         let calendar = Calendar::now();
-        let columns = Columns {
-            author: (width >= SIGNED).then(|| {
-                ["Output", self.find_author(Author::Agent)]
-                    .map(design::caption_width_bound)
-                    .into_iter()
-                    .fold(0.0, f32::max)
-            }),
-            time: (width >= TIMED).then(|| design::caption_width_bound("yesterday 00:00")),
-        };
+        let columns = self.find_columns(width);
         let shown = whole.shown();
         let empty = rows - shown.len();
         let current = whole.index();
@@ -169,6 +161,23 @@ impl Runtime {
         .into()
     }
 
+    fn find_columns(&self, width: f32) -> Columns {
+        Columns {
+            author: (width >= SIGNED)
+                .then(|| {
+                    self.find_navigation
+                        .whole
+                        .listed_authors()
+                        .iter()
+                        .map(|author| design::caption_width_bound(self.find_author(author)))
+                        .reduce(f32::max)
+                })
+                .flatten(),
+            time: (width >= TIMED && self.find_navigation.whole.listed_timed())
+                .then(|| design::caption_width_bound("yesterday 00:00")),
+        }
+    }
+
     fn find_author(&self, author: Author) -> &'static str {
         match author {
             // An agent's own conversation opens with what it was asked to do,
@@ -222,9 +231,9 @@ impl Runtime {
             );
         }
         cells.push(text.width(Length::Fill).into());
-        if let Some(width) = columns.time {
+        if let (Some(width), Some(at)) = (columns.time, at) {
             cells.push(
-                design::caption(at.map(|at| calendar.clock(at)).unwrap_or_default())
+                design::caption(calendar.clock(at))
                     .class(muted)
                     .wrapping(iced::widget::text::Wrapping::None)
                     .width(Length::Fixed(width))

@@ -210,6 +210,9 @@ fn snapshot(reading: &[&Row], observed_at: u64) -> UsageSnapshot {
         rate_limit_tier: None,
         detail: None,
         resets_unread: None,
+        key_setting: None,
+        off_plan: false,
+        shell_key: None,
     }
 }
 

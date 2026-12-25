@@ -626,6 +626,32 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
         text_selection::markdown_blocks::task(settings, done)
     }
 
+    fn list_item(
+        &self,
+        number: Option<u64>,
+        bullet: &'a markdown::Bullet,
+        contents: Element<'a, markdown::Uri>,
+    ) -> Element<'a, markdown::Uri> {
+        text_selection::markdown_blocks::list_item(number, bullet, contents)
+    }
+
+    fn table_cell(
+        &self,
+        column: usize,
+        contents: Element<'a, markdown::Uri>,
+    ) -> Element<'a, markdown::Uri> {
+        text_selection::markdown_blocks::table_cell(column, contents)
+    }
+
+    fn table(
+        &self,
+        settings: markdown::Settings,
+        columns: &'a [markdown::Column],
+        rows: &'a [markdown::Row],
+    ) -> Element<'a, markdown::Uri> {
+        text_selection::markdown_blocks::table(markdown::table(self, settings, columns, rows))
+    }
+
     fn code_block(
         &self,
         settings: markdown::Settings,
@@ -654,12 +680,14 @@ fn code_block<'a, Message: 'a>(
             .size(settings.code_size)
             .wrapping(iced::widget::text::Wrapping::None)
             .marks(marks)
+            .markdown()
             .into(),
         None => text_selection::rich::<(), Message>([Span::new(plain(code))])
             .font(settings.style.code_block_font)
             .size(settings.code_size)
             .wrapping(iced::widget::text::Wrapping::None)
             .marks(marks)
+            .markdown()
             .into(),
     };
     let mut lines =

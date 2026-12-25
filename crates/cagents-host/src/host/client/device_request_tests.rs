@@ -15,6 +15,7 @@ use std::{
 };
 
 mod device_files;
+mod project_trust;
 mod worktree_creation;
 mod worktree_deletion;
 
@@ -1230,15 +1231,13 @@ fn device_removal_preserves_an_outside_terminal_with_a_moved_or_stale_directory(
     enter();
     wait_until(|| host.lock().unwrap().terminals[&id].current_directory() == worktree);
 
-    for close_sessions in [false, true] {
+    for (close_sessions, refusal) in [
+        (false, "A terminal is running in this worktree"),
+        (true, "is working in this worktree"),
+    ] {
         let error =
             process_request(&host, USER, remove_request(&root, close_sessions)).unwrap_err();
-        assert!(
-            error
-                .message
-                .contains("A terminal is running in this worktree"),
-            "{error:?}"
-        );
+        assert!(error.message.contains(refusal), "{error:?}");
         assert!(worktree.is_dir());
         assert!(host.lock().unwrap().terminals.contains_key(&id));
     }
@@ -1275,6 +1274,91 @@ fn device_removal_preserves_an_outside_terminal_with_a_moved_or_stale_directory(
         state.terminals[&id].handle.clone()
     };
     worker.shutdown().unwrap();
+}
+
+/// Windows up to 0.2.19 ask with these and can't confirm losing anything, so
+/// they hear the reason before a session closes.
+#[test]
+fn an_older_window_deletes_no_worktree_with_discarded_files() {
+    use crate::{
+        control::ControlClient,
+        device_service::{
+            request_worktree_removal_check_on, request_worktree_removal_on,
+            worktree_removal::CheckResult,
+        },
+        host::work::removal::discards,
+    };
+    let test = std::thread::current();
+    let Some(_git) = crate::repository::isolated_git_test(test.name().unwrap()) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let (host, root, worktree) = worktree_fixture(directory.path());
+    let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let server = {
+        let host = Arc::clone(&host);
+        std::thread::spawn(move || super::serve_fixture_user(peer, 3, host))
+    };
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let mut check =
+        || request_worktree_removal_check_on(&mut client, root.clone(), "feature".into()).unwrap();
+    let legacy_check = || {
+        let request = ClientRequest::DeviceOperation {
+            operation: Operation::Git {
+                root: root.clone(),
+                operation: GitOperation::CheckWorktreeRemoval {
+                    name: "feature".into(),
+                },
+            },
+        };
+        match process_request(&host, USER, request).unwrap().0 {
+            ServerResponse::DeviceOperation {
+                reply: Reply::Text(refusal),
+            } => refusal,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(legacy_check(), "");
+    let CheckResult::Removable(Some(checkout)) = check() else {
+        panic!("a clean worktree can go");
+    };
+
+    discards::leave(&root.join(".git/worktrees/feature"), &worktree, "one");
+    let error = process_request(&host, USER, remove_request(&root, false)).unwrap_err();
+    assert!(error.message.contains("1 discarded file"), "{error:?}");
+    let session = spawn(&host, &worktree).id;
+    let told = |refusal: &str| {
+        for part in [
+            "draft",
+            "update cagents",
+            "`cagents work rm` with `--discard`",
+        ] {
+            assert!(refusal.contains(part), "{refusal}");
+        }
+        assert!(worktree.is_dir());
+        assert!(host.lock().unwrap().terminals.contains_key(&session));
+    };
+    told(&legacy_check());
+    let CheckResult::Refused(refusal) = check() else {
+        panic!("it keeps a discarded file");
+    };
+    told(&refusal);
+    let error = process_request(&host, USER, remove_request(&root, true)).unwrap_err();
+    told(&error.message);
+    let error = request_worktree_removal_on(
+        &mut client,
+        root.clone(),
+        "feature".into(),
+        Some(checkout),
+        true,
+    )
+    .unwrap_err();
+    told(&error);
+
+    let worker = host.lock().unwrap().terminals[&session].handle.clone();
+    worker.shutdown().unwrap();
+    drop(client);
+    server.join().unwrap();
 }
 
 #[test]
