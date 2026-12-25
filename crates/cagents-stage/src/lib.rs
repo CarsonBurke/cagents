@@ -467,8 +467,10 @@ impl Stager<'_> {
     /// Everything known about the versions, with what the publisher says about
     /// them now. Without a word from them, what they said before stands.
     fn read_status(&self, patience: &mut Patience) -> Result<State> {
+        let status = self.feed.status(patience)?;
+        // Not before that, which can take minutes.
         let mut state = self.install.state();
-        let Some(status) = self.feed.status(patience)? else {
+        let Some(status) = status else {
             return Ok(state);
         };
         let newer = |state: &State| status.age() > (state.status_turn, state.status_number);
