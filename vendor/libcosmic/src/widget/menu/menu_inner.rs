@@ -265,7 +265,14 @@ impl MenuBounds {
     ) -> Self {
         let width = match item_width {
             ItemWidth::Uniform(width) => width,
-            ItemWidth::Static(fallback) => menu_tree.width.unwrap_or(fallback),
+            // cagents: a menu given no width is as wide as its widest item.
+            ItemWidth::Static(fallback) => menu_tree.width.unwrap_or_else(|| {
+                menu_tree
+                    .children
+                    .iter()
+                    .filter_map(|item| item.width)
+                    .fold(fallback, u16::max)
+            }),
         }
         .min(viewport_size.width.max(1.0) as u16);
         let (children_size, child_positions, child_sizes) = get_children_layout(

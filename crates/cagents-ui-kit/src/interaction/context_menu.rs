@@ -941,6 +941,92 @@ mod tests {
         }
     }
 
+    /// The menu its folder is in keeps its own width.
+    #[test]
+    fn a_submenu_is_as_wide_as_its_longest_label() {
+        use widget::menu::Item;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(900.0, 600.0);
+        let viewport = Rectangle::with_size(window);
+        let anchor = mouse::Cursor::Available(Point::new(70.0, 60.0));
+        let label = "Use default (Hidden in every project)";
+        let mut element: Element<'_, usize> = surface(widget::menu::items(
+            &std::collections::HashMap::new(),
+            vec![Item::Folder(
+                "Worktrees in the sidebar".to_owned(),
+                vec![
+                    Item::CheckBox(label.to_owned(), None, true, RowAction(1)),
+                    Item::CheckBox("Grouped".to_owned(), None, false, RowAction(2)),
+                ],
+            )],
+        ));
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(window, window),
+        );
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            Layout::new(&node),
+            anchor,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        let mut popup = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("right click opens the native menu");
+        let initial = popup.as_overlay_mut().layout(&renderer, window);
+        popup.as_overlay_mut().update(
+            &Event::Window(window::Event::RedrawRequested(Instant::now())),
+            Layout::new(&initial),
+            anchor,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+        );
+        let measured = popup.as_overlay_mut().layout(&renderer, window);
+        let position = Layout::new(&measured)
+            .children()
+            .next()
+            .and_then(|menu| menu.children().next())
+            .expect("the folder's row")
+            .bounds()
+            .center();
+        popup.as_overlay_mut().update(
+            &Event::Mouse(mouse::Event::CursorMoved { position }),
+            Layout::new(&measured),
+            mouse::Cursor::Available(position),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+        );
+        let measured = popup.as_overlay_mut().layout(&renderer, window);
+        let [menu, submenu] = measured.children() else {
+            panic!("hover opens the submenu");
+        };
+        // The width a button with this label has.
+        let button = widget::menu::items(
+            &std::collections::HashMap::new(),
+            vec![Item::Button(label.to_owned(), None, RowAction(1))],
+        )[0]
+        .preferred_width();
+        assert!(button > 240);
+        assert_eq!(submenu.size().width, f32::from(button));
+        assert_eq!(menu.size().width, 240.0);
+    }
+
     /// ArrowLeft closes a submenu and stays on its row, where the pointer may
     /// be resting too.
     #[test]

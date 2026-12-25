@@ -283,6 +283,18 @@ arrow keys had left active and closed.
 and `a_click_opens_the_submenu_the_arrow_keys_closed` in
 `crates/cagents-ui-kit` cover it.
 
+# Submenus are as wide as their labels
+
+`menu_items` gave buttons a width for their label but checkboxes none, and a
+submenu took none of its items' widths, so a submenu was always 240 wide and
+cut a longer label in its middle. A checkbox now has a button's width and
+`MenuBounds::new` gives a menu with no width of its own that of its widest
+item. A folder's own width stays unset: it would widen the menu the folder is
+in.
+
+`interaction::context_menu::tests::a_submenu_is_as_wide_as_its_longest_label`
+in `crates/cagents-ui-kit` covers it.
+
 # Applications can read an open context menu
 
 A context menu is an overlay, which iced's accessibility tree never reads, and
