@@ -227,10 +227,13 @@ pub(super) fn after_turn(
     };
     let recognizer = super::mailbox::recognizer(host, chat.id);
     Ok(later_reply(&items, said, |item| {
-        crate::chat::internal_prompt(item).is_some()
-            || recognizer
-                .as_ref()
-                .is_some_and(|seal| seal.recognized(item).is_some())
+        // A person's prompt that it was given again is still theirs.
+        matches!(
+            crate::chat::internal_prompt(item),
+            Some(crate::chat::ItemContent::Delivery { .. })
+        ) || recognizer
+            .as_ref()
+            .is_some_and(|seal| seal.recognized(item).is_some())
     }))
 }
 

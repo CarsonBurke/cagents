@@ -2549,7 +2549,7 @@ fn dispatch(
                 .into(),
         ));
     }
-    let (request, attachments) = {
+    let (request, mut attachments) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let run = accepted.run.id;
         (
@@ -2969,6 +2969,13 @@ fn dispatch(
     } else if let Some(prompt) = owner_prompt {
         mailbox::deliver_run(host, session.id, run, &handle, prompt, again)
     } else {
+        if asks_again {
+            // One that was only in memory went with the power. The provider
+            // would refuse the prompt for it, and the run would be over.
+            attachments.retain(|attachment| {
+                chat::attachment_assets::resolve(attachment).is_ok_and(|found| found.path.exists())
+            });
+        }
         let prompt = chat::naming_images(request.prompt, &attachments);
         let text = match &carry_on {
             Some(notice) => chat::ask_again(&prompt, notice),

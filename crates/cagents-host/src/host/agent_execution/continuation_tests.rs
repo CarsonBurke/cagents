@@ -4052,6 +4052,8 @@ struct Loses {
     power: bool,
     /// What Claude's file has of the prompt afterwards, given its row.
     saved: fn(String) -> String,
+    /// Whether the file that came with the prompt is still there.
+    keeps_file: bool,
 }
 
 impl LimitedAgent {
@@ -4108,6 +4110,9 @@ impl LimitedAgent {
             cut_off_at_exit(&self.chat.host);
         }
         std::fs::remove_file(open).unwrap();
+        if !loses.keeps_file {
+            std::fs::remove_file(file).unwrap();
+        }
         self.chat.reboot();
         eventually("it being asked to go on", || self.chat.prompts().len() == 3);
         let prompt = self.chat.prompts().pop().unwrap();
@@ -4149,7 +4154,7 @@ impl LimitedAgent {
 /// a part of one that nobody can read. The agent gets it as it was, with the
 /// files it came with, and is told that it may be done already. The reader sees
 /// their prompt, and nothing they didn't write.
-fn goes_again(name: &str, saved: fn(String) -> String) {
+fn goes_again(name: &str, saved: fn(String) -> String, keeps_file: bool) {
     if isolated(name).is_some() {
         return;
     }
@@ -4158,16 +4163,15 @@ fn goes_again(name: &str, saved: fn(String) -> String) {
         key: "follow-up".into(),
         power: true,
         saved,
+        keeps_file,
     });
     let frame: serde_json::Value = serde_json::from_str(&prompt).unwrap();
     let text = frame["message"]["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("HOLD_UNTIL_INTERRUPT\n\n"), "{text}");
     assert!(text.contains(chat::CONTINUE_AFTER_CUT), "{text}");
     assert!(text.contains("stands above once more"), "{text}");
-    assert!(
-        prompt.contains("THE_ATTACHED_WORDS") || prompt.contains("attached-notes.txt"),
-        "{prompt}"
-    );
+    let attached = prompt.contains("THE_ATTACHED_WORDS") || prompt.contains("attached-notes.txt");
+    assert_eq!(attached, keeps_file, "{prompt}");
     let shown = agent.shows_asked();
     assert!(
         matches!(&shown, chat::ItemContent::Text { text, .. } if text == "HOLD_UNTIL_INTERRUPT"),
@@ -4181,6 +4185,16 @@ fn a_prompt_lost_with_the_power_goes_to_its_agent_again() {
     goes_again(
         "host::agent_execution::continuation::tests::a_prompt_lost_with_the_power_goes_to_its_agent_again",
         |_| String::new(),
+        true,
+    );
+}
+
+#[test]
+fn a_prompt_goes_again_without_a_file_that_is_lost_too() {
+    goes_again(
+        "host::agent_execution::continuation::tests::a_prompt_goes_again_without_a_file_that_is_lost_too",
+        |_| String::new(),
+        false,
     );
 }
 
@@ -4189,6 +4203,7 @@ fn a_prompt_half_written_when_the_power_went_goes_to_its_agent_again() {
     goes_again(
         "host::agent_execution::continuation::tests::a_prompt_half_written_when_the_power_went_goes_to_its_agent_again",
         |row| row[..row.len() - 20].to_owned(),
+        true,
     );
 }
 
@@ -4204,6 +4219,7 @@ fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
         key: crate::agent_execution::owner_run_key(sender, "next"),
         power: true,
         saved: |_| String::new(),
+        keeps_file: true,
     });
     assert!(
         prompt.contains("[cagents message from session "),
@@ -4231,6 +4247,7 @@ fn goes_on_alone(name: &str, power: bool, saved: fn(String) -> String) {
         key: "follow-up".into(),
         power,
         saved,
+        keeps_file: true,
     });
     assert!(prompt.contains(chat::CONTINUE_AFTER_CUT), "{prompt}");
     assert!(!prompt.contains("HOLD_UNTIL_INTERRUPT"), "{prompt}");
