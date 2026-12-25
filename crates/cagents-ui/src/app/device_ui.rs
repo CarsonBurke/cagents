@@ -2237,7 +2237,14 @@ impl Cagents {
         if self.device_ui.busy
             && matches!(
                 action,
-                Action::Device(_) | Action::OpenDeviceWindow(_) | Action::FinishSwitch
+                Action::Device(_)
+                    | Action::OpenDeviceWindow(_)
+                    | Action::FinishSwitch
+                    | Action::Open
+                    | Action::OpenAt(_)
+                    | Action::OpenIn { .. }
+                    | Action::OpenFile { .. }
+                    | Action::ChooseProject
             )
         {
             let reason = "Wait for the current device operation to finish, then try again.";
