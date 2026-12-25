@@ -14707,6 +14707,58 @@ fn cancelled_channel_drag_clears_highlights_in_the_cached_list() {
     assert_eq!(highlighted(&mut element, &mut tree), 0);
 }
 
+/// Try again goes once the project has been read. Its heading, which is what
+/// the project is opened and folded by, has the keyboard then.
+#[test]
+fn a_project_read_again_takes_the_keyboard_from_try_again_to_its_heading() {
+    use cosmic::iced::advanced::widget::operation::{self, Operation as _};
+    let renderer = headless_renderer();
+    let state = expanded_worktree_state();
+    let mut unread = display_project();
+    unread.unreachable = Some("No folder found at /repo/cagents".into());
+    let retry = unread.chrome.retry_id.clone();
+    let heading = selection_row_focus_id(SelectionRow::Project(unread.id));
+    let before = SidebarModel::ready(SidebarMode::Expanded, vec![unread]);
+    let after = SidebarModel::ready(SidebarMode::Expanded, vec![display_project()]);
+    let list = |model: &SidebarModel| {
+        crate::retained_subtree::view_pure(
+            SidebarProjectsProps::capture(model, &state, false, false),
+            build_project_list,
+        )
+    };
+    let limits = layout::Limits::new(Size::ZERO, Size::new(280.0, 900.0));
+    let mut element = list(&before);
+    let mut tree = Tree::new(&element);
+    let focused = |element: &mut Element<'_, SidebarAction>, tree: &mut Tree| {
+        let node = element.as_widget_mut().layout(tree, &renderer, &limits);
+        let mut probe = operation::focusable::find_focused();
+        element.as_widget_mut().operate(
+            tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::black_box(&mut probe),
+        );
+        match probe.finish() {
+            operation::Outcome::Some(id) => Some(id),
+            _ => None,
+        }
+    };
+    let node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    element.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut operation::focusable::focus::<()>(retry.clone()),
+    );
+    assert_eq!(focused(&mut element, &mut tree), Some(retry));
+
+    let mut element = list(&after);
+    tree.diff(element.as_widget_mut());
+    assert_eq!(focused(&mut element, &mut tree), Some(heading));
+}
+
 /// The list reconciles its own named states when it is rebuilt, so a
 /// focused row stays focused when it moves, as it does when a project
 /// before it is added.

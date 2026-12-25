@@ -1737,6 +1737,36 @@ fn a_pane_lost_while_the_sidebar_has_the_keyboard_starts_no_wait() {
     assert_eq!(told_of_lost_pane(window.app), 0);
 }
 
+/// Retry sharing goes with its notice once sharing works, and the pane in
+/// front has the keyboard then.
+#[test]
+fn sharing_that_works_again_hands_the_keyboard_to_the_pane() {
+    use super::super::shared_views::CheckoutRefusal;
+    let (mut app, _root, target) = removal_lsp_app();
+    let (id, chat) = channel_of_chats(&mut app, target.project, &[&target.path]);
+    for channel in &mut Arc::make_mut(&mut app.durable).channels {
+        channel.checkout = (channel.id == id).then(|| target.path.clone());
+    }
+    let scope = crate::workspace_model::views::Scope::Channel(id);
+    app.shared_views.refuse_saved_checkout(
+        scope.clone(),
+        false,
+        CheckoutRefusal::Failed {
+            error: "the daemon didn't answer".into(),
+            present: true,
+        },
+    );
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    window.focus(&widget::Id::new("missing-checkout.retry-sharing"));
+    window
+        .app
+        .shared_views
+        .refused_saved_checkouts
+        .remove(&scope);
+    assert_eq!(window.app.missing_checkout(id), None);
+    assert_eq!(window.focused(), Some(window.app.card_keyboard_focus(chat)));
+}
+
 /// Each way another window or the daemon takes away the channel in front.
 #[test]
 fn a_channel_removed_elsewhere_leaves_the_keyboard_where_it_is() {

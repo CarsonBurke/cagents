@@ -1226,6 +1226,18 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     let mut column =
         widget::column::with_capacity(rows).spacing(if compact { space::XS } else { space::S });
     let mut ids = Vec::with_capacity(rows);
+    // Once a project is read again, its Try again hands on to its heading.
+    let read_again = projects
+        .iter()
+        .map(|project| {
+            let chrome = &project.project.chrome;
+            let failed = !compact && project.project.read_failure().is_some();
+            (
+                failed.then(|| chrome.retry_id.clone()),
+                chrome.open_id.clone(),
+            )
+        })
+        .collect();
     let rows = if query.is_empty() {
         props.interleave_unavailable(
             &projects,
@@ -1293,7 +1305,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
             .into();
     }
     project_scroll(
-        widget::container(column)
+        widget::container(crate::interaction::focus_fallbacks(column, read_again))
             .padding(RowGrid::list_padding(compact))
             .width(Length::Fill)
             .into(),
