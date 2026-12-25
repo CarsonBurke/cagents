@@ -482,6 +482,44 @@ impl Deliveries {
     }
 }
 
+fn unrepaired(path: &Path, connect: Connect) -> Result<Connection, String> {
+    connect(path)
+}
+
+/// Opens the copy of a ledger at `path` as a start does, but repairs nothing.
+pub fn try_out(path: &Path) -> Result<(), String> {
+    Ledger::at(path, unrepaired).map(drop)
+}
+
+/// Writes to the copy of a ledger at `path` as sending does. It deletes only
+/// what was refused.
+pub fn try_writing(path: &Path) -> Result<(), String> {
+    let failed = |error: rusqlite::Error| error.to_string();
+    let mut ledger = Ledger::at(path, unrepaired)?;
+    let (chat, other) = (TerminalId::new(), TerminalId::new());
+    let keys = [chat, chat, other].map(|chat| Key(chat, DeliveryKey::new_v4()));
+    let refused = Rejection::Refused(DELIVERY_NOT_SENT.into());
+    for outcome in [Err(refused), Ok(())] {
+        for key in keys {
+            if !matches!(
+                ledger.reserve(key, false).map_err(failed)?,
+                Reservation::New
+            ) {
+                return Err("a message isn't recorded".into());
+            }
+        }
+        for key in keys {
+            ledger.save_outcome(key.1, &outcome).map_err(failed)?;
+        }
+    }
+    for key in keys {
+        if !matches!(ledger.recorded(key.1).map_err(failed)?, Some(Ok(()))) {
+            return Err("what became of a message isn't recorded".into());
+        }
+    }
+    Ok(())
+}
+
 fn initialize(db: &Connection) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(

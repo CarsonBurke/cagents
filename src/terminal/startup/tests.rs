@@ -1190,8 +1190,8 @@ fn a_daemon_that_leaves_what_a_newer_version_saved_is_named_for_it() {
 }
 
 /// An installation with one folder per version, each with its programs and,
-/// since versions say so, the protocol they speak.
-fn installation(versions: &[(&str, Option<u16>)]) -> (tempfile::TempDir, PathBuf) {
+/// since versions say so, the oldest and the newest protocol they speak.
+fn installation(versions: &[(&str, Option<(u16, u16)>)]) -> (tempfile::TempDir, PathBuf) {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     let folder = tempfile::tempdir().unwrap();
@@ -1207,7 +1207,7 @@ fn installation(versions: &[(&str, Option<u16>)]) -> (tempfile::TempDir, PathBuf
         for program in ["cagents", "cagentsd"] {
             fs::write(tree.join("bin").join(program), program).unwrap();
         }
-        if let Some(protocol) = protocol {
+        if let Some((oldest, protocol)) = protocol {
             let hash = "0".repeat(64);
             let piece = serde_json::json!({"offset": 0, "size": 1, "sha256": hash});
             let files = ["bin/cagents", "bin/cagentsd"].map(|path| {
@@ -1216,7 +1216,7 @@ fn installation(versions: &[(&str, Option<u16>)]) -> (tempfile::TempDir, PathBuf
             });
             let list = serde_json::json!({"schema": 1, "product": "cagents", "version": version,
                 "target": "x86_64-unknown-linux-gnu", "source_commit": "0123abc",
-                "protocol": protocol, "files": files,
+                "protocol": protocol, "oldest_protocol": oldest, "files": files,
                 "pieces": {"name": "cagents.pieces", "size": 1, "sha256": hash}});
             let path = tree.join(crate::install::LIST_NAME);
             fs::write(path, serde_json::to_vec(&list).unwrap()).unwrap();
@@ -1229,8 +1229,13 @@ fn installation(versions: &[(&str, Option<u16>)]) -> (tempfile::TempDir, PathBuf
 fn an_installation_starts_its_selected_version_whichever_one_asks() {
     use std::{fs, os::unix::fs::symlink};
 
-    let ours = Some(crate::terminal_ipc::PROTOCOL_VERSION);
-    let (_folder, root) = installation(&[("0.2.20", ours), ("0.2.21", ours), ("0.2.22", ours)]);
+    let ours = crate::terminal_ipc::PROTOCOL_VERSION;
+    // The last one is newer and goes on answering programs of this version.
+    let (_folder, root) = installation(&[
+        ("0.2.20", Some((ours, ours))),
+        ("0.2.21", Some((ours, ours))),
+        ("0.2.22", Some((ours, ours + 1))),
+    ]);
     let daemon = |version: &str| root.join("versions").join(version).join("bin/cagentsd");
     let window = root.join("versions/0.2.20/bin/cagents");
     // Nothing is selected, so all that is left is the program that asks.
@@ -1263,11 +1268,13 @@ fn a_window_does_not_start_a_version_it_cannot_share_a_daemon_with() {
     };
 
     let ours = crate::terminal_ipc::PROTOCOL_VERSION;
+    let too_old = crate::terminal_ipc::OLDEST_PROTOCOL - 1;
     let (_folder, root) = installation(&[
+        ("0.2.18", Some((too_old, too_old))),
         ("0.2.19", None),
-        ("0.2.20", Some(ours)),
-        ("0.2.21", Some(ours + 1)),
-        ("0.2.22", Some(ours)),
+        ("0.2.20", Some((ours, ours))),
+        ("0.2.21", Some((ours + 1, ours + 1))),
+        ("0.2.22", Some((ours, ours))),
     ]);
     let program =
         |version: &str, name: &str| root.join("versions").join(version).join("bin").join(name);
@@ -1278,9 +1285,10 @@ fn a_window_does_not_start_a_version_it_cannot_share_a_daemon_with() {
     };
     let window = program("0.2.20", "cagents");
 
-    // The update that was installed beside this window speaks another protocol,
-    // or is from before versions said which.
-    for selected in ["0.2.21", "0.2.19"] {
+    // The update that was installed beside this window doesn't speak its
+    // protocol any more, or is from before versions said which. Or the person
+    // went back to one that is too old for this window.
+    for selected in ["0.2.21", "0.2.19", "0.2.18"] {
         select("current", selected);
         select("previous", "0.2.22");
         assert_eq!(
