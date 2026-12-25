@@ -1787,6 +1787,8 @@ fn move_picker_ranks_destinations_and_keeps_category_prefixes_literal() {
         (Some('#'), "release")
     );
     assert_eq!(palette_mode_query("#release", true), (None, "#release"));
+    // The palette opened on "/", with "/triage" typed after it.
+    assert_eq!(palette_mode_query("//triage", false), (Some('/'), "triage"));
     app.palette.move_pane = None;
     app.palette.query = Some(">move".into());
     let entries = app.filter_palette_entries(vec![entry("refactor", exact)]);
