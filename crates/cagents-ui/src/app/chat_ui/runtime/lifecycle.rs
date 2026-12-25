@@ -126,6 +126,8 @@ impl Runtime {
         self.disconnected = disconnected;
         if disconnected {
             self.deferred_hold = false;
+            // Reconnecting comes before any other send.
+            self.withdraw_send_answer();
         } else {
             self.saved_view = None;
             self.connect = saved_view::Connect::default();
@@ -765,11 +767,7 @@ impl Runtime {
             })
         {
             Some("Send or remove the attached images first.")
-        } else if self
-            .answers
-            .values()
-            .any(|answers| answers.iter().any(|answer| !answer.is_empty()))
-        {
+        } else if self.begun().any(|(.., value)| !value.is_empty()) {
             Some("Submit or clear the answer you started first.")
         } else {
             None

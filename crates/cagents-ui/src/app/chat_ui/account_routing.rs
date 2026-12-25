@@ -81,9 +81,7 @@ impl Runtime {
     /// Why what waits here can't go through the composer.
     fn queue_submit_refusal(&self) -> Option<&'static str> {
         let text = self.combined_followups().0;
-        if self.composer_has_draft()
-            || self.choosing_attachments()
-            || self.attachment_inserts.count() > 0
+        if !self.composer_is_untouched()
             || self
                 .dictation
                 .as_ref()
@@ -152,7 +150,7 @@ impl Cagents {
         }
         match self.chat_ui.phases.get(&card) {
             Some(Phase::Returning { .. }) => {
-                Some("This chat is going back to its terminal, so its settings can't change here.")
+                Some("This chat is opening in a terminal, so its settings can't change here.")
             }
             Some(Phase::Closing { .. }) => {
                 Some("This chat is closing, so its settings can't change.")
@@ -1335,9 +1333,15 @@ impl Cagents {
         if !self.another_account(&current) {
             return None;
         }
-        (runtime.reported_account_limit()
-            || self.routing_account_blocked_since(&current, runtime.signed_in_at))
-        .then_some((current, runtime))
+        self.account_is_out(runtime, &current)
+            .then_some((current, runtime))
+    }
+
+    /// Whether `current`, which `runtime`'s conversation is on, has no usage
+    /// left as far as is known now, so that a message sent there leaves it.
+    fn account_is_out(&self, runtime: &Runtime, current: &Account) -> bool {
+        runtime.reported_account_limit()
+            || self.routing_account_blocked_since(current, runtime.signed_in_at)
     }
 
     /// Where `runtime`'s conversation can go on while its account is out.
@@ -1350,12 +1354,15 @@ impl Cagents {
                 && runtime.session.launch.provider != Provider::Antigravity
                 && self.card_device(runtime.target.card) == crate::device::DeviceKey::Primary
                 && self.account_to_leave(runtime).is_some_and(|current| {
-                    self.available_routing_account(
-                        &current,
-                        self.chat_account_limited_to(runtime).as_ref(),
-                        runtime.chosen_model().id,
-                    )
-                    .is_some()
+                    // Its limit may have lifted, or be one model's.
+                    self.account_is_out(runtime, &current)
+                        && self
+                            .available_routing_account(
+                                &current,
+                                self.chat_account_limited_to(runtime).as_ref(),
+                                runtime.chosen_model().id,
+                            )
+                            .is_some()
                 }),
             another_account: self
                 .chat_account(
@@ -2291,13 +2298,8 @@ impl Cagents {
         }
         // What answered an earlier send, such as a refused switch, no longer
         // describes this attempt, which may take as long to answer.
-        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
-            && runtime
-                .error
-                .as_deref()
-                .is_some_and(chat::failure::answers_one_send)
-        {
-            runtime.error = None;
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            runtime.withdraw_send_answer();
         }
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
@@ -2392,10 +2394,10 @@ impl Cagents {
     /// admitted exactly as it was: still on its own account, with the
     /// message that asked for the switch in its composer. The candidate
     /// never started, so there is nothing to retire and no account to
-    /// restore. While still connected, it says why the send did nothing when
-    /// the daemon `refused` it; one that lost its connection during the wait
-    /// keeps that reason and its own reconnect instead of advice to send
-    /// again.
+    /// restore. While still connected, its composer says why the send did
+    /// nothing, for as long as the message stays as it is, when the daemon
+    /// `refused` it; one that lost its connection during the wait keeps that
+    /// reason and its own reconnect instead of advice to send again.
     pub(super) fn keep_unswitched_conversation(
         &mut self,
         card: CardId,
@@ -2425,7 +2427,7 @@ impl Cagents {
             && !runtime.disconnected
             && !runtime.snapshot.exited
         {
-            runtime.error = Some(match failure.recovery {
+            runtime.note_attempt(match failure.recovery {
                 chat::Recovery::Busy => chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned(),
                 chat::Recovery::Unresponsive => {
                     chat::failure::delivery::ACCOUNT_SWITCH_UNANSWERED.to_owned()
@@ -2439,6 +2441,7 @@ impl Cagents {
                 ),
                 _ => chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED.to_owned(),
             });
+            runtime.composer_notes.declined = true;
             runtime.keep_refused_send();
         }
         // As a wake read now would have left it.

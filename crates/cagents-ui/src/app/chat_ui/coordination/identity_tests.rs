@@ -1171,6 +1171,167 @@ fn a_message_groups_state_counts_what_its_verb_does_not_and_fits_its_row() {
     assert_eq!(many.trailing(None).mark, Some(disclosure::Mark::Attention));
 }
 
+/// A folded group's messages share their words, so its Copy takes them once,
+/// also where its first command sent several of them.
+#[test]
+fn copying_a_group_of_messages_takes_their_words_once() {
+    let send = |id, line| {
+        let mut item = running_command(id, line);
+        if let ItemContent::Command { status, .. } = &mut item.content {
+            *status = ToolStatus::Succeeded;
+        }
+        item
+    };
+    let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[
+        send(
+            "both",
+            "cagents send bf9d5bc6 'Built' && cagents send 85652355 'Built'",
+        ),
+        send("third", "cagents send 0badc0de 'Built'"),
+    ]);
+    for item in &runtime.snapshot.items {
+        let first = runtime.row_target(item);
+        let command = RunCommand {
+            target: runtime.target,
+            key: "run",
+            first: &first,
+            copy: true,
+        };
+        let Message::ChatUi(Action::Copy(_, row, part)) = widget::menu::Action::message(&command)
+        else {
+            panic!("a copy");
+        };
+        assert_eq!(
+            runtime.inline_copy_text(&row, part).as_deref(),
+            Some("Built")
+        );
+    }
+}
+
+/// A message that went says so, though the command that sent it was then
+/// stopped at something else.
+#[test]
+fn a_message_that_went_is_not_said_to_be_unsent() {
+    let mut item = running_command("sent", "cagents send bf9d5bc6 'Built' && sleep 300");
+    if let ItemContent::Command { status, output, .. } = &mut item.content {
+        *status = ToolStatus::Failed;
+        *output =
+            "Sent 24aaf6b8 to session bf9d5bc6; it arrives as soon as that conversation is idle\n"
+                .into();
+    }
+    let coordinated = Coordinated::of(chat::coordination::recognize(&item, Provider::Claude));
+    let step = coordinated.step();
+    let (status, output) = reported(&item, step);
+    let Kind::Message(message) = &step.reading.kind else {
+        panic!("a message");
+    };
+    let stands = message_state(&step.reading, message, status, output);
+    assert_eq!(
+        (stands.text.as_ref(), stands.detail.as_deref()),
+        ("Queued", Some("Arrives when they are idle"))
+    );
+}
+
+/// A prompt whose sender waits for its run went, however the wait ended.
+#[test]
+fn a_prompt_that_waited_says_how_its_run_stood() {
+    let running = "agent 1a2b3c4d (codex) run 5e6f7a8b Running (wait timed out)\n";
+    let failed = "agent 1a2b3c4d (codex) run 5e6f7a8b Failed\n";
+    for (ended, printed, says) in [
+        (
+            ToolStatus::Stopped,
+            "Accepted agent 1a2b3c4d run 5e6f7a8b\n",
+            RowStatus::warning("Stopped waiting"),
+        ),
+        (
+            ToolStatus::Failed,
+            running,
+            RowStatus {
+                detail: Some("The wait timed out".to_owned()),
+                ..RowStatus::live(state_phrase(State::Running)).quiet()
+            },
+        ),
+        (
+            ToolStatus::Failed,
+            failed,
+            RowStatus::error(state_phrase(State::Failed)).quiet(),
+        ),
+    ] {
+        let mut item = running_command("sent", "cagents agent send 1a2b3c4d --wait Continue");
+        if let ItemContent::Command { status, output, .. } = &mut item.content {
+            *status = ended;
+            *output = printed.into();
+        }
+        let coordinated = Coordinated::of(chat::coordination::recognize(&item, Provider::Claude));
+        let step = coordinated.step();
+        let (status, output) = reported(&item, step);
+        let Kind::Message(message) = &step.reading.kind else {
+            panic!("a message");
+        };
+        assert_eq!(status, ended, "{printed}");
+        assert_eq!(
+            message_state(&step.reading, message, status, output),
+            says,
+            "{printed}"
+        );
+    }
+}
+
+/// Prompts whose runs failed were sent: their folded row says so, beside how
+/// the runs went, and each still opens the agent it went to.
+#[test]
+fn prompts_whose_runs_failed_fold_as_sent_and_open_their_agents() {
+    let prompt = |id: &str, agent: &str, ended, state: &str| {
+        let mut item = running_command(id, &format!("cagents agent send {agent} --wait Continue"));
+        if let ItemContent::Command { status, output, .. } = &mut item.content {
+            *status = ended;
+            *output = format!("agent {agent} (codex) run 5e6f7a8b {state}\n");
+        }
+        item
+    };
+    let failed = |id, agent| prompt(id, agent, ToolStatus::Failed, "Failed");
+    let finished = prompt("done", "9c8d7e6f", ToolStatus::Succeeded, "Succeeded");
+    for (items, state, status) in [
+        (
+            [failed("one", "1a2b3c4d"), failed("two", "5e6f7a8b")],
+            "Failed",
+            Some(ToolStatus::Failed.into()),
+        ),
+        (
+            [failed("one", "1a2b3c4d"), finished],
+            "1 failed · 1 finished",
+            Some(disclosure::Status::PartlyFailed),
+        ),
+    ] {
+        let sent: Vec<Coordinated> = items
+            .iter()
+            .map(|item| Coordinated::of(chat::coordination::recognize(item, Provider::Claude)))
+            .collect();
+        let run = MessageRun::of(
+            items
+                .iter()
+                .zip(&sent)
+                .map(|(item, coordinated)| (item, coordinated.step())),
+            &|_| None,
+        )
+        .expect("messages");
+        assert_eq!((run.verb, run.count.as_str()), ("Messaged", "2 agents"));
+        assert_eq!(run.state.text, state);
+        assert_eq!(run.status, status);
+
+        let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&items);
+        let step = sent[0].step();
+        let (status, output) = reported(&items[0], step);
+        let Kind::Message(message) = &step.reading.kind else {
+            panic!("a message");
+        };
+        assert!(matches!(
+            runtime.message_row(step, message, status, output).open,
+            Some(Opens::Session(session)) if session == "1a2b3c4d"
+        ));
+    }
+}
+
 /// Claude addresses an agent by the agent ID it gave it, never by the
 /// call that started it: the card names the agent as its tab does, and
 /// one the conversation does not list without showing its ID.
