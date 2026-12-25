@@ -148,6 +148,8 @@ mod notification_ui;
 mod operation_recovery_ui;
 mod overlay_stack;
 mod palette_ui;
+#[cfg(test)]
+mod pane_divider_tests;
 mod pane_follow;
 mod pane_inspector;
 mod pane_retention;
